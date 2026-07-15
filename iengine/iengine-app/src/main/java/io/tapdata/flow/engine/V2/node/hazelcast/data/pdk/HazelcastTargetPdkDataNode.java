@@ -99,6 +99,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
     @Getter
     private boolean writeGroupByTableEnable = true;
 	private ConcurrentHashMap<String, PDKMethodInvoker> exactlyOncePdkMethodInvokerMap = new ConcurrentHashMap<>();
+	private final AtomicBoolean closed = new AtomicBoolean(false);
 
 	public HazelcastTargetPdkDataNode(DataProcessorContext dataProcessorContext) {
 		super(dataProcessorContext);
@@ -106,6 +107,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 
 	@Override
 	protected void doInit(@NotNull Context context) throws TapCodeException {
+		closed.set(false);
 		this.partitionTapTables = new ConcurrentHashMap<>();
 		try {
 			super.doInit(context);
@@ -155,6 +157,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		initDDLHandler();
 	}
 
+	private boolean isClosed() {
+		return null != closed && closed.get();
+	}
 
 	private void initDDLHandler() {
 		ddlEventHandlers = new ClassHandlers();
@@ -1091,6 +1096,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 	}
 
 	protected void writeRecord(List<TapEvent> events, boolean isRetry) {
+		if (isClosed()) {
+			return;
+		}
 		CpuMemoryCollector.listening(getNode().getId(), events);
 		List<TapRecordEvent> tapRecordEvents = new ArrayList<>();
 		events.forEach(event -> tapRecordEvents.add((TapRecordEvent) event));
@@ -1112,6 +1120,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		});
 		ConnectorNode connectorNode = getConnectorNode();
 		if (null == connectorNode) {
+            if (isClosed()) {
+                return;
+            }
 			throw new NodeException("Node is stopped, need to exit write_record").context(getDataProcessorContext());
 		}
 		WritePolicyService currentWritePolicyService = writePolicyService;
@@ -1146,6 +1157,10 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 							.start();
 				}, writeRecordFuncAspect -> {
 						CommonUtils.AnyError writeRunnable = () -> {
+											if (isClosed()) {
+												return;
+											}
+
 											if (!assertConnectorNodeActive(connectorNode, pdkMethodInvoker)) return;
 											Consumer<WriteListResult<TapRecordEvent>> resultConsumer = (writeListResult) -> {
 												if (obsLogger.isDebugEnabled()) {
@@ -1449,17 +1464,23 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 
 	@Override
 	public void doClose() throws TapCodeException {
-		super.doClose();
-		CommonUtils.ignoreAnyError(() -> {
-			if (MapUtils.isNotEmpty(exactlyOncePdkMethodInvokerMap)) {
-				for (PDKMethodInvoker pdkMethodInvoker : exactlyOncePdkMethodInvokerMap.values()) {
-					if (null == pdkMethodInvoker) continue;
-					pdkMethodInvoker.cancelRetry();
+		if (null != closed) {
+			closed.set(true);
+		}
+		try {
+			super.doClose();
+		} finally {
+			CommonUtils.ignoreAnyError(() -> {
+				if (MapUtils.isNotEmpty(exactlyOncePdkMethodInvokerMap)) {
+					for (PDKMethodInvoker pdkMethodInvoker : exactlyOncePdkMethodInvokerMap.values()) {
+						if (null == pdkMethodInvoker) continue;
+						pdkMethodInvoker.cancelRetry();
+					}
+					exactlyOncePdkMethodInvokerMap.clear();
+					exactlyOncePdkMethodInvokerMap = null;
 				}
-				exactlyOncePdkMethodInvokerMap.clear();
-				exactlyOncePdkMethodInvokerMap = null;
-			}
-		}, TAG);
+			}, TAG);
+		}
 	}
 
 	@Override
