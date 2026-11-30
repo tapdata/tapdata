@@ -7,6 +7,10 @@ import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottlePhase;
 import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.IDataPermissionHelper;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.throttle.dto.TaskThrottleLiveStatusView;
 import com.tapdata.tm.throttle.dto.TaskThrottlePolicyUpdateRequest;
@@ -34,6 +38,7 @@ import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -66,6 +71,8 @@ public class TaskThrottlePolicyService {
     private TaskThrottleTelemetryAndRankingService telemetryAndRankingService;
     @Autowired(required = false)
     private TaskThrottleSampleConfigService sampleConfigService;
+    @Autowired(required = false)
+    private IDataPermissionHelper dataPermissionHelper;
 
     @Autowired
     public TaskThrottlePolicyService(MongoOperations mongo) {
@@ -91,6 +98,10 @@ public class TaskThrottlePolicyService {
 
     public void setSampleConfigService(TaskThrottleSampleConfigService sampleConfigService) {
         this.sampleConfigService = sampleConfigService;
+    }
+
+    public void setDataPermissionHelper(IDataPermissionHelper dataPermissionHelper) {
+        this.dataPermissionHelper = dataPermissionHelper;
     }
 
     public static String normalizeSupportedKindOrNull(String rawKind) {
@@ -166,6 +177,32 @@ public class TaskThrottlePolicyService {
         return taskDto;
     }
 
+    public TaskDto validateTaskEditAccess(String taskId, String normalizedKind, UserDetail user) {
+        TaskDto taskDto = validateTaskAccess(taskId, normalizedKind, user);
+        if (user != null && !user.isRoot()) {
+            Set<String> permissionActions = taskDto.getPermissionActions();
+            if (permissionActions != null
+                    && !permissionActions.isEmpty()
+                    && !permissionActions.contains(DataPermissionActionEnums.Edit.name())) {
+                throw new BizException("insufficient.permissions", "task.edit", "task.edit");
+            }
+            if (dataPermissionHelper != null) {
+                dataPermissionHelper.checkOfQuery(
+                        user,
+                        DataPermissionDataTypeEnums.Task,
+                        DataPermissionActionEnums.Edit,
+                        () -> taskDto,
+                        dto -> DataPermissionMenuEnums.ofTaskSyncType(dto.getSyncType()),
+                        () -> Boolean.TRUE,
+                        () -> {
+                            throw new BizException("insufficient.permissions", "task.edit", "task.edit");
+                        }
+                );
+            }
+        }
+        return taskDto;
+    }
+
     /**
      * Filters raw task IDs to only those the given user is authorized to access.
      */
@@ -193,9 +230,13 @@ public class TaskThrottlePolicyService {
             if (!ObjectId.isValid(taskId)) {
                 continue;
             }
-            TaskDto found = taskService.checkExistById(new ObjectId(taskId), user);
-            if (found != null) {
-                accessible.add(taskId);
+            try {
+                TaskDto found = taskService.checkExistById(new ObjectId(taskId), user);
+                if (found != null) {
+                    accessible.add(taskId);
+                }
+            } catch (BizException ignored) {
+                // Inaccessible or deleted task IDs are omitted rather than failing the batch query
             }
         }
         return accessible;
@@ -261,7 +302,7 @@ public class TaskThrottlePolicyService {
             throw new BizException(ThrottleConstants.ERR_INVALID_RATE, "Request body is required");
         }
         String kind = normalizeAndValidateKind(rawKind);
-        TaskDto taskDto = validateTaskAccess(taskId, kind, user);
+        TaskDto taskDto = validateTaskEditAccess(taskId, kind, user);
         validatePolicyPhases(req.getPhases(), taskDto.getType());
 
         String tenantId = resolveTenantId(taskDto, user);

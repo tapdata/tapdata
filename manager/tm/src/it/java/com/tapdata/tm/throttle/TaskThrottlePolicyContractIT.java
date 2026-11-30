@@ -599,6 +599,55 @@ class TaskThrottlePolicyContractIT {
                 .andExpect(jsonPath("$.code").value("ok"))
                 .andExpect(jsonPath("$.data.source").value(TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP))
                 .andExpect(jsonPath("$.data.submittedBy").value("agent:agent-signed-1"));
+
+        // 6. /delta, /receipts, /telemetry 同样强制校验登录态、拒绝浏览器会话、拒绝跨租户 Agent/Task 访问并放行归属 Agent
+        mvc.perform(get("/api/agent-throttle/delta").param("agentId", "agent-signed-1"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(asAdmin(get("/api/agent-throttle/delta").param("agentId", "agent-signed-1")))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/agent-throttle/delta")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_OTHER)
+                        .param("agentId", "agent-signed-1"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/agent-throttle/delta")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .param("agentId", "agent-signed-1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        String receiptsBody = "{\"agentId\":\"agent-signed-1\",\"receipts\":[{\"taskKey\":\"tenant-a:sync:" + id
+                + "\",\"runEpoch\":1,\"policyVersion\":1,\"outcome\":\"APPLIED\",\"appliedAt\":" + FIXED_NOW_MS + "}]}";
+        mvc.perform(post("/api/agent-throttle/receipts")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_OTHER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(receiptsBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/agent-throttle/receipts")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(receiptsBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        String telemetryBody = "{\"agentId\":\"agent-signed-1\",\"samplesByTask\":{\"" + id
+                + "\":[{\"runEpoch\":1,\"sampleSeq\":1,\"phase\":\"CDC\",\"direction\":\"OUTPUT\","
+                + "\"windowStartUtc\":" + (FIXED_NOW_MS - 5000L) + ",\"windowEndUtc\":" + FIXED_NOW_MS
+                + ",\"admittedEvents\":10,\"estimatedAdmittedBytes\":1024}]}}";
+        mvc.perform(post("/api/agent-throttle/telemetry")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_OTHER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(telemetryBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/agent-throttle/telemetry")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(telemetryBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
     }
 
     private MockHttpServletRequestBuilder asAdmin(MockHttpServletRequestBuilder builder) {

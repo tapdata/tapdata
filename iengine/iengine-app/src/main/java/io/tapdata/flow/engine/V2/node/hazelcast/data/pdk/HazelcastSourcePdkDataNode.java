@@ -683,6 +683,13 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
                                                     HazelcastSourcePdkDataNode::throttleTableNormalizer,
                                                     () -> !isRunning(),
                                                     slice -> {
+                                                        if (!isRunning()) {
+                                                            throw new TaskThrottleRuntime.SliceDispatchCancelledException(
+                                                                    "Source batch slice dispatch cancelled before enqueue");
+                                                        }
+                                                        if (slice.finalSlice()) {
+                                                            BatchOffsetUtil.updateBatchOffset(syncProgress, tableId, offsetObject, TableBatchReadStatus.RUNNING.name());
+                                                        }
                                                         List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events());
                                                         if (batchReadFuncAspect != null)
                                                             AspectUtils.accept(batchReadFuncAspect.state(BatchReadFuncAspect.STATE_PROCESS_COMPLETE).getProcessCompleteConsumers(), tapdataEvents);
@@ -706,9 +713,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
                                                         }
                                                     }
                                             );
-                                            if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.ADMITTED) {
-                                                BatchOffsetUtil.updateBatchOffset(syncProgress, tableId, offsetObject, TableBatchReadStatus.RUNNING.name());
-                                            } else if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
+                                            if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
                                                 if (pdkMethodInvoker != null) {
                                                     pdkMethodInvoker.cancelRetry();
                                                 }

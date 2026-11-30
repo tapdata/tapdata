@@ -611,11 +611,48 @@ public class TaskThrottleExecutionGuardService {
                 || AuthType.SAML_LOGIN.getValue().equals(authType);
     }
 
+    public static boolean matchesCallerTenant(String expectedTenantId, UserDetail caller) {
+        return matchesTenant(expectedTenantId, caller);
+    }
+
+    public void verifyAgentControlPlaneCaller(String agentId, UserDetail caller) {
+        if (caller == null) {
+            return;
+        }
+        if (isWebUserSession(caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Web login sessions cannot access agent throttle control-plane endpoints");
+        }
+        String normalizedAgentId = trimToNull(agentId);
+        if (normalizedAgentId == null) {
+            throw new BizException(ThrottleConstants.ERR_UNSUPPORTED_PATH, "agentId must not be blank");
+        }
+        if (caller.isRoot()) {
+            return;
+        }
+        AgentThrottleCapabilityEntity existing = mongo == null ? null : mongo.findOne(
+                Query.query(Criteria.where("_id").is(normalizedAgentId)),
+                AgentThrottleCapabilityEntity.class);
+        Worker activeWorker = findActiveWorker(normalizedAgentId);
+        if (existing == null && activeWorker == null) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized for unknown agent " + normalizedAgentId);
+        }
+        if (existing != null && !matchesOwner(existing.getOwnerTenantId(), existing.getOwnerUserId(), caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized to access throttle state for agent " + normalizedAgentId);
+        }
+        if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized for worker " + normalizedAgentId);
+        }
+    }
+
     private static boolean matchesTenant(String expectedTenantId, UserDetail caller) {
-        if (isBlank(expectedTenantId) || caller == null || caller.isRoot()) {
+        String normalized = trimToNull(expectedTenantId);
+        if (normalized == null || caller == null || caller.isRoot()) {
             return true;
         }
-        String normalized = expectedTenantId.trim();
         return normalized.equals(caller.getCustomerId()) || normalized.equals(caller.getUserId());
     }
 

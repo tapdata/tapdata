@@ -35,6 +35,7 @@ import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.dto.TmPageable;
 import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.commons.function.ThrowableConsumer;
 import com.tapdata.tm.commons.task.dto.*;
 import com.tapdata.tm.commons.metrics.MetricCons;
@@ -2141,9 +2142,8 @@ public class TaskServiceImpl extends TaskService{
             query.addCriteria(new Criteria().andOperator(andCriteriaList.toArray(new Criteria[0])));
         }
         if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
-            if (!query.getQueryObject().containsKey(USER_ID)) {
-                query.addCriteria(Criteria.where(USER_ID).is(userDetail.getUserId()));
-            }
+            BaseRepository.removeFilter(USER_ID, query);
+            query.addCriteria(Criteria.where(USER_ID).is(userDetail.getUserId()));
         }
 
         TmPageable tmPageable = new TmPageable();

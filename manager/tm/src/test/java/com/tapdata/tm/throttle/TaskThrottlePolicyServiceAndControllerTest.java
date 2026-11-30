@@ -562,6 +562,108 @@ class TaskThrottlePolicyServiceAndControllerTest {
         assertFalse(json.contains(idB.toHexString()));
     }
 
+    @Test
+    void findDataCopyListUnconditionallyOverridesClientSuppliedUserIdWhenPermissionFilterReturnsFalse() {
+        com.tapdata.tm.permissions.IDataPermissionHelper prevHelper =
+                (com.tapdata.tm.permissions.IDataPermissionHelper) org.springframework.test.util.ReflectionTestUtils.getField(
+                        com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper");
+        com.tapdata.tm.permissions.IDataPermissionHelper mockPerm = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(mockPerm.setFilterConditions(org.mockito.ArgumentMatchers.anyBoolean(), any(Query.class), any(UserDetail.class))).thenReturn(false);
+        new com.tapdata.tm.permissions.DataPermissionHelper(mockPerm);
+        try {
+            com.tapdata.tm.task.repository.TaskRepository mockRepo = mock(com.tapdata.tm.task.repository.TaskRepository.class);
+            org.springframework.data.mongodb.core.MongoTemplate ops = mock(org.springframework.data.mongodb.core.MongoTemplate.class);
+            when(mockRepo.getMongoOperations()).thenReturn(ops);
+            when(ops.count(any(Query.class), eq(com.tapdata.tm.task.entity.TaskEntity.class))).thenReturn(0L);
+            when(ops.find(any(Query.class), eq(com.tapdata.tm.task.entity.TaskEntity.class))).thenReturn(List.of());
+
+            com.tapdata.tm.task.service.TaskServiceImpl svc = new com.tapdata.tm.task.service.TaskServiceImpl(mockRepo);
+            com.tapdata.tm.base.dto.Filter filter = new com.tapdata.tm.base.dto.Filter();
+            com.tapdata.tm.base.dto.Where where = new com.tapdata.tm.base.dto.Where();
+            where.put("syncType", "migrate");
+            where.put("user_id", "other-victim-user");
+            filter.setWhere(where);
+            filter.setLimit(20);
+            filter.setSkip(0);
+
+            UserDetail nonRootCaller = mock(UserDetail.class);
+            when(nonRootCaller.isRoot()).thenReturn(false);
+            when(nonRootCaller.getUserId()).thenReturn("caller-own-user");
+
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(svc, "findDataCopyList", filter, nonRootCaller);
+
+            org.mockito.ArgumentCaptor<Query> queryCap = org.mockito.ArgumentCaptor.forClass(Query.class);
+            verify(ops).find(queryCap.capture(), eq(com.tapdata.tm.task.entity.TaskEntity.class));
+            org.bson.Document queryDoc = queryCap.getValue().getQueryObject();
+            assertEquals("caller-own-user", queryDoc.getString("user_id"));
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper", prevHelper);
+        }
+    }
+
+    @Test
+    void liveStatusSkipsNotFoundTasksAndPolicyMutationRequiresEditPermission() {
+        ObjectId visibleId = new ObjectId("65f000000000000000000811");
+        ObjectId hiddenId = new ObjectId("65f000000000000000000812");
+        TaskDto visibleTask = buildTask(visibleId, "sync", "initial_sync+cdc", null);
+
+        UserDetail viewer = mock(UserDetail.class);
+        when(viewer.isRoot()).thenReturn(false);
+        when(viewer.getUserId()).thenReturn("viewer-1");
+        when(viewer.getCustomerId()).thenReturn("tenant-1");
+
+        when(taskService.checkExistById(eq(visibleId), eq(viewer))).thenReturn(visibleTask);
+        when(taskService.checkExistById(eq(hiddenId), eq(viewer)))
+                .thenThrow(new BizException("Task.NotFound", "Task not found"));
+
+        // 1. /live-status skips Task.NotFound entries instead of failing the batch
+        List<String> filtered = policyService.filterAccessibleTaskIds(
+                List.of(visibleId.toHexString(), hiddenId.toHexString(), "invalid-oid"), viewer);
+        assertEquals(List.of(visibleId.toHexString()), filtered);
+
+        // 2. Read-only permissionActions (View only) blocks updatePolicy and submitManualStopEvidence
+        visibleTask.setPermissionActions(Set.of("View"));
+        TaskThrottlePolicyUpdateRequest req = updateReq(0L, Map.of(
+                ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).bytesPerSec(1_000_000L).build()));
+        BizException editDenied1 = assertThrows(BizException.class,
+                () -> policyService.updatePolicy("sync", visibleId.toHexString(), req, viewer));
+        assertEquals("insufficient.permissions", editDenied1.getErrorCode());
+
+        // Read-only getPolicyView remains allowed
+        assertNotNull(policyService.getPolicyView("sync", visibleId.toHexString(), viewer));
+
+        // 3. IDataPermissionHelper rejecting Edit also blocks updatePolicy and manual stop evidence
+        visibleTask.setPermissionActions(null);
+        com.tapdata.tm.permissions.IDataPermissionHelper denyEditHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(denyEditHelper.checkOfQuery(any(), any(), eq(com.tapdata.tm.permissions.constants.DataPermissionActionEnums.Edit),
+                any(), any(), any(), any())).thenAnswer(inv -> {
+            java.util.function.Supplier<?> unAuth = inv.getArgument(6);
+            return unAuth.get();
+        });
+        policyService.setDataPermissionHelper(denyEditHelper);
+        try {
+            BizException editDenied2 = assertThrows(BizException.class,
+                    () -> policyService.updatePolicy("sync", visibleId.toHexString(), req, viewer));
+            assertEquals("insufficient.permissions", editDenied2.getErrorCode());
+
+            TaskThrottleController ctrl = new TaskThrottleController(policyService, guardService, telemetryService, sampleConfigService) {
+                @Override
+                protected UserDetail currentUser() {
+                    return viewer;
+                }
+            };
+            BizException manualStopDenied = assertThrows(BizException.class,
+                    () -> ctrl.submitManualStopEvidence("sync", visibleId.toHexString(),
+                            com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto.builder()
+                                    .oldAgentId("agent-1").oldRunEpoch(1L).evidenceRef("ev-1")
+                                    .processExited(true).writeSettled(true).build()));
+            assertEquals("insufficient.permissions", manualStopDenied.getErrorCode());
+        } finally {
+            policyService.setDataPermissionHelper(null);
+        }
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String type, Map<String, Object> attrs) {
         TaskDto dto = new TaskDto();
         dto.setId(id);

@@ -749,6 +749,123 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertFalse(telemetryService.applyThrottleStatusWhere(whereDisjoint));
     }
 
+    @Test
+    void agentControlPlaneEndpointsEnforceCallerOwnershipAndReceiptVersionBounds() {
+        registerAgent("agent-tenant1");
+        ObjectId oid1 = MongoUtils.toObjectId("65f000000000000000000421");
+        String t1Id = oid1.toHexString();
+        ObjectId unthrottledOid = MongoUtils.toObjectId("65f000000000000000000422");
+        String unthrottledId = unthrottledOid.toHexString();
+
+        policyService.updatePolicy("sync", t1Id, updateReq(0L, 1_000_000L), user);
+        TaskDto t1Dto = buildTask(oid1, "sync", "t1-sync");
+        guardService.authorizeStartOrTakeover(t1Dto, "agent-tenant1");
+        // Advance desiredVersion to 2 while run is active -> applyStatus becomes APPLY_PENDING
+        policyService.updatePolicy("sync", t1Id, updateReq(1L, 2_000_000L), user);
+
+        String taskKey = TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", t1Id);
+
+        // Spec-10: receipt with policyVersion > desiredVersion (e.g. 99 > 2) is ignored
+        telemetryService.ingestReceipts("agent-tenant1", List.of(TaskThrottleApplyReceipt.builder()
+                .taskKey(taskKey).runEpoch(1L).policyVersion(99L).outcome("APPLIED").appliedAt(clock.millis()).build()));
+        assertEquals(0L, policyService.getPolicyView("sync", t1Id, user).getAppliedVersion());
+
+        // Spec-10: intermediate v1 (< desiredVersion=2) advances appliedVersion=1 but keeps APPLY_PENDING
+        telemetryService.ingestReceipts("agent-tenant1", List.of(TaskThrottleApplyReceipt.builder()
+                .taskKey(taskKey).runEpoch(1L).policyVersion(1L).outcome("APPLIED").appliedAt(clock.millis()).build()));
+        TaskThrottlePolicyView afterV1 = policyService.getPolicyView("sync", t1Id, user);
+        assertEquals(1L, afterV1.getAppliedVersion());
+        assertEquals(TaskThrottlePolicyEntity.APPLY_PENDING, afterV1.getApplyStatus());
+
+        // Intermediate v1 FAILED also does NOT overwrite APPLY_PENDING for desiredVersion=2
+        telemetryService.ingestReceipts("agent-tenant1", List.of(TaskThrottleApplyReceipt.builder()
+                .taskKey(taskKey).runEpoch(1L).policyVersion(1L).outcome("FAILED").reason("stale fail").build()));
+        assertEquals(TaskThrottlePolicyEntity.APPLY_PENDING, policyService.getPolicyView("sync", t1Id, user).getApplyStatus());
+
+        // Reaching desiredVersion=2 transitions applyStatus to APPLY_APPLIED
+        telemetryService.ingestReceipts("agent-tenant1", List.of(TaskThrottleApplyReceipt.builder()
+                .taskKey(taskKey).runEpoch(1L).policyVersion(2L).outcome("APPLIED").appliedAt(clock.millis()).build()));
+        assertEquals(2L, policyService.getPolicyView("sync", t1Id, user).getAppliedVersion());
+        assertEquals(TaskThrottlePolicyEntity.APPLY_APPLIED, policyService.getPolicyView("sync", t1Id, user).getApplyStatus());
+
+        // R7-4: Caller authorization on /delta, /receipts, /telemetry
+        com.tapdata.tm.task.service.TaskServiceImpl mockTaskSvc = mock(com.tapdata.tm.task.service.TaskServiceImpl.class);
+        telemetryService.setTaskService(mockTaskSvc);
+        TaskDto ownedUnthrottled = buildTask(unthrottledOid, "sync", "plain-sync");
+        ownedUnthrottled.setAgentId("agent-tenant1");
+
+        UserDetail ownerAgentCaller = mock(UserDetail.class);
+        when(ownerAgentCaller.isRoot()).thenReturn(false);
+        when(ownerAgentCaller.getCustomerId()).thenReturn("tenant-1");
+        when(ownerAgentCaller.getUserId()).thenReturn("user-1");
+        when(ownerAgentCaller.getAuthType()).thenReturn(com.tapdata.tm.accessToken.dto.AuthType.ACCESS_CODE.getValue());
+        when(mockTaskSvc.checkExistById(unthrottledOid, ownerAgentCaller)).thenReturn(ownedUnthrottled);
+
+        // Register capability bound to tenant-1
+        java.security.KeyPair kp1 = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pub1 = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kp1.getPublic());
+        long repAt = clock.millis();
+        guardService.registerCapabilities(com.tapdata.tm.commons.throttle.AgentThrottleCapabilities.builder()
+                .schemaVersion(1).agentId("agent-tenant1").throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION).reportedAt(repAt)
+                .publicKey(pub1)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kp1.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-tenant1", repAt, pub1)))
+                .build(), ownerAgentCaller);
+
+        UserDetail otherTenantCaller = mock(UserDetail.class);
+        when(otherTenantCaller.isRoot()).thenReturn(false);
+        when(otherTenantCaller.getCustomerId()).thenReturn("tenant-evil");
+        when(otherTenantCaller.getUserId()).thenReturn("user-evil");
+        when(otherTenantCaller.getAuthType()).thenReturn(com.tapdata.tm.accessToken.dto.AuthType.ACCESS_CODE.getValue());
+
+        UserDetail webSessionCaller = mock(UserDetail.class);
+        when(webSessionCaller.getAuthType()).thenReturn(com.tapdata.tm.accessToken.dto.AuthType.USERNAME_LOGIN.getValue());
+
+        java.util.concurrent.atomic.AtomicReference<UserDetail> activeCaller = new java.util.concurrent.atomic.AtomicReference<>(webSessionCaller);
+        com.tapdata.tm.throttle.controller.AgentThrottleController securedCtrl =
+                new com.tapdata.tm.throttle.controller.AgentThrottleController(guardService, telemetryService) {
+                    @Override
+                    protected UserDetail currentUser() {
+                        return activeCaller.get();
+                    }
+                };
+
+        // Web session rejected on /delta, /receipts, /telemetry
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.pullDelta("agent-tenant1", 0L)).getErrorCode());
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.uploadReceipts(Map.of("agentId", "agent-tenant1", "receipts", List.of()))).getErrorCode());
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.uploadTelemetry(Map.of("agentId", "agent-tenant1", "samplesByTask", Map.of()))).getErrorCode());
+
+        // Cross-tenant & unknown agent rejected
+        activeCaller.set(otherTenantCaller);
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.pullDelta("agent-tenant1", 0L)).getErrorCode());
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.pullDelta("non-existent-agent", 0L)).getErrorCode());
+
+        // Authorized tenant-1 agent succeeds for its own policy & unthrottled task, but fails if spoofing foreign taskId
+        activeCaller.set(ownerAgentCaller);
+        assertEquals(1, securedCtrl.pullDelta("agent-tenant1", 0L).getData().getDirectives().size());
+        long now = clock.millis();
+        securedCtrl.uploadTelemetry(Map.of("agentId", "agent-tenant1", "samplesByTask", Map.of(
+                unthrottledId, List.of(sample(unthrottledId, 0L, 1L, ThrottlePhase.CDC, ThrottleDirection.OUTPUT,
+                        now - 5000L, now, WaitReason.NONE, Set.of(), 4096L, SampleQuality.VALID, TimeQuality.ALIGNED))
+        )));
+        ObjectId foreignTaskOid = MongoUtils.toObjectId("65f000000000000000000429");
+        when(mockTaskSvc.checkExistById(foreignTaskOid, ownerAgentCaller))
+                .thenThrow(new BizException("Task.NotFound", "foreign task"));
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> securedCtrl.uploadTelemetry(Map.of("agentId", "agent-tenant1", "samplesByTask", Map.of(
+                        foreignTaskOid.toHexString(), List.of(sample(foreignTaskOid.toHexString(), 1L, 1L, ThrottlePhase.CDC,
+                                ThrottleDirection.OUTPUT, now - 5000L, now, WaitReason.RATE_WAIT,
+                                Set.of(ThrottleDimension.QPS), 1024L, SampleQuality.VALID, TimeQuality.ALIGNED))
+                )))).getErrorCode());
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String name) {
         TaskDto dto = new TaskDto();
         dto.setId(id);

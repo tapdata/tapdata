@@ -141,23 +141,20 @@ public class TaskRestartSchedule {
                 logSkipReschedule("engineRestartNeedStartTask", taskDto, "heartbeat_recovery_requires_stop_confirmation");
                 continue;
             }
+            // The criteria already selected this RUNNING task because its task.pingTime is stale.
+            // Re-confirm with a fresh read before demoting or marking stop-gate: the engine refreshes
+            // task.pingTime only for tasks it is actually executing, so a fresh pingTime here means the
+            // engine is genuinely running it (the batch list was momentarily behind) and it must be left alone.
+            if (isTaskActiveOnAgent(taskDto, heartExpire)) {
+                logSkipReschedule("engineRestartNeedStartTask", taskDto, "running_and_agent_pinging");
+                continue;
+            }
             if (taskThrottleExecutionGuardService != null && taskThrottleExecutionGuardService.shouldBlockTimeoutReschedule(taskDto)) {
                 logSkipReschedule("engineRestartNeedStartTask", taskDto, "throttle_protected_requires_stop_evidence");
                 continue;
             }
             UserDetail user = userDetailMap.get(taskDto.getUserId());
             if (null == user || restartInCloud(isCloud, taskDto, user)) continue;
-
-            // The criteria already selected this RUNNING task because its task.pingTime is stale.
-            // Re-confirm with a fresh read before demoting it: the engine refreshes task.pingTime
-            // only for tasks it is actually executing, so a fresh pingTime here means the engine
-            // is genuinely running it (the batch list was momentarily behind) and it must be left
-            // alone. A bare "worker process alive" signal is NOT proof the task is running, and is
-            // also unreliable on single-node DAAS (user-scoped worker lookup / blank agentId).
-            if (isTaskActiveOnAgent(taskDto, heartExpire)) {
-                logSkipReschedule("engineRestartNeedStartTask", taskDto, "running_and_agent_pinging");
-                continue;
-            }
 
             List<Worker> workerList = getUserWorkList(isCloud, userWorkerMap, user.getUserId());
             if (CollectionUtils.isNotEmpty(workerList)) {

@@ -17,6 +17,7 @@ import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
 import com.tapdata.tm.commons.throttle.TimeQuality;
 import com.tapdata.tm.commons.throttle.WaitReason;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.chart.ChartViewService;
 import com.tapdata.tm.throttle.dto.TaskThrottleLiveStatusView;
 import com.tapdata.tm.throttle.dto.TaskThrottleRankingResponse;
@@ -59,7 +60,10 @@ import java.util.concurrent.TimeUnit;
 public class TaskThrottleTelemetryAndRankingService {
 
     public static final double MIN_RANKING_COVERAGE_RATIO = 0.90d;
+    public static final int MAX_LIVE_TRACKERS = 5_000;
+    private static final String ERR_NOT_AUTHORIZED = "NotAuthorized";
     private static final long LIVE_UNKNOWN_EXPIRE_MILLIS = TimeUnit.SECONDS.toMillis(ThrottleConstants.REALTIME_WAIT_UNKNOWN_SECONDS);
+    private static final long LIVE_TRACKER_EVICT_IDLE_MILLIS = LIVE_UNKNOWN_EXPIRE_MILLIS * 4L;
     private static final long HISTORICAL_BACKFILL_CUTOFF_MILLIS = TimeUnit.SECONDS.toMillis(30L);
 
     private static final Set<String> RANKABLE_TASK_KINDS = Set.of("sync", "migrate", "logCollector");
@@ -70,6 +74,8 @@ public class TaskThrottleTelemetryAndRankingService {
 
     @Autowired(required = false)
     private ChartViewService chartViewService;
+    @Autowired(required = false)
+    private TaskServiceImpl taskService;
 
     private final Map<String, LiveTaskTracker> liveTrackers = new ConcurrentHashMap<>();
 
@@ -93,24 +99,37 @@ public class TaskThrottleTelemetryAndRankingService {
         this.chartViewService = chartViewService;
     }
 
+    public void setTaskService(TaskServiceImpl taskService) {
+        this.taskService = taskService;
+    }
+
     /**
      * Pulls incremental task policies, authorized runEpochs, fencing directives for displaced runs,
      * and the latest CDC sampling interval configuration for the polling Agent.
      */
     public AgentThrottleDeltaResponse pullDelta(String agentId, long cursor) {
+        return pullDelta(agentId, cursor, null);
+    }
+
+    public AgentThrottleDeltaResponse pullDelta(String agentId, long cursor, UserDetail caller) {
         long now = clock.millis();
         TaskThrottleSampleConfigService.ConfigSnapshot sampleCfg = sampleConfigService.getCurrentConfig();
         List<AgentThrottleDeltaResponse.TaskDirective> directives = new ArrayList<>();
         long maxSeq = Math.max(0L, cursor);
+        String normalizedAgentId = trimToNull(agentId);
 
-        if (mongo != null && agentId != null && !agentId.isBlank()) {
-            Criteria activeCriteria = Criteria.where("currentAgentId").is(agentId);
+        if (mongo != null && normalizedAgentId != null) {
+            Criteria activeCriteria = Criteria.where("currentAgentId").is(normalizedAgentId);
             if (cursor > 0L) {
                 activeCriteria = activeCriteria.and("deltaSeq").gt(cursor);
             }
             List<TaskThrottlePolicyEntity> active = mongo.find(Query.query(activeCriteria), TaskThrottlePolicyEntity.class);
             if (active != null) {
                 for (TaskThrottlePolicyEntity entity : active) {
+                    if (caller != null && !caller.isRoot()
+                            && !TaskThrottleExecutionGuardService.matchesCallerTenant(entity.getTenantId(), caller)) {
+                        continue;
+                    }
                     maxSeq = Math.max(maxSeq, entity.getDeltaSeq());
                     directives.add(AgentThrottleDeltaResponse.TaskDirective.builder()
                             .tenantId(entity.getTenantId())
@@ -124,13 +143,17 @@ public class TaskThrottleTelemetryAndRankingService {
                 }
             }
 
-            Criteria displacedCriteria = Criteria.where("previousAgentId").is(agentId).and("currentAgentId").ne(agentId);
+            Criteria displacedCriteria = Criteria.where("previousAgentId").is(normalizedAgentId).and("currentAgentId").ne(normalizedAgentId);
             if (cursor > 0L) {
                 displacedCriteria = displacedCriteria.and("deltaSeq").gt(cursor);
             }
             List<TaskThrottlePolicyEntity> displaced = mongo.find(Query.query(displacedCriteria), TaskThrottlePolicyEntity.class);
             if (displaced != null) {
                 for (TaskThrottlePolicyEntity entity : displaced) {
+                    if (caller != null && !caller.isRoot()
+                            && !TaskThrottleExecutionGuardService.matchesCallerTenant(entity.getTenantId(), caller)) {
+                        continue;
+                    }
                     maxSeq = Math.max(maxSeq, entity.getDeltaSeq());
                     directives.add(AgentThrottleDeltaResponse.TaskDirective.builder()
                             .tenantId(entity.getTenantId())
@@ -158,21 +181,30 @@ public class TaskThrottleTelemetryAndRankingService {
 
     /**
      * Ingests policy apply receipts idempotently by (taskKey, runEpoch, policyVersion).
-     * Only monotonic receipts for the currently authorized runEpoch update applied summary fields;
-     * failed receipts retain the last successfully applied summary and surface reason.
+     * Only monotonic receipts within [appliedVersion, desiredVersion] for the currently authorized runEpoch
+     * update applied summary fields; applyStatus moves to APPLIED only when policyVersion reaches desiredVersion.
      */
     public void ingestReceipts(String agentId, List<TaskThrottleApplyReceipt> receipts) {
+        ingestReceipts(agentId, receipts, null);
+    }
+
+    public void ingestReceipts(String agentId, List<TaskThrottleApplyReceipt> receipts, UserDetail caller) {
         if (mongo == null || receipts == null || receipts.isEmpty()) {
             return;
         }
+        String normalizedAgentId = trimToNull(agentId);
         long now = clock.millis();
         for (TaskThrottleApplyReceipt receipt : receipts) {
-            if (receipt == null || receipt.getTaskKey() == null) {
+            if (receipt == null) {
                 continue;
             }
-            String taskId = extractTaskIdFromKey(receipt.getTaskKey());
+            String rawTaskKey = receipt.getTaskKey();
+            if (rawTaskKey == null) {
+                continue;
+            }
+            String taskId = extractTaskIdFromKey(rawTaskKey);
             TaskThrottlePolicyEntity policy = mongo.findOne(
-                    Query.query(Criteria.where("_id").is(receipt.getTaskKey())),
+                    Query.query(Criteria.where("_id").is(rawTaskKey)),
                     TaskThrottlePolicyEntity.class);
             if (policy == null && taskId != null && !taskId.isBlank()) {
                 policy = mongo.findOne(
@@ -180,9 +212,17 @@ public class TaskThrottleTelemetryAndRankingService {
                         TaskThrottlePolicyEntity.class);
             }
 
-            String canonicalTaskKey = policy != null ? policy.getId() : receipt.getTaskKey();
+            if (!verifyReceiptAuthorization(normalizedAgentId, policy, caller)) {
+                continue;
+            }
+            if (policy != null && (receipt.getPolicyVersion() <= 0L || receipt.getPolicyVersion() > policy.getDesiredVersion())) {
+                continue;
+            }
+
+            String canonicalTaskKey = policy != null ? policy.getId() : rawTaskKey;
             String canonicalTaskId = policy != null ? policy.getTaskId() : taskId;
             String dedupKey = "RECEIPT:" + canonicalTaskKey + ":" + receipt.getRunEpoch() + ":" + receipt.getPolicyVersion();
+            String receiptAgentId = receipt.getAgentId();
 
             try {
                 mongo.insert(TaskThrottleChangeLogEntity.builder()
@@ -198,7 +238,7 @@ public class TaskThrottleTelemetryAndRankingService {
                         .outcome(receipt.getOutcome())
                         .reason(receipt.getReason())
                         .skippedVersions(receipt.getSkippedVersions())
-                        .agentId(receipt.getAgentId() != null ? receipt.getAgentId() : agentId)
+                        .agentId(receiptAgentId != null ? receiptAgentId : normalizedAgentId)
                         .occurredAt(receipt.getAppliedAt() > 0L ? receipt.getAppliedAt() : now)
                         .build());
             } catch (DuplicateKeyException ignored) {
@@ -213,26 +253,46 @@ public class TaskThrottleTelemetryAndRankingService {
                     || receipt.getPolicyVersion() < policy.getAppliedVersion()) {
                 continue;
             }
-            // Also avoid stale older version overwriting a higher already-applied version.
             boolean appliedSuccess = "APPLIED".equalsIgnoreCase(receipt.getOutcome());
+            long appliedAt = receipt.getAppliedAt() > 0L ? receipt.getAppliedAt() : now;
             if (appliedSuccess) {
                 Map<ThrottlePhase, ThrottlePhaseLimit> snapshotPhases = resolvePhasesForVersion(policy, receipt.getPolicyVersion());
-                Query casQ = Query.query(Criteria.where("_id").is(policy.getId())
+                boolean settledLatestDesired = receipt.getPolicyVersion() == policy.getDesiredVersion();
+                if (settledLatestDesired) {
+                    Query latestCasQ = Query.query(Criteria.where("_id").is(policy.getId())
+                            .and("currentRunEpoch").is(policy.getCurrentRunEpoch())
+                            .and("desiredVersion").is(policy.getDesiredVersion())
+                            .and("appliedVersion").lte(receipt.getPolicyVersion()));
+                    Update latestUpdate = new Update()
+                            .set("appliedVersion", receipt.getPolicyVersion())
+                            .set("appliedAt", appliedAt)
+                            .set("applyStatus", TaskThrottlePolicyEntity.APPLY_APPLIED)
+                            .set("lastApplyReason", null);
+                    if (snapshotPhases != null) {
+                        latestUpdate.set("appliedPhases", snapshotPhases);
+                    }
+                    var latestRes = mongo.updateFirst(latestCasQ, latestUpdate, TaskThrottlePolicyEntity.class);
+                    if (latestRes != null && latestRes.getModifiedCount() > 0L) {
+                        continue;
+                    }
+                }
+                // Intermediate version (< desiredVersion), or desiredVersion concurrently advanced:
+                // advance appliedVersion/appliedPhases monotonically without overwriting APPLY_PENDING.
+                Query intermediateCasQ = Query.query(Criteria.where("_id").is(policy.getId())
                         .and("currentRunEpoch").is(policy.getCurrentRunEpoch())
                         .and("appliedVersion").lte(receipt.getPolicyVersion()));
-                Update u = new Update()
+                Update intermediateUpdate = new Update()
                         .set("appliedVersion", receipt.getPolicyVersion())
-                        .set("appliedAt", receipt.getAppliedAt() > 0L ? receipt.getAppliedAt() : now)
-                        .set("applyStatus", TaskThrottlePolicyEntity.APPLY_APPLIED)
-                        .set("lastApplyReason", null);
+                        .set("appliedAt", appliedAt);
                 if (snapshotPhases != null) {
-                    u.set("appliedPhases", snapshotPhases);
+                    intermediateUpdate.set("appliedPhases", snapshotPhases);
                 }
-                mongo.updateFirst(casQ, u, TaskThrottlePolicyEntity.class);
-            } else {
-                // Keep last successful appliedVersion/appliedPhases intact!
+                mongo.updateFirst(intermediateCasQ, intermediateUpdate, TaskThrottlePolicyEntity.class);
+            } else if (receipt.getPolicyVersion() == policy.getDesiredVersion()) {
+                // Keep last successful appliedVersion/appliedPhases intact; only mark FAILED if still on this desiredVersion.
                 Query failQ = Query.query(Criteria.where("_id").is(policy.getId())
-                        .and("currentRunEpoch").is(policy.getCurrentRunEpoch()));
+                        .and("currentRunEpoch").is(policy.getCurrentRunEpoch())
+                        .and("desiredVersion").is(policy.getDesiredVersion()));
                 Update u = new Update()
                         .set("applyStatus", TaskThrottlePolicyEntity.APPLY_FAILED)
                         .set("lastApplyReason", receipt.getReason());
@@ -246,12 +306,21 @@ public class TaskThrottleTelemetryAndRankingService {
      * and refreshes real-time throttling status only for current epoch & strictly newer non-backfill sequences.
      */
     public void ingestTelemetry(String agentId, Map<String, List<TaskThrottleTelemetrySample>> samplesByTask) {
+        ingestTelemetry(agentId, samplesByTask, null);
+    }
+
+    public void ingestTelemetry(
+            String agentId,
+            Map<String, List<TaskThrottleTelemetrySample>> samplesByTask,
+            UserDetail caller) {
         if (samplesByTask == null || samplesByTask.isEmpty()) {
             return;
         }
+        String normalizedAgentId = trimToNull(agentId);
         long nowUtc = clock.millis();
         for (Map.Entry<String, List<TaskThrottleTelemetrySample>> entry : samplesByTask.entrySet()) {
-            String taskId = entry.getKey();
+            String rawTaskId = entry.getKey();
+            String taskId = trimToNull(rawTaskId);
             List<TaskThrottleTelemetrySample> list = entry.getValue();
             if (taskId == null || list == null || list.isEmpty()) {
                 continue;
@@ -259,6 +328,13 @@ public class TaskThrottleTelemetryAndRankingService {
 
             TaskThrottlePolicyEntity policy = mongo == null ? null : mongo.findOne(
                     Query.query(Criteria.where("taskId").is(taskId)), TaskThrottlePolicyEntity.class);
+            TaskDto verifiedTask = verifyTelemetryTaskAuthorization(taskId, normalizedAgentId, policy, caller);
+            String resolvedTenantId = policy != null
+                    ? policy.getTenantId()
+                    : resolveTaskTenantId(verifiedTask, caller);
+            String resolvedTaskKind = policy != null
+                    ? policy.getTaskKind()
+                    : (verifiedTask == null ? null : verifiedTask.getSyncType());
 
             for (TaskThrottleTelemetrySample sample : list) {
                 if (sample == null || sample.getPhase() == null || sample.getDirection() == null) {
@@ -269,10 +345,10 @@ public class TaskThrottleTelemetryAndRankingService {
                             taskId, sample.getRunEpoch(), sample.getSampleSeq(), sample.getPhase(), sample.getDirection());
                     TaskThrottleTelemetryEntity doc = TaskThrottleTelemetryEntity.builder()
                             .id(sampleDocId)
-                            .tenantId(policy != null ? policy.getTenantId() : null)
-                            .taskKind(policy != null ? policy.getTaskKind() : null)
+                            .tenantId(resolvedTenantId)
+                            .taskKind(resolvedTaskKind)
                             .taskId(taskId)
-                            .agentId(agentId)
+                            .agentId(normalizedAgentId != null ? normalizedAgentId : agentId)
                             .receivedAtUtc(nowUtc)
                             .expireAt(new Date(sample.getWindowEndUtc() > 0L ? sample.getWindowEndUtc() : nowUtc))
                             .runEpoch(sample.getRunEpoch())
@@ -315,10 +391,134 @@ public class TaskThrottleTelemetryAndRankingService {
                 if (isHistoricalBackfill) {
                     continue;
                 }
-                LiveTaskTracker tracker = liveTrackers.computeIfAbsent(taskId, LiveTaskTracker::new);
-                tracker.updateFromSample(sample, authorizedEpoch, nowUtc);
+                LiveTaskTracker tracker = getOrCreateLiveTrackerBounded(taskId, nowUtc);
+                if (tracker != null) {
+                    tracker.updateFromSample(sample, authorizedEpoch, nowUtc);
+                }
             }
         }
+    }
+
+    private boolean verifyReceiptAuthorization(
+            String normalizedAgentId,
+            TaskThrottlePolicyEntity policy,
+            UserDetail caller) {
+        if (caller == null) {
+            return true;
+        }
+        if (policy == null) {
+            return false;
+        }
+        if (!caller.isRoot()) {
+            if (!TaskThrottleExecutionGuardService.matchesCallerTenant(policy.getTenantId(), caller)) {
+                throw new BizException(ERR_NOT_AUTHORIZED, "Caller tenant does not match task throttle policy tenant");
+            }
+            if (!isAuthorizedTaskAgent(normalizedAgentId, policy.getCurrentAgentId(), policy.getPreviousAgentId())) {
+                throw new BizException(ERR_NOT_AUTHORIZED,
+                        "Agent is not authorized to report throttle receipt for task " + policy.getTaskId());
+            }
+        }
+        return true;
+    }
+
+    private TaskDto verifyTelemetryTaskAuthorization(
+            String taskId,
+            String normalizedAgentId,
+            TaskThrottlePolicyEntity policy,
+            UserDetail caller) {
+        if (caller == null || caller.isRoot()) {
+            return null;
+        }
+        if (policy != null) {
+            if (!TaskThrottleExecutionGuardService.matchesCallerTenant(policy.getTenantId(), caller)) {
+                throw new BizException(ERR_NOT_AUTHORIZED,
+                        "Caller tenant does not match task throttle policy tenant for task " + taskId);
+            }
+            if (!isAuthorizedTaskAgent(normalizedAgentId, policy.getCurrentAgentId(), policy.getPreviousAgentId())) {
+                throw new BizException(ERR_NOT_AUTHORIZED,
+                        "Agent is not authorized to report telemetry for task " + taskId);
+            }
+            return null;
+        }
+        if (taskService == null || !ObjectId.isValid(taskId)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized to report telemetry for unknown task " + taskId);
+        }
+        TaskDto ownedTask;
+        try {
+            ownedTask = taskService.checkExistById(new ObjectId(taskId), caller);
+        } catch (BizException ex) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized to report telemetry for task " + taskId);
+        }
+        if (ownedTask == null) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Caller is not authorized to report telemetry for task " + taskId);
+        }
+        String assignedAgent = trimToNull(ownedTask.getAgentId());
+        if (assignedAgent != null && normalizedAgentId != null && !assignedAgent.equals(normalizedAgentId)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Agent is not authorized to report telemetry for task " + taskId);
+        }
+        return ownedTask;
+    }
+
+    private static boolean isAuthorizedTaskAgent(
+            String reportingAgentId,
+            String currentAgentId,
+            String previousAgentId) {
+        String current = trimToNull(currentAgentId);
+        String previous = trimToNull(previousAgentId);
+        if (current == null && previous == null) {
+            return true;
+        }
+        if (reportingAgentId == null) {
+            return false;
+        }
+        return reportingAgentId.equals(current) || reportingAgentId.equals(previous);
+    }
+
+    private static String resolveTaskTenantId(TaskDto taskDto, UserDetail caller) {
+        if (taskDto != null) {
+            String customId = trimToNull(taskDto.getCustomId());
+            if (customId != null) {
+                return customId;
+            }
+            String userId = trimToNull(taskDto.getUserId());
+            if (userId != null) {
+                return userId;
+            }
+        }
+        if (caller != null) {
+            String callerTenant = trimToNull(caller.getCustomerId());
+            return callerTenant != null ? callerTenant : trimToNull(caller.getUserId());
+        }
+        return null;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private LiveTaskTracker getOrCreateLiveTrackerBounded(String taskId, long nowUtc) {
+        LiveTaskTracker existing = liveTrackers.get(taskId);
+        if (existing != null) {
+            return existing;
+        }
+        if (liveTrackers.size() >= MAX_LIVE_TRACKERS) {
+            liveTrackers.entrySet().removeIf(e -> {
+                LiveTaskTracker tracker = e.getValue();
+                return tracker == null || tracker.isIdleForEviction(nowUtc);
+            });
+            if (liveTrackers.size() >= MAX_LIVE_TRACKERS) {
+                return null;
+            }
+        }
+        return liveTrackers.computeIfAbsent(taskId, LiveTaskTracker::new);
     }
 
     public TaskThrottleLiveStatusView evaluateLiveStatus(String taskId) {
@@ -892,6 +1092,10 @@ public class TaskThrottleTelemetryAndRankingService {
                     nowUtc
             ));
             lastReceivedAtUtc = Math.max(lastReceivedAtUtc, nowUtc);
+        }
+
+        synchronized boolean isIdleForEviction(long nowUtc) {
+            return lastReceivedAtUtc <= 0L || (nowUtc - lastReceivedAtUtc > LIVE_TRACKER_EVICT_IDLE_MILLIS);
         }
 
         synchronized TaskThrottleLiveStatusView toView(long nowUtc) {

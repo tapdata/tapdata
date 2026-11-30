@@ -732,7 +732,7 @@ class EngineThrottleNodeIntegrationUnitTest {
         vClock.advanceMillis(1_000L);
         assertFalse(signal.shouldPauseSourcePull("src-1"));
 
-        // Cancelled/stopped target write returns quietly without throwing or calling writer
+        // Cancelled/stopped target write throws ThrottleWriteCancelledException without calling writer so offset will not advance
         TaskRunKey key = new TaskRunKey("t1", "sync", "task-stop-vs-fence", 3L);
         TaskThrottleRuntime runtime = new TaskThrottleRuntime(key, registry.getAgentMemoryPool(), vClock, true);
         EnumMap<ThrottlePhase, ThrottlePhaseLimit> phases = new EnumMap<>(ThrottlePhase.class);
@@ -740,7 +740,7 @@ class EngineThrottleNodeIntegrationUnitTest {
         runtime.applyPolicy(TaskThrottlePolicyDto.builder().taskId("task-stop-vs-fence").desiredVersion(1L).phases(phases).build(), "agent-1", null);
 
         AtomicBoolean writerCalled = new AtomicBoolean(false);
-        assertDoesNotThrow(() -> runtime.executeTargetWriteChunked(
+        assertThrows(TaskThrottleRuntime.ThrottleWriteCancelledException.class, () -> runtime.executeTargetWriteChunked(
                 "tgt-1", "ep-2", ThrottlePhase.CDC, insertEvents(2),
                 e -> ((TapRecordEvent) e).getTableId(), true, () -> true,
                 chunk -> writerCalled.set(true)));
@@ -1144,6 +1144,254 @@ class EngineThrottleNodeIntegrationUnitTest {
         // Final committed offset must be offset-O2 (never regressed to offset-O1)
         assertEquals("offset-O2", syncProgress.getStreamOffsetObj());
         assertSame(runtime, TaskThrottleRuntimeRegistry.getInstance().getActive(taskId));
+    }
+
+    @Test
+    void targetStageMappingSkipErrorAspectAndCleanWriteCancellationWorkEndToEnd() throws Throwable {
+        String taskId = new ObjectId().toHexString();
+        Map<ThrottlePhase, ThrottlePhaseLimit> limits = new EnumMap<>(ThrottlePhase.class);
+        // eventsPerSec=20 -> normalBurst = 2 events/chunk, so 5 events must split into 3 throttled chunks!
+        limits.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder()
+                .enabled(true)
+                .eventsPerSec(20L)
+                .bytesPerSec(50_000_000L)
+                .build());
+        TaskThrottleRuntime runtime = registry.openRuntime(
+                new TaskRunKey("t1", "sync", taskId, 1L),
+                TaskThrottlePolicyDto.builder().taskId(taskId).desiredVersion(1L).phases(limits).build(),
+                true);
+
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(new ObjectId(taskId));
+        taskDto.setSyncType("sync");
+        taskDto.setType("initial_sync+cdc");
+        TableNode tgtNode = new TableNode();
+        tgtNode.setId("tgt-pdk-1");
+        io.tapdata.schema.TapTableMap<String, io.tapdata.entity.schema.TapTable> tapTableMap =
+                io.tapdata.schema.TapTableMap.create("tgt-pdk-1");
+        io.tapdata.entity.schema.TapTable ordersTable = new io.tapdata.entity.schema.TapTable("orders");
+        ordersTable.setId("orders");
+        ordersTable.setName("orders");
+        tapTableMap.putNew("orders", ordersTable, "orders");
+        DataProcessorContext ctx = DataProcessorContext.newBuilder()
+                .withTaskDto(taskDto)
+                .withNode(tgtNode)
+                .withTapTableMap(tapTableMap)
+                .build();
+
+        AtomicBoolean nodeRunning = new AtomicBoolean(true);
+        AtomicBoolean nodeInCdc = new AtomicBoolean(true);
+        ConnectorNode connectorNode = mock(ConnectorNode.class, org.mockito.Mockito.RETURNS_DEEP_STUBS);
+        io.tapdata.pdk.apis.functions.ConnectorFunctions functions = new io.tapdata.pdk.apis.functions.ConnectorFunctions();
+        List<Integer> chunkSizesWritten = new ArrayList<>();
+        functions.supportWriteRecord((connectorContext, tapRecordEvents, table, consumer) -> {
+            chunkSizesWritten.add(tapRecordEvents.size());
+        });
+        when(connectorNode.getConnectorFunctions()).thenReturn(functions);
+        when(connectorNode.getConnectorContext()).thenReturn(mock(io.tapdata.pdk.apis.context.TapConnectorContext.class));
+        when(connectorNode.getDagId()).thenReturn("dag-1");
+        when(connectorNode.getAssociateId()).thenReturn("assoc-1");
+        when(connectorNode.getTapNodeInfo().getTapNodeSpecification().getId()).thenReturn("dummy-mysql");
+        when(connectorNode.getTapNodeInfo().getTapNodeSpecification().getGroup()).thenReturn("mysql");
+        when(connectorNode.getTapNodeInfo().getTapNodeSpecification().getVersion()).thenReturn("v1.0.0");
+        doAnswer(inv -> {
+            inv.<Runnable>getArgument(0).run();
+            return null;
+        }).when(connectorNode).applyClassLoaderContext(any());
+        io.tapdata.pdk.core.entity.params.PDKMethodInvoker invoker = io.tapdata.pdk.core.entity.params.PDKMethodInvoker.create();
+
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode targetNode =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode(ctx) {
+                    @Override
+                    public boolean isRunning() {
+                        return nodeRunning.get();
+                    }
+
+                    @Override
+                    protected boolean isInCdc() {
+                        return nodeInCdc.get();
+                    }
+
+                    @Override
+                    public ConnectorNode getConnectorNode() {
+                        return connectorNode;
+                    }
+
+                    @Override
+                    public io.tapdata.pdk.core.entity.params.PDKMethodInvoker createPdkMethodInvoker() {
+                        return invoker;
+                    }
+
+                    @Override
+                    public String getTgtTableNameFromTapEvent(io.tapdata.entity.event.TapEvent event) {
+                        return "orders";
+                    }
+
+                    @Override
+                    protected void handleTapTablePrimaryKeys(io.tapdata.entity.schema.TapTable table) {
+                    }
+                };
+        ReflectionTestUtils.setField(targetNode, "obsLogger", mock(ObsLogger.class));
+        ReflectionTestUtils.setField(targetNode, "syncMetricCollector", mock(io.tapdata.metric.collector.ISyncMetricCollector.class));
+
+        // R7-2: INITIAL_SYNC event must resolve to FULL even when target node has already entered inCdc=true
+        TapInsertRecordEvent initEv = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", 1));
+        initEv.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+        ThrottlePhase resolvedInit = ReflectionTestUtils.invokeMethod(targetNode, "resolveTargetThrottlePhase", initEv);
+        assertEquals(ThrottlePhase.FULL, resolvedInit);
+
+        TapInsertRecordEvent cdcEv = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", 2));
+        cdcEv.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
+        assertEquals(ThrottlePhase.CDC,
+                ReflectionTestUtils.invokeMethod(targetNode, "resolveTargetThrottlePhase", cdcEv));
+
+        TapInsertRecordEvent untaggedEv = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", 3));
+        assertEquals(ThrottlePhase.CDC,
+                ReflectionTestUtils.invokeMethod(targetNode, "resolveTargetThrottlePhase", untaggedEv));
+
+        // R7-3: When SkipErrorDataAspect intercepts and sets enableSkipErrorEvent=true, output write is STILL chunked & metered
+        io.tapdata.flow.engine.V2.policy.WritePolicyService writePolicy =
+                mock(io.tapdata.flow.engine.V2.policy.WritePolicyService.class);
+        doAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            List<TapRecordEvent> recs = inv.getArgument(1);
+            @SuppressWarnings("unchecked")
+            com.tapdata.tm.commons.function.ThrowableFunction<Void, List<TapRecordEvent>, Throwable> fn = inv.getArgument(2);
+            fn.apply(recs);
+            return null;
+        }).when(writePolicy).writeRecordWithPolicyControl(anyString(), anyList(), any());
+        ReflectionTestUtils.setField(targetNode, "writePolicyService", writePolicy);
+
+        io.tapdata.entity.aspect.AspectInterceptor<io.tapdata.aspect.SkipErrorDataAspect> skipInterceptor = aspect -> {
+            if (aspect.getPdkMethodInvoker() != null) {
+                aspect.getPdkMethodInvoker().setEnableSkipErrorEvent(true);
+            }
+            try {
+                aspect.getWriteRecordFunction().apply(aspect.getTapRecordEvents());
+            } catch (Throwable t) {
+                throw new RuntimeException(t);
+            }
+            io.tapdata.entity.aspect.AspectInterceptResult res = new io.tapdata.entity.aspect.AspectInterceptResult();
+            res.setIntercepted(true);
+            return res;
+        };
+        try (org.mockito.MockedStatic<io.tapdata.aspect.utils.AspectUtils> mockedAspect =
+                     org.mockito.Mockito.mockStatic(io.tapdata.aspect.utils.AspectUtils.class, org.mockito.Mockito.CALLS_REAL_METHODS)) {
+            mockedAspect.when(() -> io.tapdata.aspect.utils.AspectUtils.executeAspect(
+                            eq(io.tapdata.aspect.SkipErrorDataAspect.class), any()))
+                    .thenAnswer(inv -> {
+                        @SuppressWarnings("unchecked")
+                        java.util.concurrent.Callable<io.tapdata.aspect.SkipErrorDataAspect> supplier = inv.getArgument(1);
+                        return skipInterceptor.intercept(supplier.call());
+                    });
+            List<io.tapdata.entity.event.TapEvent> fiveFullEvents = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                TapInsertRecordEvent ev = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", i));
+                ev.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+                fiveFullEvents.add(ev);
+            }
+            ReflectionTestUtils.invokeMethod(targetNode, "writeRecord", fiveFullEvents, true);
+
+            assertTrue(invoker.isEnableSkipErrorEvent(), "SkipErrorDataAspect must have handled the write");
+            assertEquals(List.of(2, 2, 1), chunkSizesWritten, "SkipErrorEvent writes must be chunked by FULL output throttle");
+            var samples = runtime.snapshotAndRollTelemetry();
+            long outAdmitted = samples.stream()
+                    .filter(s -> s.getPhase() == ThrottlePhase.FULL
+                            && s.getDirection() == ThrottleDirection.OUTPUT)
+                    .mapToLong(TaskThrottleTelemetrySample::getAdmittedEvents)
+                    .sum();
+            assertEquals(5L, outAdmitted, "OUTPUT telemetry must record admitted events for SkipErrorEvent tasks");
+        }
+
+        // P0-2: Clean write cancellation is recognized when stopped and throws in ShareCDC instead of silently returning
+        nodeRunning.set(false);
+        Throwable wrappedCancel = new RuntimeException(
+                new TaskThrottleRuntime.ThrottleWriteCancelledException("stopped mid-batch"));
+        assertTrue(Boolean.TRUE.equals(
+                ReflectionTestUtils.invokeMethod(targetNode, "isStoppedThrottleWrite", wrappedCancel)));
+
+        io.tapdata.node.pdk.processor.TapProcessorNode mockShareDelegate = mock(io.tapdata.node.pdk.processor.TapProcessorNode.class);
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode shareNode =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode(ctx, mockShareDelegate) {
+                    @Override
+                    public boolean isRunning() {
+                        return false;
+                    }
+                };
+        assertThrows(TaskThrottleRuntime.ThrottleWriteCancelledException.class, () ->
+                ReflectionTestUtils.invokeMethod(shareNode, "processShareLog",
+                        List.of(shareLogEvent("dml-cancel", true))));
+        verify(mockShareDelegate, never()).processShareLog(anyList());
+    }
+
+    @Test
+    void interruptedWaitExitsWithoutSpinningAndBackpressureYieldsPoolHeadOfLine() throws Exception {
+        // P1-2: Interrupted thread exits acquireBlocking immediately as CANCELLED instead of busy-spinning
+        TaskThrottleRuntime interruptRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-irq", 1L), registry.getAgentMemoryPool(), MonotonicClock.SYSTEM, true);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> phases = new EnumMap<>(ThrottlePhase.class);
+        phases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1L).build());
+        interruptRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-irq").desiredVersion(1L).phases(phases).build(), "agent-1", null);
+        // Drain initial 1 token
+        interruptRt.admitSourceBatch("src-1", "ep-1", ThrottlePhase.CDC, insertEvents(1),
+                e -> "orders", () -> false, slice -> slice.lease().release(slice.lease().getHolderVersion()));
+
+        java.util.concurrent.atomic.AtomicReference<TaskThrottleRuntime.AdmitOutcome> irqOutcome =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread irqWorker = new Thread(() -> {
+            Thread.currentThread().interrupt();
+            irqOutcome.set(interruptRt.admitSourceBatch("src-1", "ep-1", ThrottlePhase.CDC, insertEvents(1),
+                    e -> "orders", () -> false, slice -> {}));
+        });
+        irqWorker.start();
+        irqWorker.join(2_000L);
+        assertFalse(irqWorker.isAlive(), "Interrupted worker must not spin");
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.CANCELLED, irqOutcome.get());
+
+        // P1-3: Head-of-line task entering backpressure pause yields AgentMemoryBudgetPool queue so peer task acquires immediately
+        AgentMemoryBudgetPool smallPool = new AgentMemoryBudgetPool(2_000L, 1_000L, 100L, 0L, MonotonicClock.SYSTEM);
+        TaskThrottleRuntime holderRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-holder", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        CapacityLease initialLease = holderRt.getInFlightBudget().tryAcquireLease(
+                1_500L, 1L, 1L, "src-h", "src-h", 1L, java.util.Set.of(), true);
+        assertNotNull(initialLease);
+
+        TaskThrottleRuntime blockedHeadRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-head", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        TaskThrottleRuntime peerRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-peer", 1L), smallPool, MonotonicClock.SYSTEM, true);
+
+        // Task-head tries to reserve 1_000B -> fails (only 500B free) and becomes head of smallPool waitQueue
+        assertNull(blockedHeadRt.getInFlightBudget().tryAcquireLease(
+                1_000L, 1L, 1L, "src-a", "src-a", 1L, java.util.Set.of(), true));
+        assertEquals(1, smallPool.snapshot().waitingTaskCount());
+
+        // Task-head target enters RATE_WAIT backpressure; next acquire loop on task-head yields waitQueue slot!
+        blockedHeadRt.getBackpressureSignal().markTargetWaiting("tgt-a", WaitReason.RATE_WAIT);
+        AtomicBoolean cancelHead = new AtomicBoolean(false);
+        Thread headThread = new Thread(() -> {
+            blockedHeadRt.admitSourceBatch("src-a", "ep-a", ThrottlePhase.FULL, insertEvents(1),
+                    e -> "orders", cancelHead::get, slice -> {});
+        });
+        headThread.start();
+        long deadline = System.currentTimeMillis() + 3_000L;
+        while (smallPool.snapshot().waitingTaskCount() > 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertEquals(0, smallPool.snapshot().waitingTaskCount(), "Backpressure-paused head task must release pool wait-queue slot");
+
+        // Free initial lease -> peerRt must now acquire 1_000B immediately without being blocked behind task-head!
+        initialLease.release(initialLease.getHolderVersion());
+        CapacityLease peerLease = peerRt.getInFlightBudget().tryAcquireLease(
+                1_000L, 1L, 1L, "src-b", "src-b", 1L, java.util.Set.of(), true);
+        assertNotNull(peerLease, "Peer task must acquire agent memory once head task yields on backpressure");
+        peerLease.release(peerLease.getHolderVersion());
+
+        cancelHead.set(true);
+        blockedHeadRt.getBackpressureSignal().clearTargetWaiting("tgt-a");
+        headThread.join(2_000L);
+        assertFalse(headThread.isAlive());
     }
 
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {

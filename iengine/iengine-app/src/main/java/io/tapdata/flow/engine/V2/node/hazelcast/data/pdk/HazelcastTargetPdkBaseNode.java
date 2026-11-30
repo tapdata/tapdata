@@ -1152,7 +1152,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                             .dataProcessorContext(dataProcessorContext));
             drainAndRun(tapEventQueue, targetBatch, targetBatchIntervalMs, TimeUnit.MILLISECONDS, this::processTargetEvents);
         } catch (Throwable e) {
-            if (isStoppedExactlyOnceWrite(e)) return;
+            if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return;
             executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
             Throwable throwableWrapper;
             Throwable tapCodeEx = CommonUtils.matchThrowable(e, TapCodeException.class);
@@ -1204,7 +1204,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 						}
 					}
 			), e -> {
-				if (isStoppedExactlyOnceWrite(e)) return true;
+				if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return true;
 				executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
 				Throwable matchThrowable = CommonUtils.matchThrowable(e, TapCodeException.class);
 				if (null == matchThrowable) {
@@ -1214,7 +1214,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 				return null != tapCodeException;
 			});
         } catch (Exception e) {
-            if (isStoppedExactlyOnceWrite(e)) return;
+            if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return;
             executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
             Throwable matchThrowable = CommonUtils.matchThrowable(e, TapCodeException.class);
             if (null == matchThrowable) {
@@ -1660,6 +1660,17 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 
 	protected boolean isStoppedExactlyOnceWrite(Throwable error) {
 		return !isRunning() && ExactlyOnceWriteCancelledException.isCleanCancellation(error);
+	}
+
+	protected boolean isStoppedThrottleWrite(Throwable error) {
+		if (!TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error)) {
+			return false;
+		}
+		if (!isRunning()) {
+			return true;
+		}
+		TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
+		return throttleRuntime == null || throttleRuntime.isClosed();
 	}
 
     protected void handleTapdataAdjustMemoryEvent(TapdataAdjustMemoryEvent tapdataEvent) {

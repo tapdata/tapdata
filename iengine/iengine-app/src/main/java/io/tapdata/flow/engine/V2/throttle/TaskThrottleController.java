@@ -423,7 +423,7 @@ public class TaskThrottleController {
                 if (stopped) {
                     return AcquireResult.stopped(activeSnapshot.appliedVersion());
                 }
-                if (cancelled != null && cancelled.getAsBoolean()) {
+                if ((cancelled != null && cancelled.getAsBoolean()) || Thread.currentThread().isInterrupted()) {
                     cancelWaitTicket(ticket);
                     return AcquireResult.cancelled(activeSnapshot.appliedVersion());
                 }

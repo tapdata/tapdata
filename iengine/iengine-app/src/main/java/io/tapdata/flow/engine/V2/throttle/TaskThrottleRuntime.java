@@ -577,11 +577,12 @@ public class TaskThrottleRuntime {
             long recordCount,
             BooleanSupplier cancelled) {
         while (true) {
-            if (fenced || closed || (cancelled != null && cancelled.getAsBoolean())) {
+            if (fenced || closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
                 inFlightBudget.cancelWaiting();
                 return null;
             }
             if (backpressureSignal.shouldPauseSourcePull(sourceNodeId)) {
+                inFlightBudget.cancelWaiting();
                 if (sweepSilentBranchesIfNeeded(sourceNodeId, batchSeq, false) > 0) {
                     continue;
                 }
@@ -652,9 +653,9 @@ public class TaskThrottleRuntime {
             backpressureSignal.clearTargetWaiting(targetNodeId);
             throw buildFencedException("Target write");
         }
-        if (closed || (cancelled != null && cancelled.getAsBoolean())) {
+        if (closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
             backpressureSignal.clearTargetWaiting(targetNodeId);
-            return;
+            throw new ThrottleWriteCancelledException("Target throttled write cancelled before start");
         }
         ThrottlePhase resolvedPhase = phase == null ? ThrottlePhase.FULL : phase;
         aggregator.activateSlot(resolvedPhase, ThrottleDirection.OUTPUT, controller.getAppliedVersion());
@@ -677,23 +678,21 @@ public class TaskThrottleRuntime {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
                 throw buildFencedException("Target write");
             }
-            if (closed || (cancelled != null && cancelled.getAsBoolean())) {
+            if (closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
-                return;
+                throw new ThrottleWriteCancelledException("Target throttled write cancelled between chunks");
             }
             SubSlice<E> next = nextBoundedSlice(
                     records, offset, sliceCount, outputMeter, resolvedPhase, endpointId,
                     tableNormalizer, chunkMaxEvents, chunkMaxBytes, probe, true, false);
-            if (!executeSingleTargetWriteChunk(
+            executeSingleTargetWriteChunk(
                     targetNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer,
-                    next.events().size() > 1, cancelled, writer, next.meter())) {
-                return;
-            }
+                    next.events().size() > 1, cancelled, writer, next.meter());
             offset = next.nextOffset();
         }
     }
 
-    private <E extends TapEvent> boolean executeSingleTargetWriteChunk(
+    private <E extends TapEvent> void executeSingleTargetWriteChunk(
             String targetNodeId,
             String endpointId,
             ThrottlePhase phase,
@@ -702,10 +701,10 @@ public class TaskThrottleRuntime {
             boolean splittable,
             BooleanSupplier cancelled,
             ChunkWriter<E> writer) throws Exception {
-        return executeSingleTargetWriteChunk(targetNodeId, endpointId, phase, chunk, tableNormalizer, splittable, cancelled, writer, null);
+        executeSingleTargetWriteChunk(targetNodeId, endpointId, phase, chunk, tableNormalizer, splittable, cancelled, writer, null);
     }
 
-    private <E extends TapEvent> boolean executeSingleTargetWriteChunk(
+    private <E extends TapEvent> void executeSingleTargetWriteChunk(
             String targetNodeId,
             String endpointId,
             ThrottlePhase phase,
@@ -719,9 +718,9 @@ public class TaskThrottleRuntime {
             backpressureSignal.clearTargetWaiting(targetNodeId);
             throw buildFencedException("Target write");
         }
-        if (closed || (cancelled != null && cancelled.getAsBoolean())) {
+        if (closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
             backpressureSignal.clearTargetWaiting(targetNodeId);
-            return false;
+            throw new ThrottleWriteCancelledException("Target throttled write cancelled before admission");
         }
         BatchMeteringResult meter = precomputedMeter != null
                 ? precomputedMeter
@@ -774,7 +773,7 @@ public class TaskThrottleRuntime {
                 if (fenced) {
                     throw buildFencedException("Target write");
                 }
-                return false;
+                throw new ThrottleWriteCancelledException("Target throttled write cancelled while waiting for quota");
             }
             if (acq.outcome() == TaskThrottleController.Outcome.EXCEEDS_ATOMIC_LIMIT) {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
@@ -790,19 +789,18 @@ public class TaskThrottleRuntime {
             }
             throw buildFencedException("Target write");
         }
-        if (closed || (cancelled != null && cancelled.getAsBoolean())) {
+        if (closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
             backpressureSignal.clearTargetWaiting(targetNodeId);
             if (tokenDebited) {
                 aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
             }
-            return false;
+            throw new ThrottleWriteCancelledException("Target throttled write cancelled after quota admission");
         }
 
         aggregator.recordAdmitted(meter, appliedVersion);
         try {
             writer.write(chunk);
             backpressureSignal.clearTargetWaiting(targetNodeId);
-            return true;
         } catch (Exception ex) {
             if (tokenDebited && cancelled != null && cancelled.getAsBoolean()) {
                 aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
@@ -1172,5 +1170,23 @@ public class TaskThrottleRuntime {
     @FunctionalInterface
     public interface ChunkWriter<E extends TapEvent> {
         void write(List<E> chunk) throws Exception;
+    }
+
+    public static final class ThrottleWriteCancelledException extends java.util.concurrent.CancellationException {
+        public ThrottleWriteCancelledException(String message) {
+            super(message);
+        }
+
+        public static boolean isCleanCancellation(Throwable error) {
+            Set<Throwable> visited = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            Throwable current = error;
+            while (current != null && visited.add(current)) {
+                if (current instanceof ThrottleWriteCancelledException) {
+                    return current.getSuppressed().length == 0;
+                }
+                current = current.getCause();
+            }
+            return false;
+        }
     }
 }

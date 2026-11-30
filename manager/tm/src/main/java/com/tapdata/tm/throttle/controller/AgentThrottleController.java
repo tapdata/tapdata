@@ -61,27 +61,41 @@ public class AgentThrottleController extends BaseController {
         return getLoginUser();
     }
 
+    private UserDetail requireAuthenticatedAgentCaller() {
+        UserDetail caller = currentUser();
+        if (RequestContextHolder.getRequestAttributes() != null && caller == null) {
+            throw new BizException("NotLogin", "Authentication required for agent throttle control-plane endpoint");
+        }
+        return caller;
+    }
+
     @PostMapping("/capabilities")
     public ResponseMessage<AgentThrottleCapabilityEntity> registerCapabilities(
             @RequestBody AgentThrottleCapabilities capabilities) {
-        return success(guardService.registerCapabilities(capabilities, currentUser()));
+        UserDetail caller = requireAuthenticatedAgentCaller();
+        return success(guardService.registerCapabilities(capabilities, caller));
     }
 
     @GetMapping("/delta")
     public ResponseMessage<AgentThrottleDeltaResponse> pullDelta(
             @RequestParam("agentId") String agentId,
             @RequestParam(value = "cursor", defaultValue = "0") long cursor) {
-        return success(telemetryService.pullDelta(agentId, cursor));
+        UserDetail caller = requireAuthenticatedAgentCaller();
+        guardService.verifyAgentControlPlaneCaller(agentId, caller);
+        return success(telemetryService.pullDelta(agentId, cursor, caller));
     }
 
     @PostMapping("/receipts")
     public ResponseMessage<Void> uploadReceipts(@RequestBody Map<String, Object> payload) {
+        UserDetail caller = requireAuthenticatedAgentCaller();
         if (payload != null) {
-            String agentId = payload.get("agentId") == null ? null : String.valueOf(payload.get("agentId"));
+            Object rawAgentId = payload.get("agentId");
+            String agentId = rawAgentId == null ? null : String.valueOf(rawAgentId);
+            guardService.verifyAgentControlPlaneCaller(agentId, caller);
             Object raw = payload.get("receipts");
             if (raw != null) {
                 List<TaskThrottleApplyReceipt> receipts = MAPPER.convertValue(raw, RECEIPT_LIST_TYPE);
-                telemetryService.ingestReceipts(agentId, receipts);
+                telemetryService.ingestReceipts(agentId, receipts, caller);
             }
         }
         return success();
@@ -89,12 +103,15 @@ public class AgentThrottleController extends BaseController {
 
     @PostMapping("/telemetry")
     public ResponseMessage<Void> uploadTelemetry(@RequestBody Map<String, Object> payload) {
+        UserDetail caller = requireAuthenticatedAgentCaller();
         if (payload != null) {
-            String agentId = payload.get("agentId") == null ? null : String.valueOf(payload.get("agentId"));
+            Object rawAgentId = payload.get("agentId");
+            String agentId = rawAgentId == null ? null : String.valueOf(rawAgentId);
+            guardService.verifyAgentControlPlaneCaller(agentId, caller);
             Object raw = payload.get("samplesByTask");
             if (raw != null) {
                 Map<String, List<TaskThrottleTelemetrySample>> samples = MAPPER.convertValue(raw, TELEMETRY_MAP_TYPE);
-                telemetryService.ingestTelemetry(agentId, samples);
+                telemetryService.ingestTelemetry(agentId, samples, caller);
             }
         }
         return success();
@@ -103,10 +120,7 @@ public class AgentThrottleController extends BaseController {
     @PostMapping("/stop-evidence")
     public ResponseMessage<TaskThrottleStopEvidenceEntity> uploadStopEvidence(
             @RequestBody TaskThrottleStopEvidenceDto dto) {
-        UserDetail caller = currentUser();
-        if (RequestContextHolder.getRequestAttributes() != null && caller == null) {
-            throw new BizException("NotLogin", "Authentication required to submit agent stop evidence");
-        }
+        UserDetail caller = requireAuthenticatedAgentCaller();
         try {
             TaskThrottleStopEvidenceEntity saved = guardService.submitStopEvidence(dto, false, caller);
             clearTaskLiveStatus(dto);

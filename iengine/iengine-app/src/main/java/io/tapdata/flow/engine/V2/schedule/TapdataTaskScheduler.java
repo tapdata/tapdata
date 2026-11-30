@@ -793,6 +793,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 							if (taskClient.stop()) {
 								clearTaskCacheAfterStopped(taskClient);
 								clearTaskRetryCache(taskId);
+								closeThrottleRuntimeOnStop(taskClient.getTask(), true, "Task internally stopped");
 							}
 						} else {
 							logger.warn("Task status to error: {}", terminalMode);

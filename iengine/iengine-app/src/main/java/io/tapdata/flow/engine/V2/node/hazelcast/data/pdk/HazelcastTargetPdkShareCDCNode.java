@@ -87,7 +87,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			if (ev.getTapEvent() != null) {
 				if (!passthroughSegment.isEmpty()) {
 					if (!isRunning()) {
-						return;
+						throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before passthrough segment");
 					}
 					this.processorNode.processShareLog(passthroughSegment);
 					passthroughSegment.clear();
@@ -97,9 +97,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 				segmentTapEvents.add(tapEvent);
 			} else {
 				if (!segmentTapEvents.isEmpty()) {
-					if (!flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent)) {
-						return;
-					}
+					flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent);
 					segmentTapEvents.clear();
 					wrapperQueuesByEvent.clear();
 				}
@@ -107,25 +105,28 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			}
 		}
 		if (!segmentTapEvents.isEmpty()) {
-			if (!flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent)) {
-				return;
-			}
+			flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent);
 		}
-		if (!passthroughSegment.isEmpty() && isRunning()) {
+		if (!passthroughSegment.isEmpty()) {
+			if (!isRunning()) {
+				throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before final passthrough segment");
+			}
 			this.processorNode.processShareLog(passthroughSegment);
 		}
 	}
 
-	private boolean flushThrottledShareLogSegment(
+	private void flushThrottledShareLogSegment(
 			TaskThrottleRuntime throttleRuntime,
 			List<TapEvent> segmentTapEvents,
 			IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent) {
 		if (!isRunning()) {
-			return false;
+			throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before throttled segment");
 		}
-		String targetNodeId = getNode() != null ? getNode().getId() : "";
-		String targetEndpointId = (externalStorageDto != null && externalStorageDto.getId() != null)
-				? externalStorageDto.getId().toHexString()
+		var currentNode = getNode();
+		String targetNodeId = (currentNode != null && currentNode.getId() != null) ? currentNode.getId() : "";
+		var extStorageId = externalStorageDto != null ? externalStorageDto.getId() : null;
+		String targetEndpointId = extStorageId != null
+				? extStorageId.toHexString()
 				: targetNodeId;
 		Function<TapEvent, String> tableNormalizer = event -> {
 			Deque<TapdataShareLogEvent> queue = wrapperQueuesByEvent.get(event);
@@ -168,7 +169,9 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 						}
 					}
 			);
-			return isRunning();
+			if (!isRunning()) {
+				throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled after segment");
+			}
 		} catch (RuntimeException re) {
 			throw re;
 		} catch (Exception e) {

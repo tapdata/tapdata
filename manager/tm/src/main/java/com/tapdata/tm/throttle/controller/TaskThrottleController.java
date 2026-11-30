@@ -144,7 +144,7 @@ public class TaskThrottleController extends BaseController {
             @RequestBody TaskThrottleStopEvidenceDto request) {
         UserDetail user = currentUser();
         String normalizedKind = policyService.normalizeAndValidateKind(kind);
-        policyService.validateTaskAccess(taskId, normalizedKind, user);
+        policyService.validateTaskEditAccess(taskId, normalizedKind, user);
         if (request == null) {
             throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED, "Stop evidence payload is required");
         }
