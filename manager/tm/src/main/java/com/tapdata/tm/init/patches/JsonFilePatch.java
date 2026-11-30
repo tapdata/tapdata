@@ -7,6 +7,7 @@ import cn.hutool.json.JSONUtil;
 import com.mongodb.client.ListIndexesIterable;
 import com.tapdata.tm.init.PatchType;
 import com.tapdata.tm.init.PatchVersion;
+import com.tapdata.tm.init.PatchesRunner;
 import com.tapdata.tm.utils.Lists;
 import com.tapdata.tm.utils.SpringContextHelper;
 import lombok.NonNull;
@@ -22,6 +23,7 @@ import org.springframework.data.mongodb.core.query.Query;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,6 +65,7 @@ public class JsonFilePatch extends AbsPatch {
     @Override
     public void run() {
         logger.info("Execute json patch: {}...", fileName);
+        List<RuntimeException> commandFailures = new ArrayList<>();
         try {
             List<JSONObject> inserts = new ArrayList<>();
             List<JSONObject> creates = new ArrayList<>();
@@ -94,13 +97,13 @@ public class JsonFilePatch extends AbsPatch {
 
             if (CollectionUtils.isNotEmpty(updates)) {
                 for (JSONObject update : updates) {
-                    executeCommand(update.toString());
+                    executeCommand(update.toString(), commandFailures);
                 }
             }
 
             if (CollectionUtils.isNotEmpty(deletes)) {
                 for (JSONObject delete : deletes) {
-                    executeCommand(delete.toString());
+                    executeCommand(delete.toString(), commandFailures);
                 }
 
             }
@@ -137,7 +140,7 @@ public class JsonFilePatch extends AbsPatch {
             }
             if (CollectionUtils.isNotEmpty(newInserts)) {
                 for (JSONObject insert : newInserts) {
-                    executeCommand(insert.toString());
+                    executeCommand(insert.toString(), commandFailures);
                 }
             }
 
@@ -175,7 +178,7 @@ public class JsonFilePatch extends AbsPatch {
             }
             if (CollectionUtils.isNotEmpty(newDrops)) {
                 for (JSONObject drop : newDrops) {
-                    executeCommand(drop.toString());
+                    executeCommand(drop.toString(), commandFailures);
                 }
             }
             List<JSONObject> newCreates = new ArrayList<>();
@@ -264,27 +267,103 @@ public class JsonFilePatch extends AbsPatch {
 
             if (CollectionUtils.isNotEmpty(needDrops)) {
                 for (Document drop : needDrops) {
-                    executeCommand(drop.toJson());
+                    executeCommand(drop.toJson(), commandFailures);
                 }
             }
 
             if (CollectionUtils.isNotEmpty(newCreates)) {
                 for (JSONObject create : newCreates) {
-                    executeCommand(create.toString());
+                    executeCommand(create.toString(), commandFailures);
                 }
             }
         } catch (Exception e) {
             throw new RuntimeException("execute script error", e);
         }
+        if (!commandFailures.isEmpty()) {
+            RuntimeException first = commandFailures.get(0);
+            RuntimeException summary = new RuntimeException(
+                    String.format("execute script %s failed (%d command error(s)): %s",
+                            fileName, commandFailures.size(), first.getMessage()),
+                    first
+            );
+            for (int i = 1; i < commandFailures.size(); i++) {
+                summary.addSuppressed(commandFailures.get(i));
+            }
+            throw summary;
+        }
     }
+
     public void executeCommand(String scripts) {
+        List<RuntimeException> failures = new ArrayList<>(1);
+        executeCommand(scripts, failures);
+        if (!failures.isEmpty()) {
+            throw failures.get(0);
+        }
+    }
+
+    private void executeCommand(String scripts, List<RuntimeException> commandFailures) {
         scripts = replaceScript(scripts);
         try {
             Document document = mongoTemplate.executeCommand(scripts);
             logger.info("executeCommand result: {}", document);
+            RuntimeException resultFailure = extractCommandResultFailure(document);
+            if (resultFailure != null) {
+                logger.warn("execute scripts returned failure, file = {}, result = {}", fileName, document);
+                if (isStrictExecution()) {
+                    commandFailures.add(resultFailure);
+                }
+            }
         } catch (Exception e) {
-            logger.warn("execute scripts failed, scripts = "+ scripts, e);
+            logger.warn("execute scripts failed, scripts = " + scripts, e);
+            if (isStrictExecution()) {
+                commandFailures.add(e instanceof RuntimeException runtimeException
+                        ? runtimeException
+                        : new RuntimeException(e.getMessage(), e));
+            }
         }
+    }
+
+    private boolean isStrictExecution() {
+        return null != type()
+                && null != type().getAppType()
+                && null != version()
+                && PatchesRunner.isTrackedVersion(type().getAppType(), version());
+    }
+
+    private RuntimeException extractCommandResultFailure(Document document) {
+        if (document == null) {
+            return null;
+        }
+        Object ok = document.get("ok");
+        if (ok instanceof Number okNum && Double.compare(okNum.doubleValue(), 0.0d) == 0) {
+            return new IllegalStateException(String.format("Mongo command returned ok=0 (codeName=%s, errmsg=%s)",
+                    document.get("codeName"), document.get("errmsg")));
+        }
+        Object writeErrors = document.get("writeErrors");
+        if (writeErrors instanceof Collection<?> errors && !errors.isEmpty()) {
+            return new IllegalStateException("Mongo command returned writeErrors: " + summarizeErrorList(errors));
+        }
+        Object writeConcernError = document.get("writeConcernError");
+        if (!JSONUtil.isNull(writeConcernError)) {
+            return new IllegalStateException("Mongo command returned writeConcernError: " + summarizeErrorObject(writeConcernError));
+        }
+        return null;
+    }
+
+    private static String summarizeErrorList(Collection<?> errors) {
+        List<String> summaries = new ArrayList<>(errors.size());
+        for (Object error : errors) {
+            summaries.add(summarizeErrorObject(error));
+        }
+        return summaries.toString();
+    }
+
+    private static String summarizeErrorObject(Object error) {
+        if (error instanceof Map<?, ?> map) {
+            return String.format("{code=%s, codeName=%s, errmsg=%s}",
+                    map.get("code"), map.get("codeName"), map.get("errmsg"));
+        }
+        return String.valueOf(error);
     }
 
     private String replaceScript(String script) {

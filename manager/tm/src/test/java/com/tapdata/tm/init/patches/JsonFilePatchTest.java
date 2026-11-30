@@ -15,7 +15,10 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -514,6 +517,108 @@ class JsonFilePatchTest {
         assertTrue(commands.getAllValues().get(0).contains("dropIndexes") && commands.getAllValues().get(0).contains("\"a\""));
         assertTrue(commands.getAllValues().get(1).contains("createIndexes") && commands.getAllValues().get(1).contains("\"b\""));
         assertTrue(commands.getAllValues().get(2).contains("createIndexes") && commands.getAllValues().get(2).contains("\"a\""));
+    }
+
+    @Test
+    void shouldAccumulateCommandExceptionsAndThrowAtEndForTrackedVersion() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenThrow(new IllegalStateException("NotWritablePrimary"))
+                .thenReturn(new Document("ok", 1.0d))
+                .thenThrow(new IllegalStateException("WriteConcernTimeout"));
+
+        String script = """
+                [
+                  { "update": "Settings", "updates": [{ "q": { "key": "a" }, "u": { "$set": { "value": 1 } }, "upsert": true }] },
+                  { "update": "Permission", "updates": [{ "q": { "name": "b" }, "u": { "$set": { "status": "enable" } }, "upsert": true }] },
+                  { "update": "RoleMapping", "updates": [{ "q": { "principalId": "b" }, "u": { "$set": { "self_only": false } }, "upsert": true }] }
+                ]
+                """;
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> newPatch(mongoTemplate, script).run());
+
+        verify(mongoTemplate, times(3)).executeCommand(anyString());
+        assertTrue(ex.getMessage().contains("4.25-4.json"));
+        assertTrue(ex.getMessage().contains("2 command error(s)"));
+        assertTrue(ex.getMessage().contains("NotWritablePrimary"));
+        assertEquals(1, ex.getSuppressed().length);
+        assertTrue(ex.getSuppressed()[0].getMessage().contains("WriteConcernTimeout"));
+    }
+
+    @Test
+    void shouldThrowWhenTrackedVersionCommandReturnsWriteErrorsOrWriteConcernErrorOrOkZero() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(new Document("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "dup key"))))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeConcernError", new Document("code", 64).append("codeName", "WriteConcernFailed").append("errmsg", "waiting for replication timed out")))
+                .thenReturn(new Document("ok", 0.0d).append("codeName", "NotWritablePrimary").append("errmsg", "not primary"));
+
+        String script = """
+                [
+                  { "update": "Settings", "updates": [{ "q": { "key": "a" }, "u": { "$set": { "value": 1 } }, "upsert": true }] },
+                  { "update": "Permission", "updates": [{ "q": { "name": "b" }, "u": { "$set": { "status": "enable" } }, "upsert": true }] },
+                  { "update": "RoleMapping", "updates": [{ "q": { "principalId": "b" }, "u": { "$set": { "self_only": false } }, "upsert": true }] }
+                ]
+                """;
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> newPatch(mongoTemplate, script).run());
+
+        verify(mongoTemplate, times(3)).executeCommand(anyString());
+        assertTrue(ex.getMessage().contains("3 command error(s)"));
+        assertTrue(ex.getMessage().contains("writeErrors"));
+        assertEquals(2, ex.getSuppressed().length);
+        assertTrue(ex.getSuppressed()[0].getMessage().contains("writeConcernError"));
+        assertTrue(ex.getSuppressed()[1].getMessage().contains("ok=0"));
+    }
+
+    @Test
+    void shouldPreserveLenientBehaviorForUntrackedHistoricalVersions() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenThrow(new IllegalStateException("legacy duplicate command"))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(new Document("code", 11000).append("errmsg", "dup"))));
+
+        String script = """
+                [
+                  { "update": "Settings", "updates": [{ "q": { "key": "a" }, "u": { "$set": { "value": 1 } }, "upsert": true }] },
+                  { "update": "Permission", "updates": [{ "q": { "name": "b" }, "u": { "$set": { "status": "enable" } }, "upsert": true }] }
+                ]
+                """;
+
+        JsonFilePatch historicalDaasPatch = new JsonFilePatch(
+                new PatchType(AppType.DAAS, PatchTypeEnums.Script),
+                PatchVersion.valueOf("4.25-1"),
+                "4.25-1.json",
+                script,
+                Collections.emptyMap(),
+                mongoTemplate
+        );
+        assertDoesNotThrow(historicalDaasPatch::run);
+        assertDoesNotThrow(() -> historicalDaasPatch.executeCommand("{\"ping\": 1}"));
+
+        JsonFilePatch historicalDfsPatch = new JsonFilePatch(
+                new PatchType(AppType.DFS, PatchTypeEnums.Script),
+                PatchVersion.valueOf("3.20-1"),
+                "3.20-1.json",
+                script,
+                Collections.emptyMap(),
+                mongoTemplate
+        );
+        assertDoesNotThrow(historicalDfsPatch::run);
+    }
+
+    @Test
+    void shouldThrowOnDirectExecuteCommandForTrackedPatch() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenThrow(new IllegalStateException("NotWritablePrimary"));
+
+        JsonFilePatch trackedPatch = newPatch(mongoTemplate, "[]");
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> trackedPatch.executeCommand("{\"ping\": 1}"));
+        assertTrue(ex.getMessage().contains("NotWritablePrimary"));
     }
 
     private JsonFilePatch newPatch(MongoTemplate mongoTemplate, String script) {

@@ -18,6 +18,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.boot.ApplicationArguments;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
 
 import java.util.*;
@@ -507,6 +508,64 @@ class PatchesRunnerTest {
                 Assertions.assertTrue(msgCaptor.getValue().getMsg().contains("4.25-5"));
                 initLogMapMock.verify(() -> InitLogMap.complete(any()), never());
             }
+        }
+
+        @Test
+        void testTrackedJsonFilePatchCommandFailurePreventsRecordingAndRetriesOnRestart() {
+            MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+            when(mongoTemplate.executeCommand(anyString()))
+                    .thenThrow(new IllegalStateException("NotWritablePrimary"))
+                    .thenReturn(new org.bson.Document("ok", 1.0d));
+
+            String script = """
+                    [
+                      { "update": "Permission", "updates": [{ "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true }] }
+                    ]
+                    """;
+
+            when(versionService.findOne(any(Query.class)))
+                    .thenReturn(new VersionDto(daasScriptType.toString(), "4.25-3"));
+            doReturn(PatchVersion.valueOf("4.25-4"))
+                    .when(spyPatchesRunner).getCurrentVersion(io.tapdata.utils.AppType.DAAS);
+
+            try (MockedStatic<com.tapdata.tm.utils.SpringContextHelper> springMock = mockStatic(com.tapdata.tm.utils.SpringContextHelper.class);
+                 MockedStatic<TMStartMsgUtil> startMsgMock = mockStatic(TMStartMsgUtil.class);
+                 MockedStatic<InitLogMap> initLogMapMock = mockStatic(InitLogMap.class)) {
+                springMock.when(() -> com.tapdata.tm.utils.SpringContextHelper.getBean(MongoTemplate.class))
+                        .thenReturn(mongoTemplate);
+                JsonFilePatch failingScriptPatch = new JsonFilePatch(
+                        daasScriptType, PatchVersion.valueOf("4.25-4"), "4.25-4.json", script, Collections.emptyMap());
+                doReturn(Collections.singletonList(failingScriptPatch))
+                        .when(spyPatchesRunner).scanPatches(eq(io.tapdata.utils.AppType.DAAS), any(), any(), any(), any());
+
+                RuntimeException ex = Assertions.assertThrows(RuntimeException.class, () -> spyPatchesRunner.run(applicationArguments));
+                Assertions.assertTrue(ex.getMessage().contains("4.25-4.json"));
+                Assertions.assertTrue(ex.getMessage().contains("NotWritablePrimary"));
+                startMsgMock.verify(() -> TMStartMsgUtil.writeTMStartMsg(any()), times(1));
+                initLogMapMock.verify(() -> InitLogMap.complete(any()), never());
+            }
+
+            verify(versionService, never()).recordExecutedPatch(daasScriptType.toString(), "script:4.25-4.json");
+            verify(versionService, never()).upsert(any(Query.class), any(VersionDto.class));
+
+            // Restart after MongoDB primary election completes: patch re-runs and records executedPatches
+            try (MockedStatic<com.tapdata.tm.utils.SpringContextHelper> springMock = mockStatic(com.tapdata.tm.utils.SpringContextHelper.class);
+                 MockedStatic<InitLogMap> initLogMapMock = mockStatic(InitLogMap.class)) {
+                springMock.when(() -> com.tapdata.tm.utils.SpringContextHelper.getBean(MongoTemplate.class))
+                        .thenReturn(mongoTemplate);
+                initLogMapMock.when(() -> InitLogMap.complete(any())).then(invocation -> null);
+                JsonFilePatch retryScriptPatch = new JsonFilePatch(
+                        daasScriptType, PatchVersion.valueOf("4.25-4"), "4.25-4.json", script, Collections.emptyMap());
+                doReturn(Collections.singletonList(retryScriptPatch))
+                        .when(spyPatchesRunner).scanPatches(eq(io.tapdata.utils.AppType.DAAS), any(), any(), any(), any());
+
+                Assertions.assertDoesNotThrow(() -> spyPatchesRunner.run(applicationArguments));
+            }
+
+            verify(versionService, times(1)).recordExecutedPatch(daasScriptType.toString(), "script:4.25-4.json");
+            ArgumentCaptor<VersionDto> dtoCaptor = ArgumentCaptor.forClass(VersionDto.class);
+            verify(versionService, times(1)).upsert(any(Query.class), dtoCaptor.capture());
+            Assertions.assertEquals("4.25-4", dtoCaptor.getValue().getVersion());
         }
 
         private IPatch dummyPatch(PatchType type, String version, String patchId, Runnable action) {
