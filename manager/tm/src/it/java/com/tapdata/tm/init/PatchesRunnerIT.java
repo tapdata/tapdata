@@ -4,6 +4,7 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.IndexOptions;
 import com.tapdata.tm.init.patches.AbsPatch;
+import com.tapdata.tm.init.patches.daas.V4_25_3_AuditAndRecovery;
 import com.tapdata.tm.init.patches.daas.V4_25_3_DashboardMetricsIndexes;
 import com.tapdata.tm.monitor.entity.MeasurementEntity;
 import com.tapdata.tm.utils.MongoUtils;
@@ -50,6 +51,8 @@ import static org.mockito.Mockito.spy;
 class PatchesRunnerIT {
 
     private static final String ADMIN_ROLE_OID = "5b9a0a383fcba02649524bf1";
+    private static final PatchVersion TARGET_VERSION = PatchVersion.valueOf("4.25-5");
+    private static final String AUDIT_RECOVERY_PATCH_ID = "java:" + V4_25_3_AuditAndRecovery.class.getName() + ":4.25-3";
     private static final String SCRIPT_4254_ID = "script:4.25-4.json";
     private static final String DASHBOARD_PATCH_ID = "java:" + V4_25_3_DashboardMetricsIndexes.class.getName() + ":4.25-5";
 
@@ -95,6 +98,7 @@ class PatchesRunnerIT {
             assertEquals("4.25-5", versionDoc.getString("version"));
             List<String> executed = versionDoc.getList("executedPatches", String.class);
             assertNotNull(executed);
+            assertTrue(executed.contains(AUDIT_RECOVERY_PATCH_ID));
             assertTrue(executed.contains(SCRIPT_4254_ID));
             assertTrue(executed.contains(DASHBOARD_PATCH_ID));
 
@@ -133,12 +137,16 @@ class PatchesRunnerIT {
     }
 
     @Test
-    @DisplayName("4.25-3 存量库升级到 4.25-5：保留用户已修改的保留期设置与更新时间，同时补齐缺失权限与索引")
+    @DisplayName("4.25-3 存量库升级到 4.25-5：保留用户已修改的保留期设置与更新时间，同时补跑遗漏的 4.25-3 脱敏并补齐权限与索引")
     void shouldPreserveExistingRetentionSettingWhenUpgradingFrom4_25_3() throws Exception {
         withIsolatedMongo((uri, defaultTemplate, obsTemplate) -> {
+            ObjectId unsanitizedLogId = new ObjectId();
             defaultTemplate.getCollection("Version").insertOne(new Document()
                     .append("type", "daas_script_version")
                     .append("version", "4.25-3"));
+            defaultTemplate.getCollection("UserLogs").insertOne(new Document()
+                    .append("_id", unsanitizedLogId)
+                    .append("parameter1", "/mcp?accessCode=synthetic-4253-secret"));
             defaultTemplate.getCollection("Settings").insertOne(new Document()
                     .append("key", "audit.log.retention.days")
                     .append("category", "Log")
@@ -163,10 +171,18 @@ class PatchesRunnerIT {
             assertEquals(180, ((Number) setting.get("value")).intValue());
             assertEquals(1700000001234L, ((Number) setting.get("last_update")).longValue());
             assertEquals("admin-custom", setting.getString("last_update_by"));
+            Document sanitizedLog = defaultTemplate.getCollection("UserLogs")
+                    .find(new Document("_id", unsanitizedLogId)).first();
+            assertNotNull(sanitizedLog);
+            assertEquals("/mcp?accessCode=***", sanitizedLog.getString("parameter1"));
             assertNotNull(defaultTemplate.getCollection("Permission")
                     .find(new Document("name", "v2_audit_log_export")).first());
-            assertEquals("4.25-5", defaultTemplate.getCollection("Version")
-                    .find(new Document("type", "daas_script_version")).first().getString("version"));
+            Document versionDoc = defaultTemplate.getCollection("Version")
+                    .find(new Document("type", "daas_script_version")).first();
+            assertNotNull(versionDoc);
+            assertEquals("4.25-5", versionDoc.getString("version"));
+            assertTrue(versionDoc.getList("executedPatches", String.class)
+                    .containsAll(List.of(AUDIT_RECOVERY_PATCH_ID, SCRIPT_4254_ID, DASHBOARD_PATCH_ID)));
         });
     }
 
@@ -215,7 +231,7 @@ class PatchesRunnerIT {
             assertNotNull(versionDoc);
             assertEquals("4.25-5", versionDoc.getString("version"));
             List<String> executed = versionDoc.getList("executedPatches", String.class);
-            assertTrue(executed.containsAll(List.of(SCRIPT_4254_ID, DASHBOARD_PATCH_ID, concurrentPatchId)));
+            assertTrue(executed.containsAll(List.of(AUDIT_RECOVERY_PATCH_ID, SCRIPT_4254_ID, DASHBOARD_PATCH_ID, concurrentPatchId)));
         });
     }
 
@@ -290,12 +306,18 @@ class PatchesRunnerIT {
                     .find(new Document("type", "daas_script_version")).first();
             assertNotNull(versionDoc);
             assertEquals("4.25-5", versionDoc.getString("version"));
-            assertTrue(versionDoc.getList("executedPatches", String.class).contains(SCRIPT_4254_ID));
+            assertTrue(versionDoc.getList("executedPatches", String.class)
+                    .containsAll(List.of(AUDIT_RECOVERY_PATCH_ID, SCRIPT_4254_ID)));
         });
     }
 
     private PatchesRunner buildRunner(String uri, MongoTemplate defaultTemplate) {
-        PatchesRunner runner = new PatchesRunner();
+        PatchesRunner runner = new PatchesRunner() {
+            @Override
+            protected PatchVersion getCurrentVersion(AppType appType) {
+                return TARGET_VERSION;
+            }
+        };
         VersionRepository repository = new VersionRepository(defaultTemplate);
         VersionService versionService = new VersionService(repository);
         UnitTestUtils.injectField(PatchesRunner.class, runner, "versionService", versionService);
@@ -313,9 +335,25 @@ class PatchesRunnerIT {
             boolean includeConcurrentPatch) {
         PatchesRunner runner = new PatchesRunner() {
             @Override
+            protected PatchVersion getCurrentVersion(AppType appType) {
+                return TARGET_VERSION;
+            }
+
+            @Override
             protected List<IPatch> scanPatches(AppType appType, PatchVersion appVersion, PatchVersion softVersion, IPatchScanner... scanners) {
                 List<IPatch> list = new ArrayList<>();
                 PatchType daasType = new PatchType(AppType.DAAS, PatchTypeEnums.Script);
+                list.add(new AbsPatch(daasType, PatchVersion.valueOf("4.25-3")) {
+                    @Override
+                    public String patchId() {
+                        return AUDIT_RECOVERY_PATCH_ID;
+                    }
+
+                    @Override
+                    public void run() {
+                        legacyCount.incrementAndGet();
+                    }
+                });
                 list.add(new AbsPatch(daasType, PatchVersion.valueOf("4.25-4")) {
                     @Override
                     public String patchId() {
