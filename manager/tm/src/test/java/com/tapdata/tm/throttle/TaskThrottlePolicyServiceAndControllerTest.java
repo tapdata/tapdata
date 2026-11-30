@@ -415,7 +415,8 @@ class TaskThrottlePolicyServiceAndControllerTest {
     void logCollectorControllerPushesDownConnectionNameAndThrottleFilterWithout10kCap() {
         ObjectId dsOid = new ObjectId("65f000000000000000000701");
         ObjectId lc1 = new ObjectId("65f000000000000000000702");
-        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+        mongo.ops().insert(TaskThrottlePolicyEntity.builder()
+                .id(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "logCollector", lc1.toHexString()))
                 .taskId(lc1.toHexString())
                 .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(50L).build()))
                 .build());

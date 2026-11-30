@@ -596,11 +596,27 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertFalse(enabledWhere.containsKey("throttleStatus"));
         assertEquals(Map.of("$in", List.of(enabledOid)), enabledWhere.get("_id"));
 
-        com.tapdata.tm.base.dto.Where disabledWhere = new com.tapdata.tm.base.dto.Where();
-        disabledWhere.put("throttleStatus", "disabled");
-        disabledWhere.put("_id", enabledOid);
-        assertTrue(telemetryService.applyThrottleStatusWhere(disabledWhere));
-        assertTrue(disabledWhere.containsKey("$and"));
+        // Single _id equal to an enabled task combined with throttleStatus=disabled is disjoint -> short-circuits false
+        com.tapdata.tm.base.dto.Where disabledConflictWhere = new com.tapdata.tm.base.dto.Where();
+        disabledConflictWhere.put("throttleStatus", "disabled");
+        disabledConflictWhere.put("_id", enabledOid);
+        assertFalse(telemetryService.applyThrottleStatusWhere(disabledConflictWhere));
+
+        // Single _id of a non-enabled task combined with throttleStatus=disabled remains valid without $and
+        ObjectId nonEnabledOid = MongoUtils.toObjectId("65f000000000000000000499");
+        com.tapdata.tm.base.dto.Where disabledNonConflictWhere = new com.tapdata.tm.base.dto.Where();
+        disabledNonConflictWhere.put("throttleStatus", "disabled");
+        disabledNonConflictWhere.put("_id", nonEnabledOid);
+        assertTrue(telemetryService.applyThrottleStatusWhere(disabledNonConflictWhere));
+        assertFalse(disabledNonConflictWhere.containsKey("$and"));
+        assertEquals(nonEnabledOid, disabledNonConflictWhere.get("_id"));
+
+        // Non-mergeable _id operator falls back to appending $and without clobbering existing operator
+        com.tapdata.tm.base.dto.Where disabledFallbackWhere = new com.tapdata.tm.base.dto.Where();
+        disabledFallbackWhere.put("throttleStatus", "disabled");
+        disabledFallbackWhere.put("_id", Map.of("$ne", nonEnabledOid));
+        assertTrue(telemetryService.applyThrottleStatusWhere(disabledFallbackWhere));
+        assertTrue(disabledFallbackWhere.containsKey("$and"));
 
         com.tapdata.tm.base.dto.Where waitingWhere = new com.tapdata.tm.base.dto.Where();
         waitingWhere.put("throttleStatus", "waiting_agent");
@@ -653,11 +669,13 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         ObjectId otherId = new ObjectId("65f000000000000000000904");
 
         // Configure id2 & otherId as enabled (idle), id1 & id3 disabled
-        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+        mongo.ops().insert(TaskThrottlePolicyEntity.builder()
+                .id(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", id2.toHexString()))
                 .taskId(id2.toHexString())
                 .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10L).build()))
                 .build());
-        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+        mongo.ops().insert(TaskThrottlePolicyEntity.builder()
+                .id(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", otherId.toHexString()))
                 .taskId(otherId.toHexString())
                 .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10L).build()))
                 .build());
