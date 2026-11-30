@@ -419,55 +419,85 @@ public class TaskThrottlePolicyService {
         }
 
         long expectedVer = req.getExpectedVersion();
-        if (existing.getDesiredVersion() != expectedVer) {
-            throw new TaskThrottleVersionConflictException(
-                    existing.getDesiredVersion(),
-                    toView(existing, tenantId, kind, taskId, taskKey));
+        TaskThrottlePolicyEntity currentExisting = existing;
+        TaskThrottlePolicyEntity updated = null;
+        boolean syncedRunningProtection = false;
+        long syncedEffectiveEpoch = 0L;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (currentExisting.getDesiredVersion() != expectedVer) {
+                throw new TaskThrottleVersionConflictException(
+                        currentExisting.getDesiredVersion(),
+                        toView(currentExisting, tenantId, kind, taskId, taskKey));
+            }
+
+            long nextVer = expectedVer + 1L;
+            TaskThrottlePolicyEntity.AuditOutboxEntry outbox = TaskThrottlePolicyEntity.AuditOutboxEntry.builder()
+                    .entryId(UUID.randomUUID().toString())
+                    .dedupKey("CHANGE:" + taskKey + ":" + nextVer)
+                    .eventType(TaskThrottleChangeLogEntity.EVENT_POLICY_CHANGE)
+                    .beforeDesiredVersion(expectedVer)
+                    .afterDesiredVersion(nextVer)
+                    .beforePhases(currentExisting.getPhases())
+                    .afterPhases(sanitizedPhases)
+                    .operator(operator)
+                    .occurredAt(now)
+                    .detail("Policy updated from v" + expectedVer + " to v" + nextVer)
+                    .build();
+
+            Criteria casCriteria = Criteria.where("_id").is(taskKey).and("desiredVersion").is(expectedVer);
+            Update casUpdate = new Update()
+                    .set("desiredVersion", nextVer)
+                    .set("phases", sanitizedPhases)
+                    .set("updatedBy", operator)
+                    .set("updatedAt", now)
+                    .set("deltaSeq", nextDeltaSeq())
+                    .set("applyStatus", nextApplyStatus)
+                    .set("stopGateStatus", nextGateStatus)
+                    .set("stopGateReason", nextGateReason)
+                    .push("pendingAuditOutbox", outbox);
+
+            boolean needRunningProtectionSync = activateRunningProtection
+                    && targetAgentId != null
+                    && (currentExisting.getCurrentRunEpoch() <= 0L
+                    || !currentExisting.isProtectedRunActive()
+                    || !targetAgentId.equals(currentExisting.getCurrentAgentId()));
+            long effectiveEpoch = currentExisting.getCurrentRunEpoch() > 0L ? currentExisting.getCurrentRunEpoch() : 1L;
+            if (needRunningProtectionSync) {
+                casCriteria = casCriteria
+                        .and("currentRunEpoch").is(currentExisting.getCurrentRunEpoch())
+                        .and("protectedRunActive").is(currentExisting.isProtectedRunActive())
+                        .and("currentAgentId").is(currentExisting.getCurrentAgentId());
+                String boundPublicKey = executionGuardService != null
+                        ? executionGuardService.getAgentPublicKey(targetAgentId)
+                        : null;
+                casUpdate.set("currentRunEpoch", effectiveEpoch)
+                        .set("currentAgentId", targetAgentId)
+                        .set("currentAgentPublicKey", boundPublicKey)
+                        .set("protectedRunActive", true);
+            }
+
+            updated = mongo.findAndModify(
+                    Query.query(casCriteria),
+                    casUpdate,
+                    FindAndModifyOptions.options().returnNew(true),
+                    TaskThrottlePolicyEntity.class);
+            if (updated != null) {
+                syncedRunningProtection = needRunningProtectionSync;
+                syncedEffectiveEpoch = effectiveEpoch;
+                break;
+            }
+            TaskThrottlePolicyEntity latest = mongo.findOne(
+                    Query.query(Criteria.where("_id").is(taskKey)), TaskThrottlePolicyEntity.class);
+            if (latest == null || latest.getDesiredVersion() != expectedVer || !needRunningProtectionSync) {
+                throw new TaskThrottleVersionConflictException(
+                        latest != null ? latest.getDesiredVersion() : expectedVer,
+                        toView(latest, tenantId, kind, taskId, taskKey));
+            }
+            // Only running-protection fields (e.g. currentRunEpoch/currentAgentId) advanced concurrently
+            // via authorizeStartOrTakeover while desiredVersion stayed unchanged; retry once on fresh snapshot.
+            currentExisting = latest;
         }
-
-        long nextVer = expectedVer + 1L;
-        TaskThrottlePolicyEntity.AuditOutboxEntry outbox = TaskThrottlePolicyEntity.AuditOutboxEntry.builder()
-                .entryId(UUID.randomUUID().toString())
-                .dedupKey("CHANGE:" + taskKey + ":" + nextVer)
-                .eventType(TaskThrottleChangeLogEntity.EVENT_POLICY_CHANGE)
-                .beforeDesiredVersion(expectedVer)
-                .afterDesiredVersion(nextVer)
-                .beforePhases(existing.getPhases())
-                .afterPhases(sanitizedPhases)
-                .operator(operator)
-                .occurredAt(now)
-                .detail("Policy updated from v" + expectedVer + " to v" + nextVer)
-                .build();
-
-        Query casQuery = Query.query(Criteria.where("_id").is(taskKey).and("desiredVersion").is(expectedVer));
-        Update casUpdate = new Update()
-                .set("desiredVersion", nextVer)
-                .set("phases", sanitizedPhases)
-                .set("updatedBy", operator)
-                .set("updatedAt", now)
-                .set("deltaSeq", nextDeltaSeq())
-                .set("applyStatus", nextApplyStatus)
-                .set("stopGateStatus", nextGateStatus)
-                .set("stopGateReason", nextGateReason)
-                .push("pendingAuditOutbox", outbox);
-
-        boolean needRunningProtectionSync = activateRunningProtection
-                && (existing.getCurrentRunEpoch() <= 0L
-                || !existing.isProtectedRunActive()
-                || !targetAgentId.equals(existing.getCurrentAgentId()));
-        long effectiveEpoch = existing.getCurrentRunEpoch() > 0L ? existing.getCurrentRunEpoch() : 1L;
-        if (needRunningProtectionSync) {
-            String boundPublicKey = executionGuardService != null
-                    ? executionGuardService.getAgentPublicKey(targetAgentId)
-                    : null;
-            casUpdate.set("currentRunEpoch", effectiveEpoch)
-                    .set("currentAgentId", targetAgentId)
-                    .set("currentAgentPublicKey", boundPublicKey)
-                    .set("protectedRunActive", true);
-        }
-
-        TaskThrottlePolicyEntity updated = mongo.findAndModify(
-                casQuery, casUpdate, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
         if (updated == null) {
             TaskThrottlePolicyEntity latest = mongo.findOne(
                     Query.query(Criteria.where("_id").is(taskKey)), TaskThrottlePolicyEntity.class);
@@ -475,8 +505,8 @@ public class TaskThrottlePolicyService {
                     latest != null ? latest.getDesiredVersion() : expectedVer,
                     toView(latest, tenantId, kind, taskId, taskKey));
         }
-        if (needRunningProtectionSync) {
-            syncRunningTaskThrottleAttrs(taskId, effectiveEpoch, true);
+        if (syncedRunningProtection) {
+            syncRunningTaskThrottleAttrs(taskId, syncedEffectiveEpoch, true);
         }
         flushOutboxForTask(updated);
         TaskThrottlePolicyEntity refreshed = mongo.findOne(

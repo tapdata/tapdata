@@ -165,4 +165,53 @@ class TaskThrottleSampleConfigServiceTest {
         assertEquals(60, nextUpdate.getIntervalSeconds());
         assertEquals(4L, nextUpdate.getConfigVersion());
     }
+
+    @Test
+    void settingsServiceUpdateByWhereAndEnterpriseUpdateDoNotAdvanceVersionWhenUnmatched() {
+        SettingsServiceImpl settingsService = new SettingsServiceImpl();
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        settingsService.setMongoTemplate(mongoTemplate);
+        ReflectionTestUtils.setField(settingsService, "taskThrottleSampleConfigService", sampleConfigService);
+
+        com.tapdata.tm.base.dto.Where where = new com.tapdata.tm.base.dto.Where();
+        where.put("key", ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL);
+        org.bson.Document body = new org.bson.Document("value", "45");
+
+        // Unmatched updateFirst (modifiedCount=0) must NOT upsert or bump throttle_config_version
+        when(mongoTemplate.updateFirst(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class),
+                eq("Settings")))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+        when(mongoTemplate.updateFirst(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class),
+                eq(com.tapdata.tm.Settings.entity.Settings.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+
+        assertEquals(0L, settingsService.updateByWhere(where, body));
+        assertEquals(0L, settingsService.enterpriseUpdate(where, "60"));
+        assertEquals(30, sampleConfigService.getCurrentConfig().intervalSeconds());
+        assertEquals(1L, sampleConfigService.getCurrentConfig().configVersion());
+
+        // Matched updateFirst (modifiedCount=1) advances version normally
+        when(mongoTemplate.updateFirst(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class),
+                eq("Settings")))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(1L, 1L, null));
+        when(mongoTemplate.updateFirst(
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class),
+                eq(com.tapdata.tm.Settings.entity.Settings.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(1L, 1L, null));
+
+        assertEquals(1L, settingsService.updateByWhere(where, body));
+        assertEquals(45, sampleConfigService.getCurrentConfig().intervalSeconds());
+        assertEquals(2L, sampleConfigService.getCurrentConfig().configVersion());
+
+        assertEquals(1L, settingsService.enterpriseUpdate(where, "60"));
+        assertEquals(60, sampleConfigService.getCurrentConfig().intervalSeconds());
+        assertEquals(3L, sampleConfigService.getCurrentConfig().configVersion());
+    }
 }

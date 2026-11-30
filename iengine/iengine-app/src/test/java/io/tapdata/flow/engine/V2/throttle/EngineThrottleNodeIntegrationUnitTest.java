@@ -1394,6 +1394,134 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertFalse(headThread.isAlive());
     }
 
+    @Test
+    void r8Fixes_migrateEpochZeroPlaceholderLazyShareCdcRetentionAndFenceVisibility() {
+        TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
+        registry.setAgentId("agent-r8");
+        registry.drainPendingReceipts();
+        registry.drainPendingStopEvidences();
+
+        // R8-1: Running task first receives all-disabled policy (epoch=0 placeholder), then enables phase (epoch=1)
+        String taskId = "65f00000000000000000r801";
+        registry.registerRunningTask(taskId, "tenant-r8", "migrate", Map.of("src-1", java.util.Set.of("tgt-1")));
+        try {
+            EnumMap<ThrottlePhase, ThrottlePhaseLimit> disabledPhases = new EnumMap<>(ThrottlePhase.class);
+            disabledPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).eventsPerSec(50L).build());
+            AgentThrottleDeltaResponse deltaV1 = AgentThrottleDeltaResponse.builder()
+                    .cursor(101L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("tenant-r8")
+                            .taskKind("migrate")
+                            .taskId(taskId)
+                            .authorizedRunEpoch(0L)
+                            .protectedRun(false)
+                            .fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("tenant-r8")
+                                    .taskKind("migrate")
+                                    .taskId(taskId)
+                                    .desiredVersion(1L)
+                                    .phases(disabledPhases)
+                                    .build())
+                            .build()))
+                    .build();
+            registry.applyDelta(deltaV1);
+            TaskThrottleRuntime placeholder = registry.getActive(taskId);
+            assertNotNull(placeholder);
+            assertEquals(0L, placeholder.getRunKey().getRunEpoch());
+            assertFalse(placeholder.isFenced());
+            registry.drainPendingReceipts();
+
+            EnumMap<ThrottlePhase, ThrottlePhaseLimit> enabledPhases = new EnumMap<>(ThrottlePhase.class);
+            enabledPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(50L).build());
+            AgentThrottleDeltaResponse deltaV2 = AgentThrottleDeltaResponse.builder()
+                    .cursor(102L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("tenant-r8")
+                            .taskKind("migrate")
+                            .taskId(taskId)
+                            .authorizedRunEpoch(1L)
+                            .protectedRun(true)
+                            .fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("tenant-r8")
+                                    .taskKind("migrate")
+                                    .taskId(taskId)
+                                    .desiredVersion(2L)
+                                    .phases(enabledPhases)
+                                    .build())
+                            .build()))
+                    .build();
+            registry.applyDelta(deltaV2);
+
+            TaskThrottleRuntime migrated = registry.getActive(taskId);
+            assertNotNull(migrated);
+            assertNotSame(placeholder, migrated);
+            assertEquals(1L, migrated.getRunKey().getRunEpoch());
+            assertTrue(migrated.isProtectedRun());
+            assertFalse(migrated.isFenced(), "Migrated runtime must stay healthy and not be fenced");
+            assertFalse(placeholder.isFenced(), "Retired epoch-0 placeholder must not throw fence exceptions");
+            assertEquals(Map.of("src-1", java.util.Set.of("tgt-1")), migrated.getSourceToTargetsSnapshot());
+
+            List<TaskThrottleApplyReceipt> receipts = registry.drainPendingReceipts();
+            assertEquals(1, receipts.size());
+            assertEquals(1L, receipts.get(0).getRunEpoch());
+            assertEquals(2L, receipts.get(0).getPolicyVersion());
+            assertEquals("APPLIED", receipts.get(0).getOutcome());
+            assertTrue(registry.drainPendingStopEvidences().isEmpty(), "Placeholder migration must not emit epoch-0 stop evidence");
+
+            // R8-4: fenceRuntime keeps fenced runtime visible in getActive without emitting write-settled stop evidence
+            registry.fenceRuntime(taskId, "Uncertain start failure");
+            TaskThrottleRuntime fencedVisible = registry.getActive(taskId);
+            assertNotNull(fencedVisible, "Fenced runtime must remain visible to prevent silent unthrottled fallback");
+            assertTrue(fencedVisible.isFenced());
+            assertTrue(registry.drainPendingStopEvidences().isEmpty(), "Uncertain fence must not emit write-settled stop evidence");
+        } finally {
+            registry.closeRuntime(taskId, true, "test cleanup");
+            registry.unregisterRunningTask(taskId);
+            registry.drainPendingStopEvidences();
+        }
+
+        // R8-2: Share-CDC retention listener is lazily attached even when throttle runtime opens after context creation
+        org.bson.types.ObjectId shareTaskOid = new org.bson.types.ObjectId("65f000000000000000000802");
+        String shareTaskId = shareTaskOid.toHexString();
+        TaskDto shareTaskDto = new TaskDto();
+        shareTaskDto.setId(shareTaskOid);
+        shareTaskDto.setName("r8-share-task");
+        shareTaskDto.setType("initial_sync+cdc");
+        shareTaskDto.setSyncType("migrate");
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode shareSrcNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        shareSrcNode.setId("src-share-r8");
+        shareSrcNode.setName("src-share-r8");
+        DataProcessorContext shareCtx = DataProcessorContext.newBuilder()
+                .withTaskDto(shareTaskDto)
+                .withNode(shareSrcNode)
+                .build();
+        io.tapdata.flow.engine.V2.sharecdc.ShareCdcRetentionListener listener =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode(shareCtx) {
+                    io.tapdata.flow.engine.V2.sharecdc.ShareCdcRetentionListener exposeLazyListener() {
+                        return createLazyShareCdcRetentionListener();
+                    }
+                }.exposeLazyListener();
+        // Before runtime opens, callbacks are safe no-ops
+        assertDoesNotThrow(() -> listener.onWindowObserved("orders", 10L, 1L, 20L, System.currentTimeMillis(), 3));
+        assertDoesNotThrow(() -> listener.onPositionExpired("orders", 10L, "expired before runtime"));
+
+        // Now runtime lazily opens while CDC is already running
+        TaskThrottleRuntime lazyRt = registry.openRuntime(
+                new TaskRunKey("tenant-r8", "migrate", shareTaskId, 1L), null, true);
+        try {
+            listener.onWindowObserved("orders", 15L, 10L, 20L, System.currentTimeMillis() - 1_000L, 3);
+            assertFalse(lazyRt.getLogRetentionMonitor().shouldStopAutoRetry());
+            listener.onPositionExpired("orders", 15L, "ringbuffer rolled over");
+            assertTrue(lazyRt.getLogRetentionMonitor().shouldStopAutoRetry(),
+                    "Lazily opened throttle runtime must receive share-CDC position expired notifications");
+        } finally {
+            registry.closeRuntime(shareTaskId, true, "test cleanup");
+            registry.drainPendingStopEvidences();
+        }
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

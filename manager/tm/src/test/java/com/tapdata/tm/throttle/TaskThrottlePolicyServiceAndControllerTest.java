@@ -664,6 +664,96 @@ class TaskThrottlePolicyServiceAndControllerTest {
         }
     }
 
+    @Test
+    void updatePolicyRunningProtectionCasDoesNotOverwriteConcurrentAuthorizedEpochOrAgent() {
+        ObjectId taskOid = new ObjectId("65f000000000000000000899");
+        TaskDto runningTask = buildTask(taskOid, "migrate", "initial_sync+cdc", null);
+        runningTask.setStatus(TaskDto.STATUS_WAIT_RUN);
+        runningTask.setAgentId("agent-old");
+        when(taskService.checkExistById(eq(taskOid), eq(user))).thenReturn(runningTask);
+
+        // Register compatible agent-old and agent-new capabilities
+        java.security.KeyPair kpOld = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pubOld = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kpOld.getPublic());
+        java.security.KeyPair kpNew = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pubNew = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kpNew.getPublic());
+        Clock testClock = Clock.fixed(Instant.ofEpochMilli(1_700_000_000_000L), ZoneOffset.UTC);
+        long ts = testClock.millis();
+        guardService.registerCapabilities(com.tapdata.tm.commons.throttle.AgentThrottleCapabilities.builder()
+                .agentId("agent-old").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                .reportedAt(ts).publicKey(pubOld)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kpOld.getPrivate(), com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-old", ts, pubOld)))
+                .build());
+        guardService.registerCapabilities(com.tapdata.tm.commons.throttle.AgentThrottleCapabilities.builder()
+                .agentId("agent-new").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                .reportedAt(ts).publicKey(pubNew)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kpNew.getPrivate(), com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-new", ts, pubNew)))
+                .build());
+
+        // Initial policy v1 saved while all phases disabled -> currentRunEpoch=0, protectedRunActive=false
+        TaskThrottlePolicyView v1 = policyService.updatePolicy("migrate", taskOid.toHexString(),
+                updateReq(0L, Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).eventsPerSec(50L).build())),
+                user);
+        assertEquals(1L, v1.getDesiredVersion());
+        assertEquals(0L, v1.getCurrentRunEpoch());
+
+        // Wrap MongoOperations to simulate authorizeStartOrTakeover advancing epoch 0 -> 2 & agent-new
+        // right between updatePolicy's initial findOne and its first findAndModify CAS!
+        org.springframework.data.mongodb.core.MongoOperations realOps = mongo.ops();
+        org.springframework.data.mongodb.core.MongoOperations racingOps = mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        java.util.concurrent.atomic.AtomicBoolean raceInjected = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(racingOps.findOne(any(Query.class), eq(TaskThrottlePolicyEntity.class)))
+                .thenAnswer(inv -> realOps.findOne(inv.getArgument(0), TaskThrottlePolicyEntity.class));
+        when(racingOps.findAndModify(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class),
+                any(org.springframework.data.mongodb.core.FindAndModifyOptions.class), eq(TaskThrottlePolicyEntity.class)))
+                .thenAnswer(inv -> {
+                    if (raceInjected.compareAndSet(false, true)) {
+                        // Concurrent start authorization advances epoch to 2 and binds agent-new WITHOUT changing desiredVersion
+                        realOps.updateFirst(
+                                Query.query(org.springframework.data.mongodb.core.query.Criteria.where("taskId").is(taskOid.toHexString())),
+                                new org.springframework.data.mongodb.core.query.Update()
+                                        .set("currentRunEpoch", 2L)
+                                        .set("currentAgentId", "agent-new")
+                                        .set("currentAgentPublicKey", pubNew)
+                                        .set("protectedRunActive", true),
+                                TaskThrottlePolicyEntity.class);
+                    }
+                    return realOps.findAndModify(
+                            inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), TaskThrottlePolicyEntity.class);
+                });
+        when(racingOps.insert(any(TaskThrottleChangeLogEntity.class)))
+                .thenAnswer(inv -> realOps.insert(inv.getArgument(0)));
+        when(racingOps.updateFirst(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class), eq(TaskThrottlePolicyEntity.class)))
+                .thenAnswer(inv -> realOps.updateFirst(inv.getArgument(0), inv.getArgument(1), TaskThrottlePolicyEntity.class));
+        when(racingOps.find(any(Query.class), eq(TaskThrottleChangeLogEntity.class)))
+                .thenAnswer(inv -> realOps.find(inv.getArgument(0), TaskThrottleChangeLogEntity.class));
+
+        TaskThrottlePolicyService racingService = new TaskThrottlePolicyService(racingOps, testClock);
+        racingService.setTaskService(taskService);
+        racingService.setExecutionGuardService(guardService);
+        racingService.setTelemetryAndRankingService(telemetryService);
+
+        // User enables CDC on v1 -> first CAS sees stale epoch=0 and fails cleanly instead of overwriting epoch=2!
+        // Refreshing the snapshot preserves epoch=2 and agent-new while still updating desiredVersion -> 2.
+        runningTask.setAgentId("agent-new");
+        TaskThrottlePolicyView v2 = racingService.updatePolicy("migrate", taskOid.toHexString(),
+                updateReq(1L, Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(80L).build())),
+                user);
+        assertTrue(raceInjected.get());
+        assertEquals(2L, v2.getDesiredVersion());
+        assertEquals(2L, v2.getCurrentRunEpoch(), "Concurrent authorized epoch=2 must not be rolled back to 1");
+        assertEquals("agent-new", v2.getCurrentAgentId(), "Concurrent bound agent-new must not be overwritten by agent-old");
+        TaskThrottlePolicyEntity stored = realOps.findOne(
+                Query.query(org.springframework.data.mongodb.core.query.Criteria.where("taskId").is(taskOid.toHexString())),
+                TaskThrottlePolicyEntity.class);
+        assertNotNull(stored);
+        assertEquals(2L, stored.getCurrentRunEpoch());
+        assertEquals("agent-new", stored.getCurrentAgentId());
+        assertEquals(pubNew, stored.getCurrentAgentPublicKey());
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String type, Map<String, Object> attrs) {
         TaskDto dto = new TaskDto();
         dto.setId(id);

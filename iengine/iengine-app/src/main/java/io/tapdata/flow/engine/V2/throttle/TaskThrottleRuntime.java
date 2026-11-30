@@ -351,6 +351,27 @@ public class TaskThrottleRuntime {
         }
     }
 
+    public Map<String, Set<String>> getSourceToTargetsSnapshot() {
+        if (sourceToTargets.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, Set<String>> copy = new HashMap<>(sourceToTargets.size());
+        for (Map.Entry<String, Set<String>> e : sourceToTargets.entrySet()) {
+            copy.put(e.getKey(), Set.copyOf(e.getValue()));
+        }
+        return Collections.unmodifiableMap(copy);
+    }
+
+    /**
+     * Releases any budget leases held by an unactivated epoch-0 placeholder runtime when seamlessly
+     * migrated to an authorized runEpoch (> 0), without setting fenced or closed flags so in-flight
+     * callers finishing on the old reference never throw spurious fence/cancel exceptions.
+     */
+    public void retirePlaceholderQuietly() {
+        inFlightBudget.invalidateAndReclaimAll();
+        backpressureSignal.signalDrainProgress();
+    }
+
     public void updateCdcSampleInterval(int intervalSeconds, long configVersion) {
         inputSampleCache.updateRefreshInterval(intervalSeconds, configVersion);
         outputSampleCache.updateRefreshInterval(intervalSeconds, configVersion);

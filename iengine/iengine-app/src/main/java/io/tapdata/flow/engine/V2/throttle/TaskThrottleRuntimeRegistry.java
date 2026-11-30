@@ -183,7 +183,51 @@ public class TaskThrottleRuntimeRegistry {
             return null;
         }
         TaskThrottleRuntime rt = activeRuntimes.get(taskId);
-        return (rt != null && !rt.isClosed()) ? rt : null;
+        return (rt != null && (!rt.isClosed() || rt.isFenced())) ? rt : null;
+    }
+
+    /**
+     * Fences the current runtime in place without removing it from {@code activeRuntimes} and
+     * without emitting a write-settled stop evidence. Any surviving node that resolves the runtime
+     * will observe {@code isFenced() == true} and abort cleanly instead of falling back to
+     * unthrottled writes.
+     */
+    public void fenceRuntime(String taskId, String reason) {
+        if (taskId == null) {
+            return;
+        }
+        TaskThrottleRuntime rt = activeRuntimes.get(taskId);
+        if (rt != null) {
+            rt.markFenced(reason);
+        }
+    }
+
+    private TaskThrottleRuntime migratePlaceholderRuntime(
+            TaskThrottleRuntime placeholder,
+            TaskRunKey newRunKey,
+            TaskThrottlePolicyDto policy,
+            boolean protectedRun) {
+        TaskThrottleRuntime migrated = new TaskThrottleRuntime(newRunKey, agentMemoryPool, clock, protectedRun);
+        migrated.setAgentId(agentId);
+        migrated.updateCdcSampleInterval(cdcSampleRefreshIntervalSeconds, cdcSampleConfigVersion);
+        Map<String, Set<String>> prevTopology = placeholder.getSourceToTargetsSnapshot();
+        if (!prevTopology.isEmpty()) {
+            migrated.registerTopology(prevTopology);
+        }
+        RunningTaskMeta meta = runningTasks.get(newRunKey.getTaskId());
+        Map<String, Set<String>> metaTopology = meta != null ? meta.sourceToTargets() : null;
+        if (metaTopology != null && !metaTopology.isEmpty()) {
+            migrated.registerTopology(metaTopology);
+        }
+        if (policy != null) {
+            TaskThrottleApplyReceipt receipt = migrated.applyPolicy(policy, agentId, null);
+            pendingReceipts.offer(receipt);
+        }
+        activeRuntimes.put(newRunKey.getTaskId(), migrated);
+        ThrottleAggregatorRegistry.register(newRunKey.getTaskId(), migrated.getAggregator());
+        ThrottleAggregatorRegistry.unregister(newRunKey.getTaskId(), placeholder.getAggregator());
+        placeholder.retirePlaceholderQuietly();
+        return migrated;
     }
 
     public String getAgentPublicKeyBase64() {
@@ -275,6 +319,21 @@ public class TaskThrottleRuntimeRegistry {
                     }
                 }
             }
+            return;
+        }
+        if (!directive.isFenced()
+                && runtime.getRunKey().getRunEpoch() == 0L
+                && directive.getAuthorizedRunEpoch() > 0L) {
+            TaskRunKey currentKey = runtime.getRunKey();
+            String tenantId = directive.getTenantId() != null ? directive.getTenantId() : currentKey.getTenantId();
+            String taskKind = directive.getTaskKind() != null ? directive.getTaskKind() : currentKey.getTaskKind();
+            TaskRunKey upgradedKey = new TaskRunKey(
+                    tenantId,
+                    taskKind,
+                    directive.getTaskId(),
+                    directive.getAuthorizedRunEpoch()
+            );
+            migratePlaceholderRuntime(runtime, upgradedKey, directive.getPolicy(), directive.isProtectedRun());
             return;
         }
         if (directive.isFenced()

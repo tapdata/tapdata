@@ -1536,7 +1536,8 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 								// Start listen message entity from share storage log
 								this.shareCdcReader.listen(streamReadConsumer);
 							} catch (Throwable t) {
-								if (throttleRuntime != null && throttleRuntime.getLogRetentionMonitor().shouldStopAutoRetry()) {
+								TaskThrottleRuntime latestThrottleRuntime = resolveThrottleRuntime();
+								if (latestThrottleRuntime != null && latestThrottleRuntime.getLogRetentionMonitor().shouldStopAutoRetry()) {
 									pdkMethodInvoker.cancelRetry();
 								}
 								throw t;
@@ -1553,17 +1554,26 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 		ShareCdcTaskContext shareCdcTaskContext = new ShareCdcTaskPdkContext(getCdcStartTs(), processorBaseContext.getConfigurationCenter(),
 				dataProcessorContext.getTaskDto(), dataProcessorContext.getNode(), dataProcessorContext.getSourceConn(), getConnectorNode(), tableNames);
 		shareCdcTaskContext.setObsLogger(obsLogger);
-		TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
-		if (throttleRuntime != null) {
-			shareCdcTaskContext.setRetentionListener(createShareCdcRetentionListener(throttleRuntime));
-		}
+		shareCdcTaskContext.setRetentionListener(createLazyShareCdcRetentionListener());
 		return shareCdcTaskContext;
 	}
 
-	protected ShareCdcRetentionListener createShareCdcRetentionListener(TaskThrottleRuntime throttleRuntime) {
+	protected ShareCdcRetentionListener createLazyShareCdcRetentionListener() {
+		return createShareCdcRetentionListener(null);
+	}
+
+	protected ShareCdcRetentionListener createShareCdcRetentionListener(TaskThrottleRuntime fixedThrottleRuntime) {
 		return new ShareCdcRetentionListener() {
+			private TaskThrottleRuntime activeRuntime() {
+				return fixedThrottleRuntime != null ? fixedThrottleRuntime : resolveThrottleRuntime();
+			}
+
 			@Override
 			public void onWindowObserved(String tableName, long currentSequence, long headSequence, long tailSequence, long eventTimestampMs, int ttlDays) {
+				TaskThrottleRuntime throttleRuntime = activeRuntime();
+				if (throttleRuntime == null) {
+					return;
+				}
 				String partKey = "share-log:" + (tableName == null ? "default" : tableName);
 				if (headSequence >= 0L && currentSequence >= 0L && currentSequence < headSequence) {
 					throttleRuntime.getLogRetentionMonitor().handleReadFailure(
@@ -1587,12 +1597,20 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 
 			@Override
 			public void onPositionExpired(String tableName, long failedSequence, String reason) {
+				TaskThrottleRuntime throttleRuntime = activeRuntime();
+				if (throttleRuntime == null) {
+					return;
+				}
 				String partKey = "share-log:" + (tableName == null ? "default" : tableName);
 				throttleRuntime.getLogRetentionMonitor().handleReadFailure(partKey, String.valueOf(failedSequence), true, reason);
 			}
 
 			@Override
 			public void onTransientReadFailure(String tableName, long currentSequence, String reason) {
+				TaskThrottleRuntime throttleRuntime = activeRuntime();
+				if (throttleRuntime == null) {
+					return;
+				}
 				String partKey = "share-log:" + (tableName == null ? "default" : tableName);
 				throttleRuntime.getLogRetentionMonitor().handleReadFailure(partKey, String.valueOf(currentSequence), false, reason);
 			}

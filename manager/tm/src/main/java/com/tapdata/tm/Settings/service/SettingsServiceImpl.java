@@ -276,7 +276,7 @@ public class SettingsServiceImpl implements SettingsService {
             }
         }
         Document doc = new Document(where);
-        long modified = mongoTemplate.updateFirst(Query.query(Criteria.matchingDocumentStructure(new MongoJsonSchema() {
+        UpdateResult updateByWhereResult = mongoTemplate.updateFirst(Query.query(Criteria.matchingDocumentStructure(new MongoJsonSchema() {
             @Override
             public Document schemaDocument() {
                 return doc;
@@ -286,8 +286,9 @@ public class SettingsServiceImpl implements SettingsService {
                 return doc;
             }
 
-        })), Update.fromDocument(body), "Settings").getModifiedCount();
-        if (hasSampleValue) {
+        })), Update.fromDocument(body), "Settings");
+        long modified = updateByWhereResult == null ? 0L : updateByWhereResult.getModifiedCount();
+        if (hasSampleValue && modified > 0L) {
             taskThrottleSampleConfigService.validateAndAdvanceVersion(sampleValue);
         }
         return modified;
@@ -312,10 +313,11 @@ public class SettingsServiceImpl implements SettingsService {
         Update update = new Update();
         update.set("value", value);
         UpdateResult updateResult = mongoTemplate.updateFirst(query, update, Settings.class);
-        if (isSampleSetting) {
+        long modified = updateResult == null ? 0L : updateResult.getModifiedCount();
+        if (isSampleSetting && modified > 0L) {
             taskThrottleSampleConfigService.validateAndAdvanceVersion(value);
         }
-        return updateResult.getModifiedCount();
+        return modified;
     }
 
     public void save(List<SettingsDto> settingsDto) {

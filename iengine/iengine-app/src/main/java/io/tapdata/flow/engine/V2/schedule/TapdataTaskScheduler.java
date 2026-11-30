@@ -666,7 +666,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 
 		ObsLoggerFactory.getInstance().removeTaskLoggerClearMark(taskDto);
 		boolean permitAcquired = false;
-		boolean hazelcastStarted = false;
+		AtomicBoolean startSubmitted = new AtomicBoolean(false);
 		try {
 			logger.info("The task to be scheduled is found, task name {}, task id {}", taskDto.getName(), taskId);
 			TmStatusService.addNewTask(taskId);
@@ -687,21 +687,30 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			// 使用 computeIfAbsent 防止创建重复的 TaskClient
 			taskClientMap.computeIfAbsent(taskId, id -> {
 				openThrottleRuntimeIfConfigured(taskDto);
+				startSubmitted.set(true);
 				return hazelcastTaskService.startTask(taskDto);
 			});
-			hazelcastStarted = true;
 		} catch (Throwable e) {
-			reportStartFailureThrottleStopEvidence(taskDto, !hazelcastStarted, "Start task failed: " + e.getMessage());
+			boolean stoppedCleanly = false;
 			if (TmUnavailableException.isInstance(e)) {
 				logger.warn("Start task {} failed because TM unavailable: {}", taskDto.getName(), e.getMessage());
 			} else {
 				taskClient = getTaskClient(taskId);
 				if (null != taskClient) {
-					taskClient.stop();
+					stoppedCleanly = taskClient.stop();
 					logger.error("Start task {} failed, current status '{}', {}", taskDto.getName(), taskClient.getStatus(), e.getMessage(), e);
 				} else {
 					logger.error("Start task {} failed {}", taskDto.getName(), e.getMessage(), e);
 				}
+			}
+			if (!startSubmitted.get()) {
+				reportStartFailureThrottleStopEvidence(taskDto, true, "Start task failed before submit: " + e.getMessage());
+			} else if (stoppedCleanly) {
+				closeThrottleRuntimeOnStop(taskDto, true, "Start task failed and stopped cleanly: " + e.getMessage());
+			} else {
+				fenceThrottleRuntimeOnUncertainStop(taskDto, "Start task failed with uncertain job state: " + e.getMessage());
+			}
+			if (!TmUnavailableException.isInstance(e)) {
 				CompletableFuture.runAsync(() -> clientMongoOperator.updateById(new Update(), taskStatusResource(taskDto, "runError"), taskId, TaskDto.class)).join();
 			}
 			if (ObsLoggerFactory.getInstance().getObsLogger(taskDto) != null) {
@@ -1342,6 +1351,17 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		} catch (Exception e) {
 			logger.warn("Report start-failure stop evidence failed for task {}: {}", taskId, e.getMessage());
 		}
+	}
+
+	private void fenceThrottleRuntimeOnUncertainStop(TaskDto taskDto, String reason) {
+		var taskOid = taskDto != null ? taskDto.getId() : null;
+		if (taskOid == null) {
+			return;
+		}
+		String taskId = taskOid.toHexString();
+		TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
+		registry.unregisterRunningTask(taskId);
+		registry.fenceRuntime(taskId, reason);
 	}
 
 	private void closeThrottleRuntimeOnStop(TaskDto taskDto, boolean writesSettled, String note) {
