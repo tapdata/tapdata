@@ -360,6 +360,7 @@ class PatchesRunnerTest {
                     new JavaPatchScanner(daas));
 
             List<String> expectedIds = Arrays.asList(
+                    "java:com.tapdata.tm.init.patches.daas.V4_25_3_AuditAndRecovery:4.25-3",
                     "script:4.25-4.json",
                     "java:com.tapdata.tm.init.patches.daas.V4_25_3_DashboardMetricsIndexes:4.25-5");
             Assertions.assertEquals(expectedIds, realScanned.stream().map(IPatch::patchId).toList());
@@ -378,6 +379,36 @@ class PatchesRunnerTest {
                     eq(daas), eq(PatchVersion.valueOf("4.25-5")), eq(PatchVersion.valueOf("4.25-5")), any(), any());
             verify(versionService, never()).recordExecutedPatch(any(), any());
             verify(versionService, never()).upsert(any(Query.class), any(VersionDto.class));
+        }
+
+        @Test
+        void testMissing4253PatchAt4253WatermarkResumesAndRecordsExecutedPatch() {
+            VersionDto at4253WithoutTracking = new VersionDto(daasScriptType.toString(), "4.25-3");
+            when(versionService.findOne(any(Query.class))).thenReturn(at4253WithoutTracking);
+
+            List<String> executedOrder = new ArrayList<>();
+            String auditPatchId = "java:com.tapdata.tm.init.patches.daas.V4_25_3_AuditAndRecovery:4.25-3";
+            IPatch p4253Audit = dummyPatch(daasScriptType, "4.25-3", auditPatchId, () -> executedOrder.add("4.25-3:audit"));
+            IPatch p4254Script = dummyPatch(daasScriptType, "4.25-4", "script:4.25-4.json", () -> executedOrder.add("4.25-4:script"));
+            IPatch p4255Dashboard = dummyPatch(daasScriptType, "4.25-5", "java:Dashboard:4.25-5", () -> executedOrder.add("4.25-5:dashboard"));
+
+            doReturn(Arrays.asList(p4253Audit, p4254Script, p4255Dashboard))
+                    .when(spyPatchesRunner).scanPatches(eq(io.tapdata.utils.AppType.DAAS), any(), any(), any(), any());
+
+            try (MockedStatic<InitLogMap> initLogMapMock = mockStatic(InitLogMap.class)) {
+                initLogMapMock.when(() -> InitLogMap.complete(any())).then(invocation -> null);
+                Assertions.assertDoesNotThrow(() -> spyPatchesRunner.run(applicationArguments));
+            }
+
+            Assertions.assertEquals(Arrays.asList("4.25-3:audit", "4.25-4:script", "4.25-5:dashboard"), executedOrder);
+            verify(versionService).recordExecutedPatch(daasScriptType.toString(), auditPatchId);
+            verify(versionService).recordExecutedPatch(daasScriptType.toString(), "script:4.25-4.json");
+            verify(versionService).recordExecutedPatch(daasScriptType.toString(), "java:Dashboard:4.25-5");
+
+            ArgumentCaptor<VersionDto> dtoCaptor = ArgumentCaptor.forClass(VersionDto.class);
+            verify(versionService, times(2)).upsert(any(Query.class), dtoCaptor.capture());
+            Assertions.assertEquals(Arrays.asList("4.25-4", "4.25-5"),
+                    dtoCaptor.getAllValues().stream().map(VersionDto::getVersion).toList());
         }
 
         @Test

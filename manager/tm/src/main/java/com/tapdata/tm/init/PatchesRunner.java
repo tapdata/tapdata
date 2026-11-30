@@ -49,7 +49,7 @@ import java.util.function.Predicate;
 @Order(Integer.MIN_VALUE)
 public class PatchesRunner implements ApplicationRunner {
     private static final Logger logger = LogManager.getLogger(PatchesRunner.class);
-    private static final PatchVersion DAAS_TRACKED_MIN_VERSION = new PatchVersion(4, 25, 4);
+    private static final PatchVersion DAAS_TRACKED_MIN_VERSION = new PatchVersion(4, 25, 3);
     private static final PatchVersion DFS_TRACKED_MIN_VERSION = new PatchVersion(3, 20, 2);
     private static final PatchVersion DRS_TRACKED_MIN_VERSION = new PatchVersion(0, 0, 1);
 
