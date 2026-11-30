@@ -311,6 +311,51 @@ class PatchesRunnerIT {
         });
     }
 
+    @Test
+    @DisplayName("存在同 key 不同名且不同选项的历史索引时，升级 4.25-4.json 自动先删除冲突旧索引再创建目标索引")
+    void shouldReplaceConflictingSameKeyDifferentNamedIndexesWhenUpgradingFrom4_25_3() throws Exception {
+        withIsolatedMongo((uri, defaultTemplate, obsTemplate) -> {
+            defaultTemplate.getCollection("Version").insertOne(new Document()
+                    .append("type", "daas_script_version")
+                    .append("version", "4.25-3"));
+            // 预置同 key 但不同名且选项不等价的历史索引（非 sparse 的 eventId 与无 TTL 的 createdAt_1）
+            defaultTemplate.getCollection("UserLogs").createIndex(
+                    new Document("eventId", 1),
+                    new IndexOptions().name("eventId"));
+            defaultTemplate.getCollection("AuditOperations").createIndex(
+                    new Document("createdAt", 1),
+                    new IndexOptions().name("createdAt_1"));
+            prepareDashboardCollections(defaultTemplate, obsTemplate);
+
+            PatchesRunner runner = buildRunner(uri, defaultTemplate);
+            try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
+                initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
+                runner.run(null);
+            }
+            awaitIndex(obsTemplate, MeasurementEntity.COLLECTION_NAME, "idx_task_dashboard_dirty");
+
+            List<Document> userLogIndexDocs = defaultTemplate.getCollection("UserLogs").listIndexes().into(new ArrayList<>());
+            Set<String> userLogIndexNames = userLogIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
+            assertTrue(!userLogIndexNames.contains("eventId"), "Conflicting legacy index 'eventId' should be dropped");
+            Document eventIdIndex = userLogIndexDocs.stream()
+                    .filter(d -> "eventId_1".equals(d.getString("name")))
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(eventIdIndex);
+            assertEquals(Boolean.TRUE, eventIdIndex.getBoolean("sparse"));
+
+            List<Document> auditOpIndexDocs = defaultTemplate.getCollection("AuditOperations").listIndexes().into(new ArrayList<>());
+            Set<String> auditOpIndexNames = auditOpIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
+            assertTrue(!auditOpIndexNames.contains("createdAt_1"), "Conflicting legacy index 'createdAt_1' should be dropped");
+            Document ttlIndex = auditOpIndexDocs.stream()
+                    .filter(d -> "createdAt_ttl".equals(d.getString("name")))
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(ttlIndex);
+            assertEquals(604800L, ((Number) ttlIndex.get("expireAfterSeconds")).longValue());
+        });
+    }
+
     private PatchesRunner buildRunner(String uri, MongoTemplate defaultTemplate) {
         PatchesRunner runner = new PatchesRunner() {
             @Override
