@@ -230,6 +230,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				}
 				if (metadataFailure == null) {
 					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
+					// Connector restarts temporarily remove the old node before publishing the new ID.
+					if (connectorNode == null) {
+						return;
+					}
 					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
 					monitor(connectorNode);
 				}

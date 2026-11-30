@@ -7,12 +7,10 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import io.tapdata.observable.logging.ObsLogger;
 import io.tapdata.pdk.apis.functions.ConnectorFunctions;
-import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connector.common.vo.TapPartitionResult;
 import io.tapdata.pdk.apis.functions.connector.source.QueryPartitionTablesByParentName;
 import io.tapdata.pdk.core.api.ConnectorNode;
-import io.tapdata.pdk.core.monitor.PDKInvocationMonitor;
-import io.tapdata.pdk.core.utils.CommonUtils;
+import io.tapdata.pdk.core.error.TapPdkRunnerUnknownException;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -58,6 +56,10 @@ class PartitionMetadataFailureTest {
         monitor.dynamicTableFilter = name -> true;
         doReturn(Collections.emptyList()).when(monitor).partitionTableInfoSet(anySet(), anySet(), anyMap());
         ConnectorNode node = mock(ConnectorNode.class);
+        doAnswer(call -> {
+            call.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(node).applyClassLoaderContext(any(Runnable.class));
         ConnectorFunctions functions = mock(ConnectorFunctions.class);
         when(node.getConnectorFunctions()).thenReturn(functions);
         io.tapdata.pdk.apis.functions.connection.GetTableNamesFunction query = (context, batch, callback) -> {
@@ -67,15 +69,8 @@ class PartitionMetadataFailureTest {
         when(functions.getGetTableNamesFunction()).thenReturn(query);
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         when(service.getConnectorNode("source")).thenReturn(node);
-        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class);
-             MockedStatic<PDKInvocationMonitor> pdk = mockStatic(PDKInvocationMonitor.class)) {
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
-            pdk.when(() -> PDKInvocationMonitor.invoke(any(ConnectorNode.class),
-                    any(PDKMethod.class), any(CommonUtils.AnyError.class), anyString()))
-                    .thenAnswer(call -> {
-                        call.getArgument(2, CommonUtils.AnyError.class).run();
-                        return null;
-                    });
             monitor.start();
             ArgumentCaptor<Runnable> scan = ArgumentCaptor.forClass(Runnable.class);
             verify(monitor.threadPool).scheduleAtFixedRate(scan.capture(), eq(0L),
@@ -84,11 +79,61 @@ class PartitionMetadataFailureTest {
             Consumer<TableMonitor.TableResult> consumer = mock(Consumer.class);
             TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
                     () -> monitor.consume(consumer));
-            assertTrue(failure.getCause() instanceof java.net.SocketException);
+            assertTrue(failure.getCause() instanceof TapPdkRunnerUnknownException);
+            assertEquals("Connection reset", findCause(failure, java.net.SocketException.class).getMessage());
             assertTrue(monitor.tableResult.getAddList().isEmpty());
             verifyNoInteractions(consumer);
             assertFalse(monitor.lock.isLocked());
         }
+    }
+
+    @Test
+    void missingConnectorDuringRestartSkipsScanAndRecovers() throws Exception {
+        TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));
+        monitor.tableResult = TableMonitor.TableResult.create();
+        monitor.lock = new ReentrantLock();
+        monitor.threadPool = mock(ScheduledExecutorService.class);
+        monitor.associateId = "old-source";
+        ConnectorNode node = mock(ConnectorNode.class);
+        doAnswer(call -> {
+            monitor.tableResult.add("new_table");
+            return null;
+        }).when(monitor).monitor(node);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode("new-source")).thenReturn(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            monitor.start();
+            ArgumentCaptor<Runnable> scan = ArgumentCaptor.forClass(Runnable.class);
+            verify(monitor.threadPool).scheduleAtFixedRate(scan.capture(), eq(0L),
+                    eq(TableMonitor.PERIOD_SECOND), eq(TimeUnit.SECONDS));
+            for (int i = 0; i < 2; i++) {
+                scan.getValue().run();
+                assertDoesNotThrow(() -> monitor.consume(result -> {
+                    assertTrue(result.getAddList().isEmpty());
+                    assertTrue(result.getRemoveList().isEmpty());
+                }));
+                assertFalse(monitor.lock.isLocked());
+            }
+            verify(monitor, never()).monitor(any());
+            monitor.associateId = "new-source";
+            scan.getValue().run();
+            List<String> added = new ArrayList<>();
+            monitor.consume(result -> added.addAll(result.getAddList()));
+            assertEquals(Collections.singletonList("new_table"), added);
+            verify(monitor).monitor(node);
+            assertFalse(monitor.lock.isLocked());
+        }
+    }
+
+    private static <T extends Throwable> T findCause(Throwable failure, Class<T> type) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return type.cast(cause);
+            }
+        }
+        throw new AssertionError("Missing cause: " + type.getName(), failure);
     }
 
     private void reproduce(boolean publishPartialResult, boolean fail) throws Exception {
@@ -109,6 +154,10 @@ class PartitionMetadataFailureTest {
         }).when(monitor).partitionTableInfoSet(anySet(), anySet(), anyMap());
 
         ConnectorNode node = mock(ConnectorNode.class);
+        doAnswer(call -> {
+            call.getArgument(0, Runnable.class).run();
+            return null;
+        }).when(node).applyClassLoaderContext(any(Runnable.class));
         ConnectorFunctions functions = mock(ConnectorFunctions.class);
         QueryPartitionTablesByParentName query = mock(QueryPartitionTablesByParentName.class);
         when(node.getConnectorFunctions()).thenReturn(functions);
@@ -132,15 +181,8 @@ class PartitionMetadataFailureTest {
         monitor.associateId = "source";
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         when(service.getConnectorNode("source")).thenReturn(node);
-        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class);
-             MockedStatic<PDKInvocationMonitor> pdk = mockStatic(PDKInvocationMonitor.class)) {
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
-            pdk.when(() -> PDKInvocationMonitor.invoke(any(ConnectorNode.class),
-                    any(PDKMethod.class), any(CommonUtils.AnyError.class), anyString()))
-                    .thenAnswer(call -> {
-                        call.getArgument(2, CommonUtils.AnyError.class).run();
-                        return null;
-                    });
             monitor.start();
             ArgumentCaptor<Runnable> scan = ArgumentCaptor.forClass(Runnable.class);
             verify(executor).scheduleAtFixedRate(scan.capture(), eq(0L), eq(TableMonitor.PERIOD_SECOND), eq(TimeUnit.SECONDS));
@@ -156,8 +198,9 @@ class PartitionMetadataFailureTest {
             Consumer<TableMonitor.TableResult> consumer = mock(Consumer.class);
             TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
                     () -> monitor.consume(consumer));
-            assertTrue(failure.getCause() instanceof SQLException);
-            assertEquals("08006", ((SQLException) failure.getCause()).getSQLState());
+            assertTrue(failure.getCause() instanceof TapPdkRunnerUnknownException);
+            assertEquals("08006", findCause(failure, SQLException.class).getSQLState());
+            assertEquals("Connection reset", findCause(failure, java.net.SocketException.class).getMessage());
             verifyNoInteractions(consumer);
             assertTrue(monitor.tableResult.getAddList().isEmpty());
             assertTrue(monitor.tableResult.getRemoveList().isEmpty());
