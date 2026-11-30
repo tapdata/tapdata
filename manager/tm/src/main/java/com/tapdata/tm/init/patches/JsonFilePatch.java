@@ -4,6 +4,8 @@ import cn.hutool.json.JSONArray;
 import cn.hutool.json.JSONConfig;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import com.mongodb.MongoCommandException;
+import com.mongodb.MongoException;
 import com.mongodb.client.ListIndexesIterable;
 import com.tapdata.tm.init.PatchType;
 import com.tapdata.tm.init.PatchVersion;
@@ -29,6 +31,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -97,13 +100,13 @@ public class JsonFilePatch extends AbsPatch {
 
             if (CollectionUtils.isNotEmpty(updates)) {
                 for (JSONObject update : updates) {
-                    executeCommand(update.toString(), commandFailures);
+                    executeCommand(update.toString(), false, commandFailures);
                 }
             }
 
             if (CollectionUtils.isNotEmpty(deletes)) {
                 for (JSONObject delete : deletes) {
-                    executeCommand(delete.toString(), commandFailures);
+                    executeCommand(delete.toString(), false, commandFailures);
                 }
 
             }
@@ -140,7 +143,7 @@ public class JsonFilePatch extends AbsPatch {
             }
             if (CollectionUtils.isNotEmpty(newInserts)) {
                 for (JSONObject insert : newInserts) {
-                    executeCommand(insert.toString(), commandFailures);
+                    executeCommand(insert.toString(), false, commandFailures);
                 }
             }
 
@@ -178,7 +181,7 @@ public class JsonFilePatch extends AbsPatch {
             }
             if (CollectionUtils.isNotEmpty(newDrops)) {
                 for (JSONObject drop : newDrops) {
-                    executeCommand(drop.toString(), commandFailures);
+                    executeCommand(drop.toString(), true, commandFailures);
                 }
             }
             List<JSONObject> newCreates = new ArrayList<>();
@@ -188,7 +191,7 @@ public class JsonFilePatch extends AbsPatch {
             Map<String, Set<String>> plannedDropsByCollection = new HashMap<>();
             List<List<NormalizedIndex>> targetIndexesPerCreate = new ArrayList<>(creates.size());
 
-            // 第一遍：按集合加载现有索引快照，并跨所有 createIndexes 条目规划待 drop 索引
+            // 第一遍（阶段 A）：按集合加载现有索引快照，并优先跨所有 createIndexes 条目规划同名不等价索引的 drop
             for (JSONObject create : creates) {
                 String collectionName = (String) create.get("createIndexes");
                 JSONArray jsonArray = (JSONArray) create.get("indexes");
@@ -218,15 +221,40 @@ public class JsonFilePatch extends AbsPatch {
                     targetIndexes.add(targetIndex);
                     NormalizedIndex existingByName = existIndexMap.get(targetIndex.name());
                     if (existingByName != null && !isIndexEquivalent(targetIndex, existingByName) && !"_id_".equals(targetIndex.name())) {
-                        if (plannedDropNames.add(targetIndex.name())) {
-                            Document drop = new Document();
-                            drop.put("dropIndexes", collectionName);
-                            drop.put("index", targetIndex.name());
-                            needDrops.add(drop);
-                        }
+                        planIndexDrop(collectionName, targetIndex.name(), plannedDropNames, needDrops);
                     }
                 }
                 targetIndexesPerCreate.add(targetIndexes);
+            }
+
+            // 第一遍（阶段 B）：对无同名索引且不存在未删除等价索引的目标，查找同 key 槽位但选项冲突的既有索引并按真实名称规划 drop
+            for (int c = 0; c < creates.size(); c++) {
+                List<NormalizedIndex> targetIndexes = targetIndexesPerCreate.get(c);
+                if (targetIndexes.isEmpty()) {
+                    continue;
+                }
+                String collectionName = (String) creates.get(c).get("createIndexes");
+                Map<String, NormalizedIndex> existIndexMap = existIndexMapsByCollection.get(collectionName);
+                List<NormalizedIndex> existIndexes = existIndexesByCollection.get(collectionName);
+                Set<String> plannedDropNames = plannedDropsByCollection.computeIfAbsent(collectionName, k -> new HashSet<>());
+                for (NormalizedIndex targetIndex : targetIndexes) {
+                    if (existIndexMap.containsKey(targetIndex.name()) || "_id_".equals(targetIndex.name())) {
+                        continue;
+                    }
+                    boolean hasEquivalentRemaining = existIndexes.stream()
+                            .filter(existing -> !plannedDropNames.contains(existing.name()))
+                            .anyMatch(existing -> isIndexEquivalent(targetIndex, existing));
+                    if (hasEquivalentRemaining) {
+                        continue;
+                    }
+                    for (NormalizedIndex existing : existIndexes) {
+                        if (!"_id_".equals(existing.name())
+                                && !plannedDropNames.contains(existing.name())
+                                && sameIndexKeySlot(targetIndex.key(), existing.key())) {
+                            planIndexDrop(collectionName, existing.name(), plannedDropNames, needDrops);
+                        }
+                    }
+                }
             }
 
             // 第二遍：基于完整的集合级待 drop 名单判定每个条目需创建的索引
@@ -249,10 +277,11 @@ public class JsonFilePatch extends AbsPatch {
                     // 查询同名或等价索引是否已存在；等价索引直接跳过，并排除本轮已计划 drop 的索引
                     NormalizedIndex existingByName = existIndexMap.get(targetIndex.name());
                     if (existingByName != null) {
-                        if (!isIndexEquivalent(targetIndex, existingByName)) {
+                        if (!isIndexEquivalent(targetIndex, existingByName) && !"_id_".equals(targetIndex.name())) {
                             newJsonArray.add(index);
                         }
-                    } else if (existIndexes.stream()
+                    } else if (!"_id_".equals(targetIndex.name())
+                            && existIndexes.stream()
                             .filter(existing -> !plannedDropNames.contains(existing.name()))
                             .noneMatch(existing -> isIndexEquivalent(targetIndex, existing))) {
                         newJsonArray.add(index);
@@ -267,13 +296,13 @@ public class JsonFilePatch extends AbsPatch {
 
             if (CollectionUtils.isNotEmpty(needDrops)) {
                 for (Document drop : needDrops) {
-                    executeCommand(drop.toJson(), commandFailures);
+                    executeCommand(drop.toJson(), true, commandFailures);
                 }
             }
 
             if (CollectionUtils.isNotEmpty(newCreates)) {
                 for (JSONObject create : newCreates) {
-                    executeCommand(create.toString(), commandFailures);
+                    executeCommand(create.toString(), false, commandFailures);
                 }
             }
         } catch (Exception e) {
@@ -295,17 +324,21 @@ public class JsonFilePatch extends AbsPatch {
 
     public void executeCommand(String scripts) {
         List<RuntimeException> failures = new ArrayList<>(1);
-        executeCommand(scripts, failures);
+        executeCommand(scripts, isDropIndexesScript(scripts), failures);
         if (!failures.isEmpty()) {
             throw failures.get(0);
         }
     }
 
-    private void executeCommand(String scripts, List<RuntimeException> commandFailures) {
+    private void executeCommand(String scripts, boolean allowIndexNotFound, List<RuntimeException> commandFailures) {
         scripts = replaceScript(scripts);
         try {
             Document document = mongoTemplate.executeCommand(scripts);
             logger.info("executeCommand result: {}", document);
+            if (allowIndexNotFound && isIndexNotFoundDocument(document)) {
+                logger.warn("dropIndexes skipped because index was already removed, file = {}, result = {}", fileName, document);
+                return;
+            }
             RuntimeException resultFailure = extractCommandResultFailure(document);
             if (resultFailure != null) {
                 logger.warn("execute scripts returned failure, file = {}, result = {}", fileName, document);
@@ -314,6 +347,10 @@ public class JsonFilePatch extends AbsPatch {
                 }
             }
         } catch (Exception e) {
+            if (allowIndexNotFound && isIndexNotFoundException(e)) {
+                logger.warn("dropIndexes skipped because index was already removed, file = {}: {}", fileName, e.getMessage());
+                return;
+            }
             logger.warn("execute scripts failed, scripts = " + scripts, e);
             if (isStrictExecution()) {
                 commandFailures.add(e instanceof RuntimeException runtimeException
@@ -321,6 +358,75 @@ public class JsonFilePatch extends AbsPatch {
                         : new RuntimeException(e.getMessage(), e));
             }
         }
+    }
+
+    private static void planIndexDrop(String collectionName, String indexName, Set<String> plannedDropNames, List<Document> needDrops) {
+        if (StringUtils.isNotBlank(indexName) && plannedDropNames.add(indexName)) {
+            Document drop = new Document();
+            drop.put("dropIndexes", collectionName);
+            drop.put("index", indexName);
+            needDrops.add(drop);
+        }
+    }
+
+    private static boolean sameIndexKeySlot(Document keyA, Document keyB) {
+        if (orderedDocumentEquals(keyA, keyB)) {
+            return true;
+        }
+        return isTextIndexKey(keyA) && isTextIndexKey(keyB);
+    }
+
+    private static boolean isTextIndexKey(Document key) {
+        return key != null && key.values().stream().anyMatch("text"::equals);
+    }
+
+    private static boolean isDropIndexesScript(String scripts) {
+        if (StringUtils.isBlank(scripts) || !JSONUtil.isTypeJSONObject(scripts)) {
+            return false;
+        }
+        try {
+            return JSONUtil.parseObj(scripts).containsKey("dropIndexes");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isIndexNotFoundDocument(Document document) {
+        if (document == null) {
+            return false;
+        }
+        Object ok = document.get("ok");
+        if (!(ok instanceof Number okNum) || Double.compare(okNum.doubleValue(), 0.0d) != 0) {
+            return false;
+        }
+        Object code = document.get("code");
+        if (code instanceof Number codeNum && codeNum.intValue() == 27) {
+            return true;
+        }
+        String codeName = toStringValue(document.get("codeName"));
+        if ("IndexNotFound".equalsIgnoreCase(codeName)) {
+            return true;
+        }
+        String errmsg = toStringValue(document.get("errmsg"));
+        return errmsg != null && errmsg.toLowerCase(Locale.ROOT).contains("index not found");
+    }
+
+    private static boolean isIndexNotFoundException(Throwable throwable) {
+        Throwable current = throwable;
+        while (current != null) {
+            if (current instanceof MongoCommandException cmdEx) {
+                String errMsg = cmdEx.getErrorMessage();
+                if (cmdEx.getErrorCode() == 27
+                        || "IndexNotFound".equalsIgnoreCase(cmdEx.getErrorCodeName())
+                        || (errMsg != null && errMsg.toLowerCase(Locale.ROOT).contains("index not found"))) {
+                    return true;
+                }
+            } else if (current instanceof MongoException mongoEx && mongoEx.getCode() == 27) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 
     private boolean isStrictExecution() {
