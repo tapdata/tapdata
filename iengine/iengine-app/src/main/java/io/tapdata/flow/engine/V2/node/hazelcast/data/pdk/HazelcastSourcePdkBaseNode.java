@@ -628,6 +628,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
 
             if (needDynamicTable) {
                 tableMonitor.withSyncSourcePartitionTableEnable(syncSourcePartitionTableEnable);
+                tableMonitor.setConnectorRestarting(this::isSourceRunnerRestarting);
                 this.newTables = new CopyOnWriteArrayList<>();
                 this.removeTables = new CopyOnWriteArrayList<>();
                 this.monitorManager.startMonitor(tableMonitor);

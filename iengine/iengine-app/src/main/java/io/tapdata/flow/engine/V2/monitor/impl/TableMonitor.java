@@ -34,6 +34,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -55,6 +56,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
 	private MetadataQueryException metadataFailure;
+	private BooleanSupplier connectorRestarting;
 	protected Connections connections;
 
 	protected Predicate<String> dynamicTableFilter;
@@ -228,7 +230,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 						break;
 					}
 				}
-				if (metadataFailure == null) {
+				if (!isConnectorRestarting() && metadataFailure == null) {
 					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
 					// Connector restarts temporarily remove the old node before publishing the new ID.
 					if (connectorNode == null) {
@@ -241,8 +243,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
 				} else {
-					// Latch the failure until the task restarts; never publish a failed scan.
-					metadataFailure = new MetadataQueryException(exception);
+					// A stopped connector can fail an in-flight scan during a normal restart.
+					if (!isConnectorRestarting()) {
+						metadataFailure = new MetadataQueryException(exception);
+					}
 					tableResult.clear();
 				}
 			} finally {
@@ -298,6 +302,9 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public void consume(Consumer<TableResult> consumer) {
 		try {
 			if (lock.tryLock(1L, TimeUnit.SECONDS)) {
+				if (isConnectorRestarting()) {
+					return;
+				}
 				if (metadataFailure != null) {
 					throw metadataFailure;
 				}
@@ -370,7 +377,22 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		}
 	}
 
+	public void setConnectorRestarting(BooleanSupplier connectorRestarting) {
+		this.connectorRestarting = connectorRestarting;
+	}
+
+	private boolean isConnectorRestarting() {
+		return connectorRestarting != null && connectorRestarting.getAsBoolean();
+	}
+
 	public void setAssociateId(String associateId) {
-		this.associateId = associateId;
+		lock.lock();
+		try {
+			this.associateId = associateId;
+			metadataFailure = null;
+			tableResult.clear();
+		} finally {
+			lock.unlock();
+		}
 	}
 }
