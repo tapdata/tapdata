@@ -1,7 +1,6 @@
 package io.tapdata.flow.engine.V2.monitor.impl;
 
 import com.tapdata.constant.ExecutorUtil;
-import com.tapdata.constant.Log4jUtil;
 import com.tapdata.entity.Connections;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.Runnable.LoadSchemaRunner;
@@ -16,6 +15,7 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.GetTableNamesFunction;
 import io.tapdata.pdk.apis.functions.connector.source.QueryPartitionTablesByParentName;
+import io.tapdata.pdk.apis.functions.connector.common.vo.TapPartitionResult;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.monitor.PDKInvocationMonitor;
 import io.tapdata.schema.TapTableMap;
@@ -54,6 +54,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
+	private MetadataQueryException metadataFailure;
 	protected Connections connections;
 
 	protected Predicate<String> dynamicTableFilter;
@@ -147,34 +148,31 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			PDKMethod.QUERY_PARTITION_TABLES_BY_PARENT_NAME,
 			() -> {
 				TapConnectorContext connectorContext = connectorNode.getConnectorContext();
-				try {
-					final Set<String> masterTableId = masterTapTables.stream().map(TapTable::getId).collect(Collectors.toSet());
-					function.query(connectorContext, masterTapTables, partitionResult -> partitionResult.stream()
-							.filter(Objects::nonNull)
-							.filter(t -> parentTableAndSubIdMap.containsKey(t.getMasterTableName()))
-							.filter(t -> Objects.nonNull(t.getSubPartitionTableNames()) && !t.getSubPartitionTableNames().isEmpty())
-							.forEach(info -> {
-								String masterTableName = info.getMasterTableName();
-								finalTapTableNames.remove(masterTableName);
-								Set<String> oldSubTableIds = parentTableAndSubIdMap.get(masterTableName);
-								removeTables.removeAll(info.getSubPartitionTableNames());
-								List<String> newSubTable = info.getSubPartitionTableNames().stream()
-										.filter(id -> !oldSubTableIds.contains(id))
-										.filter(dbTableName -> filterPartitionTable(
-												finalTapTableNames,
-												masterTableId,
-												existsSubTable,
-												dbTableName)
-										).collect(Collectors.toList());
-								if(!newSubTable.isEmpty()) {
-									tableResult.add(masterTableName);
-								}
-							})
-					);
-				} catch (Exception e) {
-					logger.warn("Call QueryPartitionTablesByParentName function failed, will stop task after snapshot, errors: "
-							+ e.getClass().getSimpleName() + "  " + e.getMessage() + "\n" + Log4jUtil.getStackString(e));
-				}
+				final Set<String> masterTableId = masterTapTables.stream().map(TapTable::getId).collect(Collectors.toSet());
+				List<TapPartitionResult> partitionResults = new ArrayList<>();
+				function.query(connectorContext, masterTapTables, partitionResults::addAll);
+				// Some connectors invoke callbacks before throwing; apply only a complete query.
+				partitionResults.stream()
+						.filter(Objects::nonNull)
+						.filter(t -> parentTableAndSubIdMap.containsKey(t.getMasterTableName()))
+						.filter(t -> Objects.nonNull(t.getSubPartitionTableNames()) && !t.getSubPartitionTableNames().isEmpty())
+						.forEach(info -> {
+							String masterTableName = info.getMasterTableName();
+							finalTapTableNames.remove(masterTableName);
+							Set<String> oldSubTableIds = parentTableAndSubIdMap.get(masterTableName);
+							removeTables.removeAll(info.getSubPartitionTableNames());
+							List<String> newSubTable = info.getSubPartitionTableNames().stream()
+									.filter(id -> !oldSubTableIds.contains(id))
+									.filter(dbTableName -> filterPartitionTable(
+											finalTapTableNames,
+											masterTableId,
+											existsSubTable,
+											dbTableName)
+									).collect(Collectors.toList());
+							if(!newSubTable.isEmpty()) {
+								tableResult.add(masterTableName);
+							}
+						});
 		}, TAG);
 	}
 
@@ -225,18 +223,23 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public void start() {
 		threadPool.scheduleAtFixedRate(() -> {
 			try {
-				ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
-				Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
 				while (true) {
 					if (lock.tryLock(1L, TimeUnit.SECONDS)) {
 						break;
 					}
 				}
-				monitor(connectorNode);
+				if (metadataFailure == null) {
+					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
+					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
+					monitor(connectorNode);
+				}
 			} catch (Exception exception) {
-				logger.warn("Found add/remove table failed, will retry next time, error: {}, {}", exception.getMessage(), Log4jUtil.getStackString(exception));
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
+				} else {
+					// Latch the failure until the task restarts; never publish a failed scan.
+					metadataFailure = new MetadataQueryException(exception);
+					tableResult.clear();
 				}
 			} finally {
 				try {
@@ -291,6 +294,9 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public void consume(Consumer<TableResult> consumer) {
 		try {
 			if (lock.tryLock(1L, TimeUnit.SECONDS)) {
+				if (metadataFailure != null) {
+					throw metadataFailure;
+				}
 				consumer.accept(tableResult);
 				tableResult.clear();
 			}
@@ -300,6 +306,13 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				lock.unlock();
 			} catch (Exception ignored) {
 			}
+		}
+	}
+
+	/** Propagates background metadata failures to the source node error/retry path. */
+	public static class MetadataQueryException extends RuntimeException {
+		public MetadataQueryException(Throwable cause) {
+			super("Source table metadata query failed: " + cause.getMessage(), cause);
 		}
 	}
 

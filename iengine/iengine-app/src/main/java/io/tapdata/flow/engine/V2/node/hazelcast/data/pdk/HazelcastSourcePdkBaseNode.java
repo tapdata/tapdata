@@ -99,6 +99,7 @@ import io.tapdata.flow.engine.V2.monitor.heartbeat.HeartbeatProgressRegistry;
 import io.tapdata.flow.engine.V2.monitor.MonitorManager;
 import io.tapdata.flow.engine.V2.monitor.impl.PartitionTableMonitor;
 import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionOneByOneFunctionProxy;
@@ -1125,6 +1126,9 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 });
             }
         } catch (Throwable throwable) {
+            if (throwable instanceof TableMonitor.MetadataQueryException) {
+                TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext()).start();
+            }
             errorHandle(throwable, throwable.getMessage());
         }
     }
