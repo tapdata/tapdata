@@ -623,18 +623,25 @@ public class TaskThrottleExecutionGuardService {
         if (caller == null || caller.isRoot()) {
             return true;
         }
-        boolean hasTenant = !isBlank(ownerTenantId);
-        boolean hasUser = !isBlank(ownerUserId);
-        if (!hasTenant && !hasUser) {
+        String normalizedOwnerTenant = trimToNull(ownerTenantId);
+        String normalizedOwnerUser = trimToNull(ownerUserId);
+        if (normalizedOwnerTenant == null && normalizedOwnerUser == null) {
             return true;
         }
-        if (hasTenant && !isBlank(caller.getCustomerId()) && ownerTenantId.trim().equals(caller.getCustomerId().trim())) {
+        String callerTenant = trimToNull(caller.getCustomerId());
+        if (normalizedOwnerTenant != null && callerTenant != null && normalizedOwnerTenant.equals(callerTenant)) {
             return true;
         }
-        if (hasUser && !isBlank(caller.getUserId()) && ownerUserId.trim().equals(caller.getUserId().trim())) {
-            return true;
+        String callerUser = trimToNull(caller.getUserId());
+        return normalizedOwnerUser != null && callerUser != null && normalizedOwnerUser.equals(callerUser);
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
         }
-        return false;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
     private TaskThrottleStopEvidenceEntity findUnconsumedVerifiedEvidence(String taskId, String oldAgentId, long oldRunEpoch) {
