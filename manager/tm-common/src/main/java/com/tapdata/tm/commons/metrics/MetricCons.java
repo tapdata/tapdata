@@ -152,6 +152,8 @@ public final class MetricCons {
             // continuous metering & throttling telemetry
             public static final String F_ESTIMATED_INPUT_BYTES_RATE = "estimatedInputBytesRate";
             public static final String F_ESTIMATED_OUTPUT_BYTES_RATE = "estimatedOutputBytesRate";
+            public static final String F_MAX_ESTIMATED_INPUT_BYTES_RATE = "maxEstimatedInputBytesRate";
+            public static final String F_MAX_ESTIMATED_OUTPUT_BYTES_RATE = "maxEstimatedOutputBytesRate";
             public static final String F_THROTTLE_APPLIED_VERSION = "throttleAppliedVersion";
             public static final String F_SAMPLE_CONFIG_VERSION = "sampleConfigVersion";
             public static final String F_CDC_SAMPLE_INTERVAL_SEC = "cdcSampleRefreshIntervalSeconds";

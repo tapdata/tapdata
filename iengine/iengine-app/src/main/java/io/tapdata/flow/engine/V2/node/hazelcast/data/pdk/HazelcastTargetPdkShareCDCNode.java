@@ -77,73 +77,102 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			this.processorNode.processShareLog(tapdataShareLogEvents);
 			return;
 		}
-		IdentityHashMap<TapEvent, TapdataShareLogEvent> wrapperByEvent = new IdentityHashMap<>();
-		List<TapEvent> tapEvents = new ArrayList<>(tapdataShareLogEvents.size());
-		List<TapdataShareLogEvent> passthrough = new ArrayList<>();
+		IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent = new IdentityHashMap<>();
+		List<TapEvent> segmentTapEvents = new ArrayList<>();
+		List<TapdataShareLogEvent> passthroughSegment = new ArrayList<>();
 		for (TapdataShareLogEvent ev : tapdataShareLogEvents) {
 			if (ev == null) {
 				continue;
 			}
 			if (ev.getTapEvent() != null) {
+				if (!passthroughSegment.isEmpty()) {
+					if (!isRunning()) {
+						return;
+					}
+					this.processorNode.processShareLog(passthroughSegment);
+					passthroughSegment.clear();
+				}
 				TapEvent tapEvent = ev.getTapEvent();
-				wrapperByEvent.put(tapEvent, ev);
-				tapEvents.add(tapEvent);
+				wrapperQueuesByEvent.computeIfAbsent(tapEvent, ignored -> new ArrayDeque<>(1)).addLast(ev);
+				segmentTapEvents.add(tapEvent);
 			} else {
-				passthrough.add(ev);
+				if (!segmentTapEvents.isEmpty()) {
+					if (!flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent)) {
+						return;
+					}
+					segmentTapEvents.clear();
+					wrapperQueuesByEvent.clear();
+				}
+				passthroughSegment.add(ev);
 			}
 		}
-		if (!tapEvents.isEmpty()) {
-			String targetNodeId = getNode() != null ? getNode().getId() : "";
-			String targetEndpointId = (externalStorageDto != null && externalStorageDto.getId() != null)
-					? externalStorageDto.getId().toHexString()
-					: targetNodeId;
-			Function<TapEvent, String> tableNormalizer = event -> {
-				TapdataShareLogEvent orig = wrapperByEvent.get(event);
-				String tableId = (event instanceof TapRecordEvent rec && rec.getTableId() != null)
-						? rec.getTableId()
-						: (event instanceof TapBaseEvent base && base.getTableId() != null ? base.getTableId() : "");
-				if (tableId.isEmpty()) {
-					return "";
-				}
-				Object connObj = orig != null ? orig.getInfo(TapdataEvent.CONNECTION_ID_INFO_KEY) : null;
-				if (connObj == null && event != null && event.getInfo() != null) {
-					connObj = event.getInfo().get(TapdataEvent.CONNECTION_ID_INFO_KEY);
-				}
-				if (connObj instanceof String connId && !connId.isBlank()) {
-					return connId + ":" + tableId;
-				}
-				return tableId;
-			};
-			try {
-				throttleRuntime.executeTargetWriteChunked(
-						targetNodeId,
-						targetEndpointId,
-						ThrottlePhase.CDC,
-						tapEvents,
-						tableNormalizer,
-						true,
-						() -> !isRunning(),
-						chunk -> {
-							List<TapdataShareLogEvent> chunkShareEvents = new ArrayList<>(chunk.size());
-							for (TapEvent chunkEvent : chunk) {
-								TapdataShareLogEvent orig = wrapperByEvent.get(chunkEvent);
-								if (orig != null) {
-									chunkShareEvents.add(orig);
-								}
-							}
-							if (!chunkShareEvents.isEmpty()) {
-								this.processorNode.processShareLog(chunkShareEvents);
+		if (!segmentTapEvents.isEmpty()) {
+			if (!flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent)) {
+				return;
+			}
+		}
+		if (!passthroughSegment.isEmpty() && isRunning()) {
+			this.processorNode.processShareLog(passthroughSegment);
+		}
+	}
+
+	private boolean flushThrottledShareLogSegment(
+			TaskThrottleRuntime throttleRuntime,
+			List<TapEvent> segmentTapEvents,
+			IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent) {
+		if (!isRunning()) {
+			return false;
+		}
+		String targetNodeId = getNode() != null ? getNode().getId() : "";
+		String targetEndpointId = (externalStorageDto != null && externalStorageDto.getId() != null)
+				? externalStorageDto.getId().toHexString()
+				: targetNodeId;
+		Function<TapEvent, String> tableNormalizer = event -> {
+			Deque<TapdataShareLogEvent> queue = wrapperQueuesByEvent.get(event);
+			TapdataShareLogEvent orig = queue != null ? queue.peekFirst() : null;
+			String tableId = (event instanceof TapRecordEvent rec && rec.getTableId() != null)
+					? rec.getTableId()
+					: (event instanceof TapBaseEvent base && base.getTableId() != null ? base.getTableId() : "");
+			if (tableId.isEmpty()) {
+				return "";
+			}
+			Object connObj = orig != null ? orig.getInfo(TapdataEvent.CONNECTION_ID_INFO_KEY) : null;
+			if (connObj == null && event != null && event.getInfo() != null) {
+				connObj = event.getInfo().get(TapdataEvent.CONNECTION_ID_INFO_KEY);
+			}
+			if (connObj instanceof String connId && !connId.isBlank()) {
+				return connId + ":" + tableId;
+			}
+			return tableId;
+		};
+		try {
+			throttleRuntime.executeTargetWriteChunked(
+					targetNodeId,
+					targetEndpointId,
+					ThrottlePhase.CDC,
+					segmentTapEvents,
+					tableNormalizer,
+					true,
+					() -> !isRunning(),
+					chunk -> {
+						List<TapdataShareLogEvent> chunkShareEvents = new ArrayList<>(chunk.size());
+						for (TapEvent chunkEvent : chunk) {
+							Deque<TapdataShareLogEvent> queue = wrapperQueuesByEvent.get(chunkEvent);
+							TapdataShareLogEvent orig = queue != null ? queue.pollFirst() : null;
+							if (orig != null) {
+								chunkShareEvents.add(orig);
 							}
 						}
-				);
-			} catch (RuntimeException re) {
-				throw re;
-			} catch (Exception e) {
-				throw new RuntimeException(e);
-			}
-		}
-		if (!passthrough.isEmpty()) {
-			this.processorNode.processShareLog(passthrough);
+						if (!chunkShareEvents.isEmpty()) {
+							this.processorNode.processShareLog(chunkShareEvents);
+						}
+					}
+			);
+			return isRunning();
+		} catch (RuntimeException re) {
+			throw re;
+		} catch (Exception e) {
+			throw new RuntimeException(e);
 		}
 	}
 

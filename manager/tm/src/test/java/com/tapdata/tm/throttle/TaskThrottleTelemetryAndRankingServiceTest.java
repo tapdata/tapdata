@@ -645,6 +645,47 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 .build());
     }
 
+    @Test
+    void applyThrottleStatusWhereMergesExistingPipelineIdsAndDisjointSetsCleanly() {
+        ObjectId id1 = new ObjectId("65f000000000000000000901");
+        ObjectId id2 = new ObjectId("65f000000000000000000902");
+        ObjectId id3 = new ObjectId("65f000000000000000000903");
+        ObjectId otherId = new ObjectId("65f000000000000000000904");
+
+        // Configure id2 & otherId as enabled (idle), id1 & id3 disabled
+        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+                .taskId(id2.toHexString())
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10L).build()))
+                .build());
+        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+                .taskId(otherId.toHexString())
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10L).build()))
+                .build());
+
+        // 1. Pipeline ($in: [id1, id2, id3]) + configured_idle (id2, otherId) -> single _id $in [id2], no $and
+        com.tapdata.tm.base.dto.Where whereIdle = new com.tapdata.tm.base.dto.Where();
+        whereIdle.put("id", Map.of("$in", List.of(id1.toHexString(), id2.toHexString(), id3.toHexString())));
+        whereIdle.put("throttleStatus", "configured_idle");
+        assertTrue(telemetryService.applyThrottleStatusWhere(whereIdle));
+        assertFalse(whereIdle.containsKey("$and"));
+        assertFalse(whereIdle.containsKey("id"));
+        assertEquals(Map.of("$in", List.of(id2)), whereIdle.get("_id"));
+
+        // 2. Pipeline ($in: [id1, id2, id3]) + disabled (exclude id2, otherId) -> _id $in [id1, id3]
+        com.tapdata.tm.base.dto.Where whereDisabled = new com.tapdata.tm.base.dto.Where();
+        whereDisabled.put("id", Map.of("$in", List.of(id1.toHexString(), id2.toHexString(), id3.toHexString())));
+        whereDisabled.put("throttleStatus", "disabled");
+        assertTrue(telemetryService.applyThrottleStatusWhere(whereDisabled));
+        assertFalse(whereDisabled.containsKey("$and"));
+        assertEquals(Map.of("$in", List.of(id1, id3)), whereDisabled.get("_id"));
+
+        // 3. Disjoint Pipeline ([id1]) + configured_idle -> returns false cleanly
+        com.tapdata.tm.base.dto.Where whereDisjoint = new com.tapdata.tm.base.dto.Where();
+        whereDisjoint.put("_id", Map.of("$in", List.of(id1.toHexString())));
+        whereDisjoint.put("throttleStatus", "configured_idle");
+        assertFalse(telemetryService.applyThrottleStatusWhere(whereDisjoint));
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String name) {
         TaskDto dto = new TaskDto();
         dto.setId(id);

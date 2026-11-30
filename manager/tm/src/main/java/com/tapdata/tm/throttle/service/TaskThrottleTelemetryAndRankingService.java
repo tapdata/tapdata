@@ -569,15 +569,14 @@ public class TaskThrottleTelemetryAndRankingService {
         }
         if ("disabled".equals(mode)) {
             if (!objectIds.isEmpty()) {
-                mergeIdOperatorIntoWhere(where, "$nin", objectIds);
+                return mergeIdOperatorIntoWhere(where, "$nin", objectIds);
             }
             return true;
         }
         if (objectIds.isEmpty()) {
             return false;
         }
-        mergeIdOperatorIntoWhere(where, "$in", objectIds);
-        return true;
+        return mergeIdOperatorIntoWhere(where, "$in", objectIds);
     }
 
     public Set<String> findTaskIdsForThrottleFilter(String rawThrottleStatus) {
@@ -655,13 +654,25 @@ public class TaskThrottleTelemetryAndRankingService {
     }
 
     @SuppressWarnings("unchecked")
-    private static void mergeIdOperatorIntoWhere(Where where, String operator, List<ObjectId> objectIds) {
+    private static boolean mergeIdOperatorIntoWhere(Where where, String operator, List<ObjectId> objectIds) {
+        boolean hasUnderId = where.containsKey("_id");
+        boolean hasId = where.containsKey("id");
+        if (!hasUnderId && !hasId) {
+            Map<String, Object> idCond = new LinkedHashMap<>();
+            idCond.put(operator, objectIds);
+            where.put("_id", idCond);
+            return true;
+        }
+        if (!(hasUnderId && hasId)) {
+            String existingKey = hasUnderId ? "_id" : "id";
+            Object existingVal = where.get(existingKey);
+            Boolean merged = tryMergeIdCondition(where, existingKey, existingVal, operator, objectIds);
+            if (merged != null) {
+                return merged;
+            }
+        }
         Map<String, Object> idCond = new LinkedHashMap<>();
         idCond.put(operator, objectIds);
-        if (!where.containsKey("_id") && !where.containsKey("id")) {
-            where.put("_id", idCond);
-            return;
-        }
         String andKey = where.containsKey("and") ? "and" : "$and";
         List<Map<String, Object>> andList;
         Object existingAnd = where.get(andKey);
@@ -674,6 +685,108 @@ public class TaskThrottleTelemetryAndRankingService {
         Map<String, Object> clause = new LinkedHashMap<>();
         clause.put("_id", idCond);
         andList.add(clause);
+        return true;
+    }
+
+    private static Boolean tryMergeIdCondition(
+            Where where, String existingKey, Object existingVal, String operator, List<ObjectId> targetIds) {
+        Set<ObjectId> targetSet = new java.util.LinkedHashSet<>(targetIds);
+        ObjectId singleExisting = extractObjectId(existingVal);
+        if (singleExisting != null) {
+            boolean matches = "$in".equals(operator)
+                    ? targetSet.contains(singleExisting)
+                    : !targetSet.contains(singleExisting);
+            return matches ? Boolean.TRUE : Boolean.FALSE;
+        }
+        if (!(existingVal instanceof Map<?, ?> map) || map.size() != 1) {
+            return null;
+        }
+        Map.Entry<?, ?> entry = map.entrySet().iterator().next();
+        String op = entry.getKey() == null ? "" : String.valueOf(entry.getKey());
+        if ("$in".equals(op) || "in".equals(op) || "$inq".equals(op) || "inq".equals(op)) {
+            List<ObjectId> existingList = extractObjectIdList(entry.getValue());
+            if (existingList == null) {
+                return null;
+            }
+            List<ObjectId> combined = new ArrayList<>();
+            for (ObjectId id : existingList) {
+                boolean keep = "$in".equals(operator) ? targetSet.contains(id) : !targetSet.contains(id);
+                if (keep && !combined.contains(id)) {
+                    combined.add(id);
+                }
+            }
+            if (combined.isEmpty()) {
+                return Boolean.FALSE;
+            }
+            where.remove(existingKey);
+            Map<String, Object> idCond = new LinkedHashMap<>();
+            idCond.put("$in", combined);
+            where.put("_id", idCond);
+            return Boolean.TRUE;
+        }
+        if ("$nin".equals(op)) {
+            List<ObjectId> excludedList = extractObjectIdList(entry.getValue());
+            if (excludedList == null) {
+                return null;
+            }
+            Set<ObjectId> excludedSet = new java.util.LinkedHashSet<>(excludedList);
+            if ("$nin".equals(operator)) {
+                excludedSet.addAll(targetSet);
+                where.remove(existingKey);
+                Map<String, Object> idCond = new LinkedHashMap<>();
+                idCond.put("$nin", new ArrayList<>(excludedSet));
+                where.put("_id", idCond);
+                return Boolean.TRUE;
+            }
+            List<ObjectId> allowed = new ArrayList<>();
+            for (ObjectId id : targetSet) {
+                if (!excludedSet.contains(id)) {
+                    allowed.add(id);
+                }
+            }
+            if (allowed.isEmpty()) {
+                return Boolean.FALSE;
+            }
+            where.remove(existingKey);
+            Map<String, Object> idCond = new LinkedHashMap<>();
+            idCond.put("$in", allowed);
+            where.put("_id", idCond);
+            return Boolean.TRUE;
+        }
+        return null;
+    }
+
+    private static ObjectId extractObjectId(Object val) {
+        if (val instanceof ObjectId oid) {
+            return oid;
+        }
+        if (val instanceof String s && ObjectId.isValid(s)) {
+            return new ObjectId(s);
+        }
+        if (val instanceof Map<?, ?> map && map.size() == 1 && map.containsKey("$oid")) {
+            Object raw = map.get("$oid");
+            if (raw != null && ObjectId.isValid(String.valueOf(raw))) {
+                return new ObjectId(String.valueOf(raw));
+            }
+        }
+        return null;
+    }
+
+    private static List<ObjectId> extractObjectIdList(Object rawList) {
+        if (!(rawList instanceof Iterable<?> iterable)) {
+            return null;
+        }
+        List<ObjectId> result = new ArrayList<>();
+        for (Object item : iterable) {
+            ObjectId oid = extractObjectId(item);
+            if (oid == null) {
+                return null;
+            }
+            if (!result.contains(oid)) {
+                result.add(oid);
+            }
+        }
+        return result;
     }
 
     private Map<String, TaskThrottlePolicyEntity> loadPoliciesByTaskId(Set<String> taskIds) {

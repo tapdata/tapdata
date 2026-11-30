@@ -2105,9 +2105,20 @@ public class TaskServiceImpl extends TaskService{
      */
     protected Page<TaskDto> findDataCopyList(Filter filter, UserDetail userDetail) {
         Where where = filter.getWhere();
+        if (where == null) {
+            where = new Where();
+        }
 
-        Criteria criteria = new Criteria();
+        List<Criteria> andCriteriaList = new ArrayList<>();
         Criteria orToCriteria = parseOrToCriteria(where);
+        if (orToCriteria != null
+                && orToCriteria.getCriteriaObject() != null
+                && !orToCriteria.getCriteriaObject().isEmpty()) {
+            andCriteriaList.add(orToCriteria);
+        }
+
+        collectAndClausesFromWhere(where, "$and", andCriteriaList);
+        collectAndClausesFromWhere(where, "and", andCriteriaList);
 
         // Supplementary data verification status
         Object inspectResult = where.get("inspectResult");
@@ -2118,18 +2129,22 @@ public class TaskServiceImpl extends TaskService{
             List<InspectDto> inspectDtoList = inspectService.findByResult(passed);
 
             List<String> taskIdList = inspectDtoList.stream().map(InspectDto::getFlowId).filter(StringUtils::isNotBlank).distinct().collect(Collectors.toList());
-            criteria.and("_id").in(taskIdList.stream().map(ObjectId::new).collect(Collectors.toList()));
+            List<ObjectId> inspectObjectIds = taskIdList.stream().map(ObjectId::new).collect(Collectors.toList());
+            andCriteriaList.add(Criteria.where("_id").in(inspectObjectIds));
         }
 
         Query query = new Query();
         parseWhereCondition(where, query);
         parseFieldCondition(filter, query);
 
-        criteria.andOperator(orToCriteria);
-        query.addCriteria(criteria);
-			if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
-					criteria.and(USER_ID).is(userDetail.getUserId());
-			}
+        if (!andCriteriaList.isEmpty()) {
+            query.addCriteria(new Criteria().andOperator(andCriteriaList.toArray(new Criteria[0])));
+        }
+        if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
+            if (!query.getQueryObject().containsKey(USER_ID)) {
+                query.addCriteria(Criteria.where(USER_ID).is(userDetail.getUserId()));
+            }
+        }
 
         TmPageable tmPageable = new TmPageable();
         Integer page = (filter.getSkip() / filter.getLimit()) + 1;
@@ -4535,6 +4550,32 @@ public class TaskServiceImpl extends TaskService{
             nameCriteria = new Criteria().orOperator(criteriaList);
         }
         return nameCriteria;
+    }
+
+    private void collectAndClausesFromWhere(Where where, String key, List<Criteria> target) {
+        Object rawAnd = where.remove(key);
+        if (!(rawAnd instanceof List<?> clauses)) {
+            return;
+        }
+        for (Object item : clauses) {
+            if (item instanceof Criteria c) {
+                if (c.getCriteriaObject() != null && !c.getCriteriaObject().isEmpty()) {
+                    target.add(c);
+                }
+            } else if (item instanceof Map<?, ?> map && !map.isEmpty()) {
+                Criteria c = null;
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    if (entry.getKey() == null) {
+                        continue;
+                    }
+                    String field = String.valueOf(entry.getKey());
+                    c = c == null ? Criteria.where(field).is(entry.getValue()) : c.and(field).is(entry.getValue());
+                }
+                if (c != null) {
+                    target.add(c);
+                }
+            }
+        }
     }
 
     /**

@@ -93,17 +93,47 @@ public class MeasurementEntity {
         Map<String, Integer> keyCounterMap = new HashMap<>();
         Map<Date, Map<String, TDigest>> digestMap = getDigestMap();
         boolean isMinuteGranularity = Granularity.GRANULARITY_MINUTE.equals(granularity);
+        Number worstSampleQualityCode = null;
+        boolean sawSampleQualityCode = false;
+        boolean sawMissingEstimatedRate = false;
 
         for (Sample sample : samples) {
             Map<String, Number> sampleValues = sample.getVs();
+            if (sampleValues == null) {
+                continue;
+            }
             Map<String, TDigest> keyDigestMap = digestMap.get(sample.getDate());
+            Number sampleEstimatedIn = sampleValues.get(MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE);
+            Number sampleEstimatedOut = sampleValues.get(MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE);
+            Number sampleMaxEstimatedIn = sampleValues.get(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE);
+            Number sampleMaxEstimatedOut = sampleValues.get(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE);
+            if (sampleEstimatedIn == null && sampleEstimatedOut == null
+                    && sampleMaxEstimatedIn == null && sampleMaxEstimatedOut == null) {
+                sawMissingEstimatedRate = true;
+            }
 
             for (Map.Entry<String, Number> entry : sampleValues.entrySet()) {
                 String key = entry.getKey();
                 Number value = normalizeAggregateNumber(entry.getValue());
 
+                if (MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE.equals(key)) {
+                    if (value != null) {
+                        sawSampleQualityCode = true;
+                        int codeVal = value.intValue();
+                        if (worstSampleQualityCode == null || codeVal > worstSampleQualityCode.intValue()) {
+                            worstSampleQualityCode = codeVal;
+                        }
+                    }
+                    continue;
+                }
+
                 // 处理特殊指标（最大值和分位数）
                 tracker.processMetric(key, value, isMinuteGranularity, keyDigestMap);
+
+                if (MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE.equals(key)
+                        || MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE.equals(key)) {
+                    continue;
+                }
 
                 // 累计值用于平均值计算
                 if (value != null) {
@@ -115,6 +145,15 @@ public class MeasurementEntity {
 
         // 计算平均值
         calculateAverageValues(keyValueMap, keyCounterMap, finalKeyValueMap);
+
+        // 采样质量码保留窗口最差（最大）等级，不做算术平均；若窗口存在缺测样本则至少标为 MISSING(4)
+        if (sawSampleQualityCode && worstSampleQualityCode != null) {
+            int resolvedQuality = worstSampleQualityCode.intValue();
+            if (sawMissingEstimatedRate && resolvedQuality < 4) {
+                resolvedQuality = 4;
+            }
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE, resolvedQuality);
+        }
 
         // 添加最大值
         tracker.addMaxValues(finalKeyValueMap);
@@ -199,6 +238,12 @@ public class MeasurementEntity {
             metricConfigs.put(MetricCons.SS.VS.F_OUTPUT_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_OUTPUT_QPS));
             metricConfigs.put(MetricCons.SS.VS.F_INPUT_SIZE_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_INPUT_SIZE_QPS));
             metricConfigs.put(MetricCons.SS.VS.F_OUTPUT_SIZE_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_OUTPUT_SIZE_QPS));
+            MetricConfig estimatedInConfig = new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE, true);
+            MetricConfig estimatedOutConfig = new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE, true);
+            metricConfigs.put(MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE, estimatedInConfig);
+            metricConfigs.put(MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE, estimatedOutConfig);
+            metricConfigs.put(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE, estimatedInConfig);
+            metricConfigs.put(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE, estimatedOutConfig);
             metricConfigs.put(MetricCons.SS.VS.REPLICATE_LAG, new MetricConfig(MetricCons.SS.VS.F_95TH_REPLICATE_LAG,MetricCons.SS.VS.F_99TH_REPLICATE_LAG, null));
         }
 
@@ -210,8 +255,9 @@ public class MeasurementEntity {
             }
 
             // 更新最大值
-            if (config.maxKey != null && compareNumbers(value, config.maxValue) > 0) {
+            if (config.maxKey != null && (!config.hasValue || compareNumbers(value, config.maxValue) > 0)) {
                 config.maxValue = value;
+                config.hasValue = true;
             }
 
             if(StringUtils.isBlank(config.digest95thKey) && StringUtils.isBlank(config.digest99thKey)) {
@@ -235,8 +281,11 @@ public class MeasurementEntity {
         }
 
         public void addMaxValues(Map<String, Number> resultMap) {
-            for (MetricConfig config : metricConfigs.values()) {
+            for (MetricConfig config : new LinkedHashSet<>(metricConfigs.values())) {
                 if (config.maxKey != null) {
+                    if (config.omitWhenAbsent && !config.hasValue) {
+                        continue;
+                    }
                     resultMap.put(config.maxKey, config.maxValue);
                 }
             }
@@ -257,17 +306,25 @@ public class MeasurementEntity {
         final String digest95thKey;
         final String digest99thKey;
         final String maxKey;
+        final boolean omitWhenAbsent;
         final TDigest digest95th;
         final TDigest digest99th;
         Number maxValue;
+        boolean hasValue;
 
-        MetricConfig(String digest95thKey, String digest99thKey,String maxKey) {
+        MetricConfig(String digest95thKey, String digest99thKey, String maxKey) {
+            this(digest95thKey, digest99thKey, maxKey, false);
+        }
+
+        MetricConfig(String digest95thKey, String digest99thKey, String maxKey, boolean omitWhenAbsent) {
             this.digest95thKey = digest95thKey;
             this.digest99thKey = digest99thKey;
             this.maxKey = maxKey;
+            this.omitWhenAbsent = omitWhenAbsent;
             this.digest95th = TDigest.createMergingDigest(100);
             this.digest99th = TDigest.createMergingDigest(100);
-            this.maxValue = 0;
+            this.maxValue = omitWhenAbsent ? null : 0;
+            this.hasValue = false;
         }
     }
 

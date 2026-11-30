@@ -939,4 +939,64 @@ class EngineThrottleNodeIntegrationUnitTest {
         runtime.onTargetEventsCompleted("tgt-active", dispatchedBatch1);
         assertEquals(0L, runtime.getInFlightBudget().snapshot().usedRecords());
     }
+
+    @Test
+    void shareCdcPreservesOrderingWhenMixedWithNullTapEventWrappers() {
+        String taskId = new ObjectId().toHexString();
+        Map<ThrottlePhase, ThrottlePhaseLimit> limits = new EnumMap<>(ThrottlePhase.class);
+        limits.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000_000L).build());
+        TaskThrottleRuntime runtime = registry.openRuntime(
+                new TaskRunKey("t1", "logCollector", taskId, 1L),
+                TaskThrottlePolicyDto.builder().taskId(taskId).desiredVersion(1L).phases(limits).build(),
+                true);
+
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(new ObjectId(taskId));
+        taskDto.setSyncType("logCollector");
+        taskDto.setType("cdc");
+        com.tapdata.tm.commons.dag.logCollector.LogCollectorNode logNode = new com.tapdata.tm.commons.dag.logCollector.LogCollectorNode();
+        logNode.setId("lc-node-1");
+        DataProcessorContext ctx = DataProcessorContext.newBuilder().withTaskDto(taskDto).withNode(logNode).build();
+
+        List<String> forwardedOrder = new ArrayList<>();
+        io.tapdata.node.pdk.processor.TapProcessorNode mockDelegate = mock(io.tapdata.node.pdk.processor.TapProcessorNode.class);
+        doAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            List<com.tapdata.entity.TapdataShareLogEvent> batch = inv.getArgument(0);
+            for (com.tapdata.entity.TapdataShareLogEvent ev : batch) {
+                forwardedOrder.add(String.valueOf(ev.getInfo("tag")));
+            }
+            return null;
+        }).when(mockDelegate).processShareLog(anyList());
+
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode node =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode(ctx, mockDelegate) {
+                    @Override
+                    public boolean isRunning() {
+                        return true;
+                    }
+                };
+
+        List<com.tapdata.entity.TapdataShareLogEvent> mixedBatch = List.of(
+                shareLogEvent("dml-1", true),
+                shareLogEvent("marker-1", false),
+                shareLogEvent("dml-2", true),
+                shareLogEvent("dml-3", true),
+                shareLogEvent("marker-2", false),
+                shareLogEvent("dml-4", true)
+        );
+        ReflectionTestUtils.invokeMethod(node, "processShareLog", mixedBatch);
+
+        assertEquals(List.of("dml-1", "marker-1", "dml-2", "dml-3", "marker-2", "dml-4"), forwardedOrder);
+        assertSame(runtime, TaskThrottleRuntimeRegistry.getInstance().getActive(taskId));
+    }
+
+    private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
+        com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
+        ev.addInfo("tag", tag);
+        if (withTapEvent) {
+            ev.setTapEvent(TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", tag)));
+        }
+        return ev;
+    }
 }

@@ -411,6 +411,125 @@ class TaskThrottlePolicyServiceAndControllerTest {
                 "sync", tid, 0, 50, 1_600_000_000_000L, 1_800_000_000_000L, TaskThrottleChangeLogEntity.EVENT_POLICY_CHANGE).getData().size());
     }
 
+    @Test
+    void logCollectorControllerPushesDownConnectionNameAndThrottleFilterWithout10kCap() {
+        ObjectId dsOid = new ObjectId("65f000000000000000000701");
+        ObjectId lc1 = new ObjectId("65f000000000000000000702");
+        mongo.ops().save(TaskThrottlePolicyEntity.builder()
+                .taskId(lc1.toHexString())
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(50L).build()))
+                .build());
+
+        com.tapdata.tm.task.controller.LogCollectorController lcController = new com.tapdata.tm.task.controller.LogCollectorController() {
+            @Override
+            public UserDetail getLoginUser() {
+                return user;
+            }
+        };
+        com.tapdata.tm.task.service.LogCollectorService lcService = mock(com.tapdata.tm.task.service.LogCollectorService.class);
+        com.tapdata.tm.ds.service.impl.DataSourceService dsService = mock(com.tapdata.tm.ds.service.impl.DataSourceService.class);
+        lcController.setLogCollectorService(lcService);
+        lcController.setTaskThrottleTelemetryAndRankingService(telemetryService);
+        lcController.setDataSourceService(dsService);
+
+        com.tapdata.tm.permissions.IDataPermissionHelper prevHelper = (com.tapdata.tm.permissions.IDataPermissionHelper)
+                org.springframework.test.util.ReflectionTestUtils.getField(
+                        com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper");
+        com.tapdata.tm.permissions.IDataPermissionHelper passthroughHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(passthroughHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> {
+                    java.util.function.Supplier<?> supplier = inv.getArgument(5);
+                    return supplier.get();
+                });
+        org.springframework.test.util.ReflectionTestUtils.setField(
+                com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper", passthroughHelper);
+        try {
+            com.tapdata.tm.commons.schema.DataSourceConnectionDto connDto = new com.tapdata.tm.commons.schema.DataSourceConnectionDto();
+            connDto.setId(dsOid);
+            when(dsService.findAll(any(Query.class))).thenReturn(List.of(connDto));
+            when(lcService.find(any(com.tapdata.tm.base.dto.Filter.class), eq(user)))
+                    .thenReturn(new com.tapdata.tm.base.dto.Page<>(1L, List.of(new com.tapdata.tm.task.bean.LogCollectorVo())));
+
+            String filterJson = "{\"skip\":0,\"limit\":20,\"where\":{\"connectionName\":\"mysql-src\",\"throttleStatus\":\"configured_idle\"}}";
+            com.tapdata.tm.base.dto.Page<com.tapdata.tm.task.bean.LogCollectorVo> pushedPage = lcController.find(filterJson).getData();
+            assertEquals(1L, pushedPage.getTotal());
+
+            org.mockito.ArgumentCaptor<com.tapdata.tm.base.dto.Filter> filterCap =
+                    org.mockito.ArgumentCaptor.forClass(com.tapdata.tm.base.dto.Filter.class);
+            verify(lcService).find(filterCap.capture(), eq(user));
+            com.tapdata.tm.base.dto.Where capturedWhere = filterCap.getValue().getWhere();
+            assertFalse(capturedWhere.containsKey("connectionName"));
+            assertTrue(capturedWhere.containsKey("dag.nodes"));
+            assertEquals(Map.of("$in", List.of(lc1)), capturedWhere.get("_id"));
+
+            // Fallback path (no DataSourceService): fetches beyond 10,000 rows in batches without silent truncation
+            lcController.setDataSourceService(null);
+            when(lcService.findByConnectionName(any(), eq("mysql-src"), eq(user), org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.anyInt(), any()))
+                    .thenAnswer(inv -> {
+                        int skipArg = inv.getArgument(3);
+                        int limitArg = inv.getArgument(4);
+                        if (skipArg == 0) {
+                            List<com.tapdata.tm.task.bean.LogCollectorVo> batch0 = new ArrayList<>();
+                            for (int i = 0; i < Math.min(limitArg, 1000); i++) {
+                                com.tapdata.tm.task.bean.LogCollectorVo v = new com.tapdata.tm.task.bean.LogCollectorVo();
+                                v.setId(new ObjectId().toHexString());
+                                batch0.add(v);
+                            }
+                            return new com.tapdata.tm.base.dto.Page<>(1001L, batch0);
+                        }
+                        com.tapdata.tm.task.bean.LogCollectorVo match = new com.tapdata.tm.task.bean.LogCollectorVo();
+                        match.setId(lc1.toHexString());
+                        return new com.tapdata.tm.base.dto.Page<>(1001L, List.of(match));
+                    });
+            com.tapdata.tm.base.dto.Page<com.tapdata.tm.task.bean.LogCollectorVo> fallbackPage = lcController.find(filterJson).getData();
+            assertEquals(1L, fallbackPage.getTotal());
+            assertEquals(1, fallbackPage.getItems().size());
+            assertEquals(lc1.toHexString(), fallbackPage.getItems().get(0).getId());
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(
+                    com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper", prevHelper);
+        }
+    }
+
+    @Test
+    void findDataCopyListPreservesExplicitAndOperatorsAlongsideOrSearch() {
+        com.tapdata.tm.task.repository.TaskRepository mockRepo = mock(com.tapdata.tm.task.repository.TaskRepository.class);
+        org.springframework.data.mongodb.core.MongoTemplate ops = mock(org.springframework.data.mongodb.core.MongoTemplate.class);
+        when(mockRepo.getMongoOperations()).thenReturn(ops);
+        when(ops.count(any(Query.class), eq(com.tapdata.tm.task.entity.TaskEntity.class))).thenReturn(1L);
+        when(ops.find(any(Query.class), eq(com.tapdata.tm.task.entity.TaskEntity.class))).thenReturn(List.of());
+
+        com.tapdata.tm.task.service.TaskServiceImpl svc = new com.tapdata.tm.task.service.TaskServiceImpl(mockRepo);
+
+        com.tapdata.tm.base.dto.Filter filter = new com.tapdata.tm.base.dto.Filter();
+        com.tapdata.tm.base.dto.Where where = new com.tapdata.tm.base.dto.Where();
+        ObjectId idA = new ObjectId("65f000000000000000000801");
+        ObjectId idB = new ObjectId("65f000000000000000000802");
+        where.put("_id", Map.of("$in", List.of(idA)));
+        where.put("$and", List.of(Map.of("tag", "alpha")));
+        where.put("or", List.of(Map.of("name", Map.of("$regex", "copy"))));
+        filter.setWhere(where);
+        filter.setLimit(20);
+        filter.setSkip(0);
+
+        UserDetail rootUser = mock(UserDetail.class);
+        when(rootUser.isRoot()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(svc, "findDataCopyList", filter, rootUser);
+
+        org.mockito.ArgumentCaptor<Query> countQueryCap = org.mockito.ArgumentCaptor.forClass(Query.class);
+        org.mockito.ArgumentCaptor<Query> findQueryCap = org.mockito.ArgumentCaptor.forClass(Query.class);
+        verify(ops).count(countQueryCap.capture(), eq(com.tapdata.tm.task.entity.TaskEntity.class));
+        verify(ops).find(findQueryCap.capture(), eq(com.tapdata.tm.task.entity.TaskEntity.class));
+        org.bson.Document queryDoc = countQueryCap.getValue().getQueryObject();
+        assertEquals(queryDoc, findQueryCap.getValue().getQueryObject());
+        assertTrue(queryDoc.containsKey("$and"));
+        String json = queryDoc.toJson();
+        assertTrue(json.contains("\"tag\""));
+        assertTrue(json.contains("\"copy\""));
+        assertTrue(json.contains(idA.toHexString()));
+        assertFalse(json.contains(idB.toHexString()));
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String type, Map<String, Object> attrs) {
         TaskDto dto = new TaskDto();
         dto.setId(id);
