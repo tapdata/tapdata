@@ -35,5 +35,6 @@ public final class ThrottleConstants {
     public static final String ERR_UNSUPPORTED_PATH = "UNSUPPORTED_PATH";
     public static final String ERR_VERSION_CONFLICT = "VERSION_CONFLICT";
     public static final String ERR_STOP_EVIDENCE_REQUIRED = "STOP_EVIDENCE_REQUIRED";
+    public static final String ERR_STOP_EVIDENCE_UNAUTHORIZED = "STOP_EVIDENCE_UNAUTHORIZED";
     public static final String ERR_STALE_RUN_EPOCH = "STALE_RUN_EPOCH";
 }

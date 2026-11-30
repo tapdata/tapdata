@@ -34,4 +34,8 @@ public class AgentThrottleCapabilityEntity {
     private int cdcSampleRefreshIntervalSeconds;
     private long reportedAt;
     private long updatedAt;
+    private String publicKey;
+    private String ownerUserId;
+    private String ownerTenantId;
+    private String workerSessionLock;
 }

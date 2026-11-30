@@ -1322,7 +1322,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			return;
 		}
 		long now = System.currentTimeMillis();
-		TaskThrottleStopEvidenceDto evidence = TaskThrottleStopEvidenceDto.builder()
+		TaskThrottleStopEvidenceDto evidence = registry.signStopEvidence(TaskThrottleStopEvidenceDto.builder()
 				.tenantId(resolveThrottleTenantId(taskDto, null))
 				.taskKind(taskDto.getSyncType())
 				.taskId(taskId)
@@ -1335,7 +1335,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 				.processExited(false)
 				.writeSettled(true)
 				.note(note == null ? "Task failed before starting execution" : note)
-				.build();
+				.build());
 		try {
 			agentThrottleSyncClient.reportStopEvidence(evidence);
 		} catch (Exception e) {

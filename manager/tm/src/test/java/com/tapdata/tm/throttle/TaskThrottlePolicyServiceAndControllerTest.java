@@ -301,11 +301,19 @@ class TaskThrottlePolicyServiceAndControllerTest {
 
     @Test
     void singlePolicyViewIncludesConfiguredLiveStatusAndRunningTaskActivationSyncsEpochAttrs() {
+        java.security.KeyPair runAgentKp = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String runAgentPub = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(runAgentKp.getPublic());
+        long runReportedAt = 1_700_000_000_000L;
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-run-1")
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
+                .reportedAt(runReportedAt)
+                .publicKey(runAgentPub)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        runAgentKp.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-run-1", runReportedAt, runAgentPub)))
                 .build());
 
         ObjectId runningOid = MongoUtils.toObjectId("65f000000000000000000108");
@@ -350,11 +358,19 @@ class TaskThrottlePolicyServiceAndControllerTest {
                 .throttleSupported(false)
                 .meterVersion("v0")
                 .build());
+        java.security.KeyPair newAgentKp = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String newAgentPub = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(newAgentKp.getPublic());
+        long capReportedAt = 1_700_000_000_000L;
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-new-1")
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
+                .reportedAt(capReportedAt)
+                .publicKey(newAgentPub)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        newAgentKp.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-new-1", capReportedAt, newAgentPub)))
                 .build());
 
         ObjectId oid = MongoUtils.toObjectId("65f000000000000000000208");

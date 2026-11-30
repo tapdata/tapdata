@@ -33,4 +33,5 @@ public class TaskThrottleStopEvidenceDto implements Serializable {
     private boolean processExited;
     private boolean writeSettled;
     private String note;
+    private String agentSignature;
 }

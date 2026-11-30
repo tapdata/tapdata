@@ -392,7 +392,7 @@ public class TaskThrottleRuntime {
             BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, false);
             long fullMemBytes = estimateConservativeMemoryBytes(probe, events.size());
             if (events.size() <= 1 || inFlightBudget.canEverFit(fullMemBytes, events.size(), 1L)) {
-                return admitSingleSlice(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, cancelled, sliceDispatcher);
+                return admitSingleSlice(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, true, cancelled, sliceDispatcher);
             }
             int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, budgetMaxRecords, budgetMaxBytes);
             int offset = 0;
@@ -406,9 +406,10 @@ public class TaskThrottleRuntime {
                 SubSlice<T> next = nextBoundedSlice(
                         events, offset, estimatedSliceSize, inputMeter, resolvedPhase, endpointId,
                         tableNormalizer, budgetMaxRecords, budgetMaxBytes, probe, false, true);
+                boolean finalSlice = next.nextOffset() >= events.size();
                 AdmitOutcome outcome = admitSingleSlice(
                         sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(),
-                        next.events().size() > 1, cancelled, sliceDispatcher);
+                        next.events().size() > 1, finalSlice, cancelled, sliceDispatcher);
                 if (outcome != AdmitOutcome.ADMITTED) {
                     return outcome;
                 }
@@ -436,8 +437,9 @@ public class TaskThrottleRuntime {
                     events, offset, estimatedSliceSize, inputMeter, resolvedPhase, endpointId,
                     tableNormalizer, chunkMaxEvents, chunkMaxBytes, probe, true, true);
             boolean splittable = next.events().size() > 1;
+            boolean finalSlice = next.nextOffset() >= events.size();
             AdmitOutcome outcome = admitSingleSlice(
-                    sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(), splittable, cancelled, sliceDispatcher);
+                    sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(), splittable, finalSlice, cancelled, sliceDispatcher);
             if (outcome != AdmitOutcome.ADMITTED) {
                 return outcome;
             }
@@ -454,6 +456,7 @@ public class TaskThrottleRuntime {
             Function<TapEvent, String> tableNormalizer,
             BatchMeteringResult meterResult,
             boolean splittable,
+            boolean finalSlice,
             BooleanSupplier cancelled,
             Consumer<AdmittedSourceSlice<T>> sliceDispatcher) {
         long seq = batchSeqGenerator.getAndIncrement();
@@ -541,7 +544,7 @@ public class TaskThrottleRuntime {
             if (sliceDispatcher != null) {
                 lease.transferOwnership(lease.getHolderVersion(), "pipeline-queue");
                 try {
-                    sliceDispatcher.accept(new AdmittedSourceSlice<>(sliceEvents, lease, sourceNodeId, seq));
+                    sliceDispatcher.accept(new AdmittedSourceSlice<>(sliceEvents, lease, sourceNodeId, seq, finalSlice));
                 } catch (SliceDispatchCancelledException cancelledEx) {
                     if (tokenDebited) {
                         aggregator.recordCancelledAfterDebit(
@@ -1162,7 +1165,11 @@ public class TaskThrottleRuntime {
             List<T> events,
             CapacityLease lease,
             String sourceNodeId,
-            long batchSeq) {
+            long batchSeq,
+            boolean finalSlice) {
+        public AdmittedSourceSlice(List<T> events, CapacityLease lease, String sourceNodeId, long batchSeq) {
+            this(events, lease, sourceNodeId, batchSeq, true);
+        }
     }
 
     @FunctionalInterface

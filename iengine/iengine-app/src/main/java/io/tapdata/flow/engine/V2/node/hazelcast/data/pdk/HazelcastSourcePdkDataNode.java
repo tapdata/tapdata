@@ -197,6 +197,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
     private final ISkipErrorTable skipErrorTable;
     protected boolean needAdjustBatchSize;
 	private final ReentrantLock eventsLock = new ReentrantLock(true);
+	private final ReentrantLock streamReadCallbackLock = new ReentrantLock(true);
 
     private Consumer<List<TapEvent>> streamReadBatchSizeConsumer;
 
@@ -1281,8 +1282,24 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 				return;
 			}
 
-			// Throttled/metered path: prepare events cleanly, then release sourceRunnerLock BEFORE waiting on rate/capacity.
+			// Throttled/metered path: serialize concurrent streamRead callbacks per source node without holding sourceRunnerLock
+			// during rate/capacity waits, and commit streamOffsetObj atomically in the final slice's sourceRunnerLock section.
+			boolean lockedCallback = false;
 			try {
+				while (isRunning()) {
+					try {
+						if (streamReadCallbackLock.tryLock(1L, TimeUnit.SECONDS)) {
+							lockedCallback = true;
+							break;
+						}
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+						break;
+					}
+				}
+				if (!lockedCallback || !isRunning()) {
+					return;
+				}
 				List<TapEvent> preparedEvents = null;
 				boolean lockedForPrepare = false;
 				try {
@@ -1293,10 +1310,11 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 								break;
 							}
 						} catch (InterruptedException e) {
+							Thread.currentThread().interrupt();
 							break;
 						}
 					}
-					if (events != null && !events.isEmpty()) {
+					if (lockedForPrepare && events != null && !events.isEmpty()) {
 						CpuMemoryCollector.listening(getNode().getId(), events);
 						List<TapEvent> finalEvents = events;
 						Optional.ofNullable(this.streamReadBatchSizeConsumer).ifPresent(e -> e.accept(finalEvents));
@@ -1324,6 +1342,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 
 				if (preparedEvents != null && !preparedEvents.isEmpty()) {
 					String sourceNodeId = getNode() != null ? getNode().getId() : "";
+					AtomicBoolean anyEnqueued = new AtomicBoolean(false);
 					TaskThrottleRuntime.AdmitOutcome admitOutcome = throttleRuntime.admitSourceBatch(
 							sourceNodeId,
 							resolveThrottleEndpointId(),
@@ -1341,6 +1360,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 												break;
 											}
 										} catch (InterruptedException e) {
+											Thread.currentThread().interrupt();
 											break;
 										}
 									}
@@ -1348,7 +1368,8 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 										throw new TaskThrottleRuntime.SliceDispatchCancelledException(
 												"Source CDC slice dispatch cancelled before enqueue");
 									}
-									List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, offsetObj);
+									Object sliceOffset = slice.finalSlice() ? offsetObj : null;
+									List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, sliceOffset);
 									if (logger.isDebugEnabled()) {
 										logger.debug("Stream read {} of events, {}", slice.events().size(), LoggerUtils.sourceNodeMessage(getConnectorNode()));
 									}
@@ -1360,8 +1381,16 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 											TaskThrottleRuntime.attachLeaseInfo(ev, leaseId, slice.sourceNodeId(), slice.batchSeq());
 											this.enqueue(ev);
 										}
-										if (streamReadFuncAspect != null)
-											AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_ENQUEUED).getStreamingEnqueuedConsumers(), tapdataEvents);
+										anyEnqueued.set(true);
+									}
+									if (slice.finalSlice() && anyEnqueued.get()) {
+										syncProgress.setStreamOffsetObj(offsetObj);
+									}
+									if (CollectionUtils.isNotEmpty(tapdataEvents) && streamReadFuncAspect != null) {
+										AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_ENQUEUED).getStreamingEnqueuedConsumers(), tapdataEvents);
+									}
+									if (slice.finalSlice() && anyEnqueued.get()) {
+										PDKInvocationMonitor.invokerRetrySetter(pdkMethodInvoker);
 									}
 								} finally {
 									if (lockedForEnqueue) {
@@ -1373,32 +1402,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 								}
 							}
 					);
-					if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.ADMITTED) {
-						boolean lockedForOffset = false;
-						try {
-							while (isRunning()) {
-								try {
-									if (sourceRunnerLock.tryLock(1L, TimeUnit.SECONDS)) {
-										lockedForOffset = true;
-										break;
-									}
-								} catch (InterruptedException e) {
-									break;
-								}
-							}
-							if (lockedForOffset) {
-								syncProgress.setStreamOffsetObj(offsetObj);
-								PDKInvocationMonitor.invokerRetrySetter(pdkMethodInvoker);
-							}
-						} finally {
-							if (lockedForOffset) {
-								try {
-									sourceRunnerLock.unlock();
-								} catch (Exception ignored) {
-								}
-							}
-						}
-					} else if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
+					if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
 						if (pdkMethodInvoker != null) {
 							pdkMethodInvoker.cancelRetry();
 						}
@@ -1407,6 +1411,13 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 				}
 			} catch (Throwable throwable) {
 				errorHandle(throwable, "Error processing incremental data, error: " + throwable.getMessage());
+			} finally {
+				if (lockedCallback) {
+					try {
+						streamReadCallbackLock.unlock();
+					} catch (Exception ignored) {
+					}
+				}
 			}
 		}).stateListener((oldState, newState) -> {
 			if (null != newState && StreamReadConsumer.STATE_STREAM_READ_STARTED == newState) {

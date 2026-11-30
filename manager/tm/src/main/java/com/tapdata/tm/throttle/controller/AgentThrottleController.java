@@ -12,6 +12,7 @@ import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
 import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
@@ -25,6 +26,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.RequestContextHolder;
 
 import java.util.List;
 import java.util.Map;
@@ -52,10 +54,17 @@ public class AgentThrottleController extends BaseController {
         this.telemetryService = telemetryService;
     }
 
+    protected UserDetail currentUser() {
+        if (RequestContextHolder.getRequestAttributes() == null) {
+            return null;
+        }
+        return getLoginUser();
+    }
+
     @PostMapping("/capabilities")
     public ResponseMessage<AgentThrottleCapabilityEntity> registerCapabilities(
             @RequestBody AgentThrottleCapabilities capabilities) {
-        return success(guardService.registerCapabilities(capabilities));
+        return success(guardService.registerCapabilities(capabilities, currentUser()));
     }
 
     @GetMapping("/delta")
@@ -94,8 +103,12 @@ public class AgentThrottleController extends BaseController {
     @PostMapping("/stop-evidence")
     public ResponseMessage<TaskThrottleStopEvidenceEntity> uploadStopEvidence(
             @RequestBody TaskThrottleStopEvidenceDto dto) {
+        UserDetail caller = currentUser();
+        if (RequestContextHolder.getRequestAttributes() != null && caller == null) {
+            throw new BizException("NotLogin", "Authentication required to submit agent stop evidence");
+        }
         try {
-            TaskThrottleStopEvidenceEntity saved = guardService.submitStopEvidence(dto, false);
+            TaskThrottleStopEvidenceEntity saved = guardService.submitStopEvidence(dto, false, caller);
             clearTaskLiveStatus(dto);
             return success(saved);
         } catch (BizException ex) {

@@ -234,7 +234,18 @@ class EngineThrottleNodeIntegrationUnitTest {
         AgentThrottleSyncClient client = new AgentThrottleSyncClient(mockOp, registry);
 
         assertTrue(client.registerCapabilities());
-        verify(mockOp).postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_CAPABILITIES), eq(Object.class));
+        ArgumentCaptor<Map<String, Object>> capPayloadCaptor = ArgumentCaptor.forClass(Map.class);
+        verify(mockOp).postOne(capPayloadCaptor.capture(), eq(AgentThrottleSyncClient.RESOURCE_CAPABILITIES), eq(Object.class));
+        Map<String, Object> capPayload = capPayloadCaptor.getValue();
+        assertNotNull(capPayload.get("publicKey"));
+        assertNotNull(capPayload.get("registrationSignature"));
+        assertTrue(com.tapdata.tm.commons.throttle.AgentThrottleSignature.verify(
+                String.valueOf(capPayload.get("publicKey")),
+                com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload(
+                        "agent-it-1",
+                        ((Number) capPayload.get("reportedAt")).longValue(),
+                        String.valueOf(capPayload.get("publicKey"))),
+                String.valueOf(capPayload.get("registrationSignature"))));
 
         assertTrue(client.flushPendingReceipts());
         verify(mockOp).postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_RECEIPTS), eq(Object.class));
@@ -242,12 +253,17 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertTrue(client.flushTelemetrySamples());
         verify(mockOp).postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_TELEMETRY), eq(Object.class));
 
-        // Stop produces verifiable evidence; TM outage keeps evidence queued for retry
+        // Stop produces verifiable signed evidence; TM outage keeps evidence queued for retry
         TaskThrottleStopEvidenceDto ev = registry.closeRuntime(taskId, true, "graceful test stop");
         assertNotNull(ev);
         assertEquals(11L, ev.getOldRunEpoch());
         assertEquals("agent-it-1", ev.getOldAgentId());
         assertTrue(ev.isWriteSettled());
+        assertNotNull(ev.getAgentSignature());
+        assertTrue(com.tapdata.tm.commons.throttle.AgentThrottleSignature.verify(
+                registry.getAgentPublicKeyBase64(),
+                com.tapdata.tm.commons.throttle.AgentThrottleSignature.stopEvidencePayload(ev),
+                ev.getAgentSignature()));
 
         doThrow(new RuntimeException("TM down")).when(mockOp)
                 .postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE), eq(Object.class));
@@ -988,6 +1004,145 @@ class EngineThrottleNodeIntegrationUnitTest {
         ReflectionTestUtils.invokeMethod(node, "processShareLog", mixedBatch);
 
         assertEquals(List.of("dml-1", "marker-1", "dml-2", "dml-3", "marker-2", "dml-4"), forwardedOrder);
+        assertSame(runtime, TaskThrottleRuntimeRegistry.getInstance().getActive(taskId));
+    }
+
+    @Test
+    void sourceCdcThrottledPathCommitsOffsetAtomicallyOnFinalSliceAndPreventsConcurrentCallbackRegression() throws Exception {
+        String taskId = new ObjectId().toHexString();
+        Map<ThrottlePhase, ThrottlePhaseLimit> limits = new EnumMap<>(ThrottlePhase.class);
+        // eventsPerSec=20 -> normalBurst = max(1, 20/10) = 2 events/slice, so 5 events split into 3 slices
+        limits.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder()
+                .enabled(true)
+                .eventsPerSec(20L)
+                .bytesPerSec(50_000_000L)
+                .build());
+        TaskThrottleRuntime runtime = registry.openRuntime(
+                new TaskRunKey("t1", "sync", taskId, 1L),
+                TaskThrottlePolicyDto.builder().taskId(taskId).desiredVersion(1L).phases(limits).build(),
+                true);
+
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(new ObjectId(taskId));
+        taskDto.setSyncType("sync");
+        taskDto.setType("cdc");
+        TableNode srcNode = new TableNode();
+        srcNode.setId("src-cdc-1");
+        DataProcessorContext ctx = DataProcessorContext.newBuilder().withTaskDto(taskDto).withNode(srcNode).build();
+
+        SyncProgress syncProgress = new SyncProgress();
+        syncProgress.setStreamOffsetObj("offset-0");
+        List<Object> observedWrapOffsets = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<String> enqueuedTags = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<Object> offsetDuringEnqueue = java.util.Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean sawLockHeldDuringEnqueue = new AtomicBoolean(true);
+        java.util.concurrent.CountDownLatch batch1EnteredEnqueue = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch batch2Started = new java.util.concurrent.CountDownLatch(1);
+
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode node =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode(ctx) {
+                    @Override
+                    public boolean isRunning() {
+                        return true;
+                    }
+
+                    @Override
+                    protected List<TapdataEvent> wrapTapdataEvent(List<io.tapdata.entity.event.TapEvent> events,
+                                                                  com.tapdata.entity.SyncStage syncStage,
+                                                                  Object offsetObj) {
+                        observedWrapOffsets.add(offsetObj);
+                        List<TapdataEvent> wrapped = new ArrayList<>(events.size());
+                        for (io.tapdata.entity.event.TapEvent ev : events) {
+                            TapdataEvent td = new TapdataEvent();
+                            td.setTapEvent(ev);
+                            td.setStreamOffset(offsetObj);
+                            wrapped.add(td);
+                        }
+                        return wrapped;
+                    }
+
+                    @Override
+                    public void enqueue(TapdataEvent tapdataEvent) {
+                        Object runnerLockObj = ReflectionTestUtils.getField(this, "sourceRunnerLock");
+                        if (runnerLockObj instanceof java.util.concurrent.locks.ReentrantLock rl && !rl.isHeldByCurrentThread()) {
+                            sawLockHeldDuringEnqueue.set(false);
+                        }
+                        TapInsertRecordEvent rec = (TapInsertRecordEvent) tapdataEvent.getTapEvent();
+                        String tag = String.valueOf(rec.getAfter().get("tag"));
+                        enqueuedTags.add(tag);
+                        offsetDuringEnqueue.add(syncProgress.getStreamOffsetObj());
+                        if ("b1-0".equals(tag)) {
+                            batch1EnteredEnqueue.countDown();
+                            try {
+                                batch2Started.await(2, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+
+                    @Override
+                    public io.tapdata.exception.TapCodeException errorHandle(Throwable throwable, String msg) {
+                        throw new AssertionError("Unexpected errorHandle: " + msg, throwable);
+                    }
+                };
+        ReflectionTestUtils.setField(node, "syncProgress", syncProgress);
+        ReflectionTestUtils.setField(node, "cdcDelayCalculation", new com.tapdata.tm.commons.cdcdelay.CdcDelayDisable());
+
+        @SuppressWarnings("unchecked")
+        io.tapdata.pdk.apis.consumer.StreamReadConsumer consumer =
+                (io.tapdata.pdk.apis.consumer.StreamReadConsumer) ReflectionTestUtils.invokeMethod(
+                        node, "generateStreamReadConsumer", mock(ConnectorNode.class), null);
+        assertNotNull(consumer);
+
+        List<io.tapdata.entity.event.TapEvent> batch1 = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            TapInsertRecordEvent ev = TapInsertRecordEvent.create().init().table("orders")
+                    .after(Map.of("tag", "b1-" + i));
+            ev.setTime(System.currentTimeMillis());
+            batch1.add(ev);
+        }
+        List<io.tapdata.entity.event.TapEvent> batch2 = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            TapInsertRecordEvent ev = TapInsertRecordEvent.create().init().table("orders")
+                    .after(Map.of("tag", "b2-" + i));
+            ev.setTime(System.currentTimeMillis());
+            batch2.add(ev);
+        }
+
+        // Concurrent callback B (offset-O2) starts while callback A (offset-O1) is mid-batch across slices.
+        // Callback A must finish all its slices and commit O1 before callback B runs and commits O2 — never regressing to O1.
+        Thread t1 = new Thread(() -> consumer.accept(batch1, "offset-O1"));
+        Thread t2 = new Thread(() -> {
+            try {
+                assertTrue(batch1EnteredEnqueue.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            batch2Started.countDown();
+            consumer.accept(batch2, "offset-O2");
+        });
+        t1.start();
+        t2.start();
+        t1.join(10_000L);
+        t2.join(10_000L);
+        assertFalse(t1.isAlive());
+        assertFalse(t2.isAlive());
+
+        assertTrue(sawLockHeldDuringEnqueue.get(), "enqueue must execute while holding sourceRunnerLock");
+        assertEquals(List.of("b1-0", "b1-1", "b1-2", "b1-3", "b1-4", "b2-0", "b2-1"), enqueuedTags);
+        // Non-final slices of batch1 received null offsetObj and did NOT prematurely advance syncProgress
+        assertTrue(observedWrapOffsets.size() >= 4, "batch1 should split across multiple slices before batch2");
+        assertNull(observedWrapOffsets.get(0));
+        assertNull(observedWrapOffsets.get(1));
+        assertEquals("offset-O1", observedWrapOffsets.get(2));
+        assertEquals("offset-O2", observedWrapOffsets.get(3));
+        // During all batch1 slices' enqueue, syncProgress was still offset-0; once batch2 started, syncProgress was already offset-O1
+        assertEquals("offset-0", offsetDuringEnqueue.get(0));
+        assertEquals("offset-0", offsetDuringEnqueue.get(4));
+        assertEquals("offset-O1", offsetDuringEnqueue.get(5));
+        // Final committed offset must be offset-O2 (never regressed to offset-O1)
+        assertEquals("offset-O2", syncProgress.getStreamOffsetObj());
         assertSame(runtime, TaskThrottleRuntimeRegistry.getInstance().getActive(taskId));
     }
 

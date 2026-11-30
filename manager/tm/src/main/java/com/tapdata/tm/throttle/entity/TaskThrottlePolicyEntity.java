@@ -59,6 +59,7 @@ public class TaskThrottlePolicyEntity {
      */
     private long currentRunEpoch;
     private String currentAgentId;
+    private String currentAgentPublicKey;
     private String previousAgentId;
     private boolean protectedRunActive;
 

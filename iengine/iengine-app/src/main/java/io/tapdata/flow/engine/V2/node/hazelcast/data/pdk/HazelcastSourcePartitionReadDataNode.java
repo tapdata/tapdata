@@ -644,7 +644,8 @@ public class HazelcastSourcePartitionReadDataNode extends HazelcastSourcePdkData
 							HazelcastSourcePdkDataNode::throttleTableNormalizer,
 							() -> !isRunning(),
 							slice -> {
-								List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, offsetObj);
+								Object sliceOffset = slice.finalSlice() ? offsetObj : null;
+								List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, sliceOffset);
 								if (logger.isDebugEnabled()) {
 									logger.debug("Stream read {} of events, {}", slice.events().size(), LoggerUtils.sourceNodeMessage(getConnectorNode()));
 								}

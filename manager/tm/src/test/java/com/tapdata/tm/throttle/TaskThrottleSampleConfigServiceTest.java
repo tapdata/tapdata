@@ -70,12 +70,22 @@ class TaskThrottleSampleConfigServiceTest {
     void categorizesAgentRolloutStatusesIntoAppliedApplyingAndUnsupportedLegacy() {
         sampleConfigService.updateInterval(45); // configVersion=2, interval=45
 
+        java.security.KeyPair kpApplied = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pubApplied = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kpApplied.getPublic());
+        java.security.KeyPair kpApplying = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pubApplying = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kpApplying.getPublic());
+        long capTs = 1_700_000_000_000L;
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-applied")
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .cdcSampleConfigVersion(2L)
                 .cdcSampleRefreshIntervalSeconds(45)
+                .reportedAt(capTs)
+                .publicKey(pubApplied)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kpApplied.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-applied", capTs, pubApplied)))
                 .build());
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-applying")
@@ -83,6 +93,11 @@ class TaskThrottleSampleConfigServiceTest {
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .cdcSampleConfigVersion(1L)
                 .cdcSampleRefreshIntervalSeconds(30)
+                .reportedAt(capTs)
+                .publicKey(pubApplying)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kpApplying.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload("agent-applying", capTs, pubApplying)))
                 .build());
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-legacy")

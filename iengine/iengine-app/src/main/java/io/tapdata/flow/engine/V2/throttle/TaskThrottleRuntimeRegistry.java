@@ -2,6 +2,7 @@ package io.tapdata.flow.engine.V2.throttle;
 
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
@@ -12,6 +13,7 @@ import io.tapdata.observable.metric.throttle.MonotonicClock;
 import io.tapdata.observable.metric.throttle.ThrottleAggregatorRegistry;
 import org.springframework.stereotype.Component;
 
+import java.security.KeyPair;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -36,6 +38,8 @@ public class TaskThrottleRuntimeRegistry {
 
     private final MonotonicClock clock;
     private final AgentMemoryBudgetPool agentMemoryPool;
+    private final KeyPair agentKeyPair = AgentThrottleSignature.generateKeyPair();
+    private final String agentPublicKeyBase64 = AgentThrottleSignature.encodePublicKey(agentKeyPair.getPublic());
     private final ConcurrentHashMap<String, TaskThrottleRuntime> activeRuntimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RunningTaskMeta> runningTasks = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<TaskThrottleApplyReceipt> pendingReceipts = new ConcurrentLinkedQueue<>();
@@ -182,6 +186,19 @@ public class TaskThrottleRuntimeRegistry {
         return (rt != null && !rt.isClosed()) ? rt : null;
     }
 
+    public String getAgentPublicKeyBase64() {
+        return agentPublicKeyBase64;
+    }
+
+    public TaskThrottleStopEvidenceDto signStopEvidence(TaskThrottleStopEvidenceDto evidence) {
+        if (evidence == null) {
+            return null;
+        }
+        String payload = AgentThrottleSignature.stopEvidencePayload(evidence);
+        evidence.setAgentSignature(AgentThrottleSignature.sign(agentKeyPair.getPrivate(), payload));
+        return evidence;
+    }
+
     public TaskThrottleStopEvidenceDto closeRuntime(String taskId, boolean writesSettled, String note) {
         if (taskId == null) {
             return null;
@@ -191,7 +208,8 @@ public class TaskThrottleRuntimeRegistry {
             return null;
         }
         ThrottleAggregatorRegistry.unregister(taskId, removed.getAggregator());
-        TaskThrottleStopEvidenceDto evidence = removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note);
+        TaskThrottleStopEvidenceDto evidence = signStopEvidence(
+                removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note));
         if (removed.isProtectedRun()) {
             pendingStopEvidences.offer(evidence);
         }
@@ -448,6 +466,10 @@ public class TaskThrottleRuntimeRegistry {
     }
 
     public AgentThrottleCapabilities buildCapabilities() {
+        long reportedAt = Math.max(1L, clock.currentTimeMillis());
+        String regSig = AgentThrottleSignature.sign(
+                agentKeyPair.getPrivate(),
+                AgentThrottleSignature.capabilityPayload(agentId, reportedAt, agentPublicKeyBase64));
         return AgentThrottleCapabilities.builder()
                 .schemaVersion(1)
                 .agentId(agentId)
@@ -458,7 +480,9 @@ public class TaskThrottleRuntimeRegistry {
                 .supportedDimensions(EnumSet.of(ThrottleDimension.BYTES, ThrottleDimension.QPS))
                 .cdcSampleConfigVersion(cdcSampleConfigVersion)
                 .cdcSampleRefreshIntervalSeconds(cdcSampleRefreshIntervalSeconds)
-                .reportedAt(clock.currentTimeMillis())
+                .reportedAt(reportedAt)
+                .publicKey(agentPublicKeyBase64)
+                .registrationSignature(regSig)
                 .build();
     }
 }

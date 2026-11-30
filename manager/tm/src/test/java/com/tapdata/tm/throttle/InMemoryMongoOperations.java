@@ -40,7 +40,27 @@ import static org.mockito.Mockito.when;
 final class InMemoryMongoOperations {
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
-            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .registerModule(new com.fasterxml.jackson.databind.module.SimpleModule()
+                    .addSerializer(org.bson.types.ObjectId.class, new com.fasterxml.jackson.databind.JsonSerializer<>() {
+                        @Override
+                        public void serialize(org.bson.types.ObjectId value, com.fasterxml.jackson.core.JsonGenerator gen,
+                                              com.fasterxml.jackson.databind.SerializerProvider serializers) throws java.io.IOException {
+                            if (value == null) {
+                                gen.writeNull();
+                            } else {
+                                gen.writeString(value.toHexString());
+                            }
+                        }
+                    })
+                    .addDeserializer(org.bson.types.ObjectId.class, new com.fasterxml.jackson.databind.JsonDeserializer<>() {
+                        @Override
+                        public org.bson.types.ObjectId deserialize(com.fasterxml.jackson.core.JsonParser p,
+                                                                   com.fasterxml.jackson.databind.DeserializationContext ctxt) throws java.io.IOException {
+                            String text = p.getValueAsString();
+                            return (text == null || !org.bson.types.ObjectId.isValid(text)) ? null : new org.bson.types.ObjectId(text);
+                        }
+                    }));
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
     };
 
@@ -448,7 +468,13 @@ final class InMemoryMongoOperations {
     }
 
     private static Object normalizeVal(Object v) {
-        return v instanceof Enum<?> en ? en.name() : v;
+        if (v instanceof Enum<?> en) {
+            return en.name();
+        }
+        if (v instanceof org.bson.types.ObjectId oid) {
+            return oid.toHexString();
+        }
+        return v;
     }
 
     private static int compareBySortDoc(Document a, Document b, Document sortDoc) {

@@ -7,6 +7,7 @@ import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.LogPositionStatus;
 import com.tapdata.tm.commons.throttle.SampleQuality;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
@@ -115,11 +116,13 @@ class TaskThrottleScheduleAndMetricsIT {
     private MonitoringLogsService monitoringLogsService;
     private ChartViewService chartViewService;
     private UserDetail user;
+    private Map<String, java.security.KeyPair> agentKeys;
 
     @BeforeEach
     void setUp() {
         clock = new MutableClock(1_790_000_000_000L);
         mongo = new InMemoryMongoOperations();
+        agentKeys = new java.util.HashMap<>();
 
         user = new UserDetail(USER_OID, "tenant-it", "alice", "pwd", List.of());
 
@@ -297,14 +300,15 @@ class TaskThrottleScheduleAndMetricsIT {
                 .isEqualTo(TaskThrottlePolicyEntity.STOP_GATE_WAITING_EVIDENCE);
 
         // Agent 优雅停止后上报停止证据 -> 超时重调与新 Agent 接管解除阻塞，且证据仅消费一次
-        agentController.uploadStopEvidence(TaskThrottleStopEvidenceDto.builder()
+        agentController.uploadStopEvidence(signStopEvidence("agent-compat-1", TaskThrottleStopEvidenceDto.builder()
                 .taskId(taskId)
                 .oldAgentId("agent-compat-1")
                 .oldRunEpoch(1L)
                 .evidenceRef("graceful-stop-1")
+                .observedAt(clock.millis())
                 .processExited(false)
                 .writeSettled(true)
-                .build());
+                .build()));
 
         assertThat(guardService.shouldBlockTimeoutReschedule(dto)).isFalse();
         TaskThrottleExecutionGuardService.AuthorizationDecision run2 =
@@ -331,13 +335,14 @@ class TaskThrottleScheduleAndMetricsIT {
         TaskDto dto = buildTask(oid, "fenced-checkpoint-task", "sync");
 
         assertThat(guardService.authorizeStartOrTakeover(dto, "agent-compat-1").runEpoch()).isEqualTo(1L);
-        agentController.uploadStopEvidence(TaskThrottleStopEvidenceDto.builder()
+        agentController.uploadStopEvidence(signStopEvidence("agent-compat-1", TaskThrottleStopEvidenceDto.builder()
                 .taskId(taskId)
                 .oldAgentId("agent-compat-1")
                 .oldRunEpoch(1L)
                 .evidenceRef("graceful-cp-1")
+                .observedAt(clock.millis())
                 .writeSettled(true)
-                .build());
+                .build()));
         assertThat(guardService.authorizeStartOrTakeover(dto, "agent-compat-2").runEpoch()).isEqualTo(2L);
 
         // 旧代次 runEpoch=1 与旧 agentId 均被拒绝且零库写
@@ -443,13 +448,14 @@ class TaskThrottleScheduleAndMetricsIT {
         assertThat(v2ReceiptCount).isEqualTo(1L);
 
         // 切换至 agent-compat-2 后，旧 agent-compat-1 增量拉取收到 fenced=true 指令
-        agentController.uploadStopEvidence(TaskThrottleStopEvidenceDto.builder()
+        agentController.uploadStopEvidence(signStopEvidence("agent-compat-1", TaskThrottleStopEvidenceDto.builder()
                 .taskId(taskId)
                 .oldAgentId("agent-compat-1")
                 .oldRunEpoch(1L)
                 .evidenceRef("graceful-fencing-1")
+                .observedAt(clock.millis())
                 .writeSettled(true)
-                .build());
+                .build()));
         guardService.authorizeStartOrTakeover(dto, "agent-compat-2");
 
         AgentThrottleDeltaResponse oldAgentDelta =
@@ -556,14 +562,112 @@ class TaskThrottleScheduleAndMetricsIT {
         assertThat(expired.isThrottlingActive()).isFalse();
     }
 
+    @Test
+    @DisplayName("scheduling 在 sendStartMsg 之前任意阶段抛异常均释放未启动 epoch，sendStartMsg 之后异常则保留保护")
+    void should_release_unstarted_epoch_when_scheduling_throws_before_send_start_msg_and_keep_after() {
+        registerCompatibleAgent("agent-compat-1");
+        ObjectId oid = MongoUtils.toObjectId("66f000000000000000000401");
+        String taskId = oid.toHexString();
+        policyService.updatePolicy("sync", taskId, policyReq(0L, 1_500_000L), user);
+
+        TaskDto taskDto = buildTask(oid, "sched-release-task", "sync");
+        taskDto.setAccessNodeType(AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
+        taskDto.setAccessNodeProcessId("agent-compat-1");
+        taskDto.setAccessNodeProcessIdList(List.of("agent-compat-1"));
+        taskDto.setStatus(TaskDto.STATUS_SCHEDULING);
+
+        when(mockScheduleTaskService.findByTaskId(eq(oid), eq("user_id"))).thenReturn(taskDto);
+        when(agentGroupService.getProcessNodeListWithGroup(eq(taskDto), any())).thenReturn(List.of("agent-compat-1"));
+        when(workerService.findAvailableAgentByAccessNode(any(), any())).thenReturn(List.of(worker("agent-compat-1")));
+        when(workerService.scheduleTaskToEngineWithStrictAgent(any(), any(), anyString(), anyString()))
+                .thenAnswer(inv -> {
+                    CalculationEngineVo vo = new CalculationEngineVo();
+                    vo.setProcessId("agent-compat-1");
+                    vo.setProcessName("agent-compat-1");
+                    vo.setAvailable(1);
+                    vo.setRunningNum(0);
+                    vo.setTaskLimit(100);
+                    vo.setThreadLog(new ArrayList<>());
+                    return vo;
+                });
+        when(mockScheduleTaskService.subCronOrPlanNum(any(), any(Integer.class))).thenReturn(0);
+        when(mockScheduleTaskService.runningTaskNum(anyString(), any())).thenReturn(0);
+
+        // 1. agentAssignMonitoringLog 抛异常 -> epoch=1 自动释放，不锁死 SCHEDULING
+        org.mockito.Mockito.doThrow(new RuntimeException("monitoring log write failed"))
+                .when(monitoringLogsService)
+                .agentAssignMonitoringLog(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(),
+                        org.mockito.ArgumentMatchers.anyBoolean(), any(), any());
+        assertThatThrownBy(() -> scheduleService.scheduling(taskDto, user, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("monitoring log write failed");
+        TaskThrottlePolicyEntity afterLogErr = guardService.findPolicyByTaskId(taskId);
+        assertThat(afterLogErr.getCurrentRunEpoch()).isEqualTo(1L);
+        assertThat(afterLogErr.isProtectedRunActive()).isFalse();
+
+        // 2. taskService.update(agentIdQuery, waitRunUpdate, user) 抛异常 -> epoch=2 自动释放
+        org.mockito.Mockito.doNothing()
+                .when(monitoringLogsService)
+                .agentAssignMonitoringLog(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(),
+                        org.mockito.ArgumentMatchers.anyBoolean(), any(), any());
+        when(mockScheduleTaskService.update(any(Query.class), any(Update.class), eq(user)))
+                .thenThrow(new RuntimeException("transient mongo write error"));
+        assertThatThrownBy(() -> scheduleService.scheduling(taskDto, user, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("transient mongo write error");
+        TaskThrottlePolicyEntity afterUpdateErr = guardService.findPolicyByTaskId(taskId);
+        assertThat(afterUpdateErr.getCurrentRunEpoch()).isEqualTo(2L);
+        assertThat(afterUpdateErr.isProtectedRunActive()).isFalse();
+
+        // 3. stateMachineService.executeAboutTask(SCHEDULE_SUCCESS) 抛异常 -> epoch=3 自动释放
+        when(mockScheduleTaskService.update(any(Query.class), any(Update.class), eq(user)))
+                .thenReturn(UpdateResult.acknowledged(1L, 1L, null));
+        when(stateMachineService.executeAboutTask(any(TaskDto.class), eq(DataFlowEvent.SCHEDULE_SUCCESS), eq(user)))
+                .thenThrow(new RuntimeException("state machine error"));
+        assertThatThrownBy(() -> scheduleService.scheduling(taskDto, user, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("state machine error");
+        TaskThrottlePolicyEntity afterSmErr = guardService.findPolicyByTaskId(taskId);
+        assertThat(afterSmErr.getCurrentRunEpoch()).isEqualTo(3L);
+        assertThat(afterSmErr.isProtectedRunActive()).isFalse();
+
+        // 4. sendStartMsg 成功返回后，后续 findById 抛异常 -> epoch=4 绝不释放，保护已发出的启动指令
+        when(stateMachineService.executeAboutTask(any(TaskDto.class), eq(DataFlowEvent.SCHEDULE_SUCCESS), eq(user)))
+                .thenReturn(StateMachineResult.ok());
+        when(mockScheduleTaskService.findById(eq(oid), eq(user)))
+                .thenThrow(new RuntimeException("post-start collection sync error"));
+        assertThatThrownBy(() -> scheduleService.scheduling(taskDto, user, false))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageContaining("post-start collection sync error");
+        TaskThrottlePolicyEntity afterPostStartErr = guardService.findPolicyByTaskId(taskId);
+        assertThat(afterPostStartErr.getCurrentRunEpoch()).isEqualTo(4L);
+        assertThat(afterPostStartErr.isProtectedRunActive()).isTrue();
+    }
+
     private void registerCompatibleAgent(String agentId) {
+        java.security.KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
+        String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());
+        long reportedAt = clock.millis();
         agentController.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId(agentId)
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
                 .supportedDimensions(Set.of(ThrottleDimension.BYTES, ThrottleDimension.QPS))
+                .reportedAt(reportedAt)
+                .publicKey(pubKey)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload(agentId, reportedAt, pubKey)))
                 .build());
+    }
+
+    private TaskThrottleStopEvidenceDto signStopEvidence(String agentId, TaskThrottleStopEvidenceDto dto) {
+        java.security.KeyPair kp = agentKeys.get(agentId);
+        assertThat(kp).as("Missing keyPair for agent " + agentId).isNotNull();
+        dto.setAgentSignature(AgentThrottleSignature.sign(
+                kp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(dto)));
+        return dto;
     }
 
     private static Worker worker(String processId) {

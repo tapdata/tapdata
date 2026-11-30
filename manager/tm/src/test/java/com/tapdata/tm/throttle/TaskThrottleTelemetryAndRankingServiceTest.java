@@ -4,9 +4,11 @@ import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.LogPositionStatus;
 import com.tapdata.tm.commons.throttle.SampleQuality;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
+import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottleDimension;
@@ -24,6 +26,7 @@ import com.tapdata.tm.throttle.dto.TaskThrottlePolicyView;
 import com.tapdata.tm.throttle.dto.TaskThrottleRankingResponse;
 import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
+import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleTelemetryEntity;
 import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
 import com.tapdata.tm.throttle.service.TaskThrottleIndexInitializer;
@@ -70,11 +73,13 @@ class TaskThrottleTelemetryAndRankingServiceTest {
     private AgentThrottleController agentController;
     private ChartViewService chartViewService;
     private UserDetail user;
+    private Map<String, java.security.KeyPair> agentKeys;
 
     @BeforeEach
     void setUp() {
         clock = new MutableClock(1_700_000_000_000L);
         mongo = new InMemoryMongoOperations();
+        agentKeys = new java.util.HashMap<>();
         policyService = new TaskThrottlePolicyService(mongo.ops(), clock);
         guardService = new TaskThrottleExecutionGuardService(mongo.ops(), clock);
         sampleConfigService = new TaskThrottleSampleConfigService(mongo.ops(), clock);
@@ -124,14 +129,15 @@ class TaskThrottleTelemetryAndRankingServiceTest {
 
         // Takeover to agent-2 -> old agent-1 must receive fenced=true directive
         clock.advanceMillis(100L);
-        agentController.uploadStopEvidence(com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto.builder()
+        agentController.uploadStopEvidence(signStopEvidence("agent-1", TaskThrottleStopEvidenceDto.builder()
                 .taskId(taskId)
                 .oldAgentId("agent-1")
                 .oldRunEpoch(1L)
                 .evidenceRef("graceful-1")
+                .observedAt(clock.millis())
                 .processExited(false)
                 .writeSettled(true)
-                .build());
+                .build()));
         guardService.authorizeStartOrTakeover(taskDto, "agent-2");
 
         AgentThrottleDeltaResponse oldAgentDelta = agentController.pullDelta("agent-1", v2Incr.getCursor()).getData();
@@ -437,8 +443,12 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         MongoOperations mockMongo = mock(MongoOperations.class);
         IndexOperations telemetryIdxOps = mock(IndexOperations.class);
         IndexOperations policyIdxOps = mock(IndexOperations.class);
+        IndexOperations changeLogIdxOps = mock(IndexOperations.class);
+        IndexOperations stopEvidenceIdxOps = mock(IndexOperations.class);
         doReturn(telemetryIdxOps).when(mockMongo).indexOps(TaskThrottleTelemetryEntity.class);
         doReturn(policyIdxOps).when(mockMongo).indexOps(TaskThrottlePolicyEntity.class);
+        doReturn(changeLogIdxOps).when(mockMongo).indexOps(TaskThrottleChangeLogEntity.class);
+        doReturn(stopEvidenceIdxOps).when(mockMongo).indexOps(TaskThrottleStopEvidenceEntity.class);
         doThrow(new RuntimeException("existing ttl options conflict"))
                 .doReturn("idx_ok")
                 .when(telemetryIdxOps).ensureIndex(any(IndexDefinition.class));
@@ -447,6 +457,26 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertDoesNotThrow(initializer::ensureIndexes);
         verify(telemetryIdxOps, times(2)).ensureIndex(any(IndexDefinition.class));
         verify(policyIdxOps, times(1)).ensureIndex(any(IndexDefinition.class));
+
+        org.mockito.ArgumentCaptor<IndexDefinition> changeLogCap = org.mockito.ArgumentCaptor.forClass(IndexDefinition.class);
+        verify(changeLogIdxOps, times(2)).ensureIndex(changeLogCap.capture());
+        List<IndexDefinition> changeLogDefs = changeLogCap.getAllValues();
+        IndexDefinition dedupDef = changeLogDefs.stream()
+                .filter(d -> d.getIndexKeys().containsKey("dedupKey"))
+                .findFirst()
+                .orElseThrow();
+        assertEquals(Boolean.TRUE, dedupDef.getIndexOptions().getBoolean("unique"));
+        IndexDefinition changeLogTaskDef = changeLogDefs.stream()
+                .filter(d -> d.getIndexKeys().containsKey("taskId") && d.getIndexKeys().containsKey("occurredAt"))
+                .findFirst()
+                .orElseThrow();
+        assertNotNull(changeLogTaskDef);
+
+        org.mockito.ArgumentCaptor<IndexDefinition> stopEvCap = org.mockito.ArgumentCaptor.forClass(IndexDefinition.class);
+        verify(stopEvidenceIdxOps, times(1)).ensureIndex(stopEvCap.capture());
+        assertTrue(stopEvCap.getValue().getIndexKeys().containsKey("taskId"));
+        assertTrue(stopEvCap.getValue().getIndexKeys().containsKey("oldRunEpoch"));
+        assertTrue(stopEvCap.getValue().getIndexKeys().containsKey("consumed"));
     }
 
     @Test
@@ -558,8 +588,8 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 clock.millis() - 300_000L, clock.millis(),
                 WaitReason.NONE, Set.of(), 3_000_000_000L, SampleQuality.VALID, TimeQuality.ALIGNED))));
 
-        assertNotNull(guardService.submitStopEvidence(com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto.builder()
-                .taskId(t1Id).oldAgentId("agent-live-1").oldRunEpoch(1L).evidenceRef("ev-1").writeSettled(true).build(), false));
+        assertNotNull(guardService.submitStopEvidence(signStopEvidence("agent-live-1", TaskThrottleStopEvidenceDto.builder()
+                .taskId(t1Id).oldAgentId("agent-live-1").oldRunEpoch(1L).evidenceRef("ev-1").observedAt(clock.millis()).writeSettled(true).build()), false));
         registerAgent("agent-live-2");
         assertEquals(2L, guardService.authorizeStartOrTakeover(t1, "agent-live-2").runEpoch());
 
@@ -570,8 +600,8 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertTrue(telemetryService.evaluateLiveStatus(t1Id).isThrottlingActive());
 
         // Stale stop evidence arriving late must NOT clear live status of epoch 2
-        agentController.uploadStopEvidence(com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto.builder()
-                .taskId(t1Id).oldAgentId("agent-live-1").oldRunEpoch(1L).evidenceRef("late-stale-ev").writeSettled(true).build());
+        agentController.uploadStopEvidence(signStopEvidence("agent-live-1", TaskThrottleStopEvidenceDto.builder()
+                .taskId(t1Id).oldAgentId("agent-live-1").oldRunEpoch(1L).evidenceRef("late-stale-ev").observedAt(clock.millis()).writeSettled(true).build()));
         assertTrue(telemetryService.evaluateLiveStatus(t1Id).isThrottlingActive());
 
         // Ranking must ONLY aggregate epoch 2 samples (1 MB/s), NOT merge epoch 1 (10 MB/s) + epoch 2
@@ -653,12 +683,27 @@ class TaskThrottleTelemetryAndRankingServiceTest {
     }
 
     private void registerAgent(String agentId) {
+        java.security.KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
+        String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());
+        long reportedAt = clock.millis();
+        String sig = AgentThrottleSignature.sign(
+                kp.getPrivate(), AgentThrottleSignature.capabilityPayload(agentId, reportedAt, pubKey));
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId(agentId)
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
+                .reportedAt(reportedAt)
+                .publicKey(pubKey)
+                .registrationSignature(sig)
                 .build());
+    }
+
+    private TaskThrottleStopEvidenceDto signStopEvidence(String agentId, TaskThrottleStopEvidenceDto dto) {
+        java.security.KeyPair kp = agentKeys.get(agentId);
+        assertNotNull(kp, "Missing keyPair for agent " + agentId);
+        dto.setAgentSignature(AgentThrottleSignature.sign(kp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(dto)));
+        return dto;
     }
 
     @Test

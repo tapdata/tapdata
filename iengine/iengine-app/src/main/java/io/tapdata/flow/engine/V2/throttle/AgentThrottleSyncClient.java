@@ -219,6 +219,8 @@ public class AgentThrottleSyncClient {
             String msg = cur.getMessage();
             if (msg != null && (msg.contains(ThrottleConstants.ERR_STALE_RUN_EPOCH)
                     || msg.contains(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED)
+                    || msg.contains(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED)
+                    || msg.contains("NotAuthorized")
                     || msg.contains("No protected throttle run"))) {
                 return true;
             }

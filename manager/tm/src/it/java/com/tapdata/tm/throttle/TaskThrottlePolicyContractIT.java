@@ -2,6 +2,8 @@ package com.tapdata.tm.throttle;
 
 import com.tapdata.tm.Permission.service.PermissionService;
 import com.tapdata.tm.Settings.service.SettingsService;
+import com.tapdata.tm.accessToken.dto.AuthType;
+import com.tapdata.tm.accessToken.entity.AccessTokenEntity;
 import com.tapdata.tm.accessToken.service.AccessTokenService;
 import com.tapdata.tm.base.handler.ExceptionHandler;
 import com.tapdata.tm.base.security.LoginUserResolver;
@@ -9,8 +11,10 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.logCollector.LogCollectorNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.LogPositionStatus;
 import com.tapdata.tm.commons.throttle.SampleQuality;
+import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottleDimension;
@@ -24,6 +28,7 @@ import com.tapdata.tm.config.security.LoginUserInterceptor;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskServiceImpl;
+import com.tapdata.tm.throttle.controller.AgentThrottleController;
 import com.tapdata.tm.throttle.controller.TaskThrottleController;
 import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
 import com.tapdata.tm.throttle.service.LogCollectorThrottleOverviewService;
@@ -81,6 +86,10 @@ class TaskThrottlePolicyContractIT {
 
     private static final String ADMIN_ID = "throttle-admin";
     private static final String READONLY_ID = "throttle-readonly";
+    private static final ObjectId ADMIN_OID = MongoUtils.toObjectId("66f000000000000000000001");
+    private static final ObjectId READONLY_OID = MongoUtils.toObjectId("66f000000000000000000002");
+    private static final String AGENT_TOKEN_ADMIN = "agent-access-code-token-admin";
+    private static final String AGENT_TOKEN_OTHER = "agent-access-code-token-other";
     private static final long FIXED_NOW_MS = 1_790_000_000_000L;
 
     private MockMvc mvc;
@@ -112,13 +121,21 @@ class TaskThrottlePolicyContractIT {
         when(productComponent.isDAAS()).thenReturn(false);
 
         LoginUserResolver resolver = new LoginUserResolver();
+        AccessTokenService accessTokenService = mock(AccessTokenService.class);
+        when(accessTokenService.validateEntity(eq(AGENT_TOKEN_ADMIN), org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenReturn(new AccessTokenEntity(AGENT_TOKEN_ADMIN, 3600L, new java.util.Date(FIXED_NOW_MS), ADMIN_OID,
+                        new java.util.Date(FIXED_NOW_MS), AuthType.ACCESS_CODE.getValue()));
+        when(accessTokenService.validateEntity(eq(AGENT_TOKEN_OTHER), org.mockito.ArgumentMatchers.anyBoolean()))
+                .thenReturn(new AccessTokenEntity(AGENT_TOKEN_OTHER, 3600L, new java.util.Date(FIXED_NOW_MS), READONLY_OID,
+                        new java.util.Date(FIXED_NOW_MS), AuthType.ACCESS_CODE.getValue()));
         ReflectionTestUtils.setField(resolver, "userService", holder.userService);
-        ReflectionTestUtils.setField(resolver, "accessTokenService", mock(AccessTokenService.class));
+        ReflectionTestUtils.setField(resolver, "accessTokenService", accessTokenService);
         ReflectionTestUtils.setField(resolver, "productComponent", productComponent);
 
         taskService = mock(TaskServiceImpl.class);
         TaskThrottlePolicyService policyService = new TaskThrottlePolicyService(mongo.ops(), clock);
         guardService = new TaskThrottleExecutionGuardService(mongo.ops(), clock);
+        guardService.setTaskService(taskService);
         TaskThrottleSampleConfigService sampleConfigService = new TaskThrottleSampleConfigService(mongo.ops(), clock);
         telemetryService = new TaskThrottleTelemetryAndRankingService(mongo.ops(), sampleConfigService, clock);
         LogCollectorThrottleOverviewService overviewService =
@@ -143,6 +160,9 @@ class TaskThrottlePolicyContractIT {
         controller.setLogCollectorOverviewService(overviewService);
         controller.setModuleAccess(moduleAccess);
         ReflectionTestUtils.setField(controller, "loginUserResolver", resolver);
+
+        AgentThrottleController agentThrottleController = new AgentThrottleController(guardService, telemetryService);
+        ReflectionTestUtils.setField(agentThrottleController, "loginUserResolver", resolver);
 
         syncTaskOid = MongoUtils.toObjectId("66f000000000000000000101");
         migrateTaskOid = MongoUtils.toObjectId("66f000000000000000000102");
@@ -191,7 +211,7 @@ class TaskThrottlePolicyContractIT {
         localeConfig.addInterceptors(registry);
         assertThat(registered).anyMatch(LoginUserInterceptor.class::isInstance);
 
-        mvc = MockMvcBuilders.standaloneSetup(controller)
+        mvc = MockMvcBuilders.standaloneSetup(controller, agentThrottleController)
                 .setControllerAdvice(new ExceptionHandler())
                 .addInterceptors(registered.toArray(new HandlerInterceptor[0]))
                 .build();
@@ -312,11 +332,18 @@ class TaskThrottlePolicyContractIT {
     @Test
     @DisplayName("人工停止证据接口强制校验证据字段并在有效提交后记录审计")
     void should_validate_manual_stop_evidence_endpoint() throws Exception {
+        java.security.KeyPair oldKp = AgentThrottleSignature.generateKeyPair();
+        String oldPub = AgentThrottleSignature.encodePublicKey(oldKp.getPublic());
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-old")
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
+                .reportedAt(FIXED_NOW_MS)
+                .publicKey(oldPub)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        oldKp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-old", FIXED_NOW_MS, oldPub)))
                 .build());
         String id = syncTaskOid.toHexString();
         mvc.perform(asAdmin(put("/api/task-throttle/sync/" + id)
@@ -489,6 +516,91 @@ class TaskThrottlePolicyContractIT {
                 .andExpect(jsonPath("$.data.logWrite.logPositionStatus").value("WARN_70"));
     }
 
+    @Test
+    @DisplayName("Agent 停止证据接口拒绝匿名、浏览器会话、跨租户及无签名伪造请求，仅放行已认证且 Ed25519 验签通过的执行 Agent")
+    void should_enforce_agent_auth_and_signature_on_agent_stop_evidence_endpoint() throws Exception {
+        String id = syncTaskOid.toHexString();
+        java.security.KeyPair agentKp = AgentThrottleSignature.generateKeyPair();
+        String agentPub = AgentThrottleSignature.encodePublicKey(agentKp.getPublic());
+        String regSig = AgentThrottleSignature.sign(
+                agentKp.getPrivate(),
+                AgentThrottleSignature.capabilityPayload("agent-signed-1", FIXED_NOW_MS, agentPub));
+
+        // 合法 Agent 通过 ACCESS_CODE token 注册能力与 Ed25519 公钥
+        mvc.perform(post("/api/agent-throttle/capabilities")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"agentId\":\"agent-signed-1\",\"throttleSupported\":true,\"meterVersion\":\""
+                                + ThrottleConstants.METER_VERSION + "\",\"supportedTaskKinds\":[\"sync\"],\"reportedAt\":"
+                                + FIXED_NOW_MS + ",\"publicKey\":\"" + agentPub + "\",\"registrationSignature\":\"" + regSig + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        mvc.perform(asAdmin(put("/api/task-throttle/sync/" + id)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":0,\"phases\":{\"FULL\":{\"enabled\":true,\"eventsPerSec\":500}}}")))
+                .andExpect(status().isOk());
+
+        TaskDto syncDto = task(syncTaskOid, "sync-task", "sync", "initial_sync+cdc", null);
+        assertThat(guardService.authorizeStartOrTakeover(syncDto, "agent-signed-1").runEpoch()).isEqualTo(1L);
+
+        TaskThrottleStopEvidenceDto signedEv = TaskThrottleStopEvidenceDto.builder()
+                .taskId(id)
+                .oldAgentId("agent-signed-1")
+                .oldRunEpoch(1L)
+                .evidenceRef("agent-graceful-1")
+                .observedAt(FIXED_NOW_MS)
+                .processExited(false)
+                .writeSettled(true)
+                .build();
+        String validSig = AgentThrottleSignature.sign(
+                agentKp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(signedEv));
+        String unsignedBody = "{\"taskId\":\"" + id + "\",\"oldAgentId\":\"agent-signed-1\",\"oldRunEpoch\":1,"
+                + "\"evidenceRef\":\"forged-1\",\"observedAt\":" + FIXED_NOW_MS + ",\"writeSettled\":true}";
+        String signedBody = "{\"taskId\":\"" + id + "\",\"oldAgentId\":\"agent-signed-1\",\"oldRunEpoch\":1,"
+                + "\"evidenceRef\":\"agent-graceful-1\",\"observedAt\":" + FIXED_NOW_MS
+                + ",\"processExited\":false,\"writeSettled\":true,\"agentSignature\":\"" + validSig + "\"}";
+
+        // 1. 匿名请求被 401 拦截
+        mvc.perform(post("/api/agent-throttle/stop-evidence")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(signedBody))
+                .andExpect(status().isUnauthorized());
+
+        // 2. 浏览器登录态 (USERNAME_LOGIN) 不可调用 agent stop-evidence 端点
+        mvc.perform(asAdmin(post("/api/agent-throttle/stop-evidence")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(signedBody)))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // 3. 跨租户 ACCESS_CODE token 不可提交目标任务的 stop-evidence
+        mvc.perform(post("/api/agent-throttle/stop-evidence")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_OTHER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(signedBody))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // 4. 同租户 ACCESS_CODE API token 伪造无签名 payload 被 STOP_EVIDENCE_UNAUTHORIZED 拒绝
+        mvc.perform(post("/api/agent-throttle/stop-evidence")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(unsignedBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED));
+
+        // 5. 同租户 ACCESS_CODE 且携带正确 Ed25519 签名的授权 Agent 成功提交并允许后续接管
+        mvc.perform(post("/api/agent-throttle/stop-evidence")
+                        .header("Authorization", "Bearer " + AGENT_TOKEN_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(signedBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"))
+                .andExpect(jsonPath("$.data.source").value(TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP))
+                .andExpect(jsonPath("$.data.submittedBy").value("agent:agent-signed-1"));
+    }
+
     private MockHttpServletRequestBuilder asAdmin(MockHttpServletRequestBuilder builder) {
         return builder.header("user_id", ADMIN_ID);
     }
@@ -517,6 +629,8 @@ class TaskThrottlePolicyContractIT {
             this.userService = mock(com.tapdata.tm.user.service.UserService.class);
             when(this.userService.loadUserByExternalId(ADMIN_ID)).thenReturn(adminUser);
             when(this.userService.loadUserByExternalId(READONLY_ID)).thenReturn(readonlyUser);
+            when(this.userService.loadUserById(ADMIN_OID)).thenReturn(adminUser);
+            when(this.userService.loadUserById(READONLY_OID)).thenReturn(readonlyUser);
         }
     }
 }

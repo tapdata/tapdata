@@ -31,4 +31,7 @@ public class AgentThrottleCapabilities implements Serializable {
     private long cdcSampleConfigVersion;
     private int cdcSampleRefreshIntervalSeconds;
     private long reportedAt;
+    private String publicKey;
+    private String registrationSignature;
+    private String previousKeyRotationSignature;
 }

@@ -1,6 +1,8 @@
 package com.tapdata.tm.throttle.service;
 
+import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
+import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleTelemetryEntity;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -16,7 +18,7 @@ import org.springframework.stereotype.Component;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Ensures MongoDB indexes for throttle telemetry retention (TTL) and hot-path queries.
+ * Ensures MongoDB indexes for throttle telemetry retention (TTL), audit deduplication, and hot-path queries.
  */
 @Component
 @Slf4j
@@ -25,6 +27,9 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
     static final String IDX_TELEMETRY_EXPIRE_AT_TTL = "idx_throttle_telemetry_expire_at_ttl";
     static final String IDX_TELEMETRY_TASK_PHASE_DIR_END = "idx_throttle_telemetry_task_phase_dir_end";
     static final String IDX_POLICY_TASK_ID = "idx_throttle_policy_task_id";
+    static final String IDX_CHANGELOG_DEDUP_KEY = "idx_throttle_changelog_dedup_key";
+    static final String IDX_CHANGELOG_TASK_ID_OCCURRED_AT = "idx_throttle_changelog_task_id_occurred_at";
+    static final String IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED = "idx_throttle_stop_evidence_task_epoch_consumed";
 
     private final MongoOperations mongo;
 
@@ -63,6 +68,28 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
                 IDX_POLICY_TASK_ID,
                 new Index().on("taskId", Sort.Direction.ASC)
                         .named(IDX_POLICY_TASK_ID)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleChangeLogEntity.class,
+                IDX_CHANGELOG_DEDUP_KEY,
+                new Index().on("dedupKey", Sort.Direction.ASC)
+                        .unique()
+                        .named(IDX_CHANGELOG_DEDUP_KEY)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleChangeLogEntity.class,
+                IDX_CHANGELOG_TASK_ID_OCCURRED_AT,
+                new Index().on("taskId", Sort.Direction.ASC)
+                        .on("occurredAt", Sort.Direction.DESC)
+                        .named(IDX_CHANGELOG_TASK_ID_OCCURRED_AT)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleStopEvidenceEntity.class,
+                IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED,
+                new Index().on("taskId", Sort.Direction.ASC)
+                        .on("oldRunEpoch", Sort.Direction.ASC)
+                        .on("consumed", Sort.Direction.ASC)
+                        .named(IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED)
                         .background());
     }
 

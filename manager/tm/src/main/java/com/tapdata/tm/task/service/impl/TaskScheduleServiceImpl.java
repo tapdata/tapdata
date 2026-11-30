@@ -135,69 +135,65 @@ public class TaskScheduleServiceImpl implements TaskScheduleService {
             }
         }
 
-        Date now = new Date();
-        monitoringLogsService.agentAssignMonitoringLog(taskDto, calculationEngineVo.getProcessId(), calculationEngineVo.getProcessName(), calculationEngineVo.getAvailable(), calculationEngineVo.isManually(), user, now);
-
-        // Step 1: Write agentId first while still in SCHEDULING state.
-        // This is safe because no scheduler dispatches start messages to tasks in SCHEDULING state.
-        // Ensures any observer of the subsequent WAIT_RUN state always sees the correct agentId.
-        Query agentIdQuery = new Query(Criteria.where("_id").is(taskDto.getId())
-                .and("status").is(TaskDto.STATUS_SCHEDULING));
-        Update waitRunUpdate = Update.update("agentId", taskDto.getAgentId()).set("last_updated", now);
-        if(Boolean.TRUE.equals(taskDto.getCheckMemoryHeap())){
-            waitRunUpdate.set("checkMemoryHeap", false);
-        }
-        if (throttleDecision != null && throttleDecision.protectedRun()) {
-            waitRunUpdate.set("attrs.throttleRunEpoch", throttleDecision.runEpoch())
-                    .set("attrs.throttleProtected", true)
-                    .set("attrs.throttlePolicy", throttleDecision.policy());
-            if (taskDto.getAttrs() == null) {
-                taskDto.setAttrs(new HashMap<>());
-            }
-            taskDto.getAttrs().put("throttleRunEpoch", throttleDecision.runEpoch());
-            taskDto.getAttrs().put("throttleProtected", true);
-            taskDto.getAttrs().put("throttlePolicy", throttleDecision.policy());
-        } else if (throttleDecision != null && !throttleDecision.protectedRun() && taskDto.getAttrs() != null
-                && (taskDto.getAttrs().containsKey("throttleRunEpoch")
-                || taskDto.getAttrs().containsKey("throttleProtected")
-                || taskDto.getAttrs().containsKey("throttlePolicy"))) {
-            waitRunUpdate.unset("attrs.throttleRunEpoch")
-                    .unset("attrs.throttleProtected")
-                    .unset("attrs.throttlePolicy");
-            taskDto.getAttrs().remove("throttleRunEpoch");
-            taskDto.getAttrs().remove("throttleProtected");
-            taskDto.getAttrs().remove("throttlePolicy");
-        }
-        com.mongodb.client.result.UpdateResult waitRunUpdateResult = taskService.update(agentIdQuery, waitRunUpdate, user);
-        if (waitRunUpdateResult != null && waitRunUpdateResult.getMatchedCount() == 0L) {
-            if (throttleDecision != null && throttleDecision.protectedRun() && taskThrottleExecutionGuardService != null) {
-                taskThrottleExecutionGuardService.releaseUnstartedEpoch(
-                        taskDto.getId().toHexString(), throttleDecision.runEpoch(), taskDto.getAgentId(),
-                        "Task was no longer in SCHEDULING status");
-            }
-            log.info("task {} left SCHEDULING before wait_run update took effect", taskDto.getName());
-            return;
-        }
-
-        // Step 2: Transition state to WAIT_RUN — agentId is already correct at this point
-        StateMachineResult stateMachineResult = stateMachineService.executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user);
-
-        if (stateMachineResult.isFail()) {
-            if (throttleDecision != null && throttleDecision.protectedRun() && taskThrottleExecutionGuardService != null) {
-                taskThrottleExecutionGuardService.releaseUnstartedEpoch(
-                        taskDto.getId().toHexString(), throttleDecision.runEpoch(), taskDto.getAgentId(),
-                        "SCHEDULE_SUCCESS transition rejected");
-            }
-            log.info("concurrent start operations, this operation don’t effective, task name = {}", taskDto.getName());
-            return;
-        }
+        boolean startMsgSent = false;
+        boolean epochReleased = false;
         try {
+            Date now = new Date();
+            monitoringLogsService.agentAssignMonitoringLog(taskDto, calculationEngineVo.getProcessId(), calculationEngineVo.getProcessName(), calculationEngineVo.getAvailable(), calculationEngineVo.isManually(), user, now);
+
+            // Step 1: Write agentId first while still in SCHEDULING state.
+            // This is safe because no scheduler dispatches start messages to tasks in SCHEDULING state.
+            // Ensures any observer of the subsequent WAIT_RUN state always sees the correct agentId.
+            Query agentIdQuery = new Query(Criteria.where("_id").is(taskDto.getId())
+                    .and("status").is(TaskDto.STATUS_SCHEDULING));
+            Update waitRunUpdate = Update.update("agentId", taskDto.getAgentId()).set("last_updated", now);
+            if(Boolean.TRUE.equals(taskDto.getCheckMemoryHeap())){
+                waitRunUpdate.set("checkMemoryHeap", false);
+            }
+            if (throttleDecision != null && throttleDecision.protectedRun()) {
+                waitRunUpdate.set("attrs.throttleRunEpoch", throttleDecision.runEpoch())
+                        .set("attrs.throttleProtected", true)
+                        .set("attrs.throttlePolicy", throttleDecision.policy());
+                if (taskDto.getAttrs() == null) {
+                    taskDto.setAttrs(new HashMap<>());
+                }
+                taskDto.getAttrs().put("throttleRunEpoch", throttleDecision.runEpoch());
+                taskDto.getAttrs().put("throttleProtected", true);
+                taskDto.getAttrs().put("throttlePolicy", throttleDecision.policy());
+            } else if (throttleDecision != null && !throttleDecision.protectedRun() && taskDto.getAttrs() != null
+                    && (taskDto.getAttrs().containsKey("throttleRunEpoch")
+                    || taskDto.getAttrs().containsKey("throttleProtected")
+                    || taskDto.getAttrs().containsKey("throttlePolicy"))) {
+                waitRunUpdate.unset("attrs.throttleRunEpoch")
+                        .unset("attrs.throttleProtected")
+                        .unset("attrs.throttlePolicy");
+                taskDto.getAttrs().remove("throttleRunEpoch");
+                taskDto.getAttrs().remove("throttleProtected");
+                taskDto.getAttrs().remove("throttlePolicy");
+            }
+            com.mongodb.client.result.UpdateResult waitRunUpdateResult = taskService.update(agentIdQuery, waitRunUpdate, user);
+            if (waitRunUpdateResult != null && waitRunUpdateResult.getMatchedCount() == 0L) {
+                releaseProtectedEpochIfNeeded(throttleDecision, taskDto, "Task was no longer in SCHEDULING status");
+                epochReleased = true;
+                log.info("task {} left SCHEDULING before wait_run update took effect", taskDto.getName());
+                return;
+            }
+
+            // Step 2: Transition state to WAIT_RUN — agentId is already correct at this point
+            StateMachineResult stateMachineResult = stateMachineService.executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user);
+
+            if (stateMachineResult.isFail()) {
+                releaseProtectedEpochIfNeeded(throttleDecision, taskDto, "SCHEDULE_SUCCESS transition rejected");
+                epochReleased = true;
+                log.info("concurrent start operations, this operation don’t effective, task name = {}", taskDto.getName());
+                return;
+            }
             sendStartMsg(taskDto.getId().toHexString(), taskDto.getAgentId(), user);
-        } catch (RuntimeException ex) {
-            if (throttleDecision != null && throttleDecision.protectedRun() && taskThrottleExecutionGuardService != null) {
-                taskThrottleExecutionGuardService.releaseUnstartedEpoch(
-                        taskDto.getId().toHexString(), throttleDecision.runEpoch(), taskDto.getAgentId(),
-                        "sendStartMsg failed: " + ex.getMessage());
+            startMsgSent = true;
+        } catch (RuntimeException | Error ex) {
+            if (!startMsgSent && !epochReleased) {
+                releaseProtectedEpochIfNeeded(throttleDecision, taskDto,
+                        "Scheduling failed before start message sent: " + ex.getMessage());
             }
             throw ex;
         }
@@ -212,6 +208,24 @@ public class TaskScheduleServiceImpl implements TaskScheduleService {
         if (Objects.isNull(newTaskDto.getScheduleDate())) {
             taskService.update(Query.query(Criteria.where("_id").is(taskDto.getId())),
                     Update.update("scheduleDate", System.currentTimeMillis()));
+        }
+    }
+
+    private void releaseProtectedEpochIfNeeded(
+            TaskThrottleExecutionGuardService.AuthorizationDecision throttleDecision,
+            TaskDto taskDto,
+            String reason) {
+        if (throttleDecision == null || !throttleDecision.protectedRun()
+                || taskThrottleExecutionGuardService == null
+                || taskDto == null || taskDto.getId() == null) {
+            return;
+        }
+        try {
+            taskThrottleExecutionGuardService.releaseUnstartedEpoch(
+                    taskDto.getId().toHexString(), throttleDecision.runEpoch(), taskDto.getAgentId(), reason);
+        } catch (RuntimeException releaseEx) {
+            log.warn("Failed to release unstarted throttle epoch {} for task [{}] ({}): {}",
+                    throttleDecision.runEpoch(), taskDto.getName(), reason, releaseEx.getMessage());
         }
     }
 

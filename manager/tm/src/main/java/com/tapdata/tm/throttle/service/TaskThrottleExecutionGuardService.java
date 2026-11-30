@@ -1,18 +1,24 @@
 package com.tapdata.tm.throttle.service;
 
 import com.mongodb.client.result.UpdateResult;
+import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
+import com.tapdata.tm.worker.entity.Worker;
 import lombok.extern.slf4j.Slf4j;
+import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
@@ -42,6 +48,9 @@ public class TaskThrottleExecutionGuardService {
     private final Clock clock;
     private final AtomicLong deltaSeqClock = new AtomicLong(1L);
 
+    @Autowired(required = false)
+    private TaskServiceImpl taskService;
+
     @Autowired
     public TaskThrottleExecutionGuardService(MongoOperations mongo) {
         this(mongo, Clock.systemUTC());
@@ -52,14 +61,85 @@ public class TaskThrottleExecutionGuardService {
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
+    public void setTaskService(TaskServiceImpl taskService) {
+        this.taskService = taskService;
+    }
+
     public AgentThrottleCapabilityEntity registerCapabilities(AgentThrottleCapabilities cap) {
+        return registerCapabilities(cap, null);
+    }
+
+    public AgentThrottleCapabilityEntity registerCapabilities(AgentThrottleCapabilities cap, UserDetail caller) {
         if (cap == null || cap.getAgentId() == null || cap.getAgentId().isBlank()) {
             throw new BizException(ThrottleConstants.ERR_UNSUPPORTED_PATH, "agentId must not be blank");
         }
+        if (caller != null && isWebUserSession(caller)) {
+            throw new BizException("NotAuthorized", "Web login sessions cannot register agent throttle capabilities");
+        }
+        String agentId = cap.getAgentId().trim();
         long now = clock.millis();
-        Query q = Query.query(Criteria.where("_id").is(cap.getAgentId().trim()));
+        long reportedAt = cap.getReportedAt() > 0L ? cap.getReportedAt() : now;
+        String newPublicKey = isBlank(cap.getPublicKey()) ? null : cap.getPublicKey().trim();
+
+        if (cap.isThrottleSupported()) {
+            if (isBlank(newPublicKey) || !AgentThrottleSignature.isValidPublicKey(newPublicKey)) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Throttle-capable agent registration requires a valid Ed25519 publicKey");
+            }
+            String capPayload = AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey);
+            if (!AgentThrottleSignature.verify(newPublicKey, capPayload, cap.getRegistrationSignature())) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Agent capability registration signature verification failed");
+            }
+        } else if (!isBlank(newPublicKey)) {
+            if (!AgentThrottleSignature.isValidPublicKey(newPublicKey)
+                    || !AgentThrottleSignature.verify(
+                    newPublicKey,
+                    AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey),
+                    cap.getRegistrationSignature())) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Agent capability registration signature verification failed");
+            }
+        }
+
+        Query q = Query.query(Criteria.where("_id").is(agentId));
+        AgentThrottleCapabilityEntity existing = mongo.findOne(q, AgentThrottleCapabilityEntity.class);
+        Worker activeWorker = findActiveWorker(agentId);
+
+        if (caller != null && !caller.isRoot()) {
+            if (existing != null && !matchesOwner(existing.getOwnerTenantId(), existing.getOwnerUserId(), caller)) {
+                throw new BizException("NotAuthorized", "Caller is not authorized to register capabilities for agent " + agentId);
+            }
+            if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
+                throw new BizException("NotAuthorized", "Caller is not authorized for worker " + agentId);
+            }
+        }
+
+        if (existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)
+                && !existing.getPublicKey().equals(newPublicKey)) {
+            String activeLock = activeWorker == null ? null : activeWorker.getSingletonLock();
+            boolean sameRunningProcess = !isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock());
+            if (sameRunningProcess) {
+                String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
+                if (!AgentThrottleSignature.verify(existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature())) {
+                    throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                            "Cannot replace active agent public key without rotation signature or process restart");
+                }
+            }
+        }
+
+        String ownerUserId = caller != null && !isBlank(caller.getUserId())
+                ? caller.getUserId().trim()
+                : (existing != null ? existing.getOwnerUserId() : (activeWorker != null ? activeWorker.getUserId() : null));
+        String ownerTenantId = caller != null && !isBlank(caller.getCustomerId())
+                ? caller.getCustomerId().trim()
+                : (existing != null ? existing.getOwnerTenantId() : (activeWorker != null ? activeWorker.getCustomId() : null));
+        String sessionLock = (activeWorker != null && !isBlank(activeWorker.getSingletonLock()))
+                ? activeWorker.getSingletonLock().trim()
+                : (existing != null ? existing.getWorkerSessionLock() : null);
+
         Update u = new Update()
-                .set("_id", cap.getAgentId().trim())
+                .set("_id", agentId)
                 .set("schemaVersion", cap.getSchemaVersion())
                 .set("throttleSupported", cap.isThrottleSupported())
                 .set("meterVersion", cap.getMeterVersion())
@@ -68,10 +148,24 @@ public class TaskThrottleExecutionGuardService {
                 .set("supportedDimensions", cap.getSupportedDimensions())
                 .set("cdcSampleConfigVersion", cap.getCdcSampleConfigVersion())
                 .set("cdcSampleRefreshIntervalSeconds", cap.getCdcSampleRefreshIntervalSeconds())
-                .set("reportedAt", cap.getReportedAt() > 0L ? cap.getReportedAt() : now)
-                .set("updatedAt", now);
+                .set("reportedAt", reportedAt)
+                .set("updatedAt", now)
+                .set("publicKey", newPublicKey)
+                .set("ownerUserId", ownerUserId)
+                .set("ownerTenantId", ownerTenantId)
+                .set("workerSessionLock", sessionLock);
         mongo.upsert(q, u, AgentThrottleCapabilityEntity.class);
         return mongo.findOne(q, AgentThrottleCapabilityEntity.class);
+    }
+
+    public String getAgentPublicKey(String agentId) {
+        if (mongo == null || isBlank(agentId)) {
+            return null;
+        }
+        AgentThrottleCapabilityEntity cap = mongo.findOne(
+                Query.query(Criteria.where("_id").is(agentId.trim())),
+                AgentThrottleCapabilityEntity.class);
+        return cap != null && !isBlank(cap.getPublicKey()) ? cap.getPublicKey().trim() : null;
     }
 
     public boolean isAgentCompatible(String agentId, String taskKind) {
@@ -85,6 +179,9 @@ public class TaskThrottleExecutionGuardService {
             return false;
         }
         if (!ThrottleConstants.METER_VERSION.equals(cap.getMeterVersion())) {
+            return false;
+        }
+        if (!AgentThrottleSignature.isValidPublicKey(cap.getPublicKey())) {
             return false;
         }
         String normalizedKind = (taskKind == null || taskKind.isBlank()) ? "sync" : taskKind.trim();
@@ -106,10 +203,22 @@ public class TaskThrottleExecutionGuardService {
     }
 
     /**
-     * Submits stop evidence (either graceful stop receipt from old Agent or verified manual operator evidence).
-     * Verifies epoch match, required exit/write-settled flags, and stores idempotently for CAS takeover consumption.
+     * Submits stop evidence (either graceful stop receipt signed by the executing Agent or verified manual operator evidence).
+     * Verifies caller authorization, cryptographic agent signature (on agent path), epoch match,
+     * required exit/write-settled flags, and stores idempotently for CAS takeover consumption.
      */
     public TaskThrottleStopEvidenceEntity submitStopEvidence(TaskThrottleStopEvidenceDto dto, boolean operatorManual) {
+        return submitStopEvidence(dto, operatorManual, null);
+    }
+
+    public TaskThrottleStopEvidenceEntity submitStopEvidence(
+            TaskThrottleStopEvidenceDto dto,
+            boolean operatorManual,
+            UserDetail caller) {
+        if (!operatorManual && caller != null && isWebUserSession(caller)) {
+            throw new BizException("NotAuthorized",
+                    "Web login sessions cannot submit agent stop evidence; use manual operator stop-evidence API");
+        }
         if (dto == null || isBlank(dto.getTaskId()) || isBlank(dto.getOldAgentId())
                 || dto.getOldRunEpoch() <= 0L || isBlank(dto.getEvidenceRef())) {
             throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED,
@@ -124,19 +233,52 @@ public class TaskThrottleExecutionGuardService {
                     "Manual stop evidence requires verified processExited=true");
         }
 
-        TaskThrottlePolicyEntity policy = findPolicyByTaskId(dto.getTaskId().trim());
+        String normalizedTaskId = dto.getTaskId().trim();
+        String normalizedAgentId = dto.getOldAgentId().trim();
+        TaskThrottlePolicyEntity policy = findPolicyByTaskId(normalizedTaskId);
+
+        if (!operatorManual && caller != null && !caller.isRoot()) {
+            if (taskService != null && ObjectId.isValid(normalizedTaskId)) {
+                TaskDto accessible = taskService.checkExistById(new ObjectId(normalizedTaskId), caller);
+                if (accessible == null) {
+                    throw new BizException("NotAuthorized", "Caller is not authorized to access task " + normalizedTaskId);
+                }
+            }
+            if (policy != null && !isBlank(policy.getTenantId()) && !matchesTenant(policy.getTenantId(), caller)) {
+                throw new BizException("NotAuthorized", "Caller tenant does not match task throttle policy tenant");
+            }
+            Worker activeWorker = findActiveWorker(normalizedAgentId);
+            if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
+                throw new BizException("NotAuthorized", "Caller is not authorized for agent " + normalizedAgentId);
+            }
+        }
+
         if (policy == null) {
             throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH, "No protected throttle run found for task " + dto.getTaskId());
         }
         if (policy.getCurrentRunEpoch() != dto.getOldRunEpoch()
-                || (policy.getCurrentAgentId() != null && !policy.getCurrentAgentId().equals(dto.getOldAgentId().trim()))) {
+                || isBlank(policy.getCurrentAgentId())
+                || !policy.getCurrentAgentId().equals(normalizedAgentId)) {
             throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
                     "Stop evidence epoch/agent mismatch: currentRunEpoch=" + policy.getCurrentRunEpoch()
                             + ", currentAgentId=" + policy.getCurrentAgentId());
         }
 
+        if (!operatorManual) {
+            String boundPublicKey = policy.getCurrentAgentPublicKey();
+            if (isBlank(boundPublicKey)) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Protected run lacks a bound agent public key; verified manual operator stop evidence is required");
+            }
+            String payload = AgentThrottleSignature.stopEvidencePayload(dto);
+            if (!AgentThrottleSignature.verify(boundPublicKey, payload, dto.getAgentSignature())) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Invalid or missing agent signature for stop evidence");
+            }
+        }
+
         String evId = TaskThrottleStopEvidenceEntity.buildEvidenceId(
-                dto.getTaskId().trim(), dto.getOldAgentId().trim(), dto.getOldRunEpoch(), dto.getEvidenceRef().trim());
+                normalizedTaskId, normalizedAgentId, dto.getOldRunEpoch(), dto.getEvidenceRef().trim());
         TaskThrottleStopEvidenceEntity existing = mongo.findOne(
                 Query.query(Criteria.where("_id").is(evId)), TaskThrottleStopEvidenceEntity.class);
         if (existing != null) {
@@ -144,19 +286,24 @@ public class TaskThrottleExecutionGuardService {
         }
 
         long now = clock.millis();
+        String effectiveSource = operatorManual
+                ? TaskThrottleStopEvidenceDto.SOURCE_OPERATOR_MANUAL
+                : TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP;
+        String effectiveSubmittedBy = operatorManual
+                ? (isBlank(dto.getSubmittedBy()) ? "system" : dto.getSubmittedBy().trim())
+                : ("agent:" + normalizedAgentId);
+
         TaskThrottleStopEvidenceEntity entity = TaskThrottleStopEvidenceEntity.builder()
                 .id(evId)
                 .tenantId(policy.getTenantId())
                 .taskKind(policy.getTaskKind())
                 .taskId(policy.getTaskId())
-                .oldAgentId(dto.getOldAgentId().trim())
+                .oldAgentId(normalizedAgentId)
                 .oldRunEpoch(dto.getOldRunEpoch())
-                .source(isBlank(dto.getSource())
-                        ? (operatorManual ? TaskThrottleStopEvidenceDto.SOURCE_OPERATOR_MANUAL : TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP)
-                        : dto.getSource().trim())
+                .source(effectiveSource)
                 .evidenceRef(dto.getEvidenceRef().trim())
                 .observedAt(dto.getObservedAt() > 0L ? dto.getObservedAt() : now)
-                .submittedBy(isBlank(dto.getSubmittedBy()) ? "system" : dto.getSubmittedBy().trim())
+                .submittedBy(effectiveSubmittedBy)
                 .processExited(dto.isProcessExited())
                 .writeSettled(dto.isWriteSettled())
                 .note(dto.getNote())
@@ -220,6 +367,7 @@ public class TaskThrottleExecutionGuardService {
         long oldEpoch = policy.getCurrentRunEpoch();
         String oldAgent = policy.getCurrentAgentId();
 
+        String targetPublicKey = hasEnabled ? getAgentPublicKey(targetAgentId) : null;
         if (policy.isProtectedRunActive()) {
             TaskThrottleStopEvidenceEntity evidence = findUnconsumedVerifiedEvidence(taskId, oldAgent, oldEpoch);
             if (evidence == null) {
@@ -239,8 +387,8 @@ public class TaskThrottleExecutionGuardService {
             if (evRes == null || evRes.getModifiedCount() == 0L) {
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED, "Stop evidence already consumed concurrently");
             }
-            // 2. Atomic CAS advance runEpoch and bind new agent.
-            TaskThrottlePolicyEntity updated = casAdvanceEpoch(policy, oldEpoch, nextEpoch, oldAgent, targetAgentId, hasEnabled);
+            // 2. Atomic CAS advance runEpoch and bind new agent + frozen public key.
+            TaskThrottlePolicyEntity updated = casAdvanceEpoch(policy, oldEpoch, nextEpoch, oldAgent, targetAgentId, targetPublicKey, hasEnabled);
             if (updated == null) {
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STALE_RUN_EPOCH, "Concurrent epoch takeover detected");
             }
@@ -251,7 +399,7 @@ public class TaskThrottleExecutionGuardService {
 
         // First protected run authorization from unprotected baseline.
         long nextEpoch = oldEpoch + 1L;
-        TaskThrottlePolicyEntity updated = casAdvanceEpoch(policy, oldEpoch, nextEpoch, oldAgent, targetAgentId, true);
+        TaskThrottlePolicyEntity updated = casAdvanceEpoch(policy, oldEpoch, nextEpoch, oldAgent, targetAgentId, targetPublicKey, true);
         if (updated == null) {
             return AuthorizationDecision.block(ThrottleConstants.ERR_STALE_RUN_EPOCH, "Concurrent startup authorization conflict");
         }
@@ -394,17 +542,72 @@ public class TaskThrottleExecutionGuardService {
             long nextEpoch,
             String oldAgentId,
             String targetAgentId,
+            String targetAgentPublicKey,
             boolean nextProtected) {
         Query q = Query.query(Criteria.where("_id").is(policy.getId()).and("currentRunEpoch").is(expectedOldEpoch));
         Update u = new Update()
                 .set("currentRunEpoch", nextEpoch)
                 .set("previousAgentId", oldAgentId)
                 .set("currentAgentId", targetAgentId)
+                .set("currentAgentPublicKey", nextProtected ? targetAgentPublicKey : null)
                 .set("protectedRunActive", nextProtected)
                 .set("stopGateStatus", TaskThrottlePolicyEntity.STOP_GATE_NONE)
                 .set("stopGateReason", null)
                 .set("deltaSeq", nextDeltaSeq());
         return mongo.findAndModify(q, u, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
+    }
+
+    private Worker findActiveWorker(String agentId) {
+        if (mongo == null || isBlank(agentId)) {
+            return null;
+        }
+        try {
+            Query q = Query.query(Criteria.where("process_id").is(agentId.trim())
+                    .and("deleted").ne(true)
+                    .and("isDeleted").ne(true));
+            Worker worker = mongo.findOne(q, Worker.class);
+            if (worker == null) {
+                worker = mongo.findOne(Query.query(Criteria.where("processId").is(agentId.trim())
+                        .and("deleted").ne(true)
+                        .and("isDeleted").ne(true)), Worker.class);
+            }
+            return worker;
+        } catch (RuntimeException ex) {
+            log.debug("Lookup active worker {} failed: {}", agentId, ex.getMessage());
+            return null;
+        }
+    }
+
+    private static boolean isWebUserSession(UserDetail caller) {
+        String authType = caller.getAuthType();
+        return AuthType.USERNAME_LOGIN.getValue().equals(authType)
+                || AuthType.SAML_LOGIN.getValue().equals(authType);
+    }
+
+    private static boolean matchesTenant(String expectedTenantId, UserDetail caller) {
+        if (isBlank(expectedTenantId) || caller == null || caller.isRoot()) {
+            return true;
+        }
+        String normalized = expectedTenantId.trim();
+        return normalized.equals(caller.getCustomerId()) || normalized.equals(caller.getUserId());
+    }
+
+    private static boolean matchesOwner(String ownerTenantId, String ownerUserId, UserDetail caller) {
+        if (caller == null || caller.isRoot()) {
+            return true;
+        }
+        boolean hasTenant = !isBlank(ownerTenantId);
+        boolean hasUser = !isBlank(ownerUserId);
+        if (!hasTenant && !hasUser) {
+            return true;
+        }
+        if (hasTenant && !isBlank(caller.getCustomerId()) && ownerTenantId.trim().equals(caller.getCustomerId().trim())) {
+            return true;
+        }
+        if (hasUser && !isBlank(caller.getUserId()) && ownerUserId.trim().equals(caller.getUserId().trim())) {
+            return true;
+        }
+        return false;
     }
 
     private TaskThrottleStopEvidenceEntity findUnconsumedVerifiedEvidence(String taskId, String oldAgentId, long oldRunEpoch) {

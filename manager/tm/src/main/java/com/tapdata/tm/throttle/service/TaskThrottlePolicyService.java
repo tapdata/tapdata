@@ -334,6 +334,9 @@ public class TaskThrottlePolicyService {
                     .detail("Initial policy save")
                     .build();
             long initialRunEpoch = activateRunningProtection ? 1L : 0L;
+            String boundPublicKey = (activateRunningProtection && executionGuardService != null)
+                    ? executionGuardService.getAgentPublicKey(targetAgentId)
+                    : null;
             TaskThrottlePolicyEntity created = TaskThrottlePolicyEntity.builder()
                     .id(taskKey)
                     .tenantId(tenantId)
@@ -346,6 +349,7 @@ public class TaskThrottlePolicyService {
                     .updatedAt(now)
                     .currentRunEpoch(initialRunEpoch)
                     .currentAgentId(targetAgentId)
+                    .currentAgentPublicKey(boundPublicKey)
                     .protectedRunActive(activateRunningProtection)
                     .stopGateStatus(nextGateStatus)
                     .stopGateReason(nextGateReason)
@@ -412,8 +416,12 @@ public class TaskThrottlePolicyService {
                 || !targetAgentId.equals(existing.getCurrentAgentId()));
         long effectiveEpoch = existing.getCurrentRunEpoch() > 0L ? existing.getCurrentRunEpoch() : 1L;
         if (needRunningProtectionSync) {
+            String boundPublicKey = executionGuardService != null
+                    ? executionGuardService.getAgentPublicKey(targetAgentId)
+                    : null;
             casUpdate.set("currentRunEpoch", effectiveEpoch)
                     .set("currentAgentId", targetAgentId)
+                    .set("currentAgentPublicKey", boundPublicKey)
                     .set("protectedRunActive", true);
         }
 

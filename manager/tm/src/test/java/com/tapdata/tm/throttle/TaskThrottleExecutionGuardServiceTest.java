@@ -1,8 +1,10 @@
 package com.tapdata.tm.throttle;
 
+import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
+import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottleDimension;
@@ -11,6 +13,7 @@ import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.task.controller.TaskController;
 import com.tapdata.tm.task.service.TaskService;
+import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.throttle.controller.AgentThrottleController;
 import com.tapdata.tm.throttle.dto.TaskThrottlePolicyUpdateRequest;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
@@ -20,6 +23,7 @@ import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
 import com.tapdata.tm.throttle.service.TaskThrottleSampleConfigService;
 import com.tapdata.tm.throttle.service.TaskThrottleTelemetryAndRankingService;
 import com.tapdata.tm.utils.MongoUtils;
+import com.tapdata.tm.worker.entity.Worker;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -27,31 +31,39 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.security.KeyPair;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class TaskThrottleExecutionGuardServiceTest {
+
+    private static final long FIXED_NOW = 1_700_000_000_000L;
 
     private InMemoryMongoOperations mongo;
     private TaskThrottleExecutionGuardService guardService;
     private TaskThrottlePolicyService policyService;
     private TaskThrottleTelemetryAndRankingService telemetryService;
     private AgentThrottleController agentController;
+    private Map<String, KeyPair> agentKeys;
     private ObjectId taskOid;
     private String taskId;
 
     @BeforeEach
     void setUp() {
         mongo = new InMemoryMongoOperations();
-        Clock clock = Clock.fixed(Instant.ofEpochMilli(1_700_000_000_000L), ZoneOffset.UTC);
+        agentKeys = new HashMap<>();
+        Clock clock = Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC);
         guardService = new TaskThrottleExecutionGuardService(mongo.ops(), clock);
         policyService = new TaskThrottlePolicyService(mongo.ops(), clock);
         policyService.setExecutionGuardService(guardService);
@@ -64,12 +76,19 @@ class TaskThrottleExecutionGuardServiceTest {
 
     @Test
     void registersCapabilitiesFiltersCompatibleAgentsAndUpdatesWaitingGate() {
+        KeyPair compatKp = agentKeys.computeIfAbsent("agent-compatible", k -> AgentThrottleSignature.generateKeyPair());
+        String compatPub = AgentThrottleSignature.encodePublicKey(compatKp.getPublic());
         agentController.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-compatible")
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
                 .supportedDimensions(Set.of(ThrottleDimension.BYTES, ThrottleDimension.QPS))
+                .reportedAt(FIXED_NOW)
+                .publicKey(compatPub)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        compatKp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-compatible", FIXED_NOW, compatPub)))
                 .build());
         agentController.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId("agent-legacy")
@@ -339,12 +358,192 @@ class TaskThrottleExecutionGuardServiceTest {
         assertTrue(guardService.authorizeStartOrTakeover(taskDto, "agent-b").allowed());
     }
 
+    @Test
+    void agentStopEvidenceRequiresValidSignatureCallerAuthorizationAndPreventsKeyHijack() {
+        UserDetail tenantAgentCaller = new UserDetail("u-tenant-1", "tenant-1", "agent-user", "pwd", List.of());
+        tenantAgentCaller.setAuthType(AuthType.ACCESS_CODE.getValue());
+        UserDetail webSessionCaller = new UserDetail("u-tenant-1", "tenant-1", "web-user", "pwd", List.of());
+        webSessionCaller.setAuthType(AuthType.USERNAME_LOGIN.getValue());
+        UserDetail otherTenantCaller = new UserDetail("u-tenant-2", "tenant-2", "evil-user", "pwd", List.of());
+        otherTenantCaller.setAuthType(AuthType.ACCESS_CODE.getValue());
+
+        TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(taskOid);
+        taskDto.setSyncType("sync");
+        taskDto.setCustomId("tenant-1");
+        taskDto.setUserId("u-tenant-1");
+        when(mockTaskSvc.checkExistById(eq(taskOid), eq(tenantAgentCaller))).thenReturn(taskDto);
+        when(mockTaskSvc.checkExistById(eq(taskOid), eq(otherTenantCaller))).thenReturn(null);
+        guardService.setTaskService(mockTaskSvc);
+
+        // Active running Worker with singletonLock="lock-v1"
+        Worker worker = new Worker();
+        worker.setId(new ObjectId());
+        worker.setProcessId("agent-sec-1");
+        worker.setCustomId("tenant-1");
+        worker.setUserId("u-tenant-1");
+        worker.setSingletonLock("lock-v1");
+        mongo.ops().insert(worker);
+
+        // 1. Web user session cannot register capabilities or submit agent stop evidence
+        KeyPair evilKp = AgentThrottleSignature.generateKeyPair();
+        String evilPub = AgentThrottleSignature.encodePublicKey(evilKp.getPublic());
+        BizException webCapEx = assertThrows(BizException.class, () -> guardService.registerCapabilities(
+                AgentThrottleCapabilities.builder()
+                        .agentId("agent-sec-1")
+                        .throttleSupported(true)
+                        .meterVersion(ThrottleConstants.METER_VERSION)
+                        .reportedAt(FIXED_NOW)
+                        .publicKey(evilPub)
+                        .registrationSignature(AgentThrottleSignature.sign(
+                                evilKp.getPrivate(),
+                                AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW, evilPub)))
+                        .build(),
+                webSessionCaller));
+        assertEquals("NotAuthorized", webCapEx.getErrorCode());
+
+        // 2. Legitimate agent registers capability with Ed25519 public key
+        KeyPair realKp = AgentThrottleSignature.generateKeyPair();
+        String realPub = AgentThrottleSignature.encodePublicKey(realKp.getPublic());
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-sec-1")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync"))
+                .reportedAt(FIXED_NOW)
+                .publicKey(realPub)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        realKp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW, realPub)))
+                .build(), tenantAgentCaller);
+
+        // 3. Same-tenant attacker with ACCESS_CODE cannot hijack active agent's public key while singletonLock is unchanged
+        BizException hijackEx = assertThrows(BizException.class, () -> guardService.registerCapabilities(
+                AgentThrottleCapabilities.builder()
+                        .agentId("agent-sec-1")
+                        .throttleSupported(true)
+                        .meterVersion(ThrottleConstants.METER_VERSION)
+                        .reportedAt(FIXED_NOW)
+                        .publicKey(evilPub)
+                        .registrationSignature(AgentThrottleSignature.sign(
+                                evilKp.getPrivate(),
+                                AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW, evilPub)))
+                        .build(),
+                tenantAgentCaller));
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, hijackEx.getErrorCode());
+
+        // Enable policy and authorize epoch=1 (freezes realPub on policy.currentAgentPublicKey)
+        policyService.updatePolicy("sync", taskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(0L)
+                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build(), tenantAgentCaller);
+        assertEquals(1L, guardService.authorizeStartOrTakeover(taskDto, "agent-sec-1").runEpoch());
+
+        // 4. Unsigned forged stop evidence from same-tenant ACCESS_CODE token is rejected
+        TaskThrottleStopEvidenceDto unsigned = TaskThrottleStopEvidenceDto.builder()
+                .taskId(taskId)
+                .oldAgentId("agent-sec-1")
+                .oldRunEpoch(1L)
+                .evidenceRef("forged-1")
+                .observedAt(FIXED_NOW)
+                .writeSettled(true)
+                .build();
+        BizException unsignedEx = assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(unsigned, false, tenantAgentCaller));
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, unsignedEx.getErrorCode());
+
+        // 5. Wrong-key signature is rejected
+        TaskThrottleStopEvidenceDto wrongKeyEv = TaskThrottleStopEvidenceDto.builder()
+                .taskId(taskId)
+                .oldAgentId("agent-sec-1")
+                .oldRunEpoch(1L)
+                .evidenceRef("forged-2")
+                .observedAt(FIXED_NOW)
+                .writeSettled(true)
+                .build();
+        wrongKeyEv.setAgentSignature(AgentThrottleSignature.sign(
+                evilKp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(wrongKeyEv)));
+        BizException wrongKeyEx = assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(wrongKeyEv, false, tenantAgentCaller));
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, wrongKeyEx.getErrorCode());
+
+        // 6. Cross-tenant caller and web session caller are both rejected even with a valid signature
+        TaskThrottleStopEvidenceDto validSigned = TaskThrottleStopEvidenceDto.builder()
+                .taskId(taskId)
+                .oldAgentId("agent-sec-1")
+                .oldRunEpoch(1L)
+                .evidenceRef("real-stop-1")
+                .observedAt(FIXED_NOW)
+                .source(TaskThrottleStopEvidenceDto.SOURCE_OPERATOR_MANUAL) // attacker attempts source spoofing
+                .submittedBy("spoofed-admin")
+                .processExited(false)
+                .writeSettled(true)
+                .build();
+        validSigned.setAgentSignature(AgentThrottleSignature.sign(
+                realKp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(validSigned)));
+
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(validSigned, false, otherTenantCaller)).getErrorCode());
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(validSigned, false, webSessionCaller)).getErrorCode());
+
+        // 7. Tampering with writeSettled after signing (false -> true) fails signature check
+        TaskThrottleStopEvidenceDto tampered = TaskThrottleStopEvidenceDto.builder()
+                .taskId(taskId)
+                .oldAgentId("agent-sec-1")
+                .oldRunEpoch(1L)
+                .evidenceRef("tampered-1")
+                .observedAt(FIXED_NOW)
+                .writeSettled(false)
+                .build();
+        tampered.setAgentSignature(AgentThrottleSignature.sign(
+                realKp.getPrivate(), AgentThrottleSignature.stopEvidencePayload(tampered)));
+        tampered.setWriteSettled(true);
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(tampered, false, tenantAgentCaller)).getErrorCode());
+
+        // 8. Even after a process restart updates Worker.singletonLock and registers a new key,
+        // the new key CANNOT forge graceful stop evidence for the prior frozen epoch=1
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(worker.getId())),
+                new org.springframework.data.mongodb.core.query.Update().set("singletonLock", "lock-v2"),
+                Worker.class);
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-sec-1")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync"))
+                .reportedAt(FIXED_NOW + 1000L)
+                .publicKey(evilPub)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        evilKp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW + 1000L, evilPub)))
+                .build(), tenantAgentCaller);
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(wrongKeyEv, false, tenantAgentCaller)).getErrorCode());
+
+        // 9. Genuine executing agent holding realKp succeeds, and TM forces source=AGENT_GRACEFUL_STOP & submittedBy=agent:<id>
+        TaskThrottleStopEvidenceEntity saved = guardService.submitStopEvidence(validSigned, false, tenantAgentCaller);
+        assertNotNull(saved);
+        assertEquals(TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP, saved.getSource());
+        assertEquals("agent:agent-sec-1", saved.getSubmittedBy());
+        assertFalse(saved.isConsumed());
+    }
+
     private void registerCompatibleAgent(String agentId) {
+        KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
+        String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());
         guardService.registerCapabilities(AgentThrottleCapabilities.builder()
                 .agentId(agentId)
                 .throttleSupported(true)
                 .meterVersion(ThrottleConstants.METER_VERSION)
                 .supportedTaskKinds(Set.of("sync", "migrate", "logCollector"))
+                .reportedAt(FIXED_NOW)
+                .publicKey(pubKey)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload(agentId, FIXED_NOW, pubKey)))
                 .build());
     }
 }
