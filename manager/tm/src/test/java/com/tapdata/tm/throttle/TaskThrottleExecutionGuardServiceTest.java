@@ -529,6 +529,55 @@ class TaskThrottleExecutionGuardServiceTest {
         assertEquals(TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP, saved.getSource());
         assertEquals("agent:agent-sec-1", saved.getSubmittedBy());
         assertFalse(saved.isConsumed());
+
+        // 10. Additional guard coverage: missing/invalid signature on registerCapabilities, cross-tenant cap registration,
+        // authorized key rotation with previousKeyRotationSignature, and missing bound publicKey on policy
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                        .agentId("agent-no-key").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                        .build(), tenantAgentCaller)).getErrorCode());
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                        .agentId("agent-bad-sig").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                        .reportedAt(FIXED_NOW).publicKey(realPub).registrationSignature("bad-sig")
+                        .build(), tenantAgentCaller)).getErrorCode());
+        assertEquals("NotAuthorized", assertThrows(BizException.class,
+                () -> guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                        .agentId("agent-sec-1").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                        .reportedAt(FIXED_NOW).publicKey(evilPub)
+                        .registrationSignature(AgentThrottleSignature.sign(
+                                evilKp.getPrivate(),
+                                AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW, evilPub)))
+                        .build(), otherTenantCaller)).getErrorCode());
+
+        // Authorized rotation while same singletonLock ("lock-v2") is active using previousKeyRotationSignature
+        KeyPair rotatedKp = AgentThrottleSignature.generateKeyPair();
+        String rotatedPub = AgentThrottleSignature.encodePublicKey(rotatedKp.getPublic());
+        String rotSig = AgentThrottleSignature.sign(
+                evilKp.getPrivate(), AgentThrottleSignature.keyRotationPayload("agent-sec-1", evilPub, rotatedPub));
+        assertNotNull(guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-sec-1").throttleSupported(true).meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync")).reportedAt(FIXED_NOW + 2000L).publicKey(rotatedPub)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        rotatedKp.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-sec-1", FIXED_NOW + 2000L, rotatedPub)))
+                .previousKeyRotationSignature(rotSig)
+                .build(), tenantAgentCaller));
+        assertEquals(rotatedPub, guardService.getAgentPublicKey("agent-sec-1"));
+        assertNull(guardService.getAgentPublicKey(" "));
+
+        // Policy without bound public key rejects agent stop evidence
+        ObjectId legacyOid = MongoUtils.toObjectId("65f000000000000000000988");
+        String legacyTaskId = legacyOid.toHexString();
+        mongo.ops().insert(TaskThrottlePolicyEntity.builder()
+                .id(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", legacyTaskId))
+                .tenantId("tenant-1").taskKind("sync").taskId(legacyTaskId)
+                .currentRunEpoch(1L).currentAgentId("agent-legacy-run").protectedRunActive(true)
+                .build());
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.submitStopEvidence(TaskThrottleStopEvidenceDto.builder()
+                        .taskId(legacyTaskId).oldAgentId("agent-legacy-run").oldRunEpoch(1L)
+                        .evidenceRef("no-key-ev").writeSettled(true).build(), false)).getErrorCode());
     }
 
     private void registerCompatibleAgent(String agentId) {

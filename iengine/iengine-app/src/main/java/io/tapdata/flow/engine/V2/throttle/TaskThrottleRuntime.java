@@ -1167,9 +1167,6 @@ public class TaskThrottleRuntime {
             String sourceNodeId,
             long batchSeq,
             boolean finalSlice) {
-        public AdmittedSourceSlice(List<T> events, CapacityLease lease, String sourceNodeId, long batchSeq) {
-            this(events, lease, sourceNodeId, batchSeq, true);
-        }
     }
 
     @FunctionalInterface

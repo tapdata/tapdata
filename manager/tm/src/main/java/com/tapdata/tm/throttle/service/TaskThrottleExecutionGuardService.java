@@ -44,6 +44,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Slf4j
 public class TaskThrottleExecutionGuardService {
 
+    private static final String ERR_NOT_AUTHORIZED = "NotAuthorized";
+
     private final MongoOperations mongo;
     private final Clock clock;
     private final AtomicLong deltaSeqClock = new AtomicLong(1L);
@@ -74,69 +76,33 @@ public class TaskThrottleExecutionGuardService {
             throw new BizException(ThrottleConstants.ERR_UNSUPPORTED_PATH, "agentId must not be blank");
         }
         if (caller != null && isWebUserSession(caller)) {
-            throw new BizException("NotAuthorized", "Web login sessions cannot register agent throttle capabilities");
+            throw new BizException(ERR_NOT_AUTHORIZED, "Web login sessions cannot register agent throttle capabilities");
         }
         String agentId = cap.getAgentId().trim();
         long now = clock.millis();
         long reportedAt = cap.getReportedAt() > 0L ? cap.getReportedAt() : now;
         String newPublicKey = isBlank(cap.getPublicKey()) ? null : cap.getPublicKey().trim();
 
-        if (cap.isThrottleSupported()) {
-            if (isBlank(newPublicKey) || !AgentThrottleSignature.isValidPublicKey(newPublicKey)) {
-                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
-                        "Throttle-capable agent registration requires a valid Ed25519 publicKey");
-            }
-            String capPayload = AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey);
-            if (!AgentThrottleSignature.verify(newPublicKey, capPayload, cap.getRegistrationSignature())) {
-                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
-                        "Agent capability registration signature verification failed");
-            }
-        } else if (!isBlank(newPublicKey)) {
-            if (!AgentThrottleSignature.isValidPublicKey(newPublicKey)
-                    || !AgentThrottleSignature.verify(
-                    newPublicKey,
-                    AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey),
-                    cap.getRegistrationSignature())) {
-                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
-                        "Agent capability registration signature verification failed");
-            }
-        }
+        validateCapabilitySignature(cap, agentId, reportedAt, newPublicKey);
 
         Query q = Query.query(Criteria.where("_id").is(agentId));
         AgentThrottleCapabilityEntity existing = mongo.findOne(q, AgentThrottleCapabilityEntity.class);
         Worker activeWorker = findActiveWorker(agentId);
 
-        if (caller != null && !caller.isRoot()) {
-            if (existing != null && !matchesOwner(existing.getOwnerTenantId(), existing.getOwnerUserId(), caller)) {
-                throw new BizException("NotAuthorized", "Caller is not authorized to register capabilities for agent " + agentId);
-            }
-            if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
-                throw new BizException("NotAuthorized", "Caller is not authorized for worker " + agentId);
-            }
-        }
+        verifyCapabilityOwnershipAndRotation(agentId, cap, caller, existing, activeWorker, newPublicKey);
 
-        if (existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)
-                && !existing.getPublicKey().equals(newPublicKey)) {
-            String activeLock = activeWorker == null ? null : activeWorker.getSingletonLock();
-            boolean sameRunningProcess = !isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock());
-            if (sameRunningProcess) {
-                String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
-                if (!AgentThrottleSignature.verify(existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature())) {
-                    throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
-                            "Cannot replace active agent public key without rotation signature or process restart");
-                }
-            }
-        }
-
-        String ownerUserId = caller != null && !isBlank(caller.getUserId())
-                ? caller.getUserId().trim()
-                : (existing != null ? existing.getOwnerUserId() : (activeWorker != null ? activeWorker.getUserId() : null));
-        String ownerTenantId = caller != null && !isBlank(caller.getCustomerId())
-                ? caller.getCustomerId().trim()
-                : (existing != null ? existing.getOwnerTenantId() : (activeWorker != null ? activeWorker.getCustomId() : null));
-        String sessionLock = (activeWorker != null && !isBlank(activeWorker.getSingletonLock()))
-                ? activeWorker.getSingletonLock().trim()
-                : (existing != null ? existing.getWorkerSessionLock() : null);
+        String ownerUserId = firstNonBlank(
+                caller == null ? null : caller.getUserId(),
+                existing == null ? null : existing.getOwnerUserId(),
+                activeWorker == null ? null : activeWorker.getUserId());
+        String ownerTenantId = firstNonBlank(
+                caller == null ? null : caller.getCustomerId(),
+                existing == null ? null : existing.getOwnerTenantId(),
+                activeWorker == null ? null : activeWorker.getCustomId());
+        String sessionLock = firstNonBlank(
+                activeWorker == null ? null : activeWorker.getSingletonLock(),
+                existing == null ? null : existing.getWorkerSessionLock(),
+                null);
 
         Update u = new Update()
                 .set("_id", agentId)
@@ -156,6 +122,61 @@ public class TaskThrottleExecutionGuardService {
                 .set("workerSessionLock", sessionLock);
         mongo.upsert(q, u, AgentThrottleCapabilityEntity.class);
         return mongo.findOne(q, AgentThrottleCapabilityEntity.class);
+    }
+
+    private static void validateCapabilitySignature(
+            AgentThrottleCapabilities cap, String agentId, long reportedAt, String newPublicKey) {
+        if (cap.isThrottleSupported() && isBlank(newPublicKey)) {
+            throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                    "Throttle-capable agent registration requires a valid Ed25519 publicKey");
+        }
+        if (isBlank(newPublicKey)) {
+            return;
+        }
+        String capPayload = AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey);
+        if (!AgentThrottleSignature.isValidPublicKey(newPublicKey)
+                || !AgentThrottleSignature.verify(newPublicKey, capPayload, cap.getRegistrationSignature())) {
+            throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                    "Agent capability registration signature verification failed");
+        }
+    }
+
+    private static void verifyCapabilityOwnershipAndRotation(
+            String agentId,
+            AgentThrottleCapabilities cap,
+            UserDetail caller,
+            AgentThrottleCapabilityEntity existing,
+            Worker activeWorker,
+            String newPublicKey) {
+        if (caller != null && !caller.isRoot()) {
+            if (existing != null && !matchesOwner(existing.getOwnerTenantId(), existing.getOwnerUserId(), caller)) {
+                throw new BizException(ERR_NOT_AUTHORIZED, "Caller is not authorized to register capabilities for agent " + agentId);
+            }
+            if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
+                throw new BizException(ERR_NOT_AUTHORIZED, "Caller is not authorized for worker " + agentId);
+            }
+        }
+        if (existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)
+                && !existing.getPublicKey().equals(newPublicKey)) {
+            String activeLock = activeWorker == null ? null : activeWorker.getSingletonLock();
+            if (!isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock())) {
+                String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
+                if (!AgentThrottleSignature.verify(existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature())) {
+                    throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                            "Cannot replace active agent public key without rotation signature or process restart");
+                }
+            }
+        }
+    }
+
+    private static String firstNonBlank(String a, String b, String c) {
+        if (!isBlank(a)) {
+            return a.trim();
+        }
+        if (!isBlank(b)) {
+            return b.trim();
+        }
+        return !isBlank(c) ? c.trim() : null;
     }
 
     public String getAgentPublicKey(String agentId) {
@@ -216,7 +237,7 @@ public class TaskThrottleExecutionGuardService {
             boolean operatorManual,
             UserDetail caller) {
         if (!operatorManual && caller != null && isWebUserSession(caller)) {
-            throw new BizException("NotAuthorized",
+            throw new BizException(ERR_NOT_AUTHORIZED,
                     "Web login sessions cannot submit agent stop evidence; use manual operator stop-evidence API");
         }
         if (dto == null || isBlank(dto.getTaskId()) || isBlank(dto.getOldAgentId())
@@ -237,20 +258,8 @@ public class TaskThrottleExecutionGuardService {
         String normalizedAgentId = dto.getOldAgentId().trim();
         TaskThrottlePolicyEntity policy = findPolicyByTaskId(normalizedTaskId);
 
-        if (!operatorManual && caller != null && !caller.isRoot()) {
-            if (taskService != null && ObjectId.isValid(normalizedTaskId)) {
-                TaskDto accessible = taskService.checkExistById(new ObjectId(normalizedTaskId), caller);
-                if (accessible == null) {
-                    throw new BizException("NotAuthorized", "Caller is not authorized to access task " + normalizedTaskId);
-                }
-            }
-            if (policy != null && !isBlank(policy.getTenantId()) && !matchesTenant(policy.getTenantId(), caller)) {
-                throw new BizException("NotAuthorized", "Caller tenant does not match task throttle policy tenant");
-            }
-            Worker activeWorker = findActiveWorker(normalizedAgentId);
-            if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
-                throw new BizException("NotAuthorized", "Caller is not authorized for agent " + normalizedAgentId);
-            }
+        if (!operatorManual) {
+            verifyAgentStopEvidenceCaller(normalizedTaskId, normalizedAgentId, policy, caller);
         }
 
         if (policy == null) {
@@ -555,6 +564,24 @@ public class TaskThrottleExecutionGuardService {
                 .set("stopGateReason", null)
                 .set("deltaSeq", nextDeltaSeq());
         return mongo.findAndModify(q, u, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
+    }
+
+    private void verifyAgentStopEvidenceCaller(
+            String normalizedTaskId, String normalizedAgentId, TaskThrottlePolicyEntity policy, UserDetail caller) {
+        if (caller == null || caller.isRoot()) {
+            return;
+        }
+        if (taskService != null && ObjectId.isValid(normalizedTaskId)
+                && taskService.checkExistById(new ObjectId(normalizedTaskId), caller) == null) {
+            throw new BizException(ERR_NOT_AUTHORIZED, "Caller is not authorized to access task " + normalizedTaskId);
+        }
+        if (policy != null && !isBlank(policy.getTenantId()) && !matchesTenant(policy.getTenantId(), caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED, "Caller tenant does not match task throttle policy tenant");
+        }
+        Worker activeWorker = findActiveWorker(normalizedAgentId);
+        if (activeWorker != null && !matchesOwner(activeWorker.getCustomId(), activeWorker.getUserId(), caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED, "Caller is not authorized for agent " + normalizedAgentId);
+        }
     }
 
     private Worker findActiveWorker(String agentId) {

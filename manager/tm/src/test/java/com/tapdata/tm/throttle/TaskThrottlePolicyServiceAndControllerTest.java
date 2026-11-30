@@ -348,6 +348,21 @@ class TaskThrottlePolicyServiceAndControllerTest {
         assertNotNull(singleView.getLiveStatus());
         assertTrue(singleView.getLiveStatus().isPolicyConfigured());
         assertEquals(Set.of(ThrottlePhase.CDC), singleView.getLiveStatus().getConfiguredPhases());
+
+        // Existing policy initially saved while stopped, then re-enabled while running -> activates protection & freezes agent public key
+        ObjectId stoppedThenRunOid = MongoUtils.toObjectId("65f000000000000000000109");
+        String stoppedThenRunId = stoppedThenRunOid.toHexString();
+        TaskDto stoppedTask = buildTask(stoppedThenRunOid, "sync", "initial_sync+cdc", null);
+        stoppedTask.setStatus(TaskDto.STATUS_STOP);
+        stoppedTask.setAgentId("agent-run-1");
+        when(taskService.checkExistById(eq(stoppedThenRunOid), eq(user))).thenReturn(stoppedTask);
+        controller.updatePolicy("sync", stoppedThenRunId, updateReq(0L, Map.of(
+                ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).build())));
+        stoppedTask.setStatus(TaskDto.STATUS_RUNNING);
+        TaskThrottlePolicyView activated = (TaskThrottlePolicyView) controller.updatePolicy("sync", stoppedThenRunId, updateReq(1L, Map.of(
+                ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(80L).build()))).getBody().getData();
+        assertTrue(activated.isProtectedRunActive());
+        assertEquals(runAgentPub, guardService.findPolicyByTaskId(stoppedThenRunId).getCurrentAgentPublicKey());
     }
 
     @Test

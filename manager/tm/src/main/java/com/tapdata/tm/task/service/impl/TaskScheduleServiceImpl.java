@@ -190,7 +190,7 @@ public class TaskScheduleServiceImpl implements TaskScheduleService {
             }
             sendStartMsg(taskDto.getId().toHexString(), taskDto.getAgentId(), user);
             startMsgSent = true;
-        } catch (RuntimeException | Error ex) {
+        } catch (RuntimeException ex) {
             if (!startMsgSent && !epochReleased) {
                 releaseProtectedEpochIfNeeded(throttleDecision, taskDto,
                         "Scheduling failed before start message sent: " + ex.getMessage());

@@ -1225,6 +1225,35 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 		return anyError;
 	}
 
+	private boolean runWithLockWhileRunning(ReentrantLock lock, Runnable action) {
+		boolean locked = false;
+		try {
+			while (isRunning()) {
+				try {
+					if (lock.tryLock(1L, TimeUnit.SECONDS)) {
+						locked = true;
+						break;
+					}
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					return false;
+				}
+			}
+			if (!locked || !isRunning()) {
+				return false;
+			}
+			action.run();
+			return true;
+		} finally {
+			if (locked) {
+				try {
+					lock.unlock();
+				} catch (Exception ignored) {
+				}
+			}
+		}
+	}
+
 	protected TapStreamReadConsumer<?, Object> generateStreamReadConsumer(ConnectorNode connectorNode, PDKMethodInvoker pdkMethodInvoker) {
 		StreamReadConsumer consumer = StreamReadConsumer.create((events, offsetObj) -> {
 			TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
@@ -1284,140 +1313,84 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 
 			// Throttled/metered path: serialize concurrent streamRead callbacks per source node without holding sourceRunnerLock
 			// during rate/capacity waits, and commit streamOffsetObj atomically in the final slice's sourceRunnerLock section.
-			boolean lockedCallback = false;
+			final List<TapEvent> incomingEvents = events;
 			try {
-				while (isRunning()) {
-					try {
-						if (streamReadCallbackLock.tryLock(1L, TimeUnit.SECONDS)) {
-							lockedCallback = true;
-							break;
-						}
-					} catch (InterruptedException e) {
-						Thread.currentThread().interrupt();
-						break;
-					}
-				}
-				if (!lockedCallback || !isRunning()) {
-					return;
-				}
-				List<TapEvent> preparedEvents = null;
-				boolean lockedForPrepare = false;
-				try {
-					while (isRunning()) {
-						try {
-							if (sourceRunnerLock.tryLock(1L, TimeUnit.SECONDS)) {
-								lockedForPrepare = true;
-								break;
-							}
-						} catch (InterruptedException e) {
-							Thread.currentThread().interrupt();
-							break;
-						}
-					}
-					if (lockedForPrepare && events != null && !events.isEmpty()) {
-						CpuMemoryCollector.listening(getNode().getId(), events);
-						List<TapEvent> finalEvents = events;
-						Optional.ofNullable(this.streamReadBatchSizeConsumer).ifPresent(e -> e.accept(finalEvents));
-						HandlerUtil.sampleMemoryToTapEvent(events);
-						preparedEvents = events.stream().map(event -> {
-							if (null == event.getTime()) {
-								throw new NodeException("Invalid TapEvent, `TapEvent.time` should be NonNUll").context(getProcessorBaseContext()).event(event);
-							}
-							return cdcDelayCalculation.filterAndCalcDelay(event, times -> AspectUtils.executeAspect(SourceCDCDelayAspect.class, () -> new SourceCDCDelayAspect().delay(times).dataProcessorContext(dataProcessorContext)));
-						}).collect(Collectors.toList());
+				runWithLockWhileRunning(streamReadCallbackLock, () -> {
+					AtomicReference<List<TapEvent>> preparedEventsRef = new AtomicReference<>();
+					runWithLockWhileRunning(sourceRunnerLock, () -> {
+						if (incomingEvents != null && !incomingEvents.isEmpty()) {
+							CpuMemoryCollector.listening(getNode().getId(), incomingEvents);
+							Optional.ofNullable(this.streamReadBatchSizeConsumer).ifPresent(e -> e.accept(incomingEvents));
+							HandlerUtil.sampleMemoryToTapEvent(incomingEvents);
+							List<TapEvent> prepared = incomingEvents.stream().map(event -> {
+								if (null == event.getTime()) {
+									throw new NodeException("Invalid TapEvent, `TapEvent.time` should be NonNUll").context(getProcessorBaseContext()).event(event);
+								}
+								return cdcDelayCalculation.filterAndCalcDelay(event, times -> AspectUtils.executeAspect(SourceCDCDelayAspect.class, () -> new SourceCDCDelayAspect().delay(times).dataProcessorContext(dataProcessorContext)));
+							}).collect(Collectors.toList());
 
-						if (streamReadFuncAspect != null) {
-							AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_READ_COMPLETED).getStreamingReadCompleteConsumers(), preparedEvents);
+							if (streamReadFuncAspect != null) {
+								AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_READ_COMPLETED).getStreamingReadCompleteConsumers(), prepared);
+							}
+							setPartitionMasterTableId(prepared);
+							preparedEventsRef.set(prepared);
 						}
-						setPartitionMasterTableId(preparedEvents);
-					}
-				} finally {
-					if (lockedForPrepare) {
-						try {
-							sourceRunnerLock.unlock();
-						} catch (Exception ignored) {
-						}
-					}
-				}
+					});
 
-				if (preparedEvents != null && !preparedEvents.isEmpty()) {
-					String sourceNodeId = getNode() != null ? getNode().getId() : "";
-					AtomicBoolean anyEnqueued = new AtomicBoolean(false);
-					TaskThrottleRuntime.AdmitOutcome admitOutcome = throttleRuntime.admitSourceBatch(
-							sourceNodeId,
-							resolveThrottleEndpointId(),
-							ThrottlePhase.CDC,
-							preparedEvents,
-							HazelcastSourcePdkDataNode::throttleTableNormalizer,
-							() -> !isRunning(),
-							slice -> {
-								boolean lockedForEnqueue = false;
-								try {
-									while (isRunning()) {
-										try {
-											if (sourceRunnerLock.tryLock(1L, TimeUnit.SECONDS)) {
-												lockedForEnqueue = true;
-												break;
-											}
-										} catch (InterruptedException e) {
-											Thread.currentThread().interrupt();
-											break;
+					List<TapEvent> preparedEvents = preparedEventsRef.get();
+					if (preparedEvents != null && !preparedEvents.isEmpty()) {
+						String sourceNodeId = getNode() != null ? getNode().getId() : "";
+						AtomicBoolean anyEnqueued = new AtomicBoolean(false);
+						TaskThrottleRuntime.AdmitOutcome admitOutcome = throttleRuntime.admitSourceBatch(
+								sourceNodeId,
+								resolveThrottleEndpointId(),
+								ThrottlePhase.CDC,
+								preparedEvents,
+								HazelcastSourcePdkDataNode::throttleTableNormalizer,
+								() -> !isRunning(),
+								slice -> {
+									boolean dispatched = runWithLockWhileRunning(sourceRunnerLock, () -> {
+										Object sliceOffset = slice.finalSlice() ? offsetObj : null;
+										List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, sliceOffset);
+										if (logger.isDebugEnabled()) {
+											logger.debug("Stream read {} of events, {}", slice.events().size(), LoggerUtils.sourceNodeMessage(getConnectorNode()));
 										}
-									}
-									if (!isRunning() || !lockedForEnqueue) {
+										if (streamReadFuncAspect != null)
+											AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_PROCESS_COMPLETED).getStreamingProcessCompleteConsumers(), tapdataEvents);
+										if (CollectionUtils.isNotEmpty(tapdataEvents)) {
+											String leaseId = slice.lease() != null ? slice.lease().getLeaseId() : null;
+											for (TapdataEvent ev : tapdataEvents) {
+												TaskThrottleRuntime.attachLeaseInfo(ev, leaseId, slice.sourceNodeId(), slice.batchSeq());
+												this.enqueue(ev);
+											}
+											anyEnqueued.set(true);
+										}
+										if (slice.finalSlice() && anyEnqueued.get()) {
+											syncProgress.setStreamOffsetObj(offsetObj);
+										}
+										if (CollectionUtils.isNotEmpty(tapdataEvents) && streamReadFuncAspect != null) {
+											AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_ENQUEUED).getStreamingEnqueuedConsumers(), tapdataEvents);
+										}
+										if (slice.finalSlice() && anyEnqueued.get()) {
+											PDKInvocationMonitor.invokerRetrySetter(pdkMethodInvoker);
+										}
+									});
+									if (!dispatched) {
 										throw new TaskThrottleRuntime.SliceDispatchCancelledException(
 												"Source CDC slice dispatch cancelled before enqueue");
 									}
-									Object sliceOffset = slice.finalSlice() ? offsetObj : null;
-									List<TapdataEvent> tapdataEvents = wrapTapdataEvent(slice.events(), SyncStage.CDC, sliceOffset);
-									if (logger.isDebugEnabled()) {
-										logger.debug("Stream read {} of events, {}", slice.events().size(), LoggerUtils.sourceNodeMessage(getConnectorNode()));
-									}
-									if (streamReadFuncAspect != null)
-										AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_PROCESS_COMPLETED).getStreamingProcessCompleteConsumers(), tapdataEvents);
-									if (CollectionUtils.isNotEmpty(tapdataEvents)) {
-										String leaseId = slice.lease() != null ? slice.lease().getLeaseId() : null;
-										for (TapdataEvent ev : tapdataEvents) {
-											TaskThrottleRuntime.attachLeaseInfo(ev, leaseId, slice.sourceNodeId(), slice.batchSeq());
-											this.enqueue(ev);
-										}
-										anyEnqueued.set(true);
-									}
-									if (slice.finalSlice() && anyEnqueued.get()) {
-										syncProgress.setStreamOffsetObj(offsetObj);
-									}
-									if (CollectionUtils.isNotEmpty(tapdataEvents) && streamReadFuncAspect != null) {
-										AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_ENQUEUED).getStreamingEnqueuedConsumers(), tapdataEvents);
-									}
-									if (slice.finalSlice() && anyEnqueued.get()) {
-										PDKInvocationMonitor.invokerRetrySetter(pdkMethodInvoker);
-									}
-								} finally {
-									if (lockedForEnqueue) {
-										try {
-											sourceRunnerLock.unlock();
-										} catch (Exception ignored) {
-										}
-									}
 								}
+						);
+						if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
+							if (pdkMethodInvoker != null) {
+								pdkMethodInvoker.cancelRetry();
 							}
-					);
-					if (admitOutcome == TaskThrottleRuntime.AdmitOutcome.FENCED_OR_STOPPED && throttleRuntime.isFenced()) {
-						if (pdkMethodInvoker != null) {
-							pdkMethodInvoker.cancelRetry();
+							throw throttleRuntime.buildFencedException("Source CDC read");
 						}
-						throw throttleRuntime.buildFencedException("Source CDC read");
 					}
-				}
+				});
 			} catch (Throwable throwable) {
 				errorHandle(throwable, "Error processing incremental data, error: " + throwable.getMessage());
-			} finally {
-				if (lockedCallback) {
-					try {
-						streamReadCallbackLock.unlock();
-					} catch (Exception ignored) {
-					}
-				}
 			}
 		}).stateListener((oldState, newState) -> {
 			if (null != newState && StreamReadConsumer.STATE_STREAM_READ_STARTED == newState) {
