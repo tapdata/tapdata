@@ -100,6 +100,7 @@ import io.tapdata.flow.engine.V2.monitor.MonitorManager;
 import io.tapdata.flow.engine.V2.monitor.impl.PartitionTableMonitor;
 import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
 import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryService;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionOneByOneFunctionProxy;
@@ -1128,7 +1129,19 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             }
         } catch (Throwable throwable) {
             if (throwable instanceof TableMonitor.MetadataQueryException) {
-                TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext()).start();
+                // Task retry can only resume from CDC; failing here during snapshot would stop the task.
+                if (null == syncProgress || !SyncStage.CDC.name().equals(syncProgress.getSyncStage())) {
+                    obsLogger.warn("Source table metadata query failed before CDC, will retry next scan: {}", throwable.getMessage());
+                    return;
+                }
+                TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
+                boolean startedHere = null == taskRetryService.getStartRetryTimeMs();
+                taskRetryService.start();
+                // A skipped error does not restart the task, so the scheduler would never reset this retry window.
+                if (null == errorHandle(throwable, throwable.getMessage()) && startedHere) {
+                    taskRetryService.reset();
+                }
+                return;
             }
             errorHandle(throwable, throwable.getMessage());
         }
