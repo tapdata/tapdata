@@ -140,6 +140,40 @@ class PartitionMetadataFailureTest {
         }
     }
 
+    @Test
+    void failureLatchedBeforeRestartIsDiscardedWithoutLosingEvents() throws Exception {
+        TableMonitor monitor = newMonitor();
+        monitor.tableResult.add("recreated");
+        ConnectorNode node = mock(ConnectorNode.class);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode(anyString())).thenReturn(node);
+        doThrow(new java.net.SocketException("old failure")).doNothing().when(monitor).monitor(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            Runnable scan = captureScan(monitor);
+            scan.run();
+            monitor.setAssociateId("new-source");
+            monitor.consume(result -> assertEquals(Collections.singletonList("recreated"), result.getAddList()));
+            scan.run();
+            verify(monitor, times(2)).monitor(node);
+            assertDoesNotThrow(() -> monitor.consume(result -> {}));
+        }
+    }
+
+    @Test
+    void failureIsLoggedEvenWhenConsumerIsDetached() {
+        TableMonitor monitor = newMonitor();
+        ObsLogger logger = (ObsLogger) ReflectionTestUtils.getField(monitor, "logger");
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            Runnable scan = captureScan(monitor);
+            scan.run();
+            scan.run();
+            verify(logger).warn(eq("Source table metadata query failed; awaiting task error handling"), any(Exception.class));
+        }
+    }
+
     private TableMonitor newMonitor() {
         TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
         ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));

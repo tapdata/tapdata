@@ -13,7 +13,6 @@ import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryService;
 import io.tapdata.observable.logging.ObsLogger;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
-import org.mockito.InOrder;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.net.SocketException;
 import static org.mockito.Mockito.*;
@@ -33,50 +32,53 @@ class MetadataFailureRetryTest {
     @Test
     void snapshotStageFailureReportsError() {
         Fixture f = new Fixture(SyncStage.INITIAL_SYNC);
-        doReturn(new TapCodeException(TaskProcessorExCode_11.UNKNOWN_ERROR, f.failure))
-                .when(f.source).errorHandle(any(Throwable.class), anyString());
+        doAnswer(call -> {
+                    call.getArgument(2, Runnable.class).run();
+                    return new TapCodeException(TaskProcessorExCode_11.UNKNOWN_ERROR, f.failure);
+                })
+                .when(f.source).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             f.source.handleTableMonitorResult();
             verify(f.retry).start();
-            verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()));
+            verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()), any(Runnable.class));
         }
     }
 
     @Test
-    void skippedErrorResetsRetryWindowStartedHere() {
+    void skippedErrorDoesNotStartOrResetRetryWindow() {
         Fixture f = new Fixture(SyncStage.CDC);
-        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString());
+        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         when(f.retry.getStartRetryTimeMs()).thenReturn(null);
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             f.source.handleTableMonitorResult();
-            InOrder order = inOrder(f.retry, f.source);
-            order.verify(f.retry).start();
-            order.verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()));
-            order.verify(f.retry).reset();
+            verify(f.retry, never()).start();
+            verify(f.retry, never()).reset();
         }
     }
 
     @Test
     void skippedErrorKeepsRetryWindowStartedElsewhere() {
         Fixture f = new Fixture(SyncStage.CDC);
-        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString());
+        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         when(f.retry.getStartRetryTimeMs()).thenReturn(System.currentTimeMillis());
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             f.source.handleTableMonitorResult();
-            verify(f.retry).start();
+            verify(f.retry, never()).start();
             verify(f.retry, never()).reset();
         }
     }
 
     private void verifyRetry(boolean partitionOnly) {
         Fixture f = new Fixture(SyncStage.CDC, partitionOnly);
-        doReturn(new TapCodeException(TaskProcessorExCode_11.UNKNOWN_ERROR, f.failure))
-                .when(f.source).errorHandle(any(Throwable.class), anyString());
+        doAnswer(call -> {
+                    call.getArgument(2, Runnable.class).run();
+                    return new TapCodeException(TaskProcessorExCode_11.UNKNOWN_ERROR, f.failure);
+                })
+                .when(f.source).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             f.source.handleTableMonitorResult();
-            InOrder order = inOrder(f.retry, f.source);
-            order.verify(f.retry).start();
-            order.verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()));
+            verify(f.retry).start();
+            verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()), any(Runnable.class));
             verify(f.retry, never()).reset();
         }
     }

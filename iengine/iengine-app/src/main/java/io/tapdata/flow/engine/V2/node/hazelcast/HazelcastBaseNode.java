@@ -716,6 +716,11 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 	}
 
 	public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage) {
+		return errorHandle(throwable, errorMessage, () -> {});
+	}
+
+	/** Runs before stopping the job, only when the error is not skipped. */
+	public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage, Runnable beforeStop) {
 		if (null == clientMongoOperator) {
 			clientMongoOperator = initClientMongoOperator();
 		}
@@ -754,6 +759,7 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 		}
 		try {
 			if (globalErrorIsNull()) {
+				beforeStop.run();
 				this.error = currentEx;
 				getErrorMessage(errorMessage, currentEx);
 				saveErrorEvent(taskDto.getErrorEvents(), errorEvent.get(),taskDto.getId(),skipError);

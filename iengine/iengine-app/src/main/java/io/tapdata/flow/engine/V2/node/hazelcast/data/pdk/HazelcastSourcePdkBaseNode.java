@@ -1130,12 +1130,8 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
         } catch (Throwable throwable) {
             if (throwable instanceof TableMonitor.MetadataQueryException) {
                 TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
-                boolean startedHere = null == taskRetryService.getStartRetryTimeMs();
-                taskRetryService.start();
-                // A skipped error does not restart the task, so the scheduler would never reset this retry window.
-                if (null == errorHandle(throwable, throwable.getMessage()) && startedHere) {
-                    taskRetryService.reset();
-                }
+                // Report in every phase. If canTaskRetry() rejects INITIAL_SYNC, the scheduler sets RUN_ERROR.
+                errorHandle(throwable, throwable.getMessage(), taskRetryService::start);
                 return;
             }
             errorHandle(throwable, throwable.getMessage());

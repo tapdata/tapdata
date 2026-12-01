@@ -1577,6 +1577,32 @@ class HazelcastBaseNodeTest extends BaseHazelcastNodeTest {
 			assertEquals(ex, errorHandleException.getOriginalException());
 		}
 		@Test
+		void retryCallbackRunsBeforeJobStop() {
+			Job job = mock(Job.class);
+			Runnable beforeStop = mock(Runnable.class);
+			doReturn(job).when(hazelcastBaseNode).getJetJob(taskDto);
+			hazelcastBaseNode.errorHandle(new RuntimeException("metadata failure"), "metadata failure", beforeStop);
+			org.mockito.InOrder order = inOrder(beforeStop, hazelcastBaseNode);
+			order.verify(beforeStop).run();
+			order.verify(hazelcastBaseNode).getJetJob(taskDto);
+		}
+
+		@Test
+		void skippedErrorDoesNotRunRetryCallback() {
+			Runnable beforeStop = mock(Runnable.class);
+			Assertions.assertNull(hazelcastBaseNode.errorHandle(new TapCodeException("1001", "error1"), "error1", beforeStop));
+			verifyNoInteractions(beforeStop);
+		}
+
+		@Test
+		void existingErrorDoesNotRunRetryCallback() {
+			ReflectionTestUtils.setField(hazelcastBaseNode, "error", new TapCodeException("1"));
+			Runnable beforeStop = mock(Runnable.class);
+			hazelcastBaseNode.errorHandle(new RuntimeException("metadata failure"), "metadata failure", beforeStop);
+			verifyNoInteractions(beforeStop);
+		}
+
+		@Test
 		void testErrorHandleSkip() {
 			TapCodeException tapCodeException = new TapCodeException("1001","error1");
 			Assertions.assertNull(hazelcastBaseNode.errorHandle(tapCodeException,"error1"));

@@ -55,6 +55,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
 	private MetadataQueryException metadataFailure;
+	private String metadataFailureAssociateId;
 	private BooleanSupplier connectorRestarting;
 	protected Connections connections;
 
@@ -243,6 +244,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					// A stopped connector can fail an in-flight scan during a normal restart.
 					if (!isConnectorRestarting() && Objects.equals(scanAssociateId, associateId)) {
 						metadataFailure = new MetadataQueryException(exception);
+						metadataFailureAssociateId = scanAssociateId;
+						logger.warn("Source table metadata query failed; awaiting task error handling", exception);
+					} else {
+						logger.info("Ignoring metadata query failure from a restarting or replaced connector: " + scanAssociateId, exception);
 					}
 				}
 			} finally {
@@ -304,7 +309,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				if (metadataFailure != null) {
 					MetadataQueryException failure = metadataFailure;
 					metadataFailure = null;
-					throw failure;
+					if (Objects.equals(metadataFailureAssociateId, associateId)) {
+						throw failure;
+					}
+					logger.info("Discarding metadata failure from replaced connector: " + metadataFailureAssociateId, failure);
 				}
 				consumer.accept(tableResult);
 				tableResult.clear();
