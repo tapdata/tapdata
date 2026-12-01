@@ -459,6 +459,9 @@ public class UserController extends BaseController {
 
     @Operation(summary = "User logout")
     @PostMapping("/logout")
+    @Audited(value = AuditAction.LOGOUT,
+            objectId = "#root.getLoginUser()?.userId",
+            objectName = "#root.getLoginUser()?.username ?: #root.getLoginUser()?.email")
     public ResponseMessage<Long> logout(HttpServletRequest request) {
         AccessTokenResolution resolution = AccessTokenResolver.resolve(request, UrlTokenMode.from(urlTokenModeValue));
         if (resolution.isFound() && StringUtils.isNotBlank(resolution.getToken())) {
