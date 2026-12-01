@@ -32,6 +32,7 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -54,6 +55,9 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
+	// Bounds one complete metadata scan, not time spent waiting for the result consumer.
+	private static final long SCAN_TIMEOUT_NANOS = TimeUnit.MINUTES.toNanos(5);
+	private volatile long scanStartedNanos;
 	private MetadataQueryException metadataFailure;
 	private String metadataFailureAssociateId;
 	private BooleanSupplier connectorRestarting;
@@ -235,6 +239,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 						throw new IllegalStateException("Source connector node is unavailable: " + scanAssociateId);
 					}
 					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
+					scanStartedNanos = System.nanoTime();
 					monitor(connectorNode);
 				}
 			} catch (Exception exception) {
@@ -251,6 +256,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					}
 				}
 			} finally {
+				scanStartedNanos = 0L;
 				try {
 					lock.unlock();
 				} catch (Exception ignored) {
@@ -316,6 +322,13 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				}
 				consumer.accept(tableResult);
 				tableResult.clear();
+			} else {
+				long started = scanStartedNanos;
+				if (started != 0L && System.nanoTime() - started >= SCAN_TIMEOUT_NANOS
+						&& scanStartedNanos == started && !isConnectorRestarting()) {
+					// Even an old connector's blocked scan prevents this monitor from progressing.
+					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded 5 minutes"));
+				}
 			}
 		} catch (InterruptedException ignored) {
 		} finally {

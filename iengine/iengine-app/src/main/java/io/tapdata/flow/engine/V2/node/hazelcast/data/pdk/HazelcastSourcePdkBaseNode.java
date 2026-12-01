@@ -1128,13 +1128,19 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 });
             }
         } catch (Throwable throwable) {
-            if (throwable instanceof TableMonitor.MetadataQueryException) {
-                TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
-                // Report in every phase. If canTaskRetry() rejects INITIAL_SYNC, the scheduler sets RUN_ERROR.
-                errorHandle(throwable, throwable.getMessage(), taskRetryService::start);
-                return;
+            try {
+                if (throwable instanceof TableMonitor.MetadataQueryException) {
+                    TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
+                    // Report in every phase. If canTaskRetry() rejects INITIAL_SYNC, the scheduler sets RUN_ERROR.
+                    errorHandle(throwable, throwable.getMessage(), taskRetryService::start);
+                } else {
+                    errorHandle(throwable, throwable.getMessage());
+                }
+            } catch (Exception reportingFailure) {
+                // An escaping exception permanently cancels scheduleAtFixedRate consumption.
+                logger.warn("Failed to report table monitor error", reportingFailure);
+                logger.warn("Original table monitor error", throwable);
             }
-            errorHandle(throwable, throwable.getMessage());
         }
     }
 

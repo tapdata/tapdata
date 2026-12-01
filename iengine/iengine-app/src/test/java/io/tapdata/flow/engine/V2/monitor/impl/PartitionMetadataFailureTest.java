@@ -174,6 +174,79 @@ class PartitionMetadataFailureTest {
         }
     }
 
+    @Test
+    void blockedScanReportsTimeoutWithoutConsumingPartialEvents() throws Exception {
+        verifyBlockedScan(true, false, false);
+    }
+
+    @Test
+    void shortScanDoesNotReportTimeout() throws Exception {
+        verifyBlockedScan(false, false, false);
+    }
+
+    @Test
+    void normalRestartSuppressesScanTimeout() throws Exception {
+        verifyBlockedScan(true, true, false);
+    }
+
+    @Test
+    void oldScanStillBlockingAfterReplacementReportsTimeout() throws Exception {
+        verifyBlockedScan(true, false, true);
+    }
+
+    @Test
+    void consumerLockContentionDoesNotReportScanTimeout() throws Exception {
+        TableMonitor monitor = newMonitor();
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        monitor.lock.lock();
+        try {
+            executor.submit(() -> monitor.consume(result -> fail("Lock held by another consumer")))
+                    .get(5, TimeUnit.SECONDS);
+        } finally {
+            monitor.lock.unlock();
+            executor.shutdownNow();
+        }
+    }
+
+    private void verifyBlockedScan(boolean expired, boolean restarting, boolean replaced) throws Exception {
+        TableMonitor monitor = newMonitor();
+        monitor.tableResult.add("pending");
+        ConnectorNode node = mock(ConnectorNode.class);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode("source")).thenReturn(node);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        doAnswer(call -> {
+            assertNotEquals(0L, ReflectionTestUtils.getField(monitor, "scanStartedNanos"));
+            if (expired) {
+                ReflectionTestUtils.setField(monitor, "scanStartedNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(6));
+            }
+            monitor.setConnectorRestarting(() -> restarting);
+            if (replaced) {
+                monitor.setAssociateId("replacement");
+            }
+            executor.submit(() -> {
+                if (expired && !restarting) {
+                    TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
+                            () -> monitor.consume(result -> fail("Cannot consume an unfinished scan")));
+                    assertInstanceOf(java.util.concurrent.TimeoutException.class, failure.getCause());
+                } else {
+                    monitor.consume(result -> fail("Cannot consume an unfinished scan"));
+                }
+            }).get(5, TimeUnit.SECONDS);
+            return null;
+        }).when(monitor).monitor(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            captureScan(monitor).run();
+            verify(monitor).monitor(node);
+            assertEquals(0L, ReflectionTestUtils.getField(monitor, "scanStartedNanos"));
+            monitor.setConnectorRestarting(() -> false);
+            monitor.consume(result -> assertEquals(Collections.singletonList("pending"), result.getAddList()));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private TableMonitor newMonitor() {
         TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
         ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));

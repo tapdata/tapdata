@@ -16,6 +16,7 @@ import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.net.SocketException;
 import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.ArgumentMatchers.*;
 
 class MetadataFailureRetryTest {
@@ -68,6 +69,34 @@ class MetadataFailureRetryTest {
         }
     }
 
+    @Test
+    void errorHandlerFailureIsLoggedAndLaterTicksStillRun() {
+        Fixture f = new Fixture(SyncStage.CDC);
+        RuntimeException reportingFailure = new io.tapdata.flow.engine.V2.exception.ErrorHandleException(
+                new IllegalStateException("report failed"), f.failure);
+        doThrow(reportingFailure).doReturn(null).when(f.source)
+                .errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
+        try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
+            assertDoesNotThrow(f.source::handleTableMonitorResult);
+            assertDoesNotThrow(f.source::handleTableMonitorResult);
+            verify(f.source, times(2)).errorHandle(same(f.failure), anyString(), any(Runnable.class));
+            verify(f.logger).warn("Failed to report table monitor error", reportingFailure);
+            verify(f.logger).warn("Original table monitor error", f.failure);
+        }
+    }
+
+    @Test
+    void retryServiceLookupFailureIsLoggedWithoutCancellingConsumer() {
+        Fixture f = new Fixture(SyncStage.CDC);
+        NullPointerException unavailable = new NullPointerException("retry config unavailable");
+        when(f.factory.getTaskRetryService(f.context)).thenThrow(unavailable);
+        try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
+            assertDoesNotThrow(f.source::handleTableMonitorResult);
+            verify(f.logger).warn("Failed to report table monitor error", unavailable);
+            verify(f.logger).warn("Original table monitor error", f.failure);
+        }
+    }
+
     private void verifyRetry(boolean partitionOnly) {
         Fixture f = new Fixture(SyncStage.CDC, partitionOnly);
         doAnswer(call -> {
@@ -86,6 +115,7 @@ class MetadataFailureRetryTest {
     private static class Fixture {
         final HazelcastSourcePdkBaseNode source = mock(HazelcastSourcePdkBaseNode.class, CALLS_REAL_METHODS);
         final ObsLogger obsLogger = mock(ObsLogger.class);
+        final org.apache.logging.log4j.Logger logger = mock(org.apache.logging.log4j.Logger.class);
         final ProcessorBaseContext context = mock(ProcessorBaseContext.class);
         final TaskRetryFactory factory = mock(TaskRetryFactory.class);
         final TaskRetryService retry = mock(TaskRetryService.class);
@@ -100,6 +130,7 @@ class MetadataFailureRetryTest {
             MonitorManager manager = mock(MonitorManager.class);
             ReflectionTestUtils.setField(source, "monitorManager", manager);
             ReflectionTestUtils.setField(source, "obsLogger", obsLogger);
+            ReflectionTestUtils.setField(source, "logger", logger);
             SyncProgress syncProgress = new SyncProgress();
             syncProgress.setSyncStage(stage.name());
             ReflectionTestUtils.setField(source, "syncProgress", syncProgress);
