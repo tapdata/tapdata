@@ -49,6 +49,17 @@ public class CustomQueryConfig implements Serializable {
     public static class MatchedRow implements Serializable {
         private Map<String, Object> resultKey;
         private List<MatchedField> fields = new ArrayList<>();
+
+        private void writeObject(java.io.ObjectOutputStream out) throws java.io.IOException {
+            out.writeObject(serializableSampleValue(resultKey));
+            out.writeObject(fields == null ? null : new ArrayList<>(fields));
+        }
+
+        @SuppressWarnings("unchecked")
+        private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException {
+            resultKey = (Map<String, Object>) in.readObject();
+            fields = (List<MatchedField>) in.readObject();
+        }
     }
 
     @Data
@@ -58,6 +69,40 @@ public class CustomQueryConfig implements Serializable {
         private Object sourceValue;
         private Object targetValue;
         private boolean withinTolerance;
+
+        private void writeObject(java.io.ObjectOutputStream out) throws java.io.IOException {
+            out.writeObject(sourceField);
+            out.writeObject(targetField);
+            out.writeObject(serializableSampleValue(sourceValue));
+            out.writeObject(serializableSampleValue(targetValue));
+            out.writeBoolean(withinTolerance);
+        }
+
+        private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException {
+            sourceField = (String) in.readObject();
+            targetField = (String) in.readObject();
+            sourceValue = in.readObject();
+            targetValue = in.readObject();
+            withinTolerance = in.readBoolean();
+        }
+    }
+
+    /** Normalize dynamic containers only for Java serialization; JSON/query values stay unchanged. */
+    private static Serializable serializableSampleValue(Object value) throws java.io.NotSerializableException {
+        if (value instanceof Map<?, ?> map) {
+            LinkedHashMap<Serializable, Serializable> copy = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copy.put(serializableSampleValue(entry.getKey()), serializableSampleValue(entry.getValue()));
+            }
+            return copy;
+        }
+        if (value instanceof List<?> list) {
+            ArrayList<Serializable> copy = new ArrayList<>();
+            for (Object item : list) copy.add(serializableSampleValue(item));
+            return copy;
+        }
+        if (value == null || value instanceof Serializable) return (Serializable) value;
+        throw new java.io.NotSerializableException(value.getClass().getName());
     }
 
     @Data

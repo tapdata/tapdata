@@ -42,4 +42,39 @@ class CustomQueryToleranceContractTest {
                     () -> config("\"role\":\"compare\",\"absoluteTolerance\":\"" + value + "\""));
         }
     }
+    @Test void matchedSamplesPreserveNestedValuesThroughJavaAndJsonSerialization() throws Exception {
+        var field = new CustomQueryConfig.MatchedField();
+        field.setSourceField("amount");
+        field.setTargetField("total");
+        // AbstractList itself is not Serializable; the contract must copy containers.
+        var nested = new java.util.AbstractList<Object>() {
+            @Override
+            public Object get(int index) { return index == 0 ? null : "12345678901234567890.123450"; }
+            @Override
+            public int size() { return 2; }
+        };
+        field.setSourceValue(java.util.Map.of("items", nested));
+        field.setTargetValue(null);
+        field.setWithinTolerance(true);
+        var row = new CustomQueryConfig.MatchedRow();
+        row.setResultKey(java.util.Map.of("id", 7, "nested", nested));
+        row.setFields(List.of(field));
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.ObjectOutputStream(bytes)) {
+            output.writeObject(row);
+        }
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            assertEquals(row, input.readObject());
+        }
+        var mapper = new ObjectMapper();
+        var json = mapper.writeValueAsString(row);
+        assertEquals(row, mapper.readValue(json, CustomQueryConfig.MatchedRow.class));
+        assertTrue(mapper.readTree(json).get("fields").get(0).get("sourceValue").get("items").isArray());
+        assertNull(field.getTargetValue());
+        // Opaque query values must not fail comparison merely when a sample is collected.
+        field.setSourceValue(new Object());
+        try (var output = new java.io.ObjectOutputStream(new java.io.ByteArrayOutputStream())) {
+            assertThrows(java.io.NotSerializableException.class, () -> output.writeObject(field));
+        }
+    }
 }
