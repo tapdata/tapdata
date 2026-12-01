@@ -20,6 +20,7 @@ public class Stats {
     private long differentFields;
     private boolean bothEmpty;
     private java.util.List<CustomQueryConfig.MatchedRow> matchedSamples;
+    private boolean matchedSamplesOmitted;
     private CustomQueryConfig.SideSummary sourceQuery;
     private CustomQueryConfig.SideSummary targetQuery;
     private CustomQueryConfig customQueryConfig;
