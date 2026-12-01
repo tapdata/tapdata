@@ -628,20 +628,36 @@ class JsonFilePatchTest {
     }
 
     @Test
-    void shouldDropConflictingDifferentNamedIndexWithSameKeyBeforeCreatingTargetIndex() {
+    void shouldSplitCreateIndexesAndPreserveConflictingIndexOnIndexOptionsConflictInStrictTrackedMode() {
         MongoTemplate mongoTemplate = mock(MongoTemplate.class);
         mockCollectionIndexes(mongoTemplate, "UserLogs", List.of(
                 new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
                 new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId")
         ));
-        when(mongoTemplate.executeCommand(anyString())).thenReturn(new Document("ok", 1.0d));
+
+        MongoCommandException optionsConflictEx = new MongoCommandException(
+                new BsonDocument("ok", new BsonDouble(0.0))
+                        .append("code", new BsonInt32(85))
+                        .append("codeName", new BsonString("IndexOptionsConflict"))
+                        .append("errmsg", new BsonString("Index already exists with a different name: eventId")),
+                new ServerAddress("127.0.0.1", 27017)
+        );
+        when(mongoTemplate.executeCommand(anyString())).thenAnswer(invocation -> {
+            String cmd = invocation.getArgument(0, String.class);
+            if (cmd.contains("\"eventId_1\"")) {
+                throw new RuntimeException("wrapped spring data exception", optionsConflictEx);
+            }
+            return new Document("ok", 1.0d);
+        });
 
         String script = """
                 [
                   {
                     "createIndexes": "UserLogs",
                     "indexes": [
-                      { "name": "eventId_1", "key": { "eventId": 1 }, "background": true, "sparse": true }
+                      { "name": "eventId_1", "key": { "eventId": 1 }, "background": true, "sparse": true },
+                      { "name": "operationId_1_timestamp_1", "key": { "operationId": 1, "timestamp": 1 }, "background": true, "sparse": true },
+                      { "name": "type_1_timestamp_-1_eventId_-1", "key": { "type": 1, "timestamp": -1, "eventId": -1 }, "background": true }
                     ]
                   }
                 ]
@@ -650,11 +666,157 @@ class JsonFilePatchTest {
         assertDoesNotThrow(() -> newPatch(mongoTemplate, script).run());
 
         ArgumentCaptor<String> commands = ArgumentCaptor.forClass(String.class);
-        verify(mongoTemplate, times(2)).executeCommand(commands.capture());
-        String dropCmd = commands.getAllValues().get(0);
-        String createCmd = commands.getAllValues().get(1);
-        assertTrue(dropCmd.contains("dropIndexes") && dropCmd.contains("\"eventId\"") && !dropCmd.contains("\"eventId_1\""));
-        assertTrue(createCmd.contains("createIndexes") && createCmd.contains("\"eventId_1\""));
+        verify(mongoTemplate, times(4)).executeCommand(commands.capture());
+        List<String> executed = commands.getAllValues();
+        assertTrue(executed.stream().noneMatch(cmd -> cmd.contains("dropIndexes")));
+        assertTrue(executed.get(0).contains("\"eventId_1\"") && executed.get(0).contains("\"operationId_1_timestamp_1\""));
+        assertTrue(executed.get(1).contains("\"eventId_1\"") && !executed.get(1).contains("\"operationId_1_timestamp_1\""));
+        assertTrue(executed.get(2).contains("\"operationId_1_timestamp_1\"") && !executed.get(2).contains("\"eventId_1\""));
+        assertTrue(executed.get(3).contains("\"type_1_timestamp_-1_eventId_-1\"") && !executed.get(3).contains("\"eventId_1\""));
+    }
+
+    @Test
+    void shouldSplitAndTolerateIndexKeySpecsConflictDocumentWithoutResendingSingleIndex() {
+        // 多索引批次遇到 ok=0/code=86 返回时拆单重试，放行其余无冲突索引
+        MongoTemplate batchTemplate = mock(MongoTemplate.class);
+        mockCollectionIndexes(batchTemplate, "UserLogs", List.of(
+                new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
+                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId")
+        ));
+        Document conflictDoc = new Document("ok", 0.0d)
+                .append("code", 86)
+                .append("codeName", "IndexKeySpecsConflict")
+                .append("errmsg", "existing index has same key with different specs");
+        when(batchTemplate.executeCommand(anyString())).thenAnswer(invocation -> {
+            String cmd = invocation.getArgument(0, String.class);
+            return cmd.contains("\"eventId_1\"") ? conflictDoc : new Document("ok", 1.0d);
+        });
+
+        String multiScript = """
+                [
+                  {
+                    "createIndexes": "UserLogs",
+                    "indexes": [
+                      { "name": "eventId_1", "key": { "eventId": 1 }, "background": true, "sparse": true },
+                      { "name": "operationId_1_timestamp_1", "key": { "operationId": 1, "timestamp": 1 }, "background": true, "sparse": true }
+                    ]
+                  }
+                ]
+                """;
+        assertDoesNotThrow(() -> newPatch(batchTemplate, multiScript).run());
+        ArgumentCaptor<String> batchCommands = ArgumentCaptor.forClass(String.class);
+        verify(batchTemplate, times(3)).executeCommand(batchCommands.capture());
+        assertTrue(batchCommands.getAllValues().stream().noneMatch(cmd -> cmd.contains("dropIndexes")));
+        assertTrue(batchCommands.getAllValues().get(2).contains("\"operationId_1_timestamp_1\"")
+                && !batchCommands.getAllValues().get(2).contains("\"eventId_1\""));
+
+        // 单索引批次遇到 85/86 时直接 warn 保留现场索引，不重复重发
+        MongoTemplate singleTemplate = mock(MongoTemplate.class);
+        mockCollectionIndexes(singleTemplate, "AuditOperations", List.of(
+                new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
+                new Document("v", 2).append("key", new Document("createdAt", 1)).append("name", "createdAt_1")
+        ));
+        when(singleTemplate.executeCommand(anyString())).thenReturn(conflictDoc);
+
+        String singleScript = """
+                [
+                  {
+                    "createIndexes": "AuditOperations",
+                    "indexes": [
+                      { "name": "createdAt_ttl", "key": { "createdAt": 1 }, "expireAfterSeconds": 604800, "background": true }
+                    ]
+                  }
+                ]
+                """;
+        assertDoesNotThrow(() -> newPatch(singleTemplate, singleScript).run());
+        verify(singleTemplate, times(1)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldStillThrowNonConflictErrorEncounteredDuringSingleIndexRetryInStrictTrackedMode() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        mockCollectionIndexes(mongoTemplate, "UserLogs", List.of(
+                new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
+                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId")
+        ));
+        MongoCommandException optionsConflictEx = new MongoCommandException(
+                new BsonDocument("ok", new BsonDouble(0.0))
+                        .append("code", new BsonInt32(85))
+                        .append("codeName", new BsonString("IndexOptionsConflict"))
+                        .append("errmsg", new BsonString("Index already exists with a different name: eventId")),
+                new ServerAddress("127.0.0.1", 27017)
+        );
+        when(mongoTemplate.executeCommand(anyString())).thenAnswer(invocation -> {
+            String cmd = invocation.getArgument(0, String.class);
+            if (cmd.contains("\"eventId_1\"")) {
+                throw optionsConflictEx;
+            }
+            if (cmd.contains("\"type_1_timestamp_-1_eventId_-1\"")) {
+                return new Document("ok", 0.0d)
+                        .append("code", 10107)
+                        .append("codeName", "NotWritablePrimary")
+                        .append("errmsg", "not primary");
+            }
+            return new Document("ok", 1.0d);
+        });
+
+        String script = """
+                [
+                  {
+                    "createIndexes": "UserLogs",
+                    "indexes": [
+                      { "name": "eventId_1", "key": { "eventId": 1 }, "background": true, "sparse": true },
+                      { "name": "operationId_1_timestamp_1", "key": { "operationId": 1, "timestamp": 1 }, "background": true, "sparse": true },
+                      { "name": "type_1_timestamp_-1_eventId_-1", "key": { "type": 1, "timestamp": -1, "eventId": -1 }, "background": true }
+                    ]
+                  }
+                ]
+                """;
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> newPatch(mongoTemplate, script).run());
+        assertTrue(ex.getMessage().contains("NotWritablePrimary"));
+        verify(mongoTemplate, times(4)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldPreserveDifferentNamedExistingIndexWithoutDroppingInUntrackedHistoricalMode() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        mockCollectionIndexes(mongoTemplate, "UserLogs", List.of(
+                new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
+                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId")
+        ));
+        when(mongoTemplate.executeCommand(anyString())).thenAnswer(invocation -> {
+            String cmd = invocation.getArgument(0, String.class);
+            if (cmd.contains("\"eventId_1\"")) {
+                return new Document("ok", 0.0d).append("code", 85).append("codeName", "IndexOptionsConflict");
+            }
+            return new Document("ok", 1.0d);
+        });
+
+        String script = """
+                [
+                  {
+                    "createIndexes": "UserLogs",
+                    "indexes": [
+                      { "name": "eventId_1", "key": { "eventId": 1 }, "background": true, "sparse": true },
+                      { "name": "operationId_1_timestamp_1", "key": { "operationId": 1, "timestamp": 1 }, "background": true, "sparse": true }
+                    ]
+                  }
+                ]
+                """;
+
+        JsonFilePatch historicalPatch = new JsonFilePatch(
+                new PatchType(AppType.DAAS, PatchTypeEnums.Script),
+                PatchVersion.valueOf("4.25-1"),
+                "4.25-1.json",
+                script,
+                Collections.emptyMap(),
+                mongoTemplate
+        );
+        assertDoesNotThrow(historicalPatch::run);
+        ArgumentCaptor<String> commands = ArgumentCaptor.forClass(String.class);
+        verify(mongoTemplate, times(3)).executeCommand(commands.capture());
+        assertTrue(commands.getAllValues().stream().noneMatch(cmd -> cmd.contains("dropIndexes")));
     }
 
     @Test
@@ -690,14 +852,15 @@ class JsonFilePatchTest {
         MongoTemplate mongoTemplate = mock(MongoTemplate.class);
         mockCollectionIndexes(mongoTemplate, "UserLogs", List.of(
                 new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
-                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "legacy_event")
+                new Document("v", 2).append("key", new Document("legacyFlag", 1)).append("name", "explicit_old"),
+                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId_1")
         ));
 
         MongoCommandException indexNotFoundEx = new MongoCommandException(
                 new BsonDocument("ok", new BsonDouble(0.0))
                         .append("code", new BsonInt32(27))
                         .append("codeName", new BsonString("IndexNotFound"))
-                        .append("errmsg", new BsonString("index not found with name [legacy_event]")),
+                        .append("errmsg", new BsonString("index not found with name [explicit_old]")),
                 new ServerAddress("127.0.0.1", 27017)
         );
         when(mongoTemplate.executeCommand(anyString()))
@@ -705,12 +868,12 @@ class JsonFilePatchTest {
                 .thenReturn(new Document("ok", 0.0d)
                         .append("code", 27)
                         .append("codeName", "IndexNotFound")
-                        .append("errmsg", "index not found with name [explicit_old]"))
+                        .append("errmsg", "index not found with name [eventId_1]"))
                 .thenReturn(new Document("ok", 1.0d));
 
         String script = """
                 [
-                  { "dropIndexes": "UserLogs", "index": "legacy_event" },
+                  { "dropIndexes": "UserLogs", "index": "explicit_old" },
                   {
                     "createIndexes": "UserLogs",
                     "indexes": [
@@ -729,7 +892,7 @@ class JsonFilePatchTest {
         MongoTemplate mongoTemplate = mock(MongoTemplate.class);
         mockCollectionIndexes(mongoTemplate, "UserLogs", List.of(
                 new Document("v", 2).append("key", new Document("_id", 1)).append("name", "_id_"),
-                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "legacy_event")
+                new Document("v", 2).append("key", new Document("eventId", 1)).append("name", "eventId_1")
         ));
         when(mongoTemplate.executeCommand(anyString()))
                 .thenReturn(new Document("ok", 0.0d)
