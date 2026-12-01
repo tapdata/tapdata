@@ -92,6 +92,7 @@ class PartitionMetadataFailureTest {
         TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
         ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));
         monitor.tableResult = TableMonitor.TableResult.create();
+        monitor.removeTables = new HashSet<>();
         monitor.lock = new ReentrantLock();
         monitor.threadPool = mock(ScheduledExecutorService.class);
         monitor.associateId = "old-source";
@@ -142,6 +143,7 @@ class PartitionMetadataFailureTest {
             TableMonitor monitor = mock(type, CALLS_REAL_METHODS);
             ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));
             monitor.tableResult = TableMonitor.TableResult.create();
+            monitor.removeTables = new HashSet<>();
             monitor.lock = new ReentrantLock();
             monitor.threadPool = mock(ScheduledExecutorService.class);
             monitor.associateId = "old-source";
@@ -183,7 +185,6 @@ class PartitionMetadataFailureTest {
                 verify(monitor, times(1)).monitor(oldNode);
                 monitor.tableResult.add("stale");
                 monitor.setAssociateId("new-source");
-                assertTrue(monitor.tableResult.getAddList().isEmpty());
                 restarting.set(false);
                 scan.getValue().run();
                 List<String> added = new ArrayList<>();
@@ -192,6 +193,147 @@ class PartitionMetadataFailureTest {
                 assertFalse(monitor.lock.isLocked());
             }
         }
+    }
+
+    @Test
+    void reconnectDoesNotWaitForConsumerHoldingMonitorLock() throws Exception {
+        TableMonitor monitor = newMonitor();
+        ReentrantLock sourceLock = new ReentrantLock();
+        java.util.concurrent.CountDownLatch consuming = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        sourceLock.lock();
+        try {
+            java.util.concurrent.Future<?> consumer = executor.submit(() -> monitor.consume(result -> {
+                consuming.countDown();
+                sourceLock.lock();
+                try {
+                    assertEquals("new-source", monitor.associateId);
+                } finally {
+                    sourceLock.unlock();
+                }
+            }));
+            assertTrue(consuming.await(5, TimeUnit.SECONDS));
+            // This thread owns sourceLock; the consumer owns monitor.lock and waits for sourceLock.
+            assertTimeoutPreemptively(java.time.Duration.ofSeconds(2),
+                    () -> monitor.setAssociateId("new-source"));
+            sourceLock.unlock();
+            consumer.get(5, TimeUnit.SECONDS);
+        } finally {
+            if (sourceLock.isHeldByCurrentThread()) sourceLock.unlock();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void discardedDeletionIsRediscoveredAfterReconnectOrFailure() throws Exception {
+        for (boolean reconnect : Arrays.asList(true, false)) {
+            TableMonitor monitor = newMonitor();
+            monitor.connections = new com.tapdata.entity.Connections();
+            monitor.tapTableMap = mock(io.tapdata.schema.TapTableMap.class);
+            when(monitor.tapTableMap.keySet()).thenReturn(Collections.singleton("deleted"));
+            doReturn(Collections.emptyList()).when(monitor).partitionTableInfoSet(anySet(), anySet(), anyMap());
+            ConnectorNode node = mock(ConnectorNode.class);
+            doAnswer(call -> { call.getArgument(0, Runnable.class).run(); return null; })
+                    .when(node).applyClassLoaderContext(any(Runnable.class));
+            ConnectorFunctions functions = mock(ConnectorFunctions.class);
+            when(node.getConnectorFunctions()).thenReturn(functions);
+            java.util.concurrent.atomic.AtomicBoolean failQuery = new java.util.concurrent.atomic.AtomicBoolean(false);
+            when(functions.getGetTableNamesFunction()).thenReturn((context, batch, callback) -> {
+                if (failQuery.get()) throw new java.net.SocketException("Connection reset");
+                callback.accept(Collections.emptyList());
+            });
+            ConnectorNodeService service = mock(ConnectorNodeService.class);
+            when(service.getConnectorNode(anyString())).thenReturn(node);
+            try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+                nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+                Runnable scan = captureScan(monitor);
+                scan.run();
+                assertEquals(Collections.singletonList("deleted"), monitor.tableResult.getRemoveList());
+                if (reconnect) {
+                    monitor.setAssociateId("new-source");
+                } else {
+                    failQuery.set(true);
+                    scan.run();
+                    assertThrows(TableMonitor.MetadataQueryException.class, () -> monitor.consume(result -> fail()));
+                    failQuery.set(false);
+                }
+                scan.run();
+                List<String> deleted = new ArrayList<>();
+                monitor.consume(result -> deleted.addAll(result.getRemoveList()));
+                assertEquals(Collections.singletonList("deleted"), deleted);
+                scan.run();
+                monitor.consume(result -> assertTrue(result.getRemoveList().isEmpty()));
+            }
+        }
+    }
+
+    @Test
+    void reportedFailureAllowsNextScanToRecoverWithoutReconnect() throws Exception {
+        TableMonitor monitor = newMonitor();
+        ConnectorNode node = mock(ConnectorNode.class);
+        doThrow(new java.io.IOException("socket failed")).doAnswer(call -> {
+            monitor.tableResult.add("recovered");
+            return null;
+        }).when(monitor).monitor(node);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode(anyString())).thenReturn(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            Runnable scan = captureScan(monitor);
+            scan.run();
+            scan.run();
+            verify(monitor, times(1)).monitor(node);
+            assertThrows(TableMonitor.MetadataQueryException.class, () -> monitor.consume(result -> fail()));
+            // Simulate the caller keeping the task alive after reporting the failure.
+            scan.run();
+            monitor.consume(result -> assertEquals(Collections.singletonList("recovered"), result.getAddList()));
+        }
+    }
+
+    @Test
+    void scanCompletingAfterReconnectCannotPublishOldResultsOrFailure() throws Exception {
+        for (boolean failScan : Arrays.asList(true, false)) {
+            TableMonitor monitor = newMonitor();
+            ConnectorNode node = mock(ConnectorNode.class);
+            doAnswer(call -> {
+                // Reconnect finishes while the old query is still in flight.
+                monitor.setAssociateId("new-source");
+                monitor.tableResult.add("stale").remove("deleted");
+                monitor.removeTables.add("deleted");
+                if (failScan) throw new java.io.IOException("old pool closed");
+                return null;
+            }).when(monitor).monitor(node);
+            ConnectorNodeService service = mock(ConnectorNodeService.class);
+            when(service.getConnectorNode("source")).thenReturn(node);
+            try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+                nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+                captureScan(monitor).run();
+                monitor.consume(result -> {
+                    assertTrue(result.getAddList().isEmpty());
+                    assertTrue(result.getRemoveList().isEmpty());
+                });
+                assertFalse(monitor.removeTables.contains("deleted"));
+            }
+        }
+    }
+
+    private TableMonitor newMonitor() {
+        TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));
+        monitor.tableResult = TableMonitor.TableResult.create();
+        monitor.removeTables = new HashSet<>();
+        monitor.lock = new ReentrantLock();
+        monitor.threadPool = mock(ScheduledExecutorService.class);
+        monitor.associateId = "source";
+        return monitor;
+    }
+
+    private Runnable captureScan(TableMonitor monitor) {
+        monitor.start();
+        ArgumentCaptor<Runnable> scan = ArgumentCaptor.forClass(Runnable.class);
+        verify(monitor.threadPool).scheduleAtFixedRate(scan.capture(), eq(0L),
+                eq(TableMonitor.PERIOD_SECOND), eq(TimeUnit.SECONDS));
+        return scan.getValue();
     }
 
     private static <T extends Throwable> T findCause(Throwable failure, Class<T> type) {
@@ -272,11 +414,11 @@ class PartitionMetadataFailureTest {
             assertTrue(monitor.tableResult.getAddList().isEmpty());
             assertTrue(monitor.tableResult.getRemoveList().isEmpty());
             assertFalse(monitor.lock.isLocked());
-            // A subsequent scheduled tick must not hide the error or publish partial results.
+            // Once reported, a subsequent tick may retry, but must report a fresh failure.
             scan.getValue().run();
-            assertSame(failure, assertThrows(TableMonitor.MetadataQueryException.class,
+            assertNotSame(failure, assertThrows(TableMonitor.MetadataQueryException.class,
                     () -> monitor.consume(consumer)));
-            verify(query, times(1)).query(any(), anyList(), any());
+            verify(query, times(2)).query(any(), anyList(), any());
         }
     }
 }

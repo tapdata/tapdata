@@ -50,7 +50,9 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public static final String TAG = TableMonitor.class.getSimpleName();
 	public static final int BATCH_SIZE = 100;
 	protected TapTableMap<String, TapTable> tapTableMap;
-	protected String associateId;
+	protected volatile String associateId;
+	private volatile Object resetVersion;
+	private Object appliedResetVersion;
 	protected ReentrantLock lock;
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
@@ -230,6 +232,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 						break;
 					}
 				}
+				applyConnectorReset();
 				if (!isConnectorRestarting() && metadataFailure == null) {
 					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
 					// Connector restarts temporarily remove the old node before publishing the new ID.
@@ -247,7 +250,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					if (!isConnectorRestarting()) {
 						metadataFailure = new MetadataQueryException(exception);
 					}
-					tableResult.clear();
+					discardPendingResults();
 				}
 			} finally {
 				try {
@@ -305,8 +308,11 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				if (isConnectorRestarting()) {
 					return;
 				}
+				applyConnectorReset();
 				if (metadataFailure != null) {
-					throw metadataFailure;
+					MetadataQueryException failure = metadataFailure;
+					metadataFailure = null;
+					throw failure;
 				}
 				consumer.accept(tableResult);
 				tableResult.clear();
@@ -385,14 +391,24 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		return connectorRestarting != null && connectorRestarting.getAsBoolean();
 	}
 
-	public void setAssociateId(String associateId) {
-		lock.lock();
-		try {
-			this.associateId = associateId;
+	// Called only while holding the monitor lock. Never acquire this lock from the restart path.
+	private void applyConnectorReset() {
+		Object version = resetVersion;
+		if (version != appliedResetVersion) {
 			metadataFailure = null;
-			tableResult.clear();
-		} finally {
-			lock.unlock();
+			discardPendingResults();
+			appliedResetVersion = version;
 		}
+	}
+
+	private void discardPendingResults() {
+		// Deleted tables must remain eligible for rediscovery until their event is consumed.
+		removeTables.removeAll(tableResult.getRemoveList());
+		tableResult.clear();
+	}
+
+	public void setAssociateId(String associateId) {
+		this.associateId = associateId;
+		resetVersion = new Object();
 	}
 }
