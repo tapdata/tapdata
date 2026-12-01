@@ -293,10 +293,11 @@ class PatchesRunnerIT {
             defaultTemplate.getCollection("Version").insertOne(new Document()
                     .append("type", "daas_script_version")
                     .append("version", "4.25-3"));
-            // 预置同 key 但不同名且选项不等价的历史索引（非 sparse 的 eventId 与无 TTL 的 createdAt_1）
+            // 预置真正触发 MongoDB 85 (IndexOptionsConflict) 的同 key 异名历史索引：
+            // UserLogs 上同为 sparse:true 但多了 unique:true 的 eventId，以及 AuditOperations 上无 TTL 的 createdAt_1
             defaultTemplate.getCollection("UserLogs").createIndex(
                     new Document("eventId", 1),
-                    new IndexOptions().name("eventId"));
+                    new IndexOptions().name("eventId").sparse(true).unique(true));
             defaultTemplate.getCollection("AuditOperations").createIndex(
                     new Document("createdAt", 1),
                     new IndexOptions().name("createdAt_1"));
@@ -305,6 +306,9 @@ class PatchesRunnerIT {
             List<String> executedCommands = runPatchesAndCaptureCommands(uri, defaultTemplate, obsTemplate);
             assertTrue(executedCommands.stream().noneMatch(cmd -> cmd.contains("dropIndexes")),
                     "Conflicting different-named existing indexes must not be dropped: " + executedCommands);
+            assertTrue(executedCommands.stream()
+                    .filter(cmd -> cmd.contains("createIndexes") && cmd.contains("\"UserLogs\""))
+                    .count() >= 4, "Batch createIndexes hitting 85 should fall back to per-index execution");
 
             List<Document> userLogIndexDocs = defaultTemplate.getCollection("UserLogs").listIndexes().into(new ArrayList<>());
             Set<String> userLogIndexNames = userLogIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
@@ -314,7 +318,8 @@ class PatchesRunnerIT {
                     .findFirst()
                     .orElse(null);
             assertNotNull(preservedEventId);
-            assertNull(preservedEventId.get("sparse"), "Preserved legacy index options must remain unchanged");
+            assertEquals(Boolean.TRUE, preservedEventId.getBoolean("unique"), "Preserved legacy index options must remain unchanged");
+            assertEquals(Boolean.TRUE, preservedEventId.getBoolean("sparse"), "Preserved legacy index options must remain unchanged");
             assertFalse(userLogIndexNames.contains("eventId_1"), "Conflicting target index 'eventId_1' should be skipped");
             // 关键防连坐断言：与 eventId_1 同在一个 createIndexes 数组中的后两条无冲突索引必须真实建成
             assertTrue(userLogIndexNames.containsAll(List.of(
