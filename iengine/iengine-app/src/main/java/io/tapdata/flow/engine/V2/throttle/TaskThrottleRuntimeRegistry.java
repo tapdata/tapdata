@@ -193,6 +193,18 @@ public class TaskThrottleRuntimeRegistry {
         return taskId == null ? null : getInstance().getActive(taskId);
     }
 
+    public static String resolveEndpointId(
+            com.tapdata.entity.task.context.DataProcessorContext dataProcessorContext,
+            com.tapdata.tm.commons.dag.Node<?> node) {
+        var conn = dataProcessorContext != null ? dataProcessorContext.getConnections() : null;
+        var connId = conn != null ? conn.getId() : null;
+        if (connId != null) {
+            return String.valueOf(connId);
+        }
+        String nodeId = node != null ? node.getId() : null;
+        return nodeId != null ? nodeId : "";
+    }
+
     /**
      * Fences the current runtime in place without removing it from {@code activeRuntimes} and
      * without emitting a write-settled stop evidence. Any surviving node that resolves the runtime

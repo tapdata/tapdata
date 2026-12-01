@@ -1657,6 +1657,18 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertEquals(4L, eoRt.getAggregator().snapshotAndRollWindow().stream()
                 .filter(s -> s.getDirection() == ThrottleDirection.OUTPUT)
                 .mapToLong(TaskThrottleTelemetrySample::getAdmittedEvents).sum());
+
+        // #9: resolveEndpointId prefers connections.id, falls back to node.id, and handles nulls cleanly
+        com.tapdata.entity.Connections conn = new com.tapdata.entity.Connections();
+        conn.setId("conn-ep-9");
+        DataProcessorContext ctxWithConn = DataProcessorContext.newBuilder()
+                .withTaskDto(guardTask)
+                .withNode(tgtNode)
+                .withConnections(conn)
+                .build();
+        assertEquals("conn-ep-9", TaskThrottleRuntimeRegistry.resolveEndpointId(ctxWithConn, tgtNode));
+        assertEquals("tgt-r9", TaskThrottleRuntimeRegistry.resolveEndpointId(tgtCtx, tgtNode));
+        assertEquals("", TaskThrottleRuntimeRegistry.resolveEndpointId(null, null));
     }
 
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {

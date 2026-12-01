@@ -208,6 +208,9 @@ public final class CapacityLease {
             }
             long prevForTarget = ackedByTarget.getOrDefault(targetNodeId, 0L);
             long nextForTarget = Math.min(initialRecords, prevForTarget + completedEvents);
+            if (nextForTarget > prevForTarget) {
+                observedBehindAtNanos = 0L;
+            }
             ackedByTarget.put(targetNodeId, nextForTarget);
 
             long minAcrossTargets = initialRecords;
@@ -222,6 +225,8 @@ public final class CapacityLease {
             if (effectiveDelta == 0L) {
                 return new long[]{0L, 0L, 0L, 0L};
             }
+        } else {
+            observedBehindAtNanos = 0L;
         }
 
         long releaseBytes;

@@ -312,4 +312,87 @@ class InFlightBudgetAndLeaseTest {
         assertTrue(pool.canPotentiallyFit(3_500L, 30L, 10L));
         assertTrue(pool.tryReserve("w1", 500L, 1L, 1L, false, true));
     }
+
+    @Test
+    void runKeyIsolatesPoolWaitersAcrossPlaceholderAndFormalEpochs() {
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(1_000L, 100L, 20L, 0L, MonotonicClock.SYSTEM);
+        // Occupy 800B so only 200B remain
+        assertTrue(pool.tryReserve("holder", 800L, 10L, 1L, false, false));
+
+        InFlightBudget epoch0 = new InFlightBudget(
+                new TaskRunKey("t1", "migrate", "task-upgrade", 0L), pool, 1_000L, 100L, 20L, 0L);
+        InFlightBudget epoch1 = new InFlightBudget(
+                new TaskRunKey("t1", "migrate", "task-upgrade", 1L), pool, 1_000L, 100L, 20L, 0L);
+
+        // Both epoch=0 and epoch=1 for the same taskId enqueue distinct waiters in the shared pool
+        assertNull(epoch0.tryAcquireLease(500L, 5L, 1L, "src", true));
+        assertNull(epoch1.tryAcquireLease(500L, 5L, 1L, "src", true));
+        assertEquals(2, pool.snapshot().waitingTaskCount());
+
+        // Retiring placeholder epoch=0 must cancel ONLY epoch=0's waiter, preserving epoch=1's waiter
+        epoch0.invalidateAndReclaimAll();
+        assertEquals(1, pool.snapshot().waitingTaskCount());
+
+        // Once capacity returns, epoch=1 acquires immediately and clears the wait queue
+        pool.release(800L, 10L, 1L, false);
+        CapacityLease lease1 = epoch1.tryAcquireLease(500L, 5L, 1L, "src", true);
+        assertNotNull(lease1);
+        assertEquals(0, pool.snapshot().waitingTaskCount());
+        assertTrue(lease1.release(lease1.getHolderVersion()));
+        assertEquals(0L, pool.snapshot().totalReservedBytes());
+    }
+
+    @Test
+    void partialProgressResetsLagTimerAndPreventsPrematureReclaimForSlowConcurrentPartition() {
+        AtomicLong nanoClock = new AtomicLong(1_000_000L);
+        MonotonicClock clock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return nanoClock.get();
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return TimeUnit.NANOSECONDS.toMillis(nanoClock.get());
+            }
+        };
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(100_000L, 1_000L, 100L, 0L, clock);
+        InFlightBudget budget = new InFlightBudget(new TaskRunKey("t1", "sync", "task-slow-partition", 1L),
+                pool, 50_000L, 500L, 50L, 0L, 0.80d, 0.60d, clock, TimeUnit.SECONDS.toNanos(30L));
+
+        CapacityLease slowLease = budget.tryAcquireLease(1_000L, 10L, 1L, "src", "src-1", 1L, false);
+        CapacityLease fastLease = budget.tryAcquireLease(500L, 5L, 1L, "src", "src-1", 2L, false);
+        assertNotNull(slowLease);
+        assertNotNull(fastLease);
+
+        // First observation starts lag timer at t=0
+        assertEquals(0, budget.flushOlderLeasesForSource("src-1", 2L));
+        assertFalse(slowLease.isReleased());
+
+        // At t=+20s: slow batch makes partial progress -> resets observedBehindAtNanos
+        nanoClock.addAndGet(TimeUnit.SECONDS.toNanos(20L));
+        assertTrue(slowLease.ackProcessedEvents(2L));
+        assertEquals(0, budget.flushOlderLeasesForSource("src-1", 2L));
+        assertFalse(slowLease.isReleased());
+
+        // At t=+45s (25s since reset, >30s total since first observation): still protected!
+        nanoClock.addAndGet(TimeUnit.SECONDS.toNanos(25L));
+        assertEquals(0, budget.flushOlderLeasesForSource("src-1", 2L));
+        assertFalse(slowLease.isReleased());
+        assertEquals(800L + 500L, budget.snapshot().usedBytes());
+
+        // Another partial progress at t=+45s resets the grace timer again
+        assertTrue(slowLease.ackProcessedEvents(2L));
+        assertEquals(0, budget.flushOlderLeasesForSource("src-1", 2L));
+
+        // After progress genuinely stops for >30s (+31s), sweep reclaims the stalled remainder
+        nanoClock.addAndGet(TimeUnit.SECONDS.toNanos(31L));
+        assertEquals(1, budget.flushOlderLeasesForSource("src-1", 2L));
+        assertTrue(slowLease.isReleased());
+        assertEquals(500L, budget.snapshot().usedBytes());
+
+        assertTrue(fastLease.ackProcessedEvents(5L));
+        assertEquals(0L, budget.snapshot().usedBytes());
+        assertEquals(0L, pool.snapshot().totalReservedBytes());
+    }
 }

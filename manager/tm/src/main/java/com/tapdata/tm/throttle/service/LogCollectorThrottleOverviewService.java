@@ -119,14 +119,19 @@ public class LogCollectorThrottleOverviewService {
                     }
                 }
                 Map<String, Boolean> enabledMap = loadThrottleEnabledMap(visibleIds);
+                Map<String, TaskThrottleLiveStatusView> liveMap = telemetryService.evaluateLiveStatuses(new ArrayList<>(visibleIds));
                 long nowMs = clock.millis();
 
                 for (TaskDto consumer : authorized) {
-                    if (consumer == null || consumer.getId() == null) {
+                    var consumerId = consumer != null ? consumer.getId() : null;
+                    if (consumerId == null) {
                         continue;
                     }
-                    String cid = consumer.getId().toHexString();
-                    TaskThrottleLiveStatusView live = telemetryService.evaluateLiveStatus(cid);
+                    String cid = consumerId.toHexString();
+                    TaskThrottleLiveStatusView live = liveMap.get(cid);
+                    if (live == null) {
+                        live = telemetryService.evaluateLiveStatus(cid);
+                    }
                     TaskThrottleTelemetryEntity outTelemetry = findLatestTelemetry(cid, ThrottlePhase.CDC, ThrottleDirection.OUTPUT);
                     LogCollectorThrottleOverviewView.DirectionSnapshot outSnap = toDirectionSnapshot(outTelemetry);
 

@@ -15,6 +15,7 @@ import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
+import com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
 import com.tapdata.tm.worker.entity.Worker;
 import lombok.extern.slf4j.Slf4j;
@@ -730,13 +731,36 @@ public class TaskThrottleExecutionGuardService {
         }
     }
 
+    /**
+     * Allocates a globally monotonic delta sequence number across all TM instances using MongoDB
+     * atomic {@code $inc}, independent of individual TM wall clocks. Falls back to an in-process
+     * monotonic generator only when MongoDB is absent (unit tests with null/un-stubbed mongo).
+     */
+    public static long nextGlobalDeltaSeq(MongoOperations mongoOps, Clock clock) {
+        if (mongoOps != null) {
+            try {
+                TaskThrottleSequenceEntity seqDoc = mongoOps.findAndModify(
+                        Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
+                        new Update().inc("seq", 1L),
+                        FindAndModifyOptions.options().upsert(true).returnNew(true),
+                        TaskThrottleSequenceEntity.class);
+                if (seqDoc != null && seqDoc.getSeq() > 0L) {
+                    return seqDoc.getSeq();
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Allocate Mongo global deltaSeq failed, falling back to local monotonic seq: {}", ex.getMessage());
+            }
+        }
+        return nextSharedDeltaSeq(clock);
+    }
+
     public static long nextSharedDeltaSeq(Clock clock) {
         long ts = (clock == null ? Clock.systemUTC() : clock).millis() * 1000L;
         return SHARED_DELTA_SEQ_CLOCK.accumulateAndGet(ts, (cur, proposed) -> Math.max(cur + 1L, proposed));
     }
 
     private long nextDeltaSeq() {
-        return nextSharedDeltaSeq(clock);
+        return nextGlobalDeltaSeq(mongo, clock);
     }
 
     private static boolean isBlank(String s) {

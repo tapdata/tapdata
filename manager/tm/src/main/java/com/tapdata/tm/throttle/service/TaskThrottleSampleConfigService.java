@@ -7,6 +7,8 @@ import com.tapdata.tm.throttle.dto.TaskThrottleSampleConfigView;
 import com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -112,36 +114,11 @@ public class TaskThrottleSampleConfigService {
     public TaskThrottleSampleConfigView updateInterval(Object rawInterval) {
         int validSeconds = validateIntervalValue(rawInterval);
         long now = clock.millis();
-        long persistedBase = readPersistedVersion();
-        long base = Math.max(configVersion.get(), Math.max(1L, persistedBase));
-        long nextVersion = base + 1L;
-        configVersion.accumulateAndGet(nextVersion, Math::max);
-        long effectiveVersion = configVersion.get();
-
-        if (mongo != null) {
-            Query query = Query.query(Criteria.where("key").is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL));
-            Update update = new Update()
-                    .set("key", ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
-                    .set("category", "Job")
-                    .set("category_sort", 20)
-                    .set("sort", 30)
-                    .set("scope", "global")
-                    .set("key_label", "Incremental data size sampling interval")
-                    .set("documentation", "Sampling refresh interval (seconds) for CDC table x DML sizing")
-                    .set("default_value", String.valueOf(ThrottleConstants.DEFAULT_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS))
-                    .set("value", String.valueOf(validSeconds))
-                    .set("hot_reloading", true)
-                    .set("user_visible", true)
-                    .set("min", ThrottleConstants.MIN_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS)
-                    .set("max", ThrottleConstants.MAX_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS)
-                    .set("throttle_config_version", effectiveVersion)
-                    .set("last_update", (int) (now / 1000L));
-            mongo.upsert(query, update, Settings.class);
-        }
-
+        long effectiveVersion = persistIntervalAtomically(validSeconds, now, true);
+        configVersion.accumulateAndGet(effectiveVersion, Math::max);
         this.cachedIntervalSeconds = validSeconds;
         this.lastUpdatedAt = now;
-        return getConfigView();
+        return buildConfigView(validSeconds, effectiveVersion, now);
     }
 
     /**
@@ -150,37 +127,104 @@ public class TaskThrottleSampleConfigService {
     public void validateAndAdvanceVersion(Object rawValue) {
         int valid = validateIntervalValue(rawValue);
         long now = clock.millis();
-        long persistedBase = readPersistedVersion();
-        long nextVersion = Math.max(configVersion.get(), Math.max(1L, persistedBase)) + 1L;
-        configVersion.accumulateAndGet(nextVersion, Math::max);
-        long effectiveVersion = configVersion.get();
-        if (mongo != null) {
-            Query query = Query.query(Criteria.where("key").is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL));
-            mongo.upsert(query, new Update()
-                    .set("key", ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
-                    .set("value", String.valueOf(valid))
-                    .set("throttle_config_version", effectiveVersion)
-                    .set("last_update", (int) (now / 1000L)), Settings.class);
-        }
+        long effectiveVersion = persistIntervalAtomically(valid, now, false);
+        configVersion.accumulateAndGet(effectiveVersion, Math::max);
         cachedIntervalSeconds = valid;
         lastUpdatedAt = now;
     }
 
-    private long readPersistedVersion() {
+    /**
+     * Atomically advances {@code throttle_config_version} via MongoDB {@code $inc} so concurrent
+     * updates across multiple TM instances never write duplicate config versions.
+     * On first initialization (when no document or no persisted version exists yet, default baseline is v1),
+     * atomically initializes to v2 so the first explicit update advances monotonically past the default v1.
+     */
+    private long persistIntervalAtomically(int validSeconds, long now, boolean includeFullMetadata) {
         if (mongo == null) {
-            return 0L;
+            return configVersion.incrementAndGet();
         }
-        Settings settings = mongo.findOne(
-                Query.query(Criteria.where("key").is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)),
-                Settings.class);
-        if (settings != null && settings.getThrottle_config_version() != null && settings.getThrottle_config_version() > 0L) {
-            return settings.getThrottle_config_version();
+        int lastUpdateSec = (int) (now / 1000L);
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Query incQuery = Query.query(Criteria.where("key")
+                    .is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
+                    .and("throttle_config_version").gte(1L));
+            Update incUpdate = buildIntervalUpdate(validSeconds, lastUpdateSec, includeFullMetadata)
+                    .inc("throttle_config_version", 1L);
+            Settings incremented = mongo.findAndModify(
+                    incQuery, incUpdate, FindAndModifyOptions.options().returnNew(true), Settings.class);
+            Long incrementedVersion = incremented != null ? incremented.getThrottle_config_version() : null;
+            if (incrementedVersion != null) {
+                return incrementedVersion;
+            }
+
+            // Document exists without throttle_config_version (legacy seed): initialize atomically to v2
+            Query legacyQuery = Query.query(Criteria.where("key")
+                    .is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
+                    .and("throttle_config_version").is(null));
+            Update initUpdate = buildIntervalUpdate(validSeconds, lastUpdateSec, includeFullMetadata)
+                    .set("throttle_config_version", 2L);
+            Settings initialized = mongo.findAndModify(
+                    legacyQuery, initUpdate, FindAndModifyOptions.options().returnNew(true), Settings.class);
+            Long initializedVersion = initialized != null ? initialized.getThrottle_config_version() : null;
+            if (initializedVersion != null) {
+                return initializedVersion;
+            }
+
+            // No document yet: create initial persisted document at v2 (if another TM races, retry via $inc)
+            Settings created = new Settings();
+            created.setId(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL);
+            created.setKey(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL);
+            created.setCategory("Job");
+            created.setCategory_sort(20);
+            created.setSort(30);
+            created.setScope("global");
+            created.setKey_label("Incremental data size sampling interval");
+            created.setDocumentation("Sampling refresh interval (seconds) for CDC table x DML sizing");
+            created.setDefault_value(String.valueOf(ThrottleConstants.DEFAULT_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS));
+            created.setValue(String.valueOf(validSeconds));
+            created.setHot_reloading(true);
+            created.setUser_visible(true);
+            created.setMin(ThrottleConstants.MIN_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS);
+            created.setMax(ThrottleConstants.MAX_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS);
+            created.setThrottle_config_version(2L);
+            created.setLast_update(lastUpdateSec);
+            try {
+                mongo.insert(created);
+                return 2L;
+            } catch (DuplicateKeyException ignored) {
+                // Another TM instance created the setting concurrently; retry with atomic $inc
+            }
         }
-        return 0L;
+        return configVersion.incrementAndGet();
+    }
+
+    private static Update buildIntervalUpdate(int validSeconds, int lastUpdateSec, boolean includeFullMetadata) {
+        Update update = new Update()
+                .set("key", ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
+                .set("value", String.valueOf(validSeconds))
+                .set("last_update", lastUpdateSec);
+        if (includeFullMetadata) {
+            update.set("category", "Job")
+                    .set("category_sort", 20)
+                    .set("sort", 30)
+                    .set("scope", "global")
+                    .set("key_label", "Incremental data size sampling interval")
+                    .set("documentation", "Sampling refresh interval (seconds) for CDC table x DML sizing")
+                    .set("default_value", String.valueOf(ThrottleConstants.DEFAULT_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS))
+                    .set("hot_reloading", true)
+                    .set("user_visible", true)
+                    .set("min", ThrottleConstants.MIN_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS)
+                    .set("max", ThrottleConstants.MAX_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS);
+        }
+        return update;
     }
 
     public TaskThrottleSampleConfigView getConfigView() {
         ConfigSnapshot snap = getCurrentConfig();
+        return buildConfigView(snap.intervalSeconds(), snap.configVersion(), snap.updatedAt());
+    }
+
+    private TaskThrottleSampleConfigView buildConfigView(int intervalSeconds, long version, long updatedAt) {
         List<TaskThrottleSampleConfigView.AgentSampleStatus> agentStatuses = new ArrayList<>();
         if (mongo != null) {
             List<AgentThrottleCapabilityEntity> caps = mongo.findAll(AgentThrottleCapabilityEntity.class);
@@ -194,8 +238,8 @@ public class TaskThrottleSampleConfigService {
                     if (!cap.isThrottleSupported() || !ThrottleConstants.METER_VERSION.equals(cap.getMeterVersion())) {
                         status = TaskThrottleSampleConfigView.STATUS_UNSUPPORTED_LEGACY;
                         reason = "Agent does not report compatible meterVersion " + ThrottleConstants.METER_VERSION;
-                    } else if (cap.getCdcSampleConfigVersion() >= snap.configVersion()
-                            && cap.getCdcSampleRefreshIntervalSeconds() == snap.intervalSeconds()) {
+                    } else if (cap.getCdcSampleConfigVersion() >= version
+                            && cap.getCdcSampleRefreshIntervalSeconds() == intervalSeconds) {
                         status = TaskThrottleSampleConfigView.STATUS_APPLIED;
                     } else {
                         status = TaskThrottleSampleConfigView.STATUS_APPLYING;
@@ -214,9 +258,9 @@ public class TaskThrottleSampleConfigService {
         }
         return TaskThrottleSampleConfigView.builder()
                 .key(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
-                .intervalSeconds(snap.intervalSeconds())
-                .configVersion(snap.configVersion())
-                .updatedAt(snap.updatedAt())
+                .intervalSeconds(intervalSeconds)
+                .configVersion(version)
+                .updatedAt(updatedAt)
                 .agentStatuses(agentStatuses)
                 .build();
     }

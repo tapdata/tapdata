@@ -1,6 +1,7 @@
 package com.tapdata.tm.throttle.service;
 
 import com.tapdata.tm.throttle.entity.TaskThrottleChangeLogEntity;
+import com.tapdata.tm.throttle.entity.TaskThrottleLiveStatusEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity;
 import com.tapdata.tm.throttle.entity.TaskThrottleTelemetryEntity;
@@ -30,6 +31,7 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
     static final String IDX_CHANGELOG_DEDUP_KEY = "idx_throttle_changelog_dedup_key";
     static final String IDX_CHANGELOG_TASK_ID_OCCURRED_AT = "idx_throttle_changelog_task_id_occurred_at";
     static final String IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED = "idx_throttle_stop_evidence_task_epoch_consumed";
+    static final String IDX_LIVE_STATUS_EXPIRE_AT_TTL = "idx_throttle_live_status_expire_at_ttl";
 
     private final MongoOperations mongo;
 
@@ -90,6 +92,13 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
                         .on("oldRunEpoch", Sort.Direction.ASC)
                         .on("consumed", Sort.Direction.ASC)
                         .named(IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleLiveStatusEntity.class,
+                IDX_LIVE_STATUS_EXPIRE_AT_TTL,
+                new Index().on("expireAt", Sort.Direction.ASC)
+                        .named(IDX_LIVE_STATUS_EXPIRE_AT_TTL)
+                        .expire(0L, TimeUnit.SECONDS)
                         .background());
     }
 

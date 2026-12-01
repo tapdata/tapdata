@@ -204,6 +204,30 @@ final class InMemoryMongoOperations {
                 return toEntity(returnNew ? after : before, clazz);
             }
         }
+        if (opts != null && opts.isUpsert()) {
+            Document doc = new Document();
+            for (Map.Entry<String, Object> e : criteria.entrySet()) {
+                if (!(e.getValue() instanceof Map<?, ?>)) {
+                    doc.put(e.getKey(), normalizeVal(e.getValue()));
+                }
+            }
+            applyUpdate(doc, update, clazz);
+            Object idVal = doc.get("_id");
+            if (idVal == null) {
+                String idField = resolveIdField(clazz);
+                idVal = doc.get(idField);
+                if (idVal == null) {
+                    idVal = UUID.randomUUID().toString();
+                }
+                doc.put("_id", String.valueOf(idVal));
+            }
+            String idField = resolveIdField(clazz);
+            if (!"_id".equals(idField) && !doc.containsKey(idField)) {
+                doc.put(idField, doc.get("_id"));
+            }
+            table.put(String.valueOf(doc.get("_id")), doc);
+            return opts.isReturnNew() ? toEntity(doc, clazz) : null;
+        }
         return null;
     }
 
@@ -332,6 +356,16 @@ final class InMemoryMongoOperations {
                 } else if (idField != null && idField.equals(k)) {
                     target.put("_id", v);
                 }
+            }
+        }
+        Object incObj = upd.get("$inc");
+        if (incObj instanceof Map<?, ?> incMap) {
+            for (Map.Entry<?, ?> e : incMap.entrySet()) {
+                String k = String.valueOf(e.getKey());
+                long delta = e.getValue() instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(e.getValue()));
+                Object prev = target.get(k);
+                long prevVal = prev instanceof Number n ? n.longValue() : 0L;
+                target.put(k, prevVal + delta);
             }
         }
         Object unsetObj = upd.get("$unset");

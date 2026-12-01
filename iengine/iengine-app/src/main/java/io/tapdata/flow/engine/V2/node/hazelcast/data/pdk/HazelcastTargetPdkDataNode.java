@@ -1169,10 +1169,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 												} else {
 													throttlePhase = resolveTargetThrottlePhase(firstEvent);
 													Node<?> currentNode = getNode();
-													throttleTargetNodeId = (currentNode != null && currentNode.getId() != null) ? currentNode.getId() : "";
-													var targetConn = dataProcessorContext != null ? dataProcessorContext.getConnections() : null;
-													var targetConnId = targetConn != null ? targetConn.getId() : null;
-													String targetEndpointId = targetConnId != null ? String.valueOf(targetConnId) : throttleTargetNodeId;
+													String rawNodeId = currentNode != null ? currentNode.getId() : null;
+													throttleTargetNodeId = rawNodeId != null ? rawNodeId : "";
+													String targetEndpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, currentNode);
 													throttleRuntime.executeTargetWriteChunked(
 															throttleTargetNodeId,
 															targetEndpointId,
@@ -1549,10 +1548,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		}
 		ThrottlePhase phase = resolveTargetThrottlePhase(businessRecords.get(0));
 		Node<?> currentNode = getNode();
-		String targetNodeId = (currentNode != null && currentNode.getId() != null) ? currentNode.getId() : "";
-		var targetConn = dataProcessorContext != null ? dataProcessorContext.getConnections() : null;
-		var targetConnId = targetConn != null ? targetConn.getId() : null;
-		String targetEndpointId = targetConnId != null ? String.valueOf(targetConnId) : targetNodeId;
+		String rawNodeId = currentNode != null ? currentNode.getId() : null;
+		String targetNodeId = rawNodeId != null ? rawNodeId : "";
+		String targetEndpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, currentNode);
 		try {
 			throttleRuntime.admitTargetAtomicWriteBeforeTransaction(
 					targetNodeId,

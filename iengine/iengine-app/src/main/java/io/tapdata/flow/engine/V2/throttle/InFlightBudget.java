@@ -23,6 +23,7 @@ public class InFlightBudget {
     public static final long DEFAULT_STALE_LEASE_GRACE_NANOS = TimeUnit.SECONDS.toNanos(30L);
 
     private final TaskRunKey runKey;
+    private final String waiterKey;
     private final AgentMemoryBudgetPool agentPool;
     private final MonotonicClock clock;
     private final long staleLeaseGraceNanos;
@@ -95,6 +96,7 @@ public class InFlightBudget {
             throw new IllegalArgumentException("Invalid watermark ratios");
         }
         this.runKey = runKey;
+        this.waiterKey = runKey.toString();
         this.agentPool = agentPool;
         this.clock = clock == null ? MonotonicClock.SYSTEM : clock;
         this.staleLeaseGraceNanos = Math.max(0L, staleLeaseGraceNanos);
@@ -169,7 +171,7 @@ public class InFlightBudget {
             if (!canFitTaskLocked(estimatedBytes, records, batches)) {
                 return null;
             }
-            if (!agentPool.tryReserve(runKey.getTaskId(), estimatedBytes, records, batches, false, registerAgentWaiterOnFail)) {
+            if (!agentPool.tryReserve(waiterKey, estimatedBytes, records, batches, false, registerAgentWaiterOnFail)) {
                 return null;
             }
             usedBytes = safeAdd(usedBytes, estimatedBytes);
@@ -198,7 +200,7 @@ public class InFlightBudget {
             if (!canFitTaskLocked(estimatedBytes, estimatedRecords, estimatedBatches)) {
                 return null;
             }
-            if (!agentPool.tryReserve(runKey.getTaskId(), estimatedBytes, estimatedRecords, estimatedBatches, true, registerWaiter)) {
+            if (!agentPool.tryReserve(waiterKey, estimatedBytes, estimatedRecords, estimatedBatches, true, registerWaiter)) {
                 return null;
             }
             committedPrefetchBytes = safeAdd(committedPrefetchBytes, estimatedBytes);
@@ -246,7 +248,7 @@ public class InFlightBudget {
                     || nextRecords > maxRecords
                     || nextBatches > maxBatches);
             if (taskOverflow || !agentPool.settlePrefetch(
-                    runKey.getTaskId(),
+                    waiterKey,
                     token.bytes, token.records, token.batches,
                     actualBytes, actualRecords, actualBatches)) {
                 // Unexpected materialization overflow: release prefetch slot and block further admissions.
@@ -438,10 +440,6 @@ public class InFlightBudget {
      * Reclaims every active lease held under this runEpoch and prevents any future lease admissions.
      */
     public void invalidateAndReclaimAll() {
-        invalidateAndReclaimAll(true);
-    }
-
-    public void invalidateAndReclaimAll(boolean cancelAgentPoolWaiter) {
         lock.lock();
         try {
             invalidated = true;
@@ -461,9 +459,7 @@ public class InFlightBudget {
                 committedPrefetchRecords = 0L;
                 committedPrefetchBatches = 0L;
             }
-            if (cancelAgentPoolWaiter) {
-                agentPool.cancelWaiter(runKey.getTaskId());
-            }
+            agentPool.cancelWaiter(waiterKey);
             usedBytes = 0L;
             usedRecords = 0L;
             usedBatches = 0L;
@@ -558,7 +554,7 @@ public class InFlightBudget {
     }
 
     public void cancelWaiting() {
-        agentPool.cancelWaiter(runKey.getTaskId());
+        agentPool.cancelWaiter(waiterKey);
         lock.lock();
         try {
             capacityChanged.signalAll();

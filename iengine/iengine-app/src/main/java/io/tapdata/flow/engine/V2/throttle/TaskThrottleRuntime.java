@@ -366,11 +366,13 @@ public class TaskThrottleRuntime {
     /**
      * Releases any budget leases held by an unactivated epoch-0 placeholder runtime when seamlessly
      * migrated to an authorized runEpoch (> 0), handing off any in-flight callers to {@code target}
-     * without setting fenced/closed flags and without cancelling the new runtime's agent pool waiter.
+     * without setting fenced/closed flags. Cancelling this placeholder's own runKey-scoped waiter
+     * prevents a retired epoch-0 entry from blocking {@link AgentMemoryBudgetPool}'s FIFO head
+     * while leaving {@code target}'s waiter untouched.
      */
     public void retirePlaceholderTo(TaskThrottleRuntime target) {
         this.migratedTarget = target;
-        inFlightBudget.invalidateAndReclaimAll(false);
+        inFlightBudget.invalidateAndReclaimAll();
         backpressureSignal.signalDrainProgress();
     }
 

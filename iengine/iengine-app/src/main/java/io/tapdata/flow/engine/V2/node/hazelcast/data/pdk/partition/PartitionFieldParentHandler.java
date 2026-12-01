@@ -196,9 +196,10 @@ public class PartitionFieldParentHandler {
 		if (filtered.isEmpty()) {
 			return;
 		}
-		String sourceNodeId = sourcePdkDataNode.getNode() != null ? sourcePdkDataNode.getNode().getId() : "";
-		String endpointId = (ctx != null && ctx.getConnections() != null && ctx.getConnections().getId() != null)
-				? String.valueOf(ctx.getConnections().getId()) : sourceNodeId;
+		var currentNode = sourcePdkDataNode.getNode();
+		String rawNodeId = currentNode != null ? currentNode.getId() : null;
+		String sourceNodeId = rawNodeId != null ? rawNodeId : "";
+		String endpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(ctx, currentNode);
 		TaskThrottleRuntime.AdmitOutcome admitOutcome = throttleRuntime.admitSourceBatch(
 				sourceNodeId,
 				endpointId,

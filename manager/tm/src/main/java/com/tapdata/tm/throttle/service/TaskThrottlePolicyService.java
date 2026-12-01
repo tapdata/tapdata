@@ -791,6 +791,6 @@ public class TaskThrottlePolicyService {
     }
 
     private long nextDeltaSeq() {
-        return TaskThrottleExecutionGuardService.nextSharedDeltaSeq(clock);
+        return TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongo, clock);
     }
 }

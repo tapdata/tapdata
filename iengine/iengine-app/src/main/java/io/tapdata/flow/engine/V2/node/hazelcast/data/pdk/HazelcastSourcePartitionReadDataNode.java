@@ -631,9 +631,10 @@ public class HazelcastSourcePartitionReadDataNode extends HazelcastSourcePdkData
 							AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_ENQUEUED).getStreamingEnqueuedConsumers(), tapdataEvents);
 					}
 				} else {
-					String sourceNodeId = getNode() != null ? getNode().getId() : "";
-					String endpointId = (dataProcessorContext != null && dataProcessorContext.getConnections() != null && dataProcessorContext.getConnections().getId() != null)
-							? String.valueOf(dataProcessorContext.getConnections().getId()) : sourceNodeId;
+					Node<?> currentNode = getNode();
+					String rawNodeId = currentNode != null ? currentNode.getId() : null;
+					String sourceNodeId = rawNodeId != null ? rawNodeId : "";
+					String endpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, currentNode);
 					TaskThrottleRuntime.AdmitOutcome admitOutcome = throttleRuntime.admitSourceBatch(
 							sourceNodeId,
 							endpointId,

@@ -2179,11 +2179,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
     }
 
     private String resolveThrottleEndpointId() {
-        if (dataProcessorContext != null && dataProcessorContext.getConnections() != null
-                && dataProcessorContext.getConnections().getId() != null) {
-            return String.valueOf(dataProcessorContext.getConnections().getId());
-        }
-        return getNode() != null ? getNode().getId() : "";
+        return TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, getNode());
     }
 
     public static String throttleTableNormalizer(TapEvent event) {
