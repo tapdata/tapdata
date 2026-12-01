@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -51,8 +52,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public static final int BATCH_SIZE = 100;
 	protected TapTableMap<String, TapTable> tapTableMap;
 	protected volatile String associateId;
-	private volatile Object resetVersion;
-	private Object appliedResetVersion;
+	private static final AtomicLongFieldUpdater<TableMonitor> RESET_VERSION_UPDATER =
+			AtomicLongFieldUpdater.newUpdater(TableMonitor.class, "resetVersion");
+	private volatile long resetVersion;
+	private long appliedResetVersion;
 	protected ReentrantLock lock;
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
@@ -393,7 +396,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 
 	// Called only while holding the monitor lock. Never acquire this lock from the restart path.
 	private void applyConnectorReset() {
-		Object version = resetVersion;
+		long version = resetVersion;
 		if (version != appliedResetVersion) {
 			metadataFailure = null;
 			discardPendingResults();
@@ -409,6 +412,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 
 	public void setAssociateId(String associateId) {
 		this.associateId = associateId;
-		resetVersion = new Object();
+		RESET_VERSION_UPDATER.incrementAndGet(this);
 	}
 }
