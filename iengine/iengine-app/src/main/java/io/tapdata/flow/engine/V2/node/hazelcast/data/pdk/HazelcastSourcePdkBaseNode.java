@@ -1129,11 +1129,6 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             }
         } catch (Throwable throwable) {
             if (throwable instanceof TableMonitor.MetadataQueryException) {
-                // Task retry can only resume from CDC; failing here during snapshot would stop the task.
-                if (null == syncProgress || !SyncStage.CDC.name().equals(syncProgress.getSyncStage())) {
-                    obsLogger.warn("Source table metadata query failed before CDC, will retry next scan: {}", throwable.getMessage());
-                    return;
-                }
                 TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
                 boolean startedHere = null == taskRetryService.getStartRetryTimeMs();
                 taskRetryService.start();

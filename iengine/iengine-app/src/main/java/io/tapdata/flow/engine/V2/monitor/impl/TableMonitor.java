@@ -15,7 +15,6 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.apis.functions.connection.GetTableNamesFunction;
 import io.tapdata.pdk.apis.functions.connector.source.QueryPartitionTablesByParentName;
-import io.tapdata.pdk.apis.functions.connector.common.vo.TapPartitionResult;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.monitor.PDKInvocationMonitor;
 import io.tapdata.schema.TapTableMap;
@@ -33,7 +32,6 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -52,10 +50,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public static final int BATCH_SIZE = 100;
 	protected TapTableMap<String, TapTable> tapTableMap;
 	protected volatile String associateId;
-	private static final AtomicLongFieldUpdater<TableMonitor> RESET_VERSION_UPDATER =
-			AtomicLongFieldUpdater.newUpdater(TableMonitor.class, "resetVersion");
-	private volatile long resetVersion;
-	private long appliedResetVersion;
 	protected ReentrantLock lock;
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
@@ -156,10 +150,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			() -> {
 				TapConnectorContext connectorContext = connectorNode.getConnectorContext();
 				final Set<String> masterTableId = masterTapTables.stream().map(TapTable::getId).collect(Collectors.toSet());
-				List<TapPartitionResult> partitionResults = new ArrayList<>();
-				function.query(connectorContext, masterTapTables, partitionResults::addAll);
-				// Some connectors invoke callbacks before throwing; apply only a complete query.
-				partitionResults.stream()
+				function.query(connectorContext, masterTapTables, partitionResult -> partitionResult.stream()
 						.filter(Objects::nonNull)
 						.filter(t -> parentTableAndSubIdMap.containsKey(t.getMasterTableName()))
 						.filter(t -> Objects.nonNull(t.getSubPartitionTableNames()) && !t.getSubPartitionTableNames().isEmpty())
@@ -179,7 +170,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 							if(!newSubTable.isEmpty()) {
 								tableResult.add(masterTableName);
 							}
-						});
+						}));
 		}, TAG);
 	}
 
@@ -229,18 +220,18 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	@Override
 	public void start() {
 		threadPool.scheduleAtFixedRate(() -> {
+			String scanAssociateId = associateId;
 			try {
 				while (true) {
 					if (lock.tryLock(1L, TimeUnit.SECONDS)) {
 						break;
 					}
 				}
-				applyConnectorReset();
 				if (!isConnectorRestarting() && metadataFailure == null) {
-					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
+					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(scanAssociateId);
 					// Connector restarts temporarily remove the old node before publishing the new ID.
 					if (connectorNode == null) {
-						return;
+						throw new IllegalStateException("Source connector node is unavailable: " + scanAssociateId);
 					}
 					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
 					monitor(connectorNode);
@@ -250,10 +241,9 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					Thread.currentThread().interrupt();
 				} else {
 					// A stopped connector can fail an in-flight scan during a normal restart.
-					if (!isConnectorRestarting()) {
+					if (!isConnectorRestarting() && Objects.equals(scanAssociateId, associateId)) {
 						metadataFailure = new MetadataQueryException(exception);
 					}
-					discardPendingResults();
 				}
 			} finally {
 				try {
@@ -311,7 +301,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				if (isConnectorRestarting()) {
 					return;
 				}
-				applyConnectorReset();
 				if (metadataFailure != null) {
 					MetadataQueryException failure = metadataFailure;
 					metadataFailure = null;
@@ -394,24 +383,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		return connectorRestarting != null && connectorRestarting.getAsBoolean();
 	}
 
-	// Called only while holding the monitor lock. Never acquire this lock from the restart path.
-	private void applyConnectorReset() {
-		long version = resetVersion;
-		if (version != appliedResetVersion) {
-			metadataFailure = null;
-			discardPendingResults();
-			appliedResetVersion = version;
-		}
-	}
-
-	private void discardPendingResults() {
-		// Deleted tables must remain eligible for rediscovery until their event is consumed.
-		removeTables.removeAll(tableResult.getRemoveList());
-		tableResult.clear();
-	}
-
 	public void setAssociateId(String associateId) {
 		this.associateId = associateId;
-		RESET_VERSION_UPDATER.incrementAndGet(this);
 	}
 }

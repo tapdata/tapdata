@@ -31,13 +31,14 @@ class MetadataFailureRetryTest {
     }
 
     @Test
-    void snapshotStageFailureOnlyWarnsAndRescans() {
+    void snapshotStageFailureReportsError() {
         Fixture f = new Fixture(SyncStage.INITIAL_SYNC);
+        doReturn(new TapCodeException(TaskProcessorExCode_11.UNKNOWN_ERROR, f.failure))
+                .when(f.source).errorHandle(any(Throwable.class), anyString());
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             f.source.handleTableMonitorResult();
-            verify(f.retry, never()).start();
-            verify(f.source, never()).errorHandle(any(Throwable.class), anyString());
-            verify(f.obsLogger).warn(anyString(), eq(f.failure.getMessage()));
+            verify(f.retry).start();
+            verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()));
         }
     }
 
