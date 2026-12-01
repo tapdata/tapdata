@@ -88,7 +88,7 @@ public class CustomQueryConfig implements Serializable {
     }
 
     /** Normalize dynamic containers only for Java serialization; JSON/query values stay unchanged. */
-    private static Serializable serializableSampleValue(Object value) throws java.io.NotSerializableException {
+    private static Serializable serializableSampleValue(Object value) {
         if (value instanceof Map<?, ?> map) {
             LinkedHashMap<Serializable, Serializable> copy = new LinkedHashMap<>();
             for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -96,13 +96,18 @@ public class CustomQueryConfig implements Serializable {
             }
             return copy;
         }
-        if (value instanceof List<?> list) {
+        if (value instanceof Collection<?> collection) {
             ArrayList<Serializable> copy = new ArrayList<>();
-            for (Object item : list) copy.add(serializableSampleValue(item));
+            for (Object item : collection) copy.add(serializableSampleValue(item));
+            return copy;
+        }
+        if (value instanceof Object[] array) {
+            Serializable[] copy = new Serializable[array.length];
+            for (int i = 0; i < array.length; i++) copy[i] = serializableSampleValue(array[i]);
             return copy;
         }
         if (value == null || value instanceof Serializable) return (Serializable) value;
-        throw new java.io.NotSerializableException(value.getClass().getName());
+        return String.valueOf(value);
     }
 
     @Data

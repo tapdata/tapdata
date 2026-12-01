@@ -71,10 +71,36 @@ class CustomQueryToleranceContractTest {
         assertEquals(row, mapper.readValue(json, CustomQueryConfig.MatchedRow.class));
         assertTrue(mapper.readTree(json).get("fields").get(0).get("sourceValue").get("items").isArray());
         assertNull(field.getTargetValue());
-        // Opaque query values must not fail comparison merely when a sample is collected.
-        field.setSourceValue(new Object());
-        try (var output = new java.io.ObjectOutputStream(new java.io.ByteArrayOutputStream())) {
-            assertThrows(java.io.NotSerializableException.class, () -> output.writeObject(field));
+    }
+    @Test void opaqueSampleValuesDegradeOnlyDuringJavaSerialization() throws Exception {
+        var opaque = new Object() {
+            @Override
+            public String toString() { return "connector-value"; }
+        };
+        var field = new CustomQueryConfig.MatchedField();
+        field.setSourceValue(opaque);
+        field.setTargetValue(java.util.Map.of("nested", java.util.Set.of(opaque)));
+        var row = new CustomQueryConfig.MatchedRow();
+        row.setResultKey(java.util.Map.of("array", new Object[]{opaque, null, new int[]{1, 2}},
+                "collection", new java.util.ArrayDeque<>(List.of(opaque))));
+        row.setFields(List.of(field));
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.ObjectOutputStream(bytes)) {
+            output.writeObject(row);
         }
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            var restored = (CustomQueryConfig.MatchedRow) input.readObject();
+            assertEquals("connector-value", restored.getFields().get(0).getSourceValue());
+            assertEquals(java.util.Map.of("nested", List.of("connector-value")),
+                    restored.getFields().get(0).getTargetValue());
+            var array = (Object[]) restored.getResultKey().get("array");
+            assertEquals("connector-value", array[0]);
+            assertNull(array[1]);
+            assertArrayEquals(new int[]{1, 2}, (int[]) array[2]);
+            assertEquals(List.of("connector-value"), restored.getResultKey().get("collection"));
+        }
+        // Sample collection and serialization must leave the original query values intact.
+        assertSame(opaque, field.getSourceValue());
+        assertSame(opaque, ((Object[]) row.getResultKey().get("array"))[0]);
     }
 }
