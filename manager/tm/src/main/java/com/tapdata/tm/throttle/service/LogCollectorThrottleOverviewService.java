@@ -123,7 +123,10 @@ public class LogCollectorThrottleOverviewService {
                 long nowMs = clock.millis();
 
                 for (TaskDto consumer : authorized) {
-                    var consumerId = consumer != null ? consumer.getId() : null;
+                    if (consumer == null) {
+                        continue;
+                    }
+                    var consumerId = consumer.getId();
                     if (consumerId == null) {
                         continue;
                     }

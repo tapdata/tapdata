@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -86,7 +87,7 @@ public class TaskThrottleRuntime {
     private volatile String fenceReason;
     private volatile boolean closed;
     private volatile String agentId;
-    private volatile TaskThrottleRuntime migratedTarget;
+    private final AtomicReference<TaskThrottleRuntime> migratedTarget = new AtomicReference<>();
 
     public TaskThrottleRuntime(
             TaskRunKey runKey,
@@ -371,7 +372,7 @@ public class TaskThrottleRuntime {
      * while leaving {@code target}'s waiter untouched.
      */
     public void retirePlaceholderTo(TaskThrottleRuntime target) {
-        this.migratedTarget = target;
+        this.migratedTarget.set(target);
         inFlightBudget.invalidateAndReclaimAll();
         backpressureSignal.signalDrainProgress();
     }
@@ -401,7 +402,7 @@ public class TaskThrottleRuntime {
         if (events == null || events.isEmpty()) {
             return AdmitOutcome.ADMITTED;
         }
-        TaskThrottleRuntime handoff = this.migratedTarget;
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
         if (handoff != null) {
             return handoff.admitSourceBatch(sourceNodeId, endpointId, phase, events, tableNormalizer, cancelled, sliceDispatcher);
         }
@@ -427,7 +428,7 @@ public class TaskThrottleRuntime {
             if (events.size() <= 1 || inFlightBudget.canEverFit(fullMemBytes, events.size(), 1L)) {
                 AdmitOutcome singleOut = admitSingleSlice(
                         sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, true, cancelled, sliceDispatcher);
-                TaskThrottleRuntime migratedNow = this.migratedTarget;
+                TaskThrottleRuntime migratedNow = this.migratedTarget.get();
                 if (singleOut != AdmitOutcome.ADMITTED && migratedNow != null) {
                     return migratedNow.admitSourceBatch(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, cancelled, sliceDispatcher);
                 }
@@ -436,7 +437,7 @@ public class TaskThrottleRuntime {
             int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, budgetMaxRecords, budgetMaxBytes);
             int offset = 0;
             while (offset < events.size()) {
-                TaskThrottleRuntime migratedNow = this.migratedTarget;
+                TaskThrottleRuntime migratedNow = this.migratedTarget.get();
                 if (migratedNow != null) {
                     return migratedNow.admitSourceBatch(
                             sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
@@ -456,7 +457,7 @@ public class TaskThrottleRuntime {
                         sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(),
                         next.events().size() > 1, finalSlice, cancelled, sliceDispatcher);
                 if (outcome != AdmitOutcome.ADMITTED) {
-                    TaskThrottleRuntime migratedAfter = this.migratedTarget;
+                    TaskThrottleRuntime migratedAfter = this.migratedTarget.get();
                     if (migratedAfter != null) {
                         return migratedAfter.admitSourceBatch(
                                 sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
@@ -478,7 +479,7 @@ public class TaskThrottleRuntime {
 
         int offset = 0;
         while (offset < events.size()) {
-            TaskThrottleRuntime migratedNow = this.migratedTarget;
+            TaskThrottleRuntime migratedNow = this.migratedTarget.get();
             if (migratedNow != null) {
                 return migratedNow.admitSourceBatch(
                         sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
@@ -498,7 +499,7 @@ public class TaskThrottleRuntime {
             AdmitOutcome outcome = admitSingleSlice(
                     sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(), splittable, finalSlice, cancelled, sliceDispatcher);
             if (outcome != AdmitOutcome.ADMITTED) {
-                TaskThrottleRuntime migratedAfter = this.migratedTarget;
+                TaskThrottleRuntime migratedAfter = this.migratedTarget.get();
                 if (migratedAfter != null) {
                     return migratedAfter.admitSourceBatch(
                             sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
@@ -640,7 +641,7 @@ public class TaskThrottleRuntime {
             long recordCount,
             BooleanSupplier cancelled) {
         while (true) {
-            if (migratedTarget != null || inFlightBudget.isInvalidated()) {
+            if (migratedTarget.get() != null || inFlightBudget.isInvalidated()) {
                 return null;
             }
             if (fenced || closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
@@ -714,7 +715,7 @@ public class TaskThrottleRuntime {
         if (records == null || records.isEmpty()) {
             return;
         }
-        TaskThrottleRuntime handoff = this.migratedTarget;
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
         if (handoff != null) {
             handoff.admitTargetAtomicWriteBeforeTransaction(targetNodeId, endpointId, phase, records, tableNormalizer, cancelled);
             return;
@@ -745,7 +746,7 @@ public class TaskThrottleRuntime {
         if (records == null || records.isEmpty()) {
             return;
         }
-        TaskThrottleRuntime handoff = this.migratedTarget;
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
         if (handoff != null) {
             handoff.executeTargetWriteChunked(targetNodeId, endpointId, phase, records, tableNormalizer, splittable, cancelled, writer);
             return;
@@ -775,7 +776,7 @@ public class TaskThrottleRuntime {
 
         int offset = 0;
         while (offset < records.size()) {
-            TaskThrottleRuntime migratedNow = this.migratedTarget;
+            TaskThrottleRuntime migratedNow = this.migratedTarget.get();
             if (migratedNow != null) {
                 migratedNow.executeTargetWriteChunked(
                         targetNodeId, endpointId, resolvedPhase, new ArrayList<>(records.subList(offset, records.size())),

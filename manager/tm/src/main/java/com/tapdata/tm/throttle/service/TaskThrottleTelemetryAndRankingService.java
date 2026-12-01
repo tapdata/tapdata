@@ -575,7 +575,10 @@ public class TaskThrottleTelemetryAndRankingService {
                     TaskThrottleLiveStatusEntity.class);
             if (persisted != null) {
                 for (TaskThrottleLiveStatusEntity entity : persisted) {
-                    String tid = entity != null ? entity.getTaskId() : null;
+                    if (entity == null) {
+                        continue;
+                    }
+                    String tid = entity.getTaskId();
                     if (tid != null && map.containsKey(tid)) {
                         map.put(tid, toLiveStatusView(entity, nowUtc));
                     }
@@ -777,7 +780,10 @@ public class TaskThrottleTelemetryAndRankingService {
         Map<String, TaskThrottleLiveStatusEntity.SlotState> slots = entity.getSlots();
         if (!unknown && slots != null) {
             for (TaskThrottleLiveStatusEntity.SlotState sw : slots.values()) {
-                WaitReason waitReason = sw != null ? sw.getWaitReason() : null;
+                if (sw == null) {
+                    continue;
+                }
+                WaitReason waitReason = sw.getWaitReason();
                 if (waitReason == null || waitReason == WaitReason.NONE) {
                     continue;
                 }
