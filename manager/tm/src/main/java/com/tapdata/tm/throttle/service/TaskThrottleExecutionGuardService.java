@@ -45,10 +45,11 @@ import java.util.concurrent.atomic.AtomicLong;
 public class TaskThrottleExecutionGuardService {
 
     private static final String ERR_NOT_AUTHORIZED = "NotAuthorized";
+    public static final long LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS = 15_000L;
+    private static final AtomicLong SHARED_DELTA_SEQ_CLOCK = new AtomicLong(1L);
 
     private final MongoOperations mongo;
     private final Clock clock;
-    private final AtomicLong deltaSeqClock = new AtomicLong(1L);
 
     @Autowired(required = false)
     private TaskServiceImpl taskService;
@@ -502,13 +503,24 @@ public class TaskThrottleExecutionGuardService {
         if (policy == null || !policy.isProtectedRunActive()) {
             return false;
         }
-        if (runEpoch == null || !Objects.equals(runEpoch, policy.getCurrentRunEpoch())) {
-            throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
-                    "Checkpoint runEpoch rejected: provided=" + runEpoch + ", authorized=" + policy.getCurrentRunEpoch());
-        }
         if (!isBlank(agentId) && !isBlank(policy.getCurrentAgentId()) && !agentId.trim().equals(policy.getCurrentAgentId())) {
             throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
                     "Checkpoint agentId rejected: provided=" + agentId + ", authorized=" + policy.getCurrentAgentId());
+        }
+        if (runEpoch == null) {
+            boolean inLazyActivationGrace = policy.getCurrentRunEpoch() == 1L
+                    && policy.getAppliedVersion() <= 0L
+                    && policy.getLazyActivatedAt() > 0L
+                    && (clock.millis() - policy.getLazyActivatedAt()) <= LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS;
+            if (inLazyActivationGrace) {
+                return false;
+            }
+            throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
+                    "Checkpoint runEpoch rejected: provided=null, authorized=" + policy.getCurrentRunEpoch());
+        }
+        if (!Objects.equals(runEpoch, policy.getCurrentRunEpoch())) {
+            throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
+                    "Checkpoint runEpoch rejected: provided=" + runEpoch + ", authorized=" + policy.getCurrentRunEpoch());
         }
         return true;
     }
@@ -560,6 +572,7 @@ public class TaskThrottleExecutionGuardService {
                 .set("currentAgentId", targetAgentId)
                 .set("currentAgentPublicKey", nextProtected ? targetAgentPublicKey : null)
                 .set("protectedRunActive", nextProtected)
+                .set("lazyActivatedAt", 0L)
                 .set("stopGateStatus", TaskThrottlePolicyEntity.STOP_GATE_NONE)
                 .set("stopGateReason", null)
                 .set("deltaSeq", nextDeltaSeq());
@@ -717,9 +730,13 @@ public class TaskThrottleExecutionGuardService {
         }
     }
 
+    public static long nextSharedDeltaSeq(Clock clock) {
+        long ts = (clock == null ? Clock.systemUTC() : clock).millis() * 1000L;
+        return SHARED_DELTA_SEQ_CLOCK.accumulateAndGet(ts, (cur, proposed) -> Math.max(cur + 1L, proposed));
+    }
+
     private long nextDeltaSeq() {
-        long ts = clock.millis() * 1000L;
-        return deltaSeqClock.accumulateAndGet(ts, (cur, proposed) -> Math.max(cur + 1L, proposed));
+        return nextSharedDeltaSeq(clock);
     }
 
     private static boolean isBlank(String s) {

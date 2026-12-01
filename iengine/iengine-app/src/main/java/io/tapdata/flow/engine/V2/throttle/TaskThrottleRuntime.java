@@ -86,6 +86,7 @@ public class TaskThrottleRuntime {
     private volatile String fenceReason;
     private volatile boolean closed;
     private volatile String agentId;
+    private volatile TaskThrottleRuntime migratedTarget;
 
     public TaskThrottleRuntime(
             TaskRunKey runKey,
@@ -364,12 +365,17 @@ public class TaskThrottleRuntime {
 
     /**
      * Releases any budget leases held by an unactivated epoch-0 placeholder runtime when seamlessly
-     * migrated to an authorized runEpoch (> 0), without setting fenced or closed flags so in-flight
-     * callers finishing on the old reference never throw spurious fence/cancel exceptions.
+     * migrated to an authorized runEpoch (> 0), handing off any in-flight callers to {@code target}
+     * without setting fenced/closed flags and without cancelling the new runtime's agent pool waiter.
      */
-    public void retirePlaceholderQuietly() {
-        inFlightBudget.invalidateAndReclaimAll();
+    public void retirePlaceholderTo(TaskThrottleRuntime target) {
+        this.migratedTarget = target;
+        inFlightBudget.invalidateAndReclaimAll(false);
         backpressureSignal.signalDrainProgress();
+    }
+
+    public void retirePlaceholderQuietly() {
+        retirePlaceholderTo(null);
     }
 
     public void updateCdcSampleInterval(int intervalSeconds, long configVersion) {
@@ -393,6 +399,10 @@ public class TaskThrottleRuntime {
         if (events == null || events.isEmpty()) {
             return AdmitOutcome.ADMITTED;
         }
+        TaskThrottleRuntime handoff = this.migratedTarget;
+        if (handoff != null) {
+            return handoff.admitSourceBatch(sourceNodeId, endpointId, phase, events, tableNormalizer, cancelled, sliceDispatcher);
+        }
         if (fenced || closed) {
             return AdmitOutcome.FENCED_OR_STOPPED;
         }
@@ -410,14 +420,26 @@ public class TaskThrottleRuntime {
                 Math.max(1L, maxLeaseBytes / MIN_FALLBACK_RECORD_MEM_BYTES));
 
         if (!phaseEnabled) {
-            BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, false);
+            BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, false, true);
             long fullMemBytes = estimateConservativeMemoryBytes(probe, events.size());
             if (events.size() <= 1 || inFlightBudget.canEverFit(fullMemBytes, events.size(), 1L)) {
-                return admitSingleSlice(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, true, cancelled, sliceDispatcher);
+                AdmitOutcome singleOut = admitSingleSlice(
+                        sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, true, cancelled, sliceDispatcher);
+                TaskThrottleRuntime migratedNow = this.migratedTarget;
+                if (singleOut != AdmitOutcome.ADMITTED && migratedNow != null) {
+                    return migratedNow.admitSourceBatch(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, cancelled, sliceDispatcher);
+                }
+                return singleOut;
             }
             int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, budgetMaxRecords, budgetMaxBytes);
             int offset = 0;
             while (offset < events.size()) {
+                TaskThrottleRuntime migratedNow = this.migratedTarget;
+                if (migratedNow != null) {
+                    return migratedNow.admitSourceBatch(
+                            sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
+                            tableNormalizer, cancelled, sliceDispatcher);
+                }
                 if (fenced || closed) {
                     return AdmitOutcome.FENCED_OR_STOPPED;
                 }
@@ -432,6 +454,12 @@ public class TaskThrottleRuntime {
                         sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(),
                         next.events().size() > 1, finalSlice, cancelled, sliceDispatcher);
                 if (outcome != AdmitOutcome.ADMITTED) {
+                    TaskThrottleRuntime migratedAfter = this.migratedTarget;
+                    if (migratedAfter != null) {
+                        return migratedAfter.admitSourceBatch(
+                                sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
+                                tableNormalizer, cancelled, sliceDispatcher);
+                    }
                     return outcome;
                 }
                 offset = next.nextOffset();
@@ -443,11 +471,17 @@ public class TaskThrottleRuntime {
         long chunkMaxEvents = Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords);
         long chunkMaxBytes = Math.min(controller.maxSplittableBytes(resolvedPhase), budgetMaxBytes);
 
-        BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, true);
+        BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, true, true);
         int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, chunkMaxEvents, chunkMaxBytes);
 
         int offset = 0;
         while (offset < events.size()) {
+            TaskThrottleRuntime migratedNow = this.migratedTarget;
+            if (migratedNow != null) {
+                return migratedNow.admitSourceBatch(
+                        sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
+                        tableNormalizer, cancelled, sliceDispatcher);
+            }
             if (fenced || closed) {
                 return AdmitOutcome.FENCED_OR_STOPPED;
             }
@@ -462,6 +496,12 @@ public class TaskThrottleRuntime {
             AdmitOutcome outcome = admitSingleSlice(
                     sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(), splittable, finalSlice, cancelled, sliceDispatcher);
             if (outcome != AdmitOutcome.ADMITTED) {
+                TaskThrottleRuntime migratedAfter = this.migratedTarget;
+                if (migratedAfter != null) {
+                    return migratedAfter.admitSourceBatch(
+                            sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
+                            tableNormalizer, cancelled, sliceDispatcher);
+                }
                 return outcome;
             }
             offset = next.nextOffset();
@@ -534,7 +574,7 @@ public class TaskThrottleRuntime {
                 };
                 MeteredAcquireResult acqResult = acquireQuotaWithSampleRetry(
                         phase, ThrottleDirection.INPUT, splittable, effectiveMeter,
-                        () -> meterBatch(inputMeter, phase, endpointId, sliceEvents, tableNormalizer, true),
+                        () -> meterBatch(inputMeter, phase, endpointId, sliceEvents, tableNormalizer, true, false),
                         cancelled, observer);
                 effectiveMeter = acqResult.meter();
                 TaskThrottleController.AcquireResult acq = acqResult.acquire();
@@ -598,6 +638,9 @@ public class TaskThrottleRuntime {
             long recordCount,
             BooleanSupplier cancelled) {
         while (true) {
+            if (migratedTarget != null || inFlightBudget.isInvalidated()) {
+                return null;
+            }
             if (fenced || closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
                 inFlightBudget.cancelWaiting();
                 return null;
@@ -655,6 +698,30 @@ public class TaskThrottleRuntime {
     }
 
     /**
+     * Performs output metering and rate-limit quota admission BEFORE opening an external database
+     * transaction (e.g. exactly-once transactional writes), so transaction locks are never held
+     * while waiting on token buckets.
+     */
+    public <E extends TapEvent> void admitTargetAtomicWriteBeforeTransaction(
+            String targetNodeId,
+            String endpointId,
+            ThrottlePhase phase,
+            List<E> records,
+            Function<TapEvent, String> tableNormalizer,
+            BooleanSupplier cancelled) throws Exception {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        TaskThrottleRuntime handoff = this.migratedTarget;
+        if (handoff != null) {
+            handoff.admitTargetAtomicWriteBeforeTransaction(targetNodeId, endpointId, phase, records, tableNormalizer, cancelled);
+            return;
+        }
+        executeTargetWriteChunked(targetNodeId, endpointId, phase, records, tableNormalizer, false, cancelled, chunk -> {
+        });
+    }
+
+    /**
      * Target write gating & metering for business DML chunks.
      * Internal helper writes (e.g., exactly-once auxiliary caches) must NOT call this method.
      */
@@ -668,6 +735,11 @@ public class TaskThrottleRuntime {
             BooleanSupplier cancelled,
             ChunkWriter<E> writer) throws Exception {
         if (records == null || records.isEmpty()) {
+            return;
+        }
+        TaskThrottleRuntime handoff = this.migratedTarget;
+        if (handoff != null) {
+            handoff.executeTargetWriteChunked(targetNodeId, endpointId, phase, records, tableNormalizer, splittable, cancelled, writer);
             return;
         }
         if (fenced) {
@@ -690,11 +762,18 @@ public class TaskThrottleRuntime {
 
         long chunkMaxEvents = controller.maxSplittableEvents(resolvedPhase);
         long chunkMaxBytes = controller.maxSplittableBytes(resolvedPhase);
-        BatchMeteringResult probe = meterBatch(outputMeter, resolvedPhase, endpointId, records, tableNormalizer, true);
+        BatchMeteringResult probe = meterBatch(outputMeter, resolvedPhase, endpointId, records, tableNormalizer, true, true);
         int sliceCount = computeSliceRecordCount(records.size(), probe, chunkMaxEvents, chunkMaxBytes);
 
         int offset = 0;
         while (offset < records.size()) {
+            TaskThrottleRuntime migratedNow = this.migratedTarget;
+            if (migratedNow != null) {
+                migratedNow.executeTargetWriteChunked(
+                        targetNodeId, endpointId, resolvedPhase, new ArrayList<>(records.subList(offset, records.size())),
+                        tableNormalizer, splittable, cancelled, writer);
+                return;
+            }
             if (fenced) {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
                 throw buildFencedException("Target write");
@@ -745,7 +824,7 @@ public class TaskThrottleRuntime {
         }
         BatchMeteringResult meter = precomputedMeter != null
                 ? precomputedMeter
-                : meterBatch(outputMeter, phase, endpointId, chunk, tableNormalizer, controller.isPhaseEnabled(phase));
+                : meterBatch(outputMeter, phase, endpointId, chunk, tableNormalizer, controller.isPhaseEnabled(phase), true);
         long appliedVersion = controller.getAppliedVersion();
         boolean tokenDebited = false;
 
@@ -784,7 +863,7 @@ public class TaskThrottleRuntime {
             };
             MeteredAcquireResult acqResult = acquireQuotaWithSampleRetry(
                     phase, ThrottleDirection.OUTPUT, splittable, meter,
-                    () -> meterBatch(outputMeter, phase, endpointId, chunk, tableNormalizer, true),
+                    () -> meterBatch(outputMeter, phase, endpointId, chunk, tableNormalizer, true, false),
                     cancelled, observer);
             meter = acqResult.meter();
             TaskThrottleController.AcquireResult acq = acqResult.acquire();
@@ -1015,9 +1094,10 @@ public class TaskThrottleRuntime {
             String endpointId,
             List<? extends TapEvent> events,
             Function<TapEvent, String> tableNormalizer,
-            boolean rateWaiting) {
+            boolean rateWaiting,
+            boolean advanceCdcGeneration) {
         if (phase == ThrottlePhase.CDC) {
-            return meter.meterCdcBatch(endpointId, events, tableNormalizer, rateWaiting);
+            return meter.meterCdcBatch(endpointId, events, tableNormalizer, rateWaiting, advanceCdcGeneration);
         }
         return meter.meterFullBatch(endpointId, events, tableNormalizer);
     }
@@ -1123,7 +1203,7 @@ public class TaskThrottleRuntime {
             List<T> subEvents = (offset == 0 && end == events.size()) ? events : new ArrayList<>(events.subList(offset, end));
             BatchMeteringResult sliceMeter = (offset == 0 && end == events.size())
                     ? fullBatchProbe
-                    : meterBatch(meter, phase, endpointId, subEvents, tableNormalizer, rateWaiting);
+                    : meterBatch(meter, phase, endpointId, subEvents, tableNormalizer, rateWaiting, false);
             boolean overBytes = chunkMaxBytes > 0L && chunkMaxBytes < Long.MAX_VALUE
                     && sliceMeter.getEstimatedBytes() != null
                     && sliceMeter.getEstimatedBytes() > chunkMaxBytes;

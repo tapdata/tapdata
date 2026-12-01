@@ -162,9 +162,7 @@ public class PartitionFieldParentHandler {
 		}
 
 		DataProcessorContext ctx = sourcePdkDataNode.getDataProcessorContext();
-		TaskDto taskDto = ctx != null ? ctx.getTaskDto() : null;
-		String taskId = (taskDto != null && taskDto.getId() != null) ? taskDto.getId().toHexString() : null;
-		TaskThrottleRuntime throttleRuntime = taskId == null ? null : TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
+		TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(ctx);
 		if (throttleRuntime == null) {
 			List<TapdataEvent> tapdataEvents = sourcePdkDataNode.wrapTapdataEvent(events);
 

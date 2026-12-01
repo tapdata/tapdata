@@ -2175,9 +2175,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
     }
 
     private TaskThrottleRuntime resolveThrottleRuntime() {
-        TaskDto taskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto() : null;
-        String taskId = (taskDto != null && taskDto.getId() != null) ? taskDto.getId().toHexString() : null;
-        return taskId == null ? null : TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
+        return TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
     }
 
     private String resolveThrottleEndpointId() {

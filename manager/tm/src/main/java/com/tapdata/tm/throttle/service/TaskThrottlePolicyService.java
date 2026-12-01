@@ -40,7 +40,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Control-plane policy management service:
@@ -61,7 +60,6 @@ public class TaskThrottlePolicyService {
 
     private final MongoOperations mongo;
     private final Clock clock;
-    private final AtomicLong deltaSeqClock = new AtomicLong(1L);
 
     @Autowired(required = false)
     private TaskServiceImpl taskService;
@@ -392,6 +390,7 @@ public class TaskThrottlePolicyService {
                     .currentAgentId(targetAgentId)
                     .currentAgentPublicKey(boundPublicKey)
                     .protectedRunActive(activateRunningProtection)
+                    .lazyActivatedAt(activateRunningProtection ? now : 0L)
                     .stopGateStatus(nextGateStatus)
                     .stopGateReason(nextGateReason)
                     .deltaSeq(nextDeltaSeq())
@@ -475,6 +474,9 @@ public class TaskThrottlePolicyService {
                         .set("currentAgentId", targetAgentId)
                         .set("currentAgentPublicKey", boundPublicKey)
                         .set("protectedRunActive", true);
+                if (currentExisting.getCurrentRunEpoch() <= 0L) {
+                    casUpdate.set("lazyActivatedAt", now);
+                }
             }
 
             updated = mongo.findAndModify(
@@ -789,7 +791,6 @@ public class TaskThrottlePolicyService {
     }
 
     private long nextDeltaSeq() {
-        long ts = clock.millis() * 1000L;
-        return deltaSeqClock.accumulateAndGet(ts, (cur, proposed) -> Math.max(cur + 1L, proposed));
+        return TaskThrottleExecutionGuardService.nextSharedDeltaSeq(clock);
     }
 }

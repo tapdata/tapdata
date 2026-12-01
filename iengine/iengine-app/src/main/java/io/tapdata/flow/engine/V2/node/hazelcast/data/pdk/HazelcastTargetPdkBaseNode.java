@@ -1663,14 +1663,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 	}
 
 	protected boolean isStoppedThrottleWrite(Throwable error) {
-		if (!TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error)) {
-			return false;
-		}
-		if (!isRunning()) {
-			return true;
-		}
-		TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
-		return throttleRuntime == null || throttleRuntime.isClosed();
+		return !isRunning() && TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error);
 	}
 
     protected void handleTapdataAdjustMemoryEvent(TapdataAdjustMemoryEvent tapdataEvent) {
@@ -2561,9 +2554,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     private TaskThrottleRuntime resolveThrottleRuntime() {
-        TaskDto taskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto() : null;
-        String taskId = (taskDto != null && taskDto.getId() != null) ? taskDto.getId().toHexString() : null;
-        return taskId == null ? null : TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
+        return TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
     }
 
     protected boolean usePkAsUpdateConditions(Collection<String> updateConditions, Collection<String> pks) {

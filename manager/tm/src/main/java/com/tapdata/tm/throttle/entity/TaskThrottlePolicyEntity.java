@@ -62,6 +62,7 @@ public class TaskThrottlePolicyEntity {
     private String currentAgentPublicKey;
     private String previousAgentId;
     private boolean protectedRunActive;
+    private long lazyActivatedAt;
 
     @Builder.Default
     private String stopGateStatus = STOP_GATE_NONE;

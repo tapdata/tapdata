@@ -1522,6 +1522,143 @@ class EngineThrottleNodeIntegrationUnitTest {
         }
     }
 
+    @Test
+    void r9Fixes_placeholderMigrationHandoffNoSpinNoLostBatchStrictStopGuardExactlyOncePreAdmitAndTaskTargetCheckpoint() throws Exception {
+        // #1: Source thread blocked on epoch-0 placeholder capacity exits cleanly without CPU spin and hands off batch to epoch-1 runtime
+        AgentMemoryBudgetPool smallPool = new AgentMemoryBudgetPool(2_000L, 1_000L, 100L, 0L, MonotonicClock.SYSTEM);
+        TaskThrottleRuntime holder = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "migrate", "holder-r9", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        CapacityLease heldLease = holder.getInFlightBudget().tryAcquireLease(
+                1_800L, 1L, 1L, "src-h", "src-h", 1L, java.util.Set.of(), true);
+        assertNotNull(heldLease);
+
+        TaskThrottleRuntime placeholder = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "migrate", "task-r9-handoff", 0L), smallPool, MonotonicClock.SYSTEM, false);
+        TaskThrottleRuntime migrated = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "migrate", "task-r9-handoff", 1L), smallPool, MonotonicClock.SYSTEM, true);
+
+        List<Integer> dispatchedCounts = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.atomic.AtomicReference<TaskThrottleRuntime.AdmitOutcome> outcomeRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        Thread srcThread = new Thread(() -> outcomeRef.set(placeholder.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.CDC, insertEvents(3), e -> "orders", () -> false,
+                slice -> {
+                    dispatchedCounts.add(slice.events().size());
+                    slice.lease().release(slice.lease().getHolderVersion());
+                })));
+        srcThread.start();
+        Thread.sleep(60L);
+
+        // Migrate placeholder to epoch-1 runtime while releasing pool space -> must hand off without spinning or losing the 3 events!
+        placeholder.retirePlaceholderTo(migrated);
+        heldLease.release(heldLease.getHolderVersion());
+        srcThread.join(3_000L);
+        assertFalse(srcThread.isAlive(), "Migrated source thread must not spin on invalidated placeholder budget");
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, outcomeRef.get());
+        assertEquals(3, dispatchedCounts.stream().mapToInt(Integer::intValue).sum(),
+                "In-flight batch during epoch-0 migration must be handed off with zero dropped events");
+
+        // #2: Duplicate delta directives for already-applied desiredVersion do not emit redundant receipts
+        TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
+        registry.setAgentId("agent-r9");
+        registry.drainPendingReceipts();
+        String idempTaskId = "65f000000000000000000902";
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> cdcPhases = new EnumMap<>(ThrottlePhase.class);
+        cdcPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build());
+        TaskThrottlePolicyDto pV2 = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("migrate").taskId(idempTaskId).desiredVersion(2L).phases(cdcPhases).build();
+        registry.openRuntime(new TaskRunKey("t1", "migrate", idempTaskId, 1L), pV2, true);
+        registry.drainPendingReceipts();
+        registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                .cursor(500L)
+                .fullSync(true)
+                .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                        .tenantId("t1").taskKind("migrate").taskId(idempTaskId)
+                        .authorizedRunEpoch(1L).protectedRun(true).fenced(false).policy(pV2).build()))
+                .build());
+        assertTrue(registry.drainPendingReceipts().isEmpty(),
+                "Periodic full-sync delta for already-applied version must not emit duplicate receipts");
+        registry.closeRuntime(idempTaskId, true, "cleanup");
+        registry.drainPendingStopEvidences();
+
+        // #6: isStoppedThrottleWrite MUST return false while node is still running even if runtime was removed/closed
+        ObjectId guardTaskOid = new ObjectId("65f000000000000000000906");
+        TaskDto guardTask = new TaskDto();
+        guardTask.setId(guardTaskOid);
+        guardTask.setName("r9-guard");
+        guardTask.setType("initial_sync+cdc");
+        guardTask.setSyncType("migrate");
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode tgtNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        tgtNode.setId("tgt-r9");
+        tgtNode.setName("tgt-r9");
+        DataProcessorContext tgtCtx = DataProcessorContext.newBuilder().withTaskDto(guardTask).withNode(tgtNode).build();
+        AtomicBoolean nodeRunning = new AtomicBoolean(true);
+        java.util.function.Predicate<Throwable> checkStoppedThrottle =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode(tgtCtx) {
+                    @Override
+                    public boolean isRunning() {
+                        return nodeRunning.get();
+                    }
+
+                    java.util.function.Predicate<Throwable> exposeChecker() {
+                        return this::isStoppedThrottleWrite;
+                    }
+                }.exposeChecker();
+        TaskThrottleRuntime.ThrottleWriteCancelledException cancelEx =
+                new TaskThrottleRuntime.ThrottleWriteCancelledException("unexpected cancel");
+        assertFalse(checkStoppedThrottle.test(cancelEx),
+                "Running target node must never swallow ThrottleWriteCancelledException when runtime is absent");
+        nodeRunning.set(false);
+        assertTrue(checkStoppedThrottle.test(cancelEx),
+                "Stopped target node cleanly exits on ThrottleWriteCancelledException");
+
+        // #4b: Legacy HazelcastTaskTarget.saveToSnapshot enforces beforeCheckpointPersist and appends runEpoch
+        ObjectId legacyTargetOid = new ObjectId("65f000000000000000000904");
+        TaskDto legacyTask = new TaskDto();
+        legacyTask.setId(legacyTargetOid);
+        legacyTask.setName("r9-legacy-target");
+        legacyTask.setType("initial_sync+cdc");
+        legacyTask.setSyncType("migrate");
+        DataProcessorContext legacyCtx = DataProcessorContext.newBuilder()
+                .withTaskDto(legacyTask)
+                .withNode(tgtNode)
+                .withConfigurationCenter(new com.tapdata.constant.ConfigurationCenter())
+                .build();
+        io.tapdata.flow.engine.V2.node.hazelcast.data.HazelcastTaskTarget legacyTarget =
+                mock(io.tapdata.flow.engine.V2.node.hazelcast.data.HazelcastTaskTarget.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        org.springframework.test.util.ReflectionTestUtils.setField(legacyTarget, "dataProcessorContext", legacyCtx);
+        org.springframework.test.util.ReflectionTestUtils.setField(legacyTarget, "syncProgressMap", new java.util.concurrent.ConcurrentHashMap<>());
+        com.tapdata.mongo.ClientMongoOperator mockOp = mock(com.tapdata.mongo.ClientMongoOperator.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(legacyTarget, "clientMongoOperator", mockOp);
+        TaskThrottleRuntime legacyRt = registry.openRuntime(
+                new TaskRunKey("t1", "migrate", legacyTargetOid.toHexString(), 3L), null, true);
+        try {
+            assertTrue(legacyTarget.saveToSnapshot());
+            org.mockito.ArgumentCaptor<String> colCap = org.mockito.ArgumentCaptor.forClass(String.class);
+            verify(mockOp).insertOne(any(), colCap.capture());
+            assertTrue(colCap.getValue().contains("runEpoch=3"),
+                    "HazelcastTaskTarget.saveToSnapshot must append authorized runEpoch, got: " + colCap.getValue());
+
+            legacyRt.markFenced("fenced legacy test");
+            assertFalse(legacyTarget.saveToSnapshot(), "Fenced runtime must block HazelcastTaskTarget.saveToSnapshot");
+        } finally {
+            registry.closeRuntime(legacyTargetOid.toHexString(), true, "cleanup");
+            registry.drainPendingStopEvidences();
+        }
+
+        // #5: admitTargetAtomicWriteBeforeTransaction performs OUTPUT metering & rate admission before transactionBegin
+        TaskThrottleRuntime eoRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "migrate", "task-eo-pre", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> eoPhases = new EnumMap<>(ThrottlePhase.class);
+        eoPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(50L).build());
+        eoRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-eo-pre").desiredVersion(1L).phases(eoPhases).build(), "agent-r9", null);
+        eoRt.admitTargetAtomicWriteBeforeTransaction("tgt-1", "ep-1", ThrottlePhase.CDC, insertEvents(4), e -> "orders", () -> false);
+        assertEquals(4L, eoRt.getAggregator().snapshotAndRollWindow().stream()
+                .filter(s -> s.getDirection() == ThrottleDirection.OUTPUT)
+                .mapToLong(TaskThrottleTelemetrySample::getAdmittedEvents).sum());
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

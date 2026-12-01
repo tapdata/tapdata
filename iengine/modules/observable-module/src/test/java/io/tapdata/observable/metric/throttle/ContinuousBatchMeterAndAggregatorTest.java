@@ -285,4 +285,36 @@ class ContinuousBatchMeterAndAggregatorTest {
             ReflectionTestUtils.setField(retriever, "operator", previousOperator);
         }
     }
+
+    @Test
+    void cdcDdlAdvancesSchemaGenerationOnlyOnceWhenRemeteringSlicesOrRetries() {
+        DriftClock clock = new DriftClock();
+        EventCostMeter costMeter = new EventCostMeter();
+        CdcTableDmlSampleCache cache = new CdcTableDmlSampleCache(
+                "task-ddl", 1L, ThrottleDirection.INPUT, clock, costMeter, CdcTableDmlSampleCache.CacheConfig.defaults());
+        ContinuousBatchMeter meter = new ContinuousBatchMeter("task-ddl", 1L, ThrottleDirection.INPUT, costMeter, cache);
+
+        io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent ddl =
+                new io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent();
+        ddl.setTableId("orders");
+        TapInsertRecordEvent row1 = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", 1L, "v", "aaaa"));
+        TapInsertRecordEvent row2 = TapInsertRecordEvent.create().init().table("orders").after(Map.of("id", 2L, "v", "bbbb"));
+        List<TapEvent> batchWithDdl = List.of(ddl, row1, row2);
+
+        // Initial probe advances generation once from 0 -> 1 and samples the post-DDL group
+        assertEquals(0L, meter.currentGeneration("ep-1", "orders"));
+        BatchMeteringResult probe = meter.meterCdcBatch("ep-1", batchWithDdl, e -> "orders", true, true);
+        assertNotNull(probe.getEstimatedBytes());
+        assertEquals(1L, probe.getControlCount());
+        assertEquals(2L, probe.getDmlCount());
+        assertEquals(1L, meter.currentGeneration("ep-1", "orders"));
+
+        // Subsequent slice re-metering / retry with advanceSchemaGeneration=false must NOT advance generation again
+        BatchMeteringResult slice1 = meter.meterCdcBatch("ep-1", List.of(ddl, row1), e -> "orders", true, false);
+        BatchMeteringResult slice2 = meter.meterCdcBatch("ep-1", List.of(ddl, row2), e -> "orders", true, false);
+        assertNotNull(slice1.getEstimatedBytes());
+        assertNotNull(slice2.getEstimatedBytes());
+        assertEquals(1L, meter.currentGeneration("ep-1", "orders"),
+                "Slice re-metering and retries must keep schema generation at 1 instead of bumping it repeatedly");
+    }
 }

@@ -438,6 +438,10 @@ public class InFlightBudget {
      * Reclaims every active lease held under this runEpoch and prevents any future lease admissions.
      */
     public void invalidateAndReclaimAll() {
+        invalidateAndReclaimAll(true);
+    }
+
+    public void invalidateAndReclaimAll(boolean cancelAgentPoolWaiter) {
         lock.lock();
         try {
             invalidated = true;
@@ -457,7 +461,9 @@ public class InFlightBudget {
                 committedPrefetchRecords = 0L;
                 committedPrefetchBatches = 0L;
             }
-            agentPool.cancelWaiter(runKey.getTaskId());
+            if (cancelAgentPoolWaiter) {
+                agentPool.cancelWaiter(runKey.getTaskId());
+            }
             usedBytes = 0L;
             usedRecords = 0L;
             usedBatches = 0L;

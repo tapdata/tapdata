@@ -580,6 +580,61 @@ class TaskThrottleExecutionGuardServiceTest {
                         .evidenceRef("no-key-ev").writeSettled(true).build(), false)).getErrorCode());
     }
 
+    @Test
+    void lazyActivationCheckpointGraceAllowsUnstampedCheckpointUntilReceiptOrExpiryAndSharedDeltaSeqIsMonotonic() {
+        registerCompatibleAgent("agent-lazy");
+
+        // Shared deltaSeq between policyService and guardService must be strictly monotonic
+        long s1 = TaskThrottleExecutionGuardService.nextSharedDeltaSeq(Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC));
+        long s2 = TaskThrottleExecutionGuardService.nextSharedDeltaSeq(Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC));
+        assertTrue(s2 > s1, "Shared deltaSeq must strictly increase across callers at identical millisecond");
+
+        // Simulate running task with no prior policy -> lazy activation sets epoch=1, lazyActivatedAt=FIXED_NOW, appliedVersion=0
+        TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
+        TaskDto runningTask = new TaskDto();
+        runningTask.setId(taskOid);
+        runningTask.setSyncType("migrate");
+        runningTask.setType("initial_sync+cdc");
+        runningTask.setStatus(TaskDto.STATUS_RUNNING);
+        runningTask.setAgentId("agent-lazy");
+        runningTask.setCustomId("tenant-1");
+        runningTask.setUserId("u1");
+        UserDetail opUser = mock(UserDetail.class);
+        when(opUser.isRoot()).thenReturn(true);
+        when(mockTaskSvc.checkExistById(eq(taskOid), eq(opUser))).thenReturn(runningTask);
+        policyService.setTaskService(mockTaskSvc);
+
+        policyService.updatePolicy("migrate", taskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(0L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build(), opUser);
+
+        // 1. Within 15s grace before receipt arrives: unstamped (runEpoch=null) checkpoint from same/unspecified agent is allowed (returns false)
+        assertFalse(guardService.validateCheckpointWrite(taskId, null, "agent-lazy"));
+        assertFalse(guardService.validateCheckpointWrite(taskId, null, null));
+
+        // 2. Wrong agent or explicit wrong epoch is STILL rejected even during grace window!
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> guardService.validateCheckpointWrite(taskId, null, "agent-other")).getErrorCode());
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> guardService.validateCheckpointWrite(taskId, 0L, "agent-lazy")).getErrorCode());
+
+        // 3. Once grace window expires (> 15s), runEpoch=null is rejected
+        TaskThrottleExecutionGuardService laterGuard = new TaskThrottleExecutionGuardService(
+                mongo.ops(), Clock.fixed(Instant.ofEpochMilli(FIXED_NOW + 20_000L), ZoneOffset.UTC));
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> laterGuard.validateCheckpointWrite(taskId, null, "agent-lazy")).getErrorCode());
+
+        // 4. Once receipt advances appliedVersion >= 1, runEpoch=null is immediately rejected even within 15s
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("taskId").is(taskId)),
+                new org.springframework.data.mongodb.core.query.Update().set("appliedVersion", 1L),
+                TaskThrottlePolicyEntity.class);
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> guardService.validateCheckpointWrite(taskId, null, "agent-lazy")).getErrorCode());
+        assertTrue(guardService.validateCheckpointWrite(taskId, 1L, "agent-lazy"));
+    }
+
     private void registerCompatibleAgent(String agentId) {
         KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
         String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());

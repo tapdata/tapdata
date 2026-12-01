@@ -107,18 +107,27 @@ public class AgentThrottleSyncClient {
         return agentId != null && !agentId.isBlank() && !UNKNOWN_AGENT_ID.equals(agentId);
     }
 
+    private static final long FULL_SYNC_RECONCILE_INTERVAL_MS = 30_000L;
+    private volatile long lastFullSyncAtMs = 0L;
+
     public boolean pullDeltaAndApply() {
         if (clientMongoOperator == null) {
             return false;
         }
         try {
+            long nowMs = System.currentTimeMillis();
+            boolean fullReconcile = lastFullSyncAtMs <= 0L
+                    || (nowMs - lastFullSyncAtMs) >= FULL_SYNC_RECONCILE_INTERVAL_MS;
             Map<String, Object> params = new HashMap<>(4);
             params.put("agentId", registry.getAgentId());
-            params.put("cursor", registry.getLastDeltaCursor());
+            params.put("cursor", fullReconcile ? 0L : registry.getLastDeltaCursor());
             long beforeSampleVer = registry.getCdcSampleConfigVersion();
             AgentThrottleDeltaResponse delta = clientMongoOperator.findOne(params, RESOURCE_DELTA, AgentThrottleDeltaResponse.class);
             if (delta != null) {
                 registry.applyDelta(delta);
+                if (fullReconcile) {
+                    lastFullSyncAtMs = nowMs;
+                }
                 if (registry.getCdcSampleConfigVersion() != beforeSampleVer) {
                     ensureCapabilitiesRegistered(true);
                 }

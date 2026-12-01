@@ -186,6 +186,13 @@ public class TaskThrottleRuntimeRegistry {
         return (rt != null && (!rt.isClosed() || rt.isFenced())) ? rt : null;
     }
 
+    public static TaskThrottleRuntime resolve(com.tapdata.entity.task.context.DataProcessorContext dataProcessorContext) {
+        com.tapdata.tm.commons.task.dto.TaskDto taskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto() : null;
+        var taskOid = taskDto != null ? taskDto.getId() : null;
+        String taskId = taskOid != null ? taskOid.toHexString() : null;
+        return taskId == null ? null : getInstance().getActive(taskId);
+    }
+
     /**
      * Fences the current runtime in place without removing it from {@code activeRuntimes} and
      * without emitting a write-settled stop evidence. Any surviving node that resolves the runtime
@@ -223,10 +230,10 @@ public class TaskThrottleRuntimeRegistry {
             TaskThrottleApplyReceipt receipt = migrated.applyPolicy(policy, agentId, null);
             pendingReceipts.offer(receipt);
         }
+        placeholder.retirePlaceholderTo(migrated);
         activeRuntimes.put(newRunKey.getTaskId(), migrated);
         ThrottleAggregatorRegistry.register(newRunKey.getTaskId(), migrated.getAggregator());
         ThrottleAggregatorRegistry.unregister(newRunKey.getTaskId(), placeholder.getAggregator());
-        placeholder.retirePlaceholderQuietly();
         return migrated;
     }
 
@@ -346,8 +353,13 @@ public class TaskThrottleRuntimeRegistry {
         if (directive.isProtectedRun()) {
             runtime.setProtectedRun(true);
         }
-        if (directive.getPolicy() != null) {
-            TaskThrottleApplyReceipt receipt = runtime.applyPolicy(directive.getPolicy(), agentId, null);
+        TaskThrottlePolicyDto directivePolicy = directive.getPolicy();
+        if (directivePolicy != null) {
+            if (directivePolicy.getDesiredVersion() > 0L
+                    && directivePolicy.getDesiredVersion() <= runtime.getController().getAppliedVersion()) {
+                return;
+            }
+            TaskThrottleApplyReceipt receipt = runtime.applyPolicy(directivePolicy, agentId, null);
             pendingReceipts.offer(receipt);
         }
     }

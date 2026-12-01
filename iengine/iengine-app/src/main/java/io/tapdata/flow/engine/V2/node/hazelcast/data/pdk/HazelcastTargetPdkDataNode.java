@@ -1154,11 +1154,15 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 											String throttleTargetNodeId = "";
 											ThrottlePhase throttlePhase = null;
 											try {
-												TaskDto taskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto() : null;
-												var taskOid = taskDto != null ? taskDto.getId() : null;
-												String throttleTaskId = taskOid != null ? taskOid.toHexString() : null;
-												throttleRuntime = throttleTaskId == null ? null : TaskThrottleRuntimeRegistry.getInstance().getActive(throttleTaskId);
+												throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
 												if (throttleRuntime == null) {
+													writeTargetChunkWithAspects(
+															connectorNode, writeRecordFunction, currentWritePolicyService,
+															tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
+												} else if (Boolean.TRUE.equals(targetThrottlePreAdmitted.get())) {
+													if (throttleRuntime.isFenced()) {
+														throw throttleRuntime.buildFencedException("Target write");
+													}
 													writeTargetChunkWithAspects(
 															connectorNode, writeRecordFunction, currentWritePolicyService,
 															tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
@@ -1253,6 +1257,8 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 			throw new TapCodeException(TaskTargetProcessorExCode_15.WRITE_RECORD_PDK_NONSUPPORT, String.format("PDK connector id: %s", connectorNode.getConnectorContext().getSpecification().getId()));
 		}
 	}
+
+	private final ThreadLocal<Boolean> targetThrottlePreAdmitted = new ThreadLocal<>();
 
 	protected ThrottlePhase resolveTargetThrottlePhase(TapRecordEvent event) {
 		Object stageObj = event == null ? null : event.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE);
@@ -1482,6 +1488,8 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 			}
 			PDKInvocationMonitor.invoke(connectorNode, PDKMethod.TARGET_WRITE_RECORD,
 					pdkMethodInvoker.runnable(() -> {
+								preAdmitExactlyOnceTargetWrite(tapEvents, pdkMethodInvoker);
+								targetThrottlePreAdmitted.set(Boolean.TRUE);
 								try {
 									transactionBegin();
 									ensureExactlyOnceWriteRunning();
@@ -1510,12 +1518,60 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 									if (e instanceof ExactlyOnceWriteCancelledException && e.getSuppressed().length == 0) {
 										throw e;
 									}
+									if (e instanceof TaskThrottleRuntime.ThrottleWriteCancelledException && e.getSuppressed().length == 0) {
+										pdkMethodInvoker.cancelRetry();
+										throw e;
+									}
 									throwTapCodeException(e, new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, e));
+								} finally {
+									targetThrottlePreAdmitted.remove();
 								}
 							}
 					));
 		} finally {
 			removePdkMethodInvoker(pdkMethodInvoker);
+		}
+	}
+
+	private void preAdmitExactlyOnceTargetWrite(List<TapEvent> tapEvents, PDKMethodInvoker pdkMethodInvoker) throws Exception {
+		TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+		if (throttleRuntime == null || tapEvents == null || tapEvents.isEmpty()) {
+			return;
+		}
+		List<TapRecordEvent> businessRecords = new ArrayList<>();
+		for (TapEvent event : tapEvents) {
+			if (event instanceof TapRecordEvent rec) {
+				businessRecords.add(rec);
+			}
+		}
+		if (businessRecords.isEmpty()) {
+			return;
+		}
+		ThrottlePhase phase = resolveTargetThrottlePhase(businessRecords.get(0));
+		Node<?> currentNode = getNode();
+		String targetNodeId = (currentNode != null && currentNode.getId() != null) ? currentNode.getId() : "";
+		var targetConn = dataProcessorContext != null ? dataProcessorContext.getConnections() : null;
+		var targetConnId = targetConn != null ? targetConn.getId() : null;
+		String targetEndpointId = targetConnId != null ? String.valueOf(targetConnId) : targetNodeId;
+		try {
+			throttleRuntime.admitTargetAtomicWriteBeforeTransaction(
+					targetNodeId,
+					targetEndpointId,
+					phase,
+					businessRecords,
+					e -> (e instanceof TapRecordEvent rec && rec.getTableId() != null) ? rec.getTableId() : "",
+					() -> !isRunning());
+		} catch (TaskThrottleRuntime.ThrottleRunFencedException fencedEx) {
+			if (pdkMethodInvoker != null) {
+				pdkMethodInvoker.cancelRetry();
+			}
+			errorHandle(fencedEx, fencedEx.getMessage());
+			throw fencedEx;
+		} catch (TaskThrottleRuntime.ThrottleWriteCancelledException cancelledEx) {
+			if (pdkMethodInvoker != null) {
+				pdkMethodInvoker.cancelRetry();
+			}
+			throw cancelledEx;
 		}
 	}
 

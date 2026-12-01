@@ -181,6 +181,15 @@ public final class ContinuousBatchMeter {
             List<? extends TapEvent> events,
             Function<TapEvent, String> tableNormalizer,
             boolean rateWaiting) {
+        return meterCdcBatch(endpointId, events, tableNormalizer, rateWaiting, true);
+    }
+
+    public BatchMeteringResult meterCdcBatch(
+            String endpointId,
+            List<? extends TapEvent> events,
+            Function<TapEvent, String> tableNormalizer,
+            boolean rateWaiting,
+            boolean advanceSchemaGeneration) {
         String resolvedEndpoint = endpointId != null ? endpointId : "";
         if (events == null || events.isEmpty()) {
             return cdcSampleCache.estimateBatch(List.of(), 0L, 0L, 0L, 0L, rateWaiting);
@@ -195,7 +204,9 @@ public final class ContinuousBatchMeter {
         for (TapEvent event : events) {
             if (event instanceof TapDDLEvent ddlEvent) {
                 controls++;
-                advanceSchemaGeneration(resolvedEndpoint, ddlEvent, tableNormalizer);
+                if (advanceSchemaGeneration) {
+                    advanceSchemaGeneration(resolvedEndpoint, ddlEvent, tableNormalizer);
+                }
                 continue;
             }
             if (!(event instanceof TapRecordEvent recordEvent)) {
@@ -239,7 +250,7 @@ public final class ContinuousBatchMeter {
         }
     }
 
-    private long currentGeneration(String endpointId, String normalizedTable) {
+    long currentGeneration(String endpointId, String normalizedTable) {
         AtomicLong globalGen = endpointGlobalGenerations.get(endpointId);
         AtomicLong tableGen = tableSchemaGenerations.get(endpointId + "\u0000" + normalizedTable);
         return (globalGen == null ? 0L : globalGen.get()) + (tableGen == null ? 0L : tableGen.get());

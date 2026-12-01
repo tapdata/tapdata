@@ -614,9 +614,7 @@ public class HazelcastSourcePartitionReadDataNode extends HazelcastSourcePdkData
 					AspectUtils.accept(streamReadFuncAspect.state(StreamReadFuncAspect.STATE_STREAMING_READ_COMPLETED).getStreamingReadCompleteConsumers(), tapEvents);
 				}
 
-				TaskDto taskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto() : null;
-				String taskId = (taskDto != null && taskDto.getId() != null) ? taskDto.getId().toHexString() : null;
-				TaskThrottleRuntime throttleRuntime = taskId == null ? null : TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
+				TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
 				if (throttleRuntime == null) {
 					List<TapdataEvent> tapdataEvents = wrapTapdataEvent(tapEvents, SyncStage.CDC, offsetObj);
 					if (logger.isDebugEnabled()) {
