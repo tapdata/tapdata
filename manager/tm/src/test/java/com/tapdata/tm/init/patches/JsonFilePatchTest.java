@@ -916,6 +916,177 @@ class JsonFilePatchTest {
         assertTrue(ex.getMessage().contains("NotWritablePrimary"));
     }
 
+    @Test
+    void shouldRetryTrackedUpsertUpdateOnConcurrentDuplicateKeyAndSucceed() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "E11000 duplicate key"))))
+                .thenReturn(new Document("ok", 1.0d).append("n", 2).append("nModified", 1));
+
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true },
+                      { "q": { "name": "v2_audit_log_view" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        assertDoesNotThrow(() -> newPatch(mongoTemplate, script).run());
+        verify(mongoTemplate, times(2)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldContinueRetryingTrackedUpsertWhenDuplicateKeyIndexAdvances() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "dup 0"))))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 1).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "dup 1"))))
+                .thenReturn(new Document("ok", 1.0d).append("n", 2).append("nModified", 2));
+
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true },
+                      { "q": { "name": "v2_audit_log_view" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        assertDoesNotThrow(() -> newPatch(mongoTemplate, script).run());
+        verify(mongoTemplate, times(3)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldFailImmediatelyWhenTrackedUpsertHitsDuplicateKeyAtSameIndexTwice() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        Document dupAtZero = new Document("ok", 1.0d)
+                .append("writeErrors", List.of(
+                        new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "persistent dup")));
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(dupAtZero)
+                .thenReturn(dupAtZero);
+
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true },
+                      { "q": { "name": "v2_audit_log_view" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> newPatch(mongoTemplate, script).run());
+        assertTrue(ex.getMessage().contains("DuplicateKey"));
+        verify(mongoTemplate, times(2)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldNotRetryTrackedUpdateDuplicateKeyWhenFailingSpecIsNotUpsert() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "non-upsert dup"))));
+
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": false },
+                      { "q": { "name": "v2_audit_log_view" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> newPatch(mongoTemplate, script).run());
+        assertTrue(ex.getMessage().contains("DuplicateKey"));
+        verify(mongoTemplate, times(1)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldNotRetryTrackedUpsertWhenWriteErrorsContainsNon11000OrWriteConcernError() {
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true },
+                      { "q": { "name": "v2_audit_log_view" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        MongoTemplate mixedErrorsTemplate = mock(MongoTemplate.class);
+        when(mixedErrorsTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "dup"),
+                                new Document("index", 1).append("code", 121).append("codeName", "DocumentValidationFailure").append("errmsg", "invalid"))));
+        RuntimeException mixedEx = assertThrows(RuntimeException.class, () -> newPatch(mixedErrorsTemplate, script).run());
+        assertTrue(mixedEx.getMessage().contains("DocumentValidationFailure"));
+        verify(mixedErrorsTemplate, times(1)).executeCommand(anyString());
+
+        MongoTemplate writeConcernTemplate = mock(MongoTemplate.class);
+        when(writeConcernTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "dup")))
+                        .append("writeConcernError", new Document("code", 64).append("codeName", "WriteConcernFailed").append("errmsg", "wtimeout")));
+        RuntimeException wcEx = assertThrows(RuntimeException.class, () -> newPatch(writeConcernTemplate, script).run());
+        assertTrue(wcEx.getMessage().contains("writeErrors"));
+        verify(writeConcernTemplate, times(1)).executeCommand(anyString());
+    }
+
+    @Test
+    void shouldNotRetryUntrackedHistoricalUpdateOnDuplicateKey() {
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.executeCommand(anyString()))
+                .thenReturn(new Document("ok", 1.0d)
+                        .append("writeErrors", List.of(
+                                new Document("index", 0).append("code", 11000).append("codeName", "DuplicateKey").append("errmsg", "legacy dup"))));
+
+        String script = """
+                [
+                  {
+                    "update": "Permission",
+                    "updates": [
+                      { "q": { "name": "v2_audit_log_export" }, "u": { "$set": { "status": "enable" } }, "upsert": true }
+                    ]
+                  }
+                ]
+                """;
+
+        JsonFilePatch historicalPatch = new JsonFilePatch(
+                new PatchType(AppType.DAAS, PatchTypeEnums.Script),
+                PatchVersion.valueOf("4.25-1"),
+                "4.25-1.json",
+                script,
+                Collections.emptyMap(),
+                mongoTemplate
+        );
+        assertDoesNotThrow(historicalPatch::run);
+        verify(mongoTemplate, times(1)).executeCommand(anyString());
+    }
+
     private JsonFilePatch newPatch(MongoTemplate mongoTemplate, String script) {
         return new JsonFilePatch(
                 new PatchType(AppType.DAAS, PatchTypeEnums.Script),

@@ -42,6 +42,8 @@ import java.util.Set;
  */
 public class JsonFilePatch extends AbsPatch {
     private static final Logger logger = LogManager.getLogger(JsonFilePatch.class);
+    private static final int DUPLICATE_KEY_ERROR_CODE = 11000;
+    private static final int MAX_UPSERT_CONFLICT_RETRIES = 3;
     private static final Set<Integer> INDEX_NOT_FOUND_CODES = Set.of(27);
     private static final Set<String> INDEX_NOT_FOUND_CODE_NAMES = Set.of("indexnotfound");
     private static final Set<Integer> INDEX_CONFLICT_CODES = Set.of(85, 86);
@@ -104,7 +106,7 @@ public class JsonFilePatch extends AbsPatch {
 
             if (CollectionUtils.isNotEmpty(updates)) {
                 for (JSONObject update : updates) {
-                    executeCommand(update.toString(), false, commandFailures);
+                    executeUpdateCommand(update, commandFailures);
                 }
             }
 
@@ -302,6 +304,87 @@ public class JsonFilePatch extends AbsPatch {
         if (!failures.isEmpty()) {
             throw failures.get(0);
         }
+    }
+
+    private void executeUpdateCommand(JSONObject update, List<RuntimeException> commandFailures) {
+        if (!isStrictExecution()) {
+            executeCommand(update.toString(), false, commandFailures);
+            return;
+        }
+        JSONArray updateSpecs = update.get("updates") instanceof JSONArray array ? array : null;
+        String scripts = replaceScript(update.toString());
+        int previousMinErrorIndex = -1;
+        for (int retry = 0; ; retry++) {
+            try {
+                Document document = mongoTemplate.executeCommand(scripts);
+                logger.info("executeCommand result: {}", document);
+                RuntimeException resultFailure = extractCommandResultFailure(document);
+                if (resultFailure == null) {
+                    return;
+                }
+                Integer retryableMinIndex = extractRetryableUpsertDuplicateKeyMinIndex(document, updateSpecs);
+                if (retryableMinIndex != null
+                        && retryableMinIndex > previousMinErrorIndex
+                        && retry < MAX_UPSERT_CONFLICT_RETRIES) {
+                    logger.warn("update upsert hit concurrent DuplicateKey(11000) at index {} (retry {}/{}), retrying command, file = {}, result = {}",
+                            retryableMinIndex, retry + 1, MAX_UPSERT_CONFLICT_RETRIES, fileName, document);
+                    previousMinErrorIndex = retryableMinIndex;
+                    continue;
+                }
+                logger.warn("execute scripts returned failure, file = {}, result = {}", fileName, document);
+                commandFailures.add(resultFailure);
+                return;
+            } catch (Exception e) {
+                logger.warn("execute scripts failed, scripts = " + scripts, e);
+                commandFailures.add(e instanceof RuntimeException runtimeException
+                        ? runtimeException
+                        : new RuntimeException(e.getMessage(), e));
+                return;
+            }
+        }
+    }
+
+    private static Integer extractRetryableUpsertDuplicateKeyMinIndex(Document document, JSONArray updateSpecs) {
+        if (document == null || CollectionUtils.isEmpty(updateSpecs)) {
+            return null;
+        }
+        Object ok = document.get("ok");
+        if (!(ok instanceof Number okNum) || Double.compare(okNum.doubleValue(), 1.0d) != 0) {
+            return null;
+        }
+        if (!JSONUtil.isNull(document.get("writeConcernError"))) {
+            return null;
+        }
+        Object writeErrors = document.get("writeErrors");
+        if (!(writeErrors instanceof Collection<?> errors) || errors.isEmpty()) {
+            return null;
+        }
+        int minIndex = Integer.MAX_VALUE;
+        for (Object error : errors) {
+            if (!(error instanceof Map<?, ?> map)) {
+                return null;
+            }
+            Object code = map.get("code");
+            if (!(code instanceof Number codeNum) || codeNum.intValue() != DUPLICATE_KEY_ERROR_CODE) {
+                return null;
+            }
+            Object indexObj = map.get("index");
+            if (!(indexObj instanceof Number indexNum)) {
+                return null;
+            }
+            int idx = indexNum.intValue();
+            if (Double.compare(indexNum.doubleValue(), idx) != 0 || idx < 0 || idx >= updateSpecs.size()) {
+                return null;
+            }
+            Object specObj = updateSpecs.get(idx);
+            if (!(specObj instanceof Map<?, ?> specMap) || !toBooleanValue(specMap.get("upsert"))) {
+                return null;
+            }
+            if (idx < minIndex) {
+                minIndex = idx;
+            }
+        }
+        return minIndex == Integer.MAX_VALUE ? null : minIndex;
     }
 
     private void executeCreateIndexesCommand(JSONObject create, List<RuntimeException> commandFailures) {
