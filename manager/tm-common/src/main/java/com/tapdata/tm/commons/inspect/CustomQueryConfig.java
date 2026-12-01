@@ -9,8 +9,11 @@ import java.util.*;
 /** Versioned result contract. Legacy sortFields never imply a unique result key. */
 @Data
 public class CustomQueryConfig implements Serializable {
+    public static final int DEFAULT_MAX_ROWS = 1000;
+    /** Sample budget is one percent of the default row limit, rounded up. */
+    public static final int MATCHED_SAMPLE_LIMIT = (DEFAULT_MAX_ROWS + 99) / 100;
     private int version = 2;
-    private int maxRows = 1000;
+    private int maxRows = DEFAULT_MAX_ROWS;
     private int timeoutSeconds = 600;
     private int detailLimit = 100;
     private boolean ignoreCase = true;
@@ -39,6 +42,22 @@ public class CustomQueryConfig implements Serializable {
                 }
             }
         }
+    }
+
+    /** Bounded samples from the completed comparison, never from preview queries. */
+    @Data
+    public static class MatchedRow implements Serializable {
+        private Map<String, Object> resultKey;
+        private List<MatchedField> fields = new ArrayList<>();
+    }
+
+    @Data
+    public static class MatchedField implements Serializable {
+        private String sourceField;
+        private String targetField;
+        private Object sourceValue;
+        private Object targetValue;
+        private boolean withinTolerance;
     }
 
     @Data

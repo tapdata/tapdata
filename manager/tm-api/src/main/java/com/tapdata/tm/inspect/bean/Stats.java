@@ -19,6 +19,7 @@ public class Stats {
     private String taskId;
     private long differentFields;
     private boolean bothEmpty;
+    private java.util.List<CustomQueryConfig.MatchedRow> matchedSamples;
     private CustomQueryConfig.SideSummary sourceQuery;
     private CustomQueryConfig.SideSummary targetQuery;
     private CustomQueryConfig customQueryConfig;
