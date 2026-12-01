@@ -38,7 +38,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -256,34 +258,7 @@ class PatchesRunnerIT {
                     new IndexOptions().name("createdAt_ttl").expireAfter(604800L, TimeUnit.SECONDS));
             prepareDashboardCollections(defaultTemplate, obsTemplate);
 
-            MongoTemplate spyTemplate = spy(defaultTemplate);
-            List<String> executedCommands = new ArrayList<>();
-            doAnswer(invocation -> {
-                executedCommands.add(invocation.getArgument(0, String.class));
-                return invocation.callRealMethod();
-            }).when(spyTemplate).executeCommand(anyString());
-
-            GenericApplicationContext spyContext = new GenericApplicationContext();
-            org.springframework.context.ApplicationContext outerContext = SpringContextHelper.applicationContext;
-            try {
-                spyContext.registerBean("mongoTemplate", MongoTemplate.class, () -> spyTemplate);
-                spyContext.registerBean("obsMongoTemplate", CompletableFuture.class,
-                        () -> CompletableFuture.completedFuture(obsTemplate));
-                spyContext.refresh();
-                SpringContextHelper.applicationContext = spyContext;
-
-                PatchesRunner runner = buildRunner(uri, spyTemplate);
-                try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
-                    initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
-                    runner.run(null);
-                }
-                awaitIndex(obsTemplate, MeasurementEntity.COLLECTION_NAME, "idx_task_dashboard_dirty");
-            } finally {
-                SpringContextHelper.applicationContext = outerContext;
-                if (spyContext.isActive()) {
-                    spyContext.close();
-                }
-            }
+            List<String> executedCommands = runPatchesAndCaptureCommands(uri, defaultTemplate, obsTemplate);
 
             assertTrue(executedCommands.stream().noneMatch(cmd -> cmd.contains("dropIndexes")),
                     "Equivalent existing indexes must not be dropped: " + executedCommands);
@@ -312,8 +287,8 @@ class PatchesRunnerIT {
     }
 
     @Test
-    @DisplayName("存在同 key 不同名且不同选项的历史索引时，升级 4.25-4.json 自动先删除冲突旧索引再创建目标索引")
-    void shouldReplaceConflictingSameKeyDifferentNamedIndexesWhenUpgradingFrom4_25_3() throws Exception {
+    @DisplayName("存在同 key 不同名且不同选项的历史索引时，升级 4.25-4.json 保留旧索引且同批无冲突索引仍成功建成")
+    void shouldPreserveConflictingSameKeyLegacyIndexesAndCreateRemainingIndexesWhenUpgradingFrom4_25_3() throws Exception {
         withIsolatedMongo((uri, defaultTemplate, obsTemplate) -> {
             defaultTemplate.getCollection("Version").insertOne(new Document()
                     .append("type", "daas_script_version")
@@ -327,33 +302,80 @@ class PatchesRunnerIT {
                     new IndexOptions().name("createdAt_1"));
             prepareDashboardCollections(defaultTemplate, obsTemplate);
 
-            PatchesRunner runner = buildRunner(uri, defaultTemplate);
+            List<String> executedCommands = runPatchesAndCaptureCommands(uri, defaultTemplate, obsTemplate);
+            assertTrue(executedCommands.stream().noneMatch(cmd -> cmd.contains("dropIndexes")),
+                    "Conflicting different-named existing indexes must not be dropped: " + executedCommands);
+
+            List<Document> userLogIndexDocs = defaultTemplate.getCollection("UserLogs").listIndexes().into(new ArrayList<>());
+            Set<String> userLogIndexNames = userLogIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
+            assertTrue(userLogIndexNames.contains("eventId"), "Existing legacy index 'eventId' should be preserved");
+            Document preservedEventId = userLogIndexDocs.stream()
+                    .filter(d -> "eventId".equals(d.getString("name")))
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(preservedEventId);
+            assertNull(preservedEventId.get("sparse"), "Preserved legacy index options must remain unchanged");
+            assertFalse(userLogIndexNames.contains("eventId_1"), "Conflicting target index 'eventId_1' should be skipped");
+            // 关键防连坐断言：与 eventId_1 同在一个 createIndexes 数组中的后两条无冲突索引必须真实建成
+            assertTrue(userLogIndexNames.containsAll(List.of(
+                    "operationId_1_timestamp_1", "type_1_timestamp_-1_eventId_-1")),
+                    "Non-conflicting indexes in same batch must still be created: " + userLogIndexNames);
+
+            List<Document> auditOpIndexDocs = defaultTemplate.getCollection("AuditOperations").listIndexes().into(new ArrayList<>());
+            Set<String> auditOpIndexNames = auditOpIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
+            assertTrue(auditOpIndexNames.contains("createdAt_1"), "Existing legacy index 'createdAt_1' should be preserved");
+            Document preservedCreatedAt = auditOpIndexDocs.stream()
+                    .filter(d -> "createdAt_1".equals(d.getString("name")))
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(preservedCreatedAt);
+            assertNull(preservedCreatedAt.get("expireAfterSeconds"), "Preserved legacy index must keep original options");
+            assertFalse(auditOpIndexNames.contains("createdAt_ttl"), "Conflicting target TTL index should be skipped");
+
+            assertNotNull(defaultTemplate.getCollection("Permission")
+                    .find(new Document("name", "v2_audit_log_export")).first());
+            Document versionDoc = defaultTemplate.getCollection("Version")
+                    .find(new Document("type", "daas_script_version")).first();
+            assertNotNull(versionDoc);
+            assertEquals("4.25-5", versionDoc.getString("version"));
+            assertTrue(versionDoc.getList("executedPatches", String.class)
+                    .containsAll(List.of(AUDIT_RECOVERY_PATCH_ID, SCRIPT_4254_ID)));
+        });
+    }
+
+    private List<String> runPatchesAndCaptureCommands(
+            String uri,
+            MongoTemplate defaultTemplate,
+            MongoTemplate obsTemplate) throws Exception {
+        MongoTemplate spyTemplate = spy(defaultTemplate);
+        List<String> executedCommands = new ArrayList<>();
+        doAnswer(invocation -> {
+            executedCommands.add(invocation.getArgument(0, String.class));
+            return invocation.callRealMethod();
+        }).when(spyTemplate).executeCommand(anyString());
+
+        GenericApplicationContext spyContext = new GenericApplicationContext();
+        ApplicationContext outerContext = SpringContextHelper.applicationContext;
+        try {
+            spyContext.registerBean("mongoTemplate", MongoTemplate.class, () -> spyTemplate);
+            spyContext.registerBean("obsMongoTemplate", CompletableFuture.class,
+                    () -> CompletableFuture.completedFuture(obsTemplate));
+            spyContext.refresh();
+            SpringContextHelper.applicationContext = spyContext;
+
+            PatchesRunner runner = buildRunner(uri, spyTemplate);
             try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
                 initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
                 runner.run(null);
             }
             awaitIndex(obsTemplate, MeasurementEntity.COLLECTION_NAME, "idx_task_dashboard_dirty");
-
-            List<Document> userLogIndexDocs = defaultTemplate.getCollection("UserLogs").listIndexes().into(new ArrayList<>());
-            Set<String> userLogIndexNames = userLogIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
-            assertTrue(!userLogIndexNames.contains("eventId"), "Conflicting legacy index 'eventId' should be dropped");
-            Document eventIdIndex = userLogIndexDocs.stream()
-                    .filter(d -> "eventId_1".equals(d.getString("name")))
-                    .findFirst()
-                    .orElse(null);
-            assertNotNull(eventIdIndex);
-            assertEquals(Boolean.TRUE, eventIdIndex.getBoolean("sparse"));
-
-            List<Document> auditOpIndexDocs = defaultTemplate.getCollection("AuditOperations").listIndexes().into(new ArrayList<>());
-            Set<String> auditOpIndexNames = auditOpIndexDocs.stream().map(d -> d.getString("name")).collect(Collectors.toSet());
-            assertTrue(!auditOpIndexNames.contains("createdAt_1"), "Conflicting legacy index 'createdAt_1' should be dropped");
-            Document ttlIndex = auditOpIndexDocs.stream()
-                    .filter(d -> "createdAt_ttl".equals(d.getString("name")))
-                    .findFirst()
-                    .orElse(null);
-            assertNotNull(ttlIndex);
-            assertEquals(604800L, ((Number) ttlIndex.get("expireAfterSeconds")).longValue());
-        });
+        } finally {
+            SpringContextHelper.applicationContext = outerContext;
+            if (spyContext.isActive()) {
+                spyContext.close();
+            }
+        }
+        return executedCommands;
     }
 
     private PatchesRunner buildRunner(String uri, MongoTemplate defaultTemplate) {
