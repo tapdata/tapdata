@@ -368,6 +368,17 @@ final class InMemoryMongoOperations {
                 target.put(k, prevVal + delta);
             }
         }
+        Object maxObj = upd.get("$max");
+        if (maxObj instanceof Map<?, ?> maxMap) {
+            for (Map.Entry<?, ?> e : maxMap.entrySet()) {
+                String k = String.valueOf(e.getKey());
+                Object proposed = convertForStorage(e.getValue());
+                Object prev = target.get(k);
+                if (prev == null || compareNumbersOrStrings(proposed, prev) > 0) {
+                    target.put(k, proposed);
+                }
+            }
+        }
         Object unsetObj = upd.get("$unset");
         if (unsetObj instanceof Map<?, ?> unsetMap) {
             for (Object k : unsetMap.keySet()) {

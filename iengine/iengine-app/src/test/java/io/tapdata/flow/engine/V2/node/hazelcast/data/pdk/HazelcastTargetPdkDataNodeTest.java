@@ -232,6 +232,59 @@ class HazelcastTargetPdkDataNodeTest extends BaseTaskTest {
 			verify(hazelcastTargetPdkDataNode, never()).transactionCommit();
 		}
 
+		@Test
+		void exactlyOnceThrottlePreAdmissionRunsOnceAcrossPdkRetries() throws Throwable {
+			org.bson.types.ObjectId taskOid = new org.bson.types.ObjectId("65f000000000000000000905");
+			TaskDto eoTask = new TaskDto();
+			eoTask.setId(taskOid);
+			eoTask.setSyncType("migrate");
+			eoTask.setType("initial_sync+cdc");
+			DataProcessorContext ctx = (DataProcessorContext) ReflectionTestUtils.getField(hazelcastTargetPdkDataNode, "dataProcessorContext");
+			when(ctx.getTaskDto()).thenReturn(eoTask);
+			doCallRealMethod().when(hazelcastTargetPdkDataNode).resolveTargetThrottlePhase(any());
+
+			io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry reg =
+					io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry.getInstance();
+			java.util.EnumMap<com.tapdata.tm.commons.throttle.ThrottlePhase, com.tapdata.tm.commons.throttle.ThrottlePhaseLimit> phases =
+					new java.util.EnumMap<>(com.tapdata.tm.commons.throttle.ThrottlePhase.class);
+			phases.put(com.tapdata.tm.commons.throttle.ThrottlePhase.CDC,
+					com.tapdata.tm.commons.throttle.ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build());
+			io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime rt = reg.openRuntime(
+					new io.tapdata.flow.engine.V2.throttle.TaskRunKey("t1", "migrate", taskOid.toHexString(), 1L),
+					com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+							.taskId(taskOid.toHexString()).desiredVersion(1L).phases(phases).build(),
+					true);
+			try {
+				TapInsertRecordEvent rec1 = TapInsertRecordEvent.create().init().table("t1").after(Map.of("id", 1));
+				TapInsertRecordEvent rec2 = TapInsertRecordEvent.create().init().table("t1").after(Map.of("id", 2));
+				rec1.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
+				rec2.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
+				List<TapEvent> twoRecords = List.of(rec1, rec2);
+				rt.getAggregator().snapshotAndRollWindow();
+
+				try (MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
+					monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {
+						PDKMethodInvoker invoker = invocation.getArgument(2);
+						// Simulate PDK retry running the transaction runnable twice
+						invoker.getRunnable().run();
+						invoker.getRunnable().run();
+						return null;
+					});
+					hazelcastTargetPdkDataNode.processExactlyOnceWriteCache(events, twoRecords, true);
+				}
+
+				verify(hazelcastTargetPdkDataNode, times(2)).transactionBegin();
+				long admitted = rt.getAggregator().snapshotAndRollWindow().stream()
+						.filter(s -> s.getDirection() == com.tapdata.tm.commons.throttle.ThrottleDirection.OUTPUT)
+						.mapToLong(com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample::getAdmittedEvents)
+						.sum();
+				assertEquals(2L, admitted, "Pre-admission before PDK retry must count quota and telemetry only ONCE");
+			} finally {
+				reg.closeRuntime(taskOid.toHexString(), true, "test cleanup");
+				reg.drainPendingStopEvidences();
+			}
+		}
+
 		private void writeBatch() {
 			try (MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
 				monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {

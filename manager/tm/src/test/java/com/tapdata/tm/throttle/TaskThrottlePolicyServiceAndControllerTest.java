@@ -723,6 +723,12 @@ class TaskThrottlePolicyServiceAndControllerTest {
                     return realOps.findAndModify(
                             inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), TaskThrottlePolicyEntity.class);
                 });
+        when(racingOps.findAndModify(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class),
+                any(org.springframework.data.mongodb.core.FindAndModifyOptions.class),
+                eq(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class)))
+                .thenAnswer(inv -> realOps.findAndModify(
+                        inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                        com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class));
         when(racingOps.insert(any(TaskThrottleChangeLogEntity.class)))
                 .thenAnswer(inv -> realOps.insert(inv.getArgument(0)));
         when(racingOps.updateFirst(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class), eq(TaskThrottlePolicyEntity.class)))

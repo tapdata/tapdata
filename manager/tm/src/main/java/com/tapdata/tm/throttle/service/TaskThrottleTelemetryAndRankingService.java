@@ -261,6 +261,9 @@ public class TaskThrottleTelemetryAndRankingService {
             if (appliedSuccess) {
                 Map<ThrottlePhase, ThrottlePhaseLimit> snapshotPhases = resolvePhasesForVersion(policy, receipt.getPolicyVersion());
                 boolean settledLatestDesired = receipt.getPolicyVersion() == policy.getDesiredVersion();
+                boolean clearsLazyGrace = policy.getLazyActivatedAt() > 0L
+                        && (policy.getLazyActivatedTargetVersion() <= 0L
+                        || receipt.getPolicyVersion() >= policy.getLazyActivatedTargetVersion());
                 if (settledLatestDesired) {
                     Query latestCasQ = Query.query(Criteria.where("_id").is(policy.getId())
                             .and("currentRunEpoch").is(policy.getCurrentRunEpoch())
@@ -271,6 +274,9 @@ public class TaskThrottleTelemetryAndRankingService {
                             .set("appliedAt", appliedAt)
                             .set("applyStatus", TaskThrottlePolicyEntity.APPLY_APPLIED)
                             .set("lastApplyReason", null);
+                    if (clearsLazyGrace) {
+                        latestUpdate.set("lazyActivatedAt", 0L);
+                    }
                     if (snapshotPhases != null) {
                         latestUpdate.set("appliedPhases", snapshotPhases);
                     }
@@ -287,6 +293,9 @@ public class TaskThrottleTelemetryAndRankingService {
                 Update intermediateUpdate = new Update()
                         .set("appliedVersion", receipt.getPolicyVersion())
                         .set("appliedAt", appliedAt);
+                if (clearsLazyGrace) {
+                    intermediateUpdate.set("lazyActivatedAt", 0L);
+                }
                 if (snapshotPhases != null) {
                     intermediateUpdate.set("appliedPhases", snapshotPhases);
                 }
@@ -339,6 +348,8 @@ public class TaskThrottleTelemetryAndRankingService {
                     ? policy.getTaskKind()
                     : (verifiedTask == null ? null : verifiedTask.getSyncType());
 
+            long authorizedEpoch = policy == null ? 0L : policy.getCurrentRunEpoch();
+            List<TaskThrottleTelemetrySample> liveBatch = new ArrayList<>(list.size());
             for (TaskThrottleTelemetrySample sample : list) {
                 if (sample == null || sample.getPhase() == null || sample.getDirection() == null) {
                     continue;
@@ -385,7 +396,6 @@ public class TaskThrottleTelemetryAndRankingService {
                 }
 
                 // Update live status ONLY when epoch matches current authorized epoch (when known) AND not backfill.
-                long authorizedEpoch = policy == null ? 0L : policy.getCurrentRunEpoch();
                 if (authorizedEpoch > 0L && sample.getRunEpoch() != authorizedEpoch) {
                     continue;
                 }
@@ -394,12 +404,17 @@ public class TaskThrottleTelemetryAndRankingService {
                 if (isHistoricalBackfill) {
                     continue;
                 }
+                liveBatch.add(sample);
+            }
+            if (!liveBatch.isEmpty()) {
                 if (mongo != null) {
-                    upsertPersistedLiveStatus(taskId, sample, authorizedEpoch, nowUtc);
+                    upsertPersistedLiveStatusBatch(taskId, liveBatch, authorizedEpoch, nowUtc);
                 } else {
                     LiveTaskTracker tracker = getOrCreateLiveTrackerBounded(taskId, nowUtc);
                     if (tracker != null) {
-                        tracker.updateFromSample(sample, authorizedEpoch, nowUtc);
+                        for (TaskThrottleTelemetrySample liveSample : liveBatch) {
+                            tracker.updateFromSample(liveSample, authorizedEpoch, nowUtc);
+                        }
                     }
                 }
             }
@@ -584,45 +599,74 @@ public class TaskThrottleTelemetryAndRankingService {
         return map;
     }
 
-    private void upsertPersistedLiveStatus(
+    private void upsertPersistedLiveStatusBatch(
             String taskId,
-            TaskThrottleTelemetrySample sample,
+            List<TaskThrottleTelemetrySample> samples,
             long authorizedEpoch,
             long nowUtc) {
-        if (authorizedEpoch > 0L && sample.getRunEpoch() != authorizedEpoch) {
+        if (samples == null || samples.isEmpty()) {
             return;
         }
-        String slotKey = sample.getPhase() + ":" + sample.getDirection();
-        Set<ThrottleDimension> dims = (sample.getWaitingDimensions() == null || sample.getWaitingDimensions().isEmpty())
-                ? EnumSet.noneOf(ThrottleDimension.class)
-                : EnumSet.copyOf(sample.getWaitingDimensions());
-        TaskThrottleLiveStatusEntity.SlotState nextSlot = TaskThrottleLiveStatusEntity.SlotState.builder()
-                .phase(sample.getPhase())
-                .direction(sample.getDirection())
-                .sampleSeq(sample.getSampleSeq())
-                .waitReason(sample.getWaitReason() == null ? WaitReason.NONE : sample.getWaitReason())
-                .waitingDimensions(dims)
-                .appliedVersion(sample.getAppliedVersion())
-                .bufferWatermark(sample.getBufferWatermark())
-                .logPositionStatus(sample.getLogPositionStatus() == null ? LogPositionStatus.UNKNOWN : sample.getLogPositionStatus())
-                .receivedAtUtc(nowUtc)
-                .build();
+        long batchEpoch = authorizedEpoch;
+        if (batchEpoch <= 0L) {
+            batchEpoch = Long.MIN_VALUE;
+            for (TaskThrottleTelemetrySample s : samples) {
+                if (s != null && s.getRunEpoch() > batchEpoch) {
+                    batchEpoch = s.getRunEpoch();
+                }
+            }
+            if (batchEpoch == Long.MIN_VALUE) {
+                return;
+            }
+        }
+        Map<String, TaskThrottleLiveStatusEntity.SlotState> mergedIncoming = new HashMap<>(Math.max(2, samples.size()));
+        for (TaskThrottleTelemetrySample sample : samples) {
+            if (sample == null || sample.getPhase() == null || sample.getDirection() == null) {
+                continue;
+            }
+            if (sample.getRunEpoch() != batchEpoch) {
+                continue;
+            }
+            String slotKey = sample.getPhase() + ":" + sample.getDirection();
+            TaskThrottleLiveStatusEntity.SlotState prevIncoming = mergedIncoming.get(slotKey);
+            if (prevIncoming != null && sample.getSampleSeq() <= prevIncoming.getSampleSeq()) {
+                continue;
+            }
+            Set<ThrottleDimension> rawDims = sample.getWaitingDimensions();
+            Set<ThrottleDimension> dims = (rawDims == null || rawDims.isEmpty())
+                    ? EnumSet.noneOf(ThrottleDimension.class)
+                    : EnumSet.copyOf(rawDims);
+            WaitReason waitReason = sample.getWaitReason();
+            LogPositionStatus logPos = sample.getLogPositionStatus();
+            mergedIncoming.put(slotKey, TaskThrottleLiveStatusEntity.SlotState.builder()
+                    .phase(sample.getPhase())
+                    .direction(sample.getDirection())
+                    .sampleSeq(sample.getSampleSeq())
+                    .waitReason(waitReason == null ? WaitReason.NONE : waitReason)
+                    .waitingDimensions(dims)
+                    .appliedVersion(sample.getAppliedVersion())
+                    .bufferWatermark(sample.getBufferWatermark())
+                    .logPositionStatus(logPos == null ? LogPositionStatus.UNKNOWN : logPos)
+                    .receivedAtUtc(nowUtc)
+                    .build());
+        }
+        if (mergedIncoming.isEmpty()) {
+            return;
+        }
 
         for (int attempt = 0; attempt < 4; attempt++) {
             TaskThrottleLiveStatusEntity existing = mongo.findOne(
                     Query.query(Criteria.where("_id").is(taskId)), TaskThrottleLiveStatusEntity.class);
             if (existing == null) {
-                long initialEpoch = authorizedEpoch > 0L ? authorizedEpoch : sample.getRunEpoch();
-                Map<String, TaskThrottleLiveStatusEntity.SlotState> slots = new HashMap<>(2);
-                slots.put(slotKey, nextSlot);
                 TaskThrottleLiveStatusEntity created = TaskThrottleLiveStatusEntity.builder()
                         .id(taskId)
                         .taskId(taskId)
                         .docVersion(1L)
-                        .runEpoch(initialEpoch)
+                        .runEpoch(batchEpoch)
+                        .throttlingActive(computeThrottlingActive(mergedIncoming))
                         .lastReceivedAtUtc(nowUtc)
                         .expireAt(new Date(nowUtc + LIVE_STATUS_DOC_TTL_MILLIS))
-                        .slots(slots)
+                        .slots(new HashMap<>(mergedIncoming))
                         .build();
                 try {
                     mongo.insert(created);
@@ -636,15 +680,12 @@ public class TaskThrottleTelemetryAndRankingService {
             boolean epochReset;
             long nextEpoch;
             if (authorizedEpoch > 0L) {
-                if (sample.getRunEpoch() != authorizedEpoch) {
-                    return;
-                }
                 epochReset = currentEpoch != authorizedEpoch;
                 nextEpoch = authorizedEpoch;
-            } else if (sample.getRunEpoch() > currentEpoch) {
+            } else if (batchEpoch > currentEpoch) {
                 epochReset = true;
-                nextEpoch = sample.getRunEpoch();
-            } else if (sample.getRunEpoch() < currentEpoch) {
+                nextEpoch = batchEpoch;
+            } else if (batchEpoch < currentEpoch) {
                 return;
             } else {
                 epochReset = false;
@@ -652,25 +693,37 @@ public class TaskThrottleTelemetryAndRankingService {
             }
 
             Map<String, TaskThrottleLiveStatusEntity.SlotState> existingSlots = existing.getSlots();
-            if (!epochReset && existingSlots != null) {
-                TaskThrottleLiveStatusEntity.SlotState prevSlot = existingSlots.get(slotKey);
-                if (prevSlot != null && sample.getSampleSeq() <= prevSlot.getSampleSeq()) {
-                    return;
-                }
-            }
             Map<String, TaskThrottleLiveStatusEntity.SlotState> nextSlots = (epochReset || existingSlots == null)
-                    ? new HashMap<>(2)
+                    ? new HashMap<>(mergedIncoming.size())
                     : new HashMap<>(existingSlots);
-            nextSlots.put(slotKey, nextSlot);
+            boolean anySlotAdvanced = epochReset;
+            for (Map.Entry<String, TaskThrottleLiveStatusEntity.SlotState> entry : mergedIncoming.entrySet()) {
+                String slotKey = entry.getKey();
+                TaskThrottleLiveStatusEntity.SlotState candidate = entry.getValue();
+                if (!epochReset && existingSlots != null) {
+                    TaskThrottleLiveStatusEntity.SlotState prevSlot = existingSlots.get(slotKey);
+                    if (prevSlot != null && candidate.getSampleSeq() <= prevSlot.getSampleSeq()) {
+                        continue;
+                    }
+                }
+                nextSlots.put(slotKey, candidate);
+                anySlotAdvanced = true;
+            }
+            if (!anySlotAdvanced) {
+                return;
+            }
+
             long nextLastReceived = Math.max(existing.getLastReceivedAtUtc(), nowUtc);
             long nextDocVersion = existing.getDocVersion() + 1L;
             Date nextExpireAt = new Date(nextLastReceived + LIVE_STATUS_DOC_TTL_MILLIS);
+            boolean nextThrottlingActive = computeThrottlingActive(nextSlots);
 
             TaskThrottleLiveStatusEntity updated = mongo.findAndModify(
                     Query.query(Criteria.where("_id").is(taskId).and("docVersion").is(existing.getDocVersion())),
                     new Update()
                             .set("taskId", taskId)
                             .set("runEpoch", nextEpoch)
+                            .set("throttlingActive", nextThrottlingActive)
                             .set("lastReceivedAtUtc", nextLastReceived)
                             .set("expireAt", nextExpireAt)
                             .set("slots", nextSlots)
@@ -681,6 +734,24 @@ public class TaskThrottleTelemetryAndRankingService {
                 return;
             }
         }
+    }
+
+    private static boolean computeThrottlingActive(Map<String, TaskThrottleLiveStatusEntity.SlotState> slots) {
+        if (slots == null || slots.isEmpty()) {
+            return false;
+        }
+        for (TaskThrottleLiveStatusEntity.SlotState sw : slots.values()) {
+            if (sw == null) {
+                continue;
+            }
+            Set<ThrottleDimension> dims = sw.getWaitingDimensions();
+            if (sw.getWaitReason() == WaitReason.RATE_WAIT
+                    && sw.getPhase() != null
+                    && dims != null && !dims.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static TaskThrottleLiveStatusView emptyLiveStatusView(String taskId) {
@@ -973,19 +1044,34 @@ public class TaskThrottleTelemetryAndRankingService {
         Set<String> throttlingIds = new java.util.LinkedHashSet<>();
         Set<String> unknownIds = new java.util.LinkedHashSet<>();
         long nowUtc = clock.millis();
+        boolean needThrottlingIds = "throttling".equals(mode) || "configured_idle".equals(mode) || "disabled".equals(mode);
+        boolean needUnknownIds = "unknown".equals(mode) || "configured_idle".equals(mode) || "disabled".equals(mode);
         if (mongo != null) {
-            List<TaskThrottleLiveStatusEntity> persistedStatuses = mongo.findAll(TaskThrottleLiveStatusEntity.class);
-            if (persistedStatuses != null) {
-                for (TaskThrottleLiveStatusEntity entity : persistedStatuses) {
-                    String tid = entity != null ? entity.getTaskId() : null;
-                    if (tid == null) {
-                        continue;
+            long activeCutoff = nowUtc - LIVE_UNKNOWN_EXPIRE_MILLIS;
+            if (needThrottlingIds) {
+                Query activeQuery = Query.query(Criteria.where("throttlingActive").is(true)
+                        .and("lastReceivedAtUtc").gte(activeCutoff));
+                activeQuery.fields().include("taskId");
+                List<TaskThrottleLiveStatusEntity> activeDocs = mongo.find(activeQuery, TaskThrottleLiveStatusEntity.class);
+                if (activeDocs != null) {
+                    for (TaskThrottleLiveStatusEntity entity : activeDocs) {
+                        String tid = entity != null ? entity.getTaskId() : null;
+                        if (tid != null) {
+                            throttlingIds.add(tid);
+                        }
                     }
-                    TaskThrottleLiveStatusView view = toLiveStatusView(entity, nowUtc);
-                    if (view.isStatusUnknown()) {
-                        unknownIds.add(tid);
-                    } else if (view.isThrottlingActive()) {
-                        throttlingIds.add(tid);
+                }
+            }
+            if (needUnknownIds) {
+                Query unknownQuery = Query.query(Criteria.where("lastReceivedAtUtc").gt(0L).lt(activeCutoff));
+                unknownQuery.fields().include("taskId");
+                List<TaskThrottleLiveStatusEntity> unknownDocs = mongo.find(unknownQuery, TaskThrottleLiveStatusEntity.class);
+                if (unknownDocs != null) {
+                    for (TaskThrottleLiveStatusEntity entity : unknownDocs) {
+                        String tid = entity != null ? entity.getTaskId() : null;
+                        if (tid != null) {
+                            unknownIds.add(tid);
+                        }
                     }
                 }
             }

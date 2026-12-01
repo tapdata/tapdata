@@ -391,6 +391,7 @@ public class TaskThrottlePolicyService {
                     .currentAgentPublicKey(boundPublicKey)
                     .protectedRunActive(activateRunningProtection)
                     .lazyActivatedAt(activateRunningProtection ? now : 0L)
+                    .lazyActivatedTargetVersion(activateRunningProtection ? nextVer : 0L)
                     .stopGateStatus(nextGateStatus)
                     .stopGateReason(nextGateReason)
                     .deltaSeq(nextDeltaSeq())
@@ -474,8 +475,9 @@ public class TaskThrottlePolicyService {
                         .set("currentAgentId", targetAgentId)
                         .set("currentAgentPublicKey", boundPublicKey)
                         .set("protectedRunActive", true);
-                if (currentExisting.getCurrentRunEpoch() <= 0L) {
-                    casUpdate.set("lazyActivatedAt", now);
+                if (!currentExisting.isProtectedRunActive()) {
+                    casUpdate.set("lazyActivatedAt", now)
+                            .set("lazyActivatedTargetVersion", nextVer);
                 }
             }
 
@@ -791,6 +793,6 @@ public class TaskThrottlePolicyService {
     }
 
     private long nextDeltaSeq() {
-        return TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongo, clock);
+        return TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongo);
     }
 }

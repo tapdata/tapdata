@@ -1159,7 +1159,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 													writeTargetChunkWithAspects(
 															connectorNode, writeRecordFunction, currentWritePolicyService,
 															tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
-												} else if (Boolean.TRUE.equals(targetThrottlePreAdmitted.get())) {
+												} else if (Boolean.TRUE.equals(TARGET_THROTTLE_PRE_ADMITTED.get())) {
 													if (throttleRuntime.isFenced()) {
 														throw throttleRuntime.buildFencedException("Target write");
 													}
@@ -1257,7 +1257,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		}
 	}
 
-	private final ThreadLocal<Boolean> targetThrottlePreAdmitted = new ThreadLocal<>();
+	private static final ThreadLocal<Boolean> TARGET_THROTTLE_PRE_ADMITTED = new ThreadLocal<>();
 
 	protected ThrottlePhase resolveTargetThrottlePhase(TapRecordEvent event) {
 		Object stageObj = event == null ? null : event.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE);
@@ -1485,10 +1485,10 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 				after.put(ExactlyOnceUtil.TIMESTAMP_COL_NAME, maxTs);
 				tapRecordEvents.add(insertRecordEvent(after, exactlyOnceTableName));
 			}
+			preAdmitExactlyOnceTargetWrite(tapEvents, pdkMethodInvoker);
 			PDKInvocationMonitor.invoke(connectorNode, PDKMethod.TARGET_WRITE_RECORD,
 					pdkMethodInvoker.runnable(() -> {
-								preAdmitExactlyOnceTargetWrite(tapEvents, pdkMethodInvoker);
-								targetThrottlePreAdmitted.set(Boolean.TRUE);
+								TARGET_THROTTLE_PRE_ADMITTED.set(Boolean.TRUE);
 								try {
 									transactionBegin();
 									ensureExactlyOnceWriteRunning();
@@ -1523,7 +1523,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 									}
 									throwTapCodeException(e, new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, e));
 								} finally {
-									targetThrottlePreAdmitted.remove();
+									TARGET_THROTTLE_PRE_ADMITTED.remove();
 								}
 							}
 					));
@@ -1532,7 +1532,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		}
 	}
 
-	private void preAdmitExactlyOnceTargetWrite(List<TapEvent> tapEvents, PDKMethodInvoker pdkMethodInvoker) throws Exception {
+	private void preAdmitExactlyOnceTargetWrite(List<TapEvent> tapEvents, PDKMethodInvoker pdkMethodInvoker) {
 		TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
 		if (throttleRuntime == null || tapEvents == null || tapEvents.isEmpty()) {
 			return;

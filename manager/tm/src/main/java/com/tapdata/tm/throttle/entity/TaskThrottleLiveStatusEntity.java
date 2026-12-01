@@ -35,6 +35,7 @@ public class TaskThrottleLiveStatusEntity {
     private String taskId;
     private long docVersion;
     private long runEpoch;
+    private boolean throttlingActive;
     private long lastReceivedAtUtc;
     private Date expireAt;
     private Map<String, SlotState> slots;

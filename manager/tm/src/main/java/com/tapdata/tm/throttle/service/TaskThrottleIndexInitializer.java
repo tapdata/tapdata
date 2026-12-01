@@ -28,10 +28,13 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
     static final String IDX_TELEMETRY_EXPIRE_AT_TTL = "idx_throttle_telemetry_expire_at_ttl";
     static final String IDX_TELEMETRY_TASK_PHASE_DIR_END = "idx_throttle_telemetry_task_phase_dir_end";
     static final String IDX_POLICY_TASK_ID = "idx_throttle_policy_task_id";
+    static final String IDX_POLICY_DELTA_SEQ = "idx_throttle_policy_delta_seq";
     static final String IDX_CHANGELOG_DEDUP_KEY = "idx_throttle_changelog_dedup_key";
     static final String IDX_CHANGELOG_TASK_ID_OCCURRED_AT = "idx_throttle_changelog_task_id_occurred_at";
     static final String IDX_STOP_EVIDENCE_TASK_EPOCH_CONSUMED = "idx_throttle_stop_evidence_task_epoch_consumed";
     static final String IDX_LIVE_STATUS_EXPIRE_AT_TTL = "idx_throttle_live_status_expire_at_ttl";
+    static final String IDX_LIVE_STATUS_ACTIVE_RECEIVED = "idx_throttle_live_status_active_received";
+    static final String IDX_LIVE_STATUS_LAST_RECEIVED = "idx_throttle_live_status_last_received";
 
     private final MongoOperations mongo;
 
@@ -43,6 +46,11 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
     @Override
     public void onApplicationEvent(ApplicationReadyEvent event) {
         ensureIndexes();
+        try {
+            TaskThrottleExecutionGuardService.ensureDeltaSeqSeededFromExistingPolicies(mongo);
+        } catch (RuntimeException ex) {
+            log.warn("Unable to seed throttle deltaSeq counter on startup: {}", ex.getMessage());
+        }
     }
 
     public void ensureIndexes() {
@@ -72,6 +80,12 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
                         .named(IDX_POLICY_TASK_ID)
                         .background());
         ensureSingleIndex(
+                TaskThrottlePolicyEntity.class,
+                IDX_POLICY_DELTA_SEQ,
+                new Index().on("deltaSeq", Sort.Direction.DESC)
+                        .named(IDX_POLICY_DELTA_SEQ)
+                        .background());
+        ensureSingleIndex(
                 TaskThrottleChangeLogEntity.class,
                 IDX_CHANGELOG_DEDUP_KEY,
                 new Index().on("dedupKey", Sort.Direction.ASC)
@@ -99,6 +113,19 @@ public class TaskThrottleIndexInitializer implements ApplicationListener<Applica
                 new Index().on("expireAt", Sort.Direction.ASC)
                         .named(IDX_LIVE_STATUS_EXPIRE_AT_TTL)
                         .expire(0L, TimeUnit.SECONDS)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleLiveStatusEntity.class,
+                IDX_LIVE_STATUS_ACTIVE_RECEIVED,
+                new Index().on("throttlingActive", Sort.Direction.ASC)
+                        .on("lastReceivedAtUtc", Sort.Direction.DESC)
+                        .named(IDX_LIVE_STATUS_ACTIVE_RECEIVED)
+                        .background());
+        ensureSingleIndex(
+                TaskThrottleLiveStatusEntity.class,
+                IDX_LIVE_STATUS_LAST_RECEIVED,
+                new Index().on("lastReceivedAtUtc", Sort.Direction.ASC)
+                        .named(IDX_LIVE_STATUS_LAST_RECEIVED)
                         .background());
     }
 

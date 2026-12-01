@@ -307,6 +307,87 @@ class TaskThrottleMultiTmIT {
         }
     }
 
+    @Test
+    @DisplayName("多TM场景5：老库遗留墙钟大deltaSeq通过$max无缝对齐；同任务多槽位遥测合并单次写；列表过滤走索引条件查询不扫全表")
+    void legacyWallClockDeltaSeqSeedsCounterViaMaxAndLiveStatusMergesBatchWritesWithIndexedFiltering() {
+        // 1. Seed a brand-new shared Mongo containing a legacy policy written with an old wall-clock deltaSeq (~1.795e15)
+        InMemoryMongoOperations upgradedMongo = new InMemoryMongoOperations();
+        long legacyClockSeq = 1_795_000_000_000_000L;
+        upgradedMongo.seedRawDocument(
+                com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity.class,
+                com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity.builder()
+                        .id("tenant-multi:migrate:66f000000000000000009099")
+                        .tenantId("tenant-multi")
+                        .taskKind("migrate")
+                        .taskId("66f000000000000000009099")
+                        .desiredVersion(1L)
+                        .currentRunEpoch(1L)
+                        .currentAgentId("agent-1")
+                        .protectedRunActive(true)
+                        .deltaSeq(legacyClockSeq)
+                        .build());
+
+        long seeded = TaskThrottleExecutionGuardService.ensureDeltaSeqSeededFromExistingPolicies(upgradedMongo.ops());
+        assertEquals(legacyClockSeq, seeded);
+        long next1 = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(upgradedMongo.ops());
+        long next2 = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(upgradedMongo.ops());
+        assertEquals(legacyClockSeq + 1L, next1, "First counter allocation after migration must stay above legacy wall-clock cursor");
+        assertEquals(legacyClockSeq + 2L, next2);
+
+        // 2. Single ingestTelemetry call with multiple slots (INPUT + OUTPUT) for the same task merges into a SINGLE live-status write (docVersion=1)
+        String batchTaskId = "66f000000000000000009051";
+        String idleTaskId = "66f000000000000000009052";
+        TaskThrottleTelemetrySample inSample = TaskThrottleTelemetrySample.builder()
+                .runEpoch(1L).sampleSeq(1L)
+                .phase(ThrottlePhase.CDC).direction(ThrottleDirection.INPUT)
+                .windowStartUtc(BASE_TIME_MS - 5_000L).windowEndUtc(BASE_TIME_MS)
+                .durationNanos(5_000_000_000L).timeQuality(TimeQuality.ALIGNED)
+                .appliedVersion(1L).admittedEvents(100L).estimatedAdmittedBytes(100_000L)
+                .sampleQuality(SampleQuality.VALID).waitReason(WaitReason.NONE)
+                .waitingDimensions(EnumSet.noneOf(ThrottleDimension.class))
+                .build();
+        TaskThrottleTelemetrySample outSample = TaskThrottleTelemetrySample.builder()
+                .runEpoch(1L).sampleSeq(1L)
+                .phase(ThrottlePhase.CDC).direction(ThrottleDirection.OUTPUT)
+                .windowStartUtc(BASE_TIME_MS - 5_000L).windowEndUtc(BASE_TIME_MS)
+                .durationNanos(5_000_000_000L).timeQuality(TimeQuality.ALIGNED)
+                .appliedVersion(1L).admittedEvents(100L).estimatedAdmittedBytes(100_000L)
+                .sampleQuality(SampleQuality.VALID).waitReason(WaitReason.RATE_WAIT)
+                .waitingDimensions(EnumSet.of(ThrottleDimension.BYTES))
+                .build();
+        TaskThrottleTelemetrySample idleSample = TaskThrottleTelemetrySample.builder()
+                .runEpoch(1L).sampleSeq(1L)
+                .phase(ThrottlePhase.CDC).direction(ThrottleDirection.OUTPUT)
+                .windowStartUtc(BASE_TIME_MS - 5_000L).windowEndUtc(BASE_TIME_MS)
+                .durationNanos(5_000_000_000L).timeQuality(TimeQuality.ALIGNED)
+                .appliedVersion(1L).admittedEvents(10L).estimatedAdmittedBytes(10_000L)
+                .sampleQuality(SampleQuality.VALID).waitReason(WaitReason.NONE)
+                .waitingDimensions(EnumSet.noneOf(ThrottleDimension.class))
+                .build();
+        telemetryA.ingestTelemetry("agent-1", Map.of(
+                batchTaskId, List.of(inSample, outSample),
+                idleTaskId, List.of(idleSample)));
+
+        TaskThrottleLiveStatusEntity batchDoc = sharedMongo.ops().findOne(
+                Query.query(Criteria.where("_id").is(batchTaskId)), TaskThrottleLiveStatusEntity.class);
+        assertNotNull(batchDoc);
+        assertEquals(1L, batchDoc.getDocVersion(), "Multi-slot samples for same task must merge into a single live-status write");
+        assertEquals(2, batchDoc.getSlots().size());
+        assertTrue(batchDoc.isThrottlingActive());
+
+        TaskThrottleLiveStatusEntity idleDoc = sharedMongo.ops().findOne(
+                Query.query(Criteria.where("_id").is(idleTaskId)), TaskThrottleLiveStatusEntity.class);
+        assertNotNull(idleDoc);
+        assertFalse(idleDoc.isThrottlingActive());
+
+        // 3. Indexed filtering queries only throttling/unknown docs instead of calling findAll(TaskThrottleLiveStatusEntity)
+        org.mockito.Mockito.clearInvocations(sharedMongo.ops());
+        Set<String> throttling = telemetryB.findTaskIdsForThrottleFilter("throttling");
+        assertTrue(throttling.contains(batchTaskId));
+        assertFalse(throttling.contains(idleTaskId));
+        org.mockito.Mockito.verify(sharedMongo.ops(), org.mockito.Mockito.never()).findAll(TaskThrottleLiveStatusEntity.class);
+    }
+
     private static void registerAgent(TaskThrottleExecutionGuardService guard, String agentId, long nowMs) {
         KeyPair kp = AgentThrottleSignature.generateKeyPair();
         String pub = AgentThrottleSignature.encodePublicKey(kp.getPublic());

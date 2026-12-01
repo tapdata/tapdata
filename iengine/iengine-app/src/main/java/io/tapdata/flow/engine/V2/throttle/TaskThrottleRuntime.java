@@ -710,7 +710,7 @@ public class TaskThrottleRuntime {
             ThrottlePhase phase,
             List<E> records,
             Function<TapEvent, String> tableNormalizer,
-            BooleanSupplier cancelled) throws Exception {
+            BooleanSupplier cancelled) {
         if (records == null || records.isEmpty()) {
             return;
         }
@@ -719,8 +719,14 @@ public class TaskThrottleRuntime {
             handoff.admitTargetAtomicWriteBeforeTransaction(targetNodeId, endpointId, phase, records, tableNormalizer, cancelled);
             return;
         }
-        executeTargetWriteChunked(targetNodeId, endpointId, phase, records, tableNormalizer, false, cancelled, chunk -> {
-        });
+        try {
+            executeTargetWriteChunked(targetNodeId, endpointId, phase, records, tableNormalizer, false, cancelled, chunk -> {
+            });
+        } catch (RuntimeException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IllegalStateException("Unexpected checked exception during pre-transaction throttle admission", ex);
+        }
     }
 
     /**

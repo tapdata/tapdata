@@ -22,6 +22,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -31,10 +32,12 @@ import org.springframework.stereotype.Service;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -47,7 +50,9 @@ public class TaskThrottleExecutionGuardService {
 
     private static final String ERR_NOT_AUTHORIZED = "NotAuthorized";
     public static final long LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS = 15_000L;
-    private static final AtomicLong SHARED_DELTA_SEQ_CLOCK = new AtomicLong(1L);
+    private static final AtomicLong LOCAL_FALLBACK_DELTA_SEQ = new AtomicLong(0L);
+    private static final Set<MongoOperations> SEEDED_MONGO_INSTANCES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
     private final MongoOperations mongo;
     private final Clock clock;
@@ -509,10 +514,14 @@ public class TaskThrottleExecutionGuardService {
                     "Checkpoint agentId rejected: provided=" + agentId + ", authorized=" + policy.getCurrentAgentId());
         }
         if (runEpoch == null) {
-            boolean inLazyActivationGrace = policy.getCurrentRunEpoch() == 1L
-                    && policy.getAppliedVersion() <= 0L
-                    && policy.getLazyActivatedAt() > 0L
-                    && (clock.millis() - policy.getLazyActivatedAt()) <= LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS;
+            long lazyAt = policy.getLazyActivatedAt();
+            long lazyTargetVersion = policy.getLazyActivatedTargetVersion();
+            boolean receiptPending = lazyTargetVersion > 0L
+                    ? policy.getAppliedVersion() < lazyTargetVersion
+                    : policy.getAppliedVersion() <= 0L;
+            boolean inLazyActivationGrace = lazyAt > 0L
+                    && receiptPending
+                    && (clock.millis() - lazyAt) <= LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS;
             if (inLazyActivationGrace) {
                 return false;
             }
@@ -574,6 +583,7 @@ public class TaskThrottleExecutionGuardService {
                 .set("currentAgentPublicKey", nextProtected ? targetAgentPublicKey : null)
                 .set("protectedRunActive", nextProtected)
                 .set("lazyActivatedAt", 0L)
+                .set("lazyActivatedTargetVersion", 0L)
                 .set("stopGateStatus", TaskThrottlePolicyEntity.STOP_GATE_NONE)
                 .set("stopGateReason", null)
                 .set("deltaSeq", nextDeltaSeq());
@@ -732,35 +742,59 @@ public class TaskThrottleExecutionGuardService {
     }
 
     /**
-     * Allocates a globally monotonic delta sequence number across all TM instances using MongoDB
-     * atomic {@code $inc}, independent of individual TM wall clocks. Falls back to an in-process
-     * monotonic generator only when MongoDB is absent (unit tests with null/un-stubbed mongo).
+     * Initializes the MongoDB {@code deltaSeq} counter with atomic {@code $max} to at least the highest
+     * existing {@code deltaSeq} in {@code TaskThrottlePolicy}, ensuring seamless migration from legacy
+     * wall-clock sequence numbers without ever regressing below existing Agent cursors.
      */
-    public static long nextGlobalDeltaSeq(MongoOperations mongoOps, Clock clock) {
-        if (mongoOps != null) {
-            try {
-                TaskThrottleSequenceEntity seqDoc = mongoOps.findAndModify(
-                        Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
-                        new Update().inc("seq", 1L),
-                        FindAndModifyOptions.options().upsert(true).returnNew(true),
-                        TaskThrottleSequenceEntity.class);
-                if (seqDoc != null && seqDoc.getSeq() > 0L) {
-                    return seqDoc.getSeq();
-                }
-            } catch (RuntimeException ex) {
-                log.warn("Allocate Mongo global deltaSeq failed, falling back to local monotonic seq: {}", ex.getMessage());
-            }
+    public static long ensureDeltaSeqSeededFromExistingPolicies(MongoOperations mongoOps) {
+        if (mongoOps == null) {
+            return 0L;
         }
-        return nextSharedDeltaSeq(clock);
+        Query maxQuery = new Query().with(Sort.by(Sort.Direction.DESC, "deltaSeq")).limit(1);
+        TaskThrottlePolicyEntity latest = mongoOps.findOne(maxQuery, TaskThrottlePolicyEntity.class);
+        long maxExisting = latest != null ? latest.getDeltaSeq() : 0L;
+        long effectiveSeq = maxExisting;
+        if (maxExisting > 0L) {
+            TaskThrottleSequenceEntity seeded = mongoOps.findAndModify(
+                    Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
+                    new Update().max("seq", maxExisting),
+                    FindAndModifyOptions.options().upsert(true).returnNew(true),
+                    TaskThrottleSequenceEntity.class);
+            if (seeded == null || seeded.getSeq() < maxExisting) {
+                throw new IllegalStateException("Failed to seed global throttle deltaSeq counter with $max=" + maxExisting);
+            }
+            effectiveSeq = seeded.getSeq();
+        }
+        SEEDED_MONGO_INSTANCES.add(mongoOps);
+        return effectiveSeq;
     }
 
-    public static long nextSharedDeltaSeq(Clock clock) {
-        long ts = (clock == null ? Clock.systemUTC() : clock).millis() * 1000L;
-        return SHARED_DELTA_SEQ_CLOCK.accumulateAndGet(ts, (cur, proposed) -> Math.max(cur + 1L, proposed));
+    /**
+     * Allocates a globally monotonic delta sequence number across all TM instances using MongoDB
+     * atomic {@code $inc}, completely independent of local wall clocks. Never falls back to wall-clock
+     * sequences when MongoDB is configured; allocation failures propagate so the write can be retried
+     * without poisoning Agent delta cursors.
+     */
+    public static long nextGlobalDeltaSeq(MongoOperations mongoOps) {
+        if (mongoOps == null) {
+            return LOCAL_FALLBACK_DELTA_SEQ.incrementAndGet();
+        }
+        if (!SEEDED_MONGO_INSTANCES.contains(mongoOps)) {
+            ensureDeltaSeqSeededFromExistingPolicies(mongoOps);
+        }
+        TaskThrottleSequenceEntity seqDoc = mongoOps.findAndModify(
+                Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
+                new Update().inc("seq", 1L),
+                FindAndModifyOptions.options().upsert(true).returnNew(true),
+                TaskThrottleSequenceEntity.class);
+        if (seqDoc == null || seqDoc.getSeq() <= 0L) {
+            throw new IllegalStateException("Failed to allocate global throttle deltaSeq from MongoDB");
+        }
+        return seqDoc.getSeq();
     }
 
     private long nextDeltaSeq() {
-        return nextGlobalDeltaSeq(mongo, clock);
+        return nextGlobalDeltaSeq(mongo);
     }
 
     private static boolean isBlank(String s) {

@@ -445,10 +445,12 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         IndexOperations policyIdxOps = mock(IndexOperations.class);
         IndexOperations changeLogIdxOps = mock(IndexOperations.class);
         IndexOperations stopEvidenceIdxOps = mock(IndexOperations.class);
+        IndexOperations liveStatusIdxOps = mock(IndexOperations.class);
         doReturn(telemetryIdxOps).when(mockMongo).indexOps(TaskThrottleTelemetryEntity.class);
         doReturn(policyIdxOps).when(mockMongo).indexOps(TaskThrottlePolicyEntity.class);
         doReturn(changeLogIdxOps).when(mockMongo).indexOps(TaskThrottleChangeLogEntity.class);
         doReturn(stopEvidenceIdxOps).when(mockMongo).indexOps(TaskThrottleStopEvidenceEntity.class);
+        doReturn(liveStatusIdxOps).when(mockMongo).indexOps(com.tapdata.tm.throttle.entity.TaskThrottleLiveStatusEntity.class);
         doThrow(new RuntimeException("existing ttl options conflict"))
                 .doReturn("idx_ok")
                 .when(telemetryIdxOps).ensureIndex(any(IndexDefinition.class));
@@ -456,7 +458,8 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         TaskThrottleIndexInitializer initializer = new TaskThrottleIndexInitializer(mockMongo);
         assertDoesNotThrow(initializer::ensureIndexes);
         verify(telemetryIdxOps, times(2)).ensureIndex(any(IndexDefinition.class));
-        verify(policyIdxOps, times(1)).ensureIndex(any(IndexDefinition.class));
+        verify(policyIdxOps, times(2)).ensureIndex(any(IndexDefinition.class));
+        verify(liveStatusIdxOps, times(3)).ensureIndex(any(IndexDefinition.class));
 
         org.mockito.ArgumentCaptor<IndexDefinition> changeLogCap = org.mockito.ArgumentCaptor.forClass(IndexDefinition.class);
         verify(changeLogIdxOps, times(2)).ensureIndex(changeLogCap.capture());

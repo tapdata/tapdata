@@ -581,15 +581,23 @@ class TaskThrottleExecutionGuardServiceTest {
     }
 
     @Test
-    void lazyActivationCheckpointGraceAllowsUnstampedCheckpointUntilReceiptOrExpiryAndSharedDeltaSeqIsMonotonic() {
+    void lazyActivationCheckpointGraceAllowsFirstAndReEnabledProtectionUntilReceiptOrExpiryAndDeltaSeqNeverFallsBackToClock() {
         registerCompatibleAgent("agent-lazy");
 
-        // Shared deltaSeq between policyService and guardService must be strictly monotonic
-        long s1 = TaskThrottleExecutionGuardService.nextSharedDeltaSeq(Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC));
-        long s2 = TaskThrottleExecutionGuardService.nextSharedDeltaSeq(Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC));
-        assertTrue(s2 > s1, "Shared deltaSeq must strictly increase across callers at identical millisecond");
+        // Global deltaSeq allocated from Mongo $inc is strictly monotonic; Mongo failures MUST fail fast instead of falling back to wall-clock
+        long s1 = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongo.ops());
+        long s2 = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongo.ops());
+        assertEquals(s1 + 1L, s2, "Mongo $inc deltaSeq must strictly increment by 1");
+        org.springframework.data.mongodb.core.MongoOperations brokenMongo = mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        when(brokenMongo.findAndModify(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                eq(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class)))
+                .thenThrow(new RuntimeException("mongo down"));
+        assertThrows(RuntimeException.class, () -> TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(brokenMongo));
 
-        // Simulate running task with no prior policy -> lazy activation sets epoch=1, lazyActivatedAt=FIXED_NOW, appliedVersion=0
+        // Simulate running task with no prior policy -> lazy activation sets epoch=1, lazyActivatedAt=FIXED_NOW, targetVersion=1
         TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
         TaskDto runningTask = new TaskDto();
         runningTask.setId(taskOid);
@@ -633,6 +641,35 @@ class TaskThrottleExecutionGuardServiceTest {
         assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
                 () -> guardService.validateCheckpointWrite(taskId, null, "agent-lazy")).getErrorCode());
         assertTrue(guardService.validateCheckpointWrite(taskId, 1L, "agent-lazy"));
+
+        // 5. Re-enable protection on a running task that previously had epoch=2 & appliedVersion=3, disabled & restarted unprotected
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("taskId").is(taskId)),
+                new org.springframework.data.mongodb.core.query.Update()
+                        .set("currentRunEpoch", 2L)
+                        .set("desiredVersion", 3L)
+                        .set("appliedVersion", 3L)
+                        .set("protectedRunActive", false)
+                        .set("lazyActivatedAt", 0L)
+                        .set("lazyActivatedTargetVersion", 0L),
+                TaskThrottlePolicyEntity.class);
+        policyService.updatePolicy("migrate", taskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(3L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(80L).build()))
+                .build(), opUser);
+        // Within 15s grace before v4 receipt arrives, unstamped checkpoint on epoch=2 is allowed!
+        assertFalse(guardService.validateCheckpointWrite(taskId, null, "agent-lazy"));
+        // Expired grace rejects
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> laterGuard.validateCheckpointWrite(taskId, null, "agent-lazy")).getErrorCode());
+        // Once v4 receipt arrives, unstamped checkpoint is rejected immediately and runEpoch=2 is enforced
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("taskId").is(taskId)),
+                new org.springframework.data.mongodb.core.query.Update().set("appliedVersion", 4L),
+                TaskThrottlePolicyEntity.class);
+        assertEquals(ThrottleConstants.ERR_STALE_RUN_EPOCH, assertThrows(BizException.class,
+                () -> guardService.validateCheckpointWrite(taskId, null, "agent-lazy")).getErrorCode());
+        assertTrue(guardService.validateCheckpointWrite(taskId, 2L, "agent-lazy"));
     }
 
     private void registerCompatibleAgent(String agentId) {
