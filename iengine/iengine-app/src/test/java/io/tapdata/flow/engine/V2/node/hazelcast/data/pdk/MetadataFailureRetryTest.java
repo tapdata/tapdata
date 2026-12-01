@@ -12,6 +12,7 @@ import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryService;
 import io.tapdata.observable.logging.ObsLogger;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 import java.net.SocketException;
@@ -86,14 +87,19 @@ class MetadataFailureRetryTest {
     }
 
     @Test
-    void retryServiceLookupFailureIsLoggedWithoutCancellingConsumer() {
+    void retryServiceLookupFailureStillReportsTheErrorWithoutRetryWindow() {
         Fixture f = new Fixture(SyncStage.CDC);
         NullPointerException unavailable = new NullPointerException("retry config unavailable");
         when(f.factory.getTaskRetryService(f.context)).thenThrow(unavailable);
+        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             assertDoesNotThrow(f.source::handleTableMonitorResult);
-            verify(f.logger).warn("Failed to report table monitor error", unavailable);
-            verify(f.logger).warn("Original table monitor error", f.failure);
+            verify(f.logger).warn("Unable to resolve the task retry window, reporting the metadata error without retry", unavailable);
+            ArgumentCaptor<Runnable> beforeStop = ArgumentCaptor.forClass(Runnable.class);
+            verify(f.source).errorHandle(same(f.failure), eq(f.failure.getMessage()), beforeStop.capture());
+            // Without a retry window the task is still stopped; the scheduler then reports RUN_ERROR.
+            assertDoesNotThrow(beforeStop.getValue()::run);
+            verify(f.retry, never()).start();
         }
     }
 

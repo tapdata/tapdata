@@ -58,6 +58,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	// Bounds one complete metadata scan, not time spent waiting for the result consumer.
 	private static final long SCAN_TIMEOUT_NANOS = TimeUnit.MINUTES.toNanos(5);
 	private volatile long scanStartedNanos;
+	private boolean stallReported;
 	private MetadataQueryException metadataFailure;
 	private String metadataFailureAssociateId;
 	private BooleanSupplier connectorRestarting;
@@ -242,7 +243,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					scanStartedNanos = System.nanoTime();
 					monitor(connectorNode);
 				}
-			} catch (Exception exception) {
+			} catch (Throwable exception) {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
 				} else {
@@ -257,6 +258,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				}
 			} finally {
 				scanStartedNanos = 0L;
+				stallReported = false;
 				try {
 					lock.unlock();
 				} catch (Exception ignored) {
@@ -325,8 +327,11 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			} else {
 				long started = scanStartedNanos;
 				if (started != 0L && System.nanoTime() - started >= SCAN_TIMEOUT_NANOS
-						&& scanStartedNanos == started && !isConnectorRestarting()) {
+						&& scanStartedNanos == started && !isConnectorRestarting() && !stallReported) {
 					// Even an old connector's blocked scan prevents this monitor from progressing.
+					// Report once per stalled scan so skip-error policies do not re-save an error every 10 seconds.
+					stallReported = true;
+					logger.warn("Source table metadata scan has stalled for more than 5 minutes, associate id: " + associateId);
 					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded 5 minutes"));
 				}
 			}

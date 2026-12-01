@@ -195,6 +195,48 @@ class PartitionMetadataFailureTest {
     }
 
     @Test
+    void stalledScanTimeoutIsReportedOnlyOnce() throws Exception {
+        TableMonitor monitor = newMonitor();
+        ObsLogger logger = (ObsLogger) ReflectionTestUtils.getField(monitor, "logger");
+        ConnectorNode node = mock(ConnectorNode.class);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode("source")).thenReturn(node);
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        doAnswer(call -> {
+            ReflectionTestUtils.setField(monitor, "scanStartedNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(6));
+            executor.submit(() -> assertThrows(TableMonitor.MetadataQueryException.class,
+                    () -> monitor.consume(result -> fail("Cannot consume an unfinished scan")))).get(5, TimeUnit.SECONDS);
+            // A skip-error policy may leave the task running; the stalled scan must not re-save an error every tick.
+            monitor.consume(result -> fail("Cannot consume an unfinished scan"));
+            return null;
+        }).when(monitor).monitor(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            captureScan(monitor).run();
+            verify(logger).warn("Source table metadata scan has stalled for more than 5 minutes, associate id: source");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void scanErrorIsReportedInsteadOfKillingTheMonitor() throws Exception {
+        TableMonitor monitor = newMonitor();
+        ConnectorNode node = mock(ConnectorNode.class);
+        ConnectorNodeService service = mock(ConnectorNodeService.class);
+        when(service.getConnectorNode("source")).thenReturn(node);
+        doThrow(new NoClassDefFoundError("io/tapdata/connector/PartitionTables"))
+                .when(monitor).monitor(node);
+        try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
+            nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
+            captureScan(monitor).run();
+            TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
+                    () -> monitor.consume(result -> fail("Must report the error first")));
+            assertInstanceOf(NoClassDefFoundError.class, failure.getCause());
+        }
+    }
+
+    @Test
     void consumerLockContentionDoesNotReportScanTimeout() throws Exception {
         TableMonitor monitor = newMonitor();
         java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();

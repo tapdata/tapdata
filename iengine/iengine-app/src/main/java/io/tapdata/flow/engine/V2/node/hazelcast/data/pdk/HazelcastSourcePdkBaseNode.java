@@ -100,7 +100,6 @@ import io.tapdata.flow.engine.V2.monitor.MonitorManager;
 import io.tapdata.flow.engine.V2.monitor.impl.PartitionTableMonitor;
 import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
 import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
-import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryService;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionOneByOneFunctionProxy;
@@ -1130,9 +1129,15 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
         } catch (Throwable throwable) {
             try {
                 if (throwable instanceof TableMonitor.MetadataQueryException) {
-                    TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext());
+                    Runnable startRetry = () -> {};
+                    try {
+                        startRetry = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext())::start;
+                    } catch (Exception retryLookupFailure) {
+                        // Report anyway: without a retry window the scheduler stops the task with RUN_ERROR.
+                        logger.warn("Unable to resolve the task retry window, reporting the metadata error without retry", retryLookupFailure);
+                    }
                     // Report in every phase. If canTaskRetry() rejects INITIAL_SYNC, the scheduler sets RUN_ERROR.
-                    errorHandle(throwable, throwable.getMessage(), taskRetryService::start);
+                    errorHandle(throwable, throwable.getMessage(), startRetry);
                 } else {
                     errorHandle(throwable, throwable.getMessage());
                 }
