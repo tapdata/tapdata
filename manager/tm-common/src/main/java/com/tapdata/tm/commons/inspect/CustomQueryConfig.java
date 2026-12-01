@@ -9,8 +9,11 @@ import java.util.*;
 /** Versioned result contract. Legacy sortFields never imply a unique result key. */
 @Data
 public class CustomQueryConfig implements Serializable {
+    public static final int DEFAULT_MAX_ROWS = 1000;
+    /** Sample budget is one percent of the default row limit, rounded up. */
+    public static final int MATCHED_SAMPLE_LIMIT = (DEFAULT_MAX_ROWS + 99) / 100;
     private int version = 2;
-    private int maxRows = 1000;
+    private int maxRows = DEFAULT_MAX_ROWS;
     private int timeoutSeconds = 600;
     private int detailLimit = 100;
     private boolean ignoreCase = true;
@@ -39,6 +42,72 @@ public class CustomQueryConfig implements Serializable {
                 }
             }
         }
+    }
+
+    /** Bounded samples from the completed comparison, never from preview queries. */
+    @Data
+    public static class MatchedRow implements Serializable {
+        private Map<String, Object> resultKey;
+        private List<MatchedField> fields = new ArrayList<>();
+
+        private void writeObject(java.io.ObjectOutputStream out) throws java.io.IOException {
+            out.writeObject(serializableSampleValue(resultKey));
+            out.writeObject(fields == null ? null : new ArrayList<>(fields));
+        }
+
+        @SuppressWarnings("unchecked")
+        private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException {
+            resultKey = (Map<String, Object>) in.readObject();
+            fields = (List<MatchedField>) in.readObject();
+        }
+    }
+
+    @Data
+    public static class MatchedField implements Serializable {
+        private String sourceField;
+        private String targetField;
+        private Object sourceValue;
+        private Object targetValue;
+        private boolean withinTolerance;
+
+        private void writeObject(java.io.ObjectOutputStream out) throws java.io.IOException {
+            out.writeObject(sourceField);
+            out.writeObject(targetField);
+            out.writeObject(serializableSampleValue(sourceValue));
+            out.writeObject(serializableSampleValue(targetValue));
+            out.writeBoolean(withinTolerance);
+        }
+
+        private void readObject(java.io.ObjectInputStream in) throws java.io.IOException, ClassNotFoundException {
+            sourceField = (String) in.readObject();
+            targetField = (String) in.readObject();
+            sourceValue = in.readObject();
+            targetValue = in.readObject();
+            withinTolerance = in.readBoolean();
+        }
+    }
+
+    /** Normalize dynamic containers only for Java serialization; JSON/query values stay unchanged. */
+    private static Serializable serializableSampleValue(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            LinkedHashMap<Serializable, Serializable> copy = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                copy.put(serializableSampleValue(entry.getKey()), serializableSampleValue(entry.getValue()));
+            }
+            return copy;
+        }
+        if (value instanceof Collection<?> collection) {
+            ArrayList<Serializable> copy = new ArrayList<>();
+            for (Object item : collection) copy.add(serializableSampleValue(item));
+            return copy;
+        }
+        if (value instanceof Object[] array) {
+            Serializable[] copy = new Serializable[array.length];
+            for (int i = 0; i < array.length; i++) copy[i] = serializableSampleValue(array[i]);
+            return copy;
+        }
+        if (value == null || value instanceof Serializable) return (Serializable) value;
+        return String.valueOf(value);
     }
 
     @Data
