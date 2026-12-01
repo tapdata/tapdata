@@ -294,10 +294,10 @@ class PatchesRunnerIT {
                     .append("type", "daas_script_version")
                     .append("version", "4.25-3"));
             // 预置真正触发 MongoDB 85 (IndexOptionsConflict) 的同 key 异名历史索引：
-            // UserLogs 上同为 sparse:true 但多了 unique:true 的 eventId，以及 AuditOperations 上无 TTL 的 createdAt_1
+            // UserLogs 上同为 sparse:true 但带 expireAfterSeconds=3600 的 eventId，以及 AuditOperations 上无 TTL 的 createdAt_1
             defaultTemplate.getCollection("UserLogs").createIndex(
                     new Document("eventId", 1),
-                    new IndexOptions().name("eventId").sparse(true).unique(true));
+                    new IndexOptions().name("eventId").sparse(true).expireAfter(3600L, TimeUnit.SECONDS));
             defaultTemplate.getCollection("AuditOperations").createIndex(
                     new Document("createdAt", 1),
                     new IndexOptions().name("createdAt_1"));
@@ -318,7 +318,8 @@ class PatchesRunnerIT {
                     .findFirst()
                     .orElse(null);
             assertNotNull(preservedEventId);
-            assertEquals(Boolean.TRUE, preservedEventId.getBoolean("unique"), "Preserved legacy index options must remain unchanged");
+            assertNotNull(preservedEventId.get("expireAfterSeconds"), "Preserved legacy index TTL must remain unchanged");
+            assertEquals(3600L, ((Number) preservedEventId.get("expireAfterSeconds")).longValue());
             assertEquals(Boolean.TRUE, preservedEventId.getBoolean("sparse"), "Preserved legacy index options must remain unchanged");
             assertFalse(userLogIndexNames.contains("eventId_1"), "Conflicting target index 'eventId_1' should be skipped");
             // 关键防连坐断言：与 eventId_1 同在一个 createIndexes 数组中的后两条无冲突索引必须真实建成
