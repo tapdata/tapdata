@@ -235,13 +235,30 @@ class LogCollectorThrottleOverviewServiceTest {
                         0L, 0L, WaitReason.WRITE_IO_WAIT, EnumSet.noneOf(ThrottleDimension.class), LogPositionStatus.CRITICAL_90)
         )));
 
-        when(taskService.count(any(Query.class))).thenReturn(2L);
-        when(taskService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(silentConsumer, ioBlockedConsumer));
+        // Consumer with BOTH NORMAL (FULL INPUT) and UNKNOWN (CDC INPUT) active waits: UNKNOWN is more severe than NORMAL
+        ObjectId mixedOid = MongoUtils.toObjectId("65f000000000000000000604");
+        String mixedId = mixedOid.toHexString();
+        TaskDto mixedConsumer = new TaskDto();
+        mixedConsumer.setId(mixedOid);
+        mixedConsumer.setName("mixed-normal-unknown-consumer");
+        mixedConsumer.setSyncType("sync");
+        mixedConsumer.setType("initial_sync+cdc");
+        mixedConsumer.setStatus(TaskDto.STATUS_RUNNING);
+        mixedConsumer.setCustomId("tenant-1");
+        telemetryService.ingestTelemetry("agent-1", Map.of(mixedId, List.of(
+                telemetrySample(ThrottlePhase.FULL, ThrottleDirection.INPUT, now - 5_000L, now,
+                        100L, 1L, WaitReason.BUFFER_WAIT, EnumSet.noneOf(ThrottleDimension.class), LogPositionStatus.NORMAL),
+                telemetrySample(ThrottlePhase.CDC, ThrottleDirection.INPUT, now - 5_000L, now,
+                        100L, 1L, WaitReason.BACKPRESSURE_WAIT, EnumSet.noneOf(ThrottleDimension.class), LogPositionStatus.UNKNOWN)
+        )));
+
+        when(taskService.count(any(Query.class))).thenReturn(3L);
+        when(taskService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(silentConsumer, ioBlockedConsumer, mixedConsumer));
 
         LogCollectorThrottleOverviewView overview = controller.getLogCollectorOverview(lcId).getData();
         assertNotNull(overview.getSourceCapture());
         assertEquals(LogPositionStatus.UNKNOWN, overview.getSourceCapture().getLogPositionStatus());
-        assertEquals(2, overview.getVisibleConsumers().size());
+        assertEquals(3, overview.getVisibleConsumers().size());
 
         Map<String, LogPositionStatus> statusesByName = new java.util.HashMap<>();
         for (LogCollectorThrottleOverviewView.ConsumerThrottleSummary s : overview.getVisibleConsumers()) {
@@ -249,6 +266,8 @@ class LogCollectorThrottleOverviewServiceTest {
         }
         assertEquals(LogPositionStatus.UNKNOWN, statusesByName.get("legacy-silent-consumer"));
         assertEquals(LogPositionStatus.CRITICAL_90, statusesByName.get("io-blocked-consumer"));
+        assertEquals(LogPositionStatus.UNKNOWN, statusesByName.get("mixed-normal-unknown-consumer"),
+                "UNKNOWN log position status must outrank NORMAL consistently with LogRetentionMonitor");
     }
 
     private static TaskThrottleTelemetrySample telemetrySample(

@@ -254,8 +254,8 @@ public class LogCollectorThrottleOverviewService {
             return -1;
         }
         return switch (status) {
-            case UNKNOWN -> 0;
-            case NORMAL -> 1;
+            case NORMAL -> 0;
+            case UNKNOWN -> 1;
             case WARN_70 -> 2;
             case CRITICAL_90 -> 3;
             case EXPIRED -> 4;

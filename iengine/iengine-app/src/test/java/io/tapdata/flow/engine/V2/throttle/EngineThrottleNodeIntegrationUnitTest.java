@@ -1671,6 +1671,55 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertEquals("", TaskThrottleRuntimeRegistry.resolveEndpointId(null, null));
     }
 
+    @Test
+    void staleLowerEpochDirectivesAndStaleFencesNeverFenceNewerLocalRuntime() {
+        TaskThrottleRuntimeRegistry reg = TaskThrottleRuntimeRegistry.getInstance();
+        reg.setAgentId("agent-a");
+        String taskId = "65f000000000000000000913";
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> v2Phases = new EnumMap<>(ThrottlePhase.class);
+        v2Phases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(200L).build());
+        TaskThrottlePolicyDto pV2 = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("migrate").taskId(taskId).desiredVersion(2L).phases(v2Phases).build();
+        TaskThrottleRuntime rt = reg.openRuntime(new TaskRunKey("t1", "migrate", taskId, 2L), pV2, true);
+        try {
+            // 1. Stale in-flight directive from epoch=1 (fenced=false) arriving after epoch=2 opened MUST be ignored
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(10L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(1L).protectedRun(true).fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("t1").taskKind("migrate").taskId(taskId).desiredVersion(1L).build())
+                            .build()))
+                    .build());
+            assertFalse(rt.isFenced(), "Stale epoch=1 directive must not fence active epoch=2 runtime");
+            assertEquals(2L, rt.getController().getAppliedVersion());
+
+            // 2. Stale displaced fence directive from epoch=1 (fenced=true, e.g. task moved A->B->A) MUST be ignored
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(11L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(1L).protectedRun(true).fenced(true)
+                            .build()))
+                    .build());
+            assertFalse(rt.isFenced(), "Stale epoch=1 fenced=true directive must not fence active epoch=2 runtime");
+
+            // 3. Legitimate displacement fence carrying newer epoch=3 (>= local epoch=2) MUST still fence immediately
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(12L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(3L).protectedRun(true).fenced(true)
+                            .build()))
+                    .build());
+            assertTrue(rt.isFenced(), "Valid epoch=3 fence directive must fence local epoch=2 runtime");
+        } finally {
+            reg.closeRuntime(taskId, true, "cleanup");
+            reg.drainPendingStopEvidences();
+        }
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

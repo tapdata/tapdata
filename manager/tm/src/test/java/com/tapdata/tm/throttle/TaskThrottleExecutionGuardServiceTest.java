@@ -597,6 +597,18 @@ class TaskThrottleExecutionGuardServiceTest {
                 .thenThrow(new RuntimeException("mongo down"));
         assertThrows(RuntimeException.class, () -> TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(brokenMongo));
 
+        // MongoDB 4.0/4.1 concurrent upsert DuplicateKeyException MUST retry automatically and succeed
+        org.springframework.data.mongodb.core.MongoOperations retryMongo = mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        when(retryMongo.findAndModify(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                eq(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class)))
+                .thenThrow(new org.springframework.dao.DuplicateKeyException("E11000 duplicate key on deltaSeq"))
+                .thenReturn(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.builder()
+                        .id(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.KEY_DELTA_SEQ).seq(7L).build());
+        assertEquals(7L, TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(retryMongo));
+
         // Simulate running task with no prior policy -> lazy activation sets epoch=1, lazyActivatedAt=FIXED_NOW, targetVersion=1
         TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
         TaskDto runningTask = new TaskDto();

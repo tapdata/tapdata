@@ -683,7 +683,10 @@ public class TaskThrottleTelemetryAndRankingService {
             boolean epochReset;
             long nextEpoch;
             if (authorizedEpoch > 0L) {
-                epochReset = currentEpoch != authorizedEpoch;
+                if (authorizedEpoch < currentEpoch) {
+                    return;
+                }
+                epochReset = authorizedEpoch > currentEpoch;
                 nextEpoch = authorizedEpoch;
             } else if (batchEpoch > currentEpoch) {
                 epochReset = true;
@@ -1355,10 +1358,10 @@ public class TaskThrottleTelemetryAndRankingService {
 
         synchronized void updateFromSample(TaskThrottleTelemetrySample sample, long authorizedEpoch, long nowUtc) {
             if (authorizedEpoch > 0L) {
-                if (sample.getRunEpoch() != authorizedEpoch) {
+                if (sample.getRunEpoch() != authorizedEpoch || authorizedEpoch < latestRunEpoch) {
                     return;
                 }
-                if (latestRunEpoch != authorizedEpoch) {
+                if (authorizedEpoch > latestRunEpoch) {
                     latestRunEpoch = authorizedEpoch;
                     slots.clear();
                 }

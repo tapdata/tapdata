@@ -214,4 +214,34 @@ class TaskThrottleSampleConfigServiceTest {
         assertEquals(60, sampleConfigService.getCurrentConfig().intervalSeconds());
         assertEquals(3L, sampleConfigService.getCurrentConfig().configVersion());
     }
+
+    @Test
+    void updateIntervalRepairsZeroVersionAndThrowsInsteadOfFakingSuccessWhenMongoPersistFails() {
+        // 1. Existing Settings document with throttle_config_version=0 is atomically repaired to v2
+        com.tapdata.tm.Settings.entity.Settings zeroVer = new com.tapdata.tm.Settings.entity.Settings();
+        zeroVer.setId(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL);
+        zeroVer.setKey(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL);
+        zeroVer.setValue("30");
+        zeroVer.setThrottle_config_version(0L);
+        mongo.seedRawDocument(com.tapdata.tm.Settings.entity.Settings.class, zeroVer);
+
+        TaskThrottleSampleConfigView repaired = sampleConfigService.updateInterval(25);
+        assertEquals(25, repaired.getIntervalSeconds());
+        assertEquals(2L, repaired.getConfigVersion());
+
+        // 2. If all Mongo persistence attempts fail, updateInterval MUST throw instead of returning fake local version
+        org.springframework.data.mongodb.core.MongoOperations failingMongo =
+                mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        when(failingMongo.findAndModify(
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(),
+                eq(com.tapdata.tm.Settings.entity.Settings.class)))
+                .thenReturn(null);
+        when(failingMongo.insert(org.mockito.ArgumentMatchers.any(com.tapdata.tm.Settings.entity.Settings.class)))
+                .thenThrow(new org.springframework.dao.DuplicateKeyException("stuck duplicate key"));
+        TaskThrottleSampleConfigService failingSvc = new TaskThrottleSampleConfigService(
+                failingMongo, Clock.fixed(Instant.ofEpochMilli(1_700_000_000_000L), ZoneOffset.UTC));
+        assertThrows(IllegalStateException.class, () -> failingSvc.updateInterval(45));
+    }
 }

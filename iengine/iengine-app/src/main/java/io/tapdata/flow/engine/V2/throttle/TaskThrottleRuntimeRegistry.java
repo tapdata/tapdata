@@ -340,9 +340,14 @@ public class TaskThrottleRuntimeRegistry {
             }
             return;
         }
+        long localEpoch = runtime.getRunKey().getRunEpoch();
+        long directiveEpoch = directive.getAuthorizedRunEpoch();
+        if (localEpoch > 0L && directiveEpoch > 0L && directiveEpoch < localEpoch) {
+            return;
+        }
         if (!directive.isFenced()
-                && runtime.getRunKey().getRunEpoch() == 0L
-                && directive.getAuthorizedRunEpoch() > 0L) {
+                && localEpoch == 0L
+                && directiveEpoch > 0L) {
             TaskRunKey currentKey = runtime.getRunKey();
             String tenantId = directive.getTenantId() != null ? directive.getTenantId() : currentKey.getTenantId();
             String taskKind = directive.getTaskKind() != null ? directive.getTaskKind() : currentKey.getTaskKind();
@@ -350,16 +355,15 @@ public class TaskThrottleRuntimeRegistry {
                     tenantId,
                     taskKind,
                     directive.getTaskId(),
-                    directive.getAuthorizedRunEpoch()
+                    directiveEpoch
             );
             migratePlaceholderRuntime(runtime, upgradedKey, directive.getPolicy(), directive.isProtectedRun());
             return;
         }
         if (directive.isFenced()
-                || (directive.getAuthorizedRunEpoch() > 0L
-                && directive.getAuthorizedRunEpoch() != runtime.getRunKey().getRunEpoch())) {
-            runtime.markFenced("TM directive fenced local runEpoch " + runtime.getRunKey().getRunEpoch()
-                    + " (authorizedRunEpoch=" + directive.getAuthorizedRunEpoch() + ")");
+                || (directiveEpoch > 0L && directiveEpoch != localEpoch)) {
+            runtime.markFenced("TM directive fenced local runEpoch " + localEpoch
+                    + " (authorizedRunEpoch=" + directiveEpoch + ")");
             return;
         }
         if (directive.isProtectedRun()) {

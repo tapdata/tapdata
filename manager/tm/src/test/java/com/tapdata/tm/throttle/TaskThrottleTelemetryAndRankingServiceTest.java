@@ -519,7 +519,7 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertEquals(WaitReason.WRITE_IO_WAIT, liveIoWait.getActiveWaits().get(0).getWaitReason());
         assertEquals(LogPositionStatus.UNKNOWN, liveIoWait.getActiveWaits().get(0).getLogPositionStatus());
 
-        // 3. Policy takeover/rebuild pushes authorizedEpoch to 2, then lowers/rebuilds to 1: tracker resets cleanly
+        // 3. Policy takeover pushes authorizedEpoch to 2; a stale TM snapshot holding authorizedEpoch=1 MUST NOT regress live status back to epoch=1
         String taskKey = TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", taskId);
         mongo.ops().updateFirst(
                 Query.query(org.springframework.data.mongodb.core.query.Criteria.where("_id").is(taskKey)),
@@ -536,8 +536,18 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 Query.query(org.springframework.data.mongodb.core.query.Criteria.where("_id").is(taskKey)),
                 new org.springframework.data.mongodb.core.query.Update().set("currentRunEpoch", 1L),
                 TaskThrottlePolicyEntity.class);
+        telemetryService.ingestTelemetry("agent-1", Map.of(taskId, List.of(
+                sample(taskId, 1L, 99L, ThrottlePhase.CDC, ThrottleDirection.INPUT,
+                        clock.millis() - 5_000L, clock.millis(), WaitReason.BACKPRESSURE_WAIT,
+                        EnumSet.noneOf(ThrottleDimension.class), 1_000L, SampleQuality.VALID, TimeQuality.ALIGNED)
+        )));
+        TaskThrottleLiveStatusView preservedEpoch2 = telemetryService.evaluateLiveStatus(taskId);
+        assertEquals(2L, preservedEpoch2.getRunEpoch(), "Stale lower authorizedEpoch must never regress persisted live status epoch");
+        assertEquals(WaitReason.BUFFER_WAIT, preservedEpoch2.getActiveWaits().get(0).getWaitReason());
+
+        // Explicit clearLiveStatus resets state cleanly when a task is rebuilt
+        telemetryService.clearLiveStatus(taskId);
         clock.advanceMillis(20_000L);
-        assertTrue(telemetryService.evaluateLiveStatus(taskId).isStatusUnknown());
         telemetryService.ingestTelemetry("agent-1", Map.of(taskId, List.of(
                 sample(taskId, 1L, 1L, ThrottlePhase.CDC, ThrottleDirection.INPUT,
                         clock.millis() - 5_000L, clock.millis(), WaitReason.BACKPRESSURE_WAIT,

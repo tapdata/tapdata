@@ -755,11 +755,8 @@ public class TaskThrottleExecutionGuardService {
         long maxExisting = latest != null ? latest.getDeltaSeq() : 0L;
         long effectiveSeq = maxExisting;
         if (maxExisting > 0L) {
-            TaskThrottleSequenceEntity seeded = mongoOps.findAndModify(
-                    Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
-                    new Update().max("seq", maxExisting),
-                    FindAndModifyOptions.options().upsert(true).returnNew(true),
-                    TaskThrottleSequenceEntity.class);
+            TaskThrottleSequenceEntity seeded = findAndModifySequenceWithRetry(
+                    mongoOps, new Update().max("seq", maxExisting));
             if (seeded == null || seeded.getSeq() < maxExisting) {
                 throw new IllegalStateException("Failed to seed global throttle deltaSeq counter with $max=" + maxExisting);
             }
@@ -782,15 +779,27 @@ public class TaskThrottleExecutionGuardService {
         if (!SEEDED_MONGO_INSTANCES.contains(mongoOps)) {
             ensureDeltaSeqSeededFromExistingPolicies(mongoOps);
         }
-        TaskThrottleSequenceEntity seqDoc = mongoOps.findAndModify(
-                Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
-                new Update().inc("seq", 1L),
-                FindAndModifyOptions.options().upsert(true).returnNew(true),
-                TaskThrottleSequenceEntity.class);
+        TaskThrottleSequenceEntity seqDoc = findAndModifySequenceWithRetry(
+                mongoOps, new Update().inc("seq", 1L));
         if (seqDoc == null || seqDoc.getSeq() <= 0L) {
             throw new IllegalStateException("Failed to allocate global throttle deltaSeq from MongoDB");
         }
         return seqDoc.getSeq();
+    }
+
+    private static TaskThrottleSequenceEntity findAndModifySequenceWithRetry(
+            MongoOperations mongoOps, Update update) {
+        Query seqQuery = Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ));
+        FindAndModifyOptions opts = FindAndModifyOptions.options().upsert(true).returnNew(true);
+        DuplicateKeyException lastDup = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            try {
+                return mongoOps.findAndModify(seqQuery, update, opts, TaskThrottleSequenceEntity.class);
+            } catch (DuplicateKeyException dup) {
+                lastDup = dup;
+            }
+        }
+        throw new IllegalStateException("Failed to upsert global throttle deltaSeq counter after retries", lastDup);
     }
 
     private long nextDeltaSeq() {

@@ -157,17 +157,27 @@ public class TaskThrottleSampleConfigService {
                 return incrementedVersion;
             }
 
-            // Document exists without throttle_config_version (legacy seed): initialize atomically to v2
-            Query legacyQuery = Query.query(Criteria.where("key")
+            // Document exists without valid positive throttle_config_version (legacy seed or 0): initialize atomically to v2
+            Query legacyNullQuery = Query.query(Criteria.where("key")
                     .is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
                     .and("throttle_config_version").is(null));
             Update initUpdate = buildIntervalUpdate(validSeconds, lastUpdateSec, includeFullMetadata)
                     .set("throttle_config_version", 2L);
             Settings initialized = mongo.findAndModify(
-                    legacyQuery, initUpdate, FindAndModifyOptions.options().returnNew(true), Settings.class);
+                    legacyNullQuery, initUpdate, FindAndModifyOptions.options().returnNew(true), Settings.class);
             Long initializedVersion = initialized != null ? initialized.getThrottle_config_version() : null;
             if (initializedVersion != null) {
                 return initializedVersion;
+            }
+
+            Query legacyZeroQuery = Query.query(Criteria.where("key")
+                    .is(ThrottleConstants.SETTING_KEY_CDC_SAMPLE_REFRESH_INTERVAL)
+                    .and("throttle_config_version").lte(0L));
+            Settings repaired = mongo.findAndModify(
+                    legacyZeroQuery, initUpdate, FindAndModifyOptions.options().returnNew(true), Settings.class);
+            Long repairedVersion = repaired != null ? repaired.getThrottle_config_version() : null;
+            if (repairedVersion != null) {
+                return repairedVersion;
             }
 
             // No document yet: create initial persisted document at v2 (if another TM races, retry via $inc)
@@ -195,7 +205,7 @@ public class TaskThrottleSampleConfigService {
                 // Another TM instance created the setting concurrently; retry with atomic $inc
             }
         }
-        return configVersion.incrementAndGet();
+        throw new IllegalStateException("Failed to persist cdcSampleRefreshIntervalSeconds config atomically to MongoDB");
     }
 
     private static Update buildIntervalUpdate(int validSeconds, int lastUpdateSec, boolean includeFullMetadata) {
