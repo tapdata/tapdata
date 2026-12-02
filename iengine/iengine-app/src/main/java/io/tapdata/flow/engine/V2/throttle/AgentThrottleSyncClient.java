@@ -154,6 +154,11 @@ public class AgentThrottleSyncClient {
             clientMongoOperator.postOne(payload, RESOURCE_RECEIPTS, Object.class);
             return true;
         } catch (Exception e) {
+            if (isNonRetryableTelemetryError(e)) {
+                logger.warn("Dropping permanently rejected throttle apply receipts ({} items): {}",
+                        receipts.size(), e.getMessage());
+                return false;
+            }
             registry.requeueReceipts(receipts);
             logger.warn("Upload throttle apply receipts failed (requeued {} items): {}", receipts.size(), e.getMessage());
             return false;

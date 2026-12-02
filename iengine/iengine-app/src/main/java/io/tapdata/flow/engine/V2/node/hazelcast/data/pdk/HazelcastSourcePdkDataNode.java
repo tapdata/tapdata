@@ -1576,8 +1576,8 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 				}
 				String partKey = "share-log:" + (tableName == null ? "default" : tableName);
 				if (headSequence >= 0L && currentSequence >= 0L && currentSequence < headSequence) {
-					throttleRuntime.getLogRetentionMonitor().handleReadFailure(
-							partKey, String.valueOf(currentSequence), true,
+					throttleRuntime.recordLogPositionExpired(
+							partKey, String.valueOf(currentSequence),
 							"Share CDC sequence " + currentSequence + " fell behind ringbuffer head " + headSequence);
 					return;
 				}
@@ -1602,7 +1602,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 					return;
 				}
 				String partKey = "share-log:" + (tableName == null ? "default" : tableName);
-				throttleRuntime.getLogRetentionMonitor().handleReadFailure(partKey, String.valueOf(failedSequence), true, reason);
+				throttleRuntime.recordLogPositionExpired(partKey, String.valueOf(failedSequence), reason);
 			}
 
 			@Override

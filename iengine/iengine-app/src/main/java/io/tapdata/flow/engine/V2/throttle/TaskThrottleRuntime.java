@@ -59,6 +59,8 @@ public class TaskThrottleRuntime {
     public static final String INFO_KEY_BATCH_SEQ = "_throttleBatchSeq";
 
     private static final long MIN_FALLBACK_RECORD_MEM_BYTES = 256L;
+    /** Conservative per-record byte cost used when byte metering fails after bounded retries under BYTES throttling. */
+    static final long FALLBACK_UNKNOWN_RECORD_BYTES = 1024L;
     private static final long DEFAULT_TASK_BUDGET_BYTES = 64L * 1024L * 1024L;
     private static final long DEFAULT_TASK_BUDGET_RECORDS = 200_000L;
     private static final long DEFAULT_TASK_BUDGET_BATCHES = 8_192L;
@@ -90,6 +92,8 @@ public class TaskThrottleRuntime {
     private volatile boolean closed;
     private volatile String agentId;
     private final AtomicReference<TaskThrottleRuntime> migratedTarget = new AtomicReference<>();
+    private final AtomicReference<TaskThrottlePolicyDto> latestPolicyDto = new AtomicReference<>();
+    private final java.util.concurrent.atomic.AtomicBoolean pendingCriticalTelemetryFlush = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     public TaskThrottleRuntime(
             TaskRunKey runKey,
@@ -265,6 +269,38 @@ public class TaskThrottleRuntime {
         return logRetentionMonitor;
     }
 
+    /**
+     * Records a confirmed CDC log position expiration into both {@link LogRetentionMonitor}
+     * (locking automatic retry) and the telemetry aggregator immediately so EXPIRED is never lost
+     * if the task fails and closes before the next data batch.
+     */
+    public LogRetentionMonitor.PartitionAssessment recordLogPositionExpired(
+            String partitionId,
+            String earliestDurablePos,
+            String reason) {
+        LogRetentionMonitor.PartitionAssessment assessment =
+                logRetentionMonitor.handleReadFailure(partitionId, earliestDurablePos, true, reason);
+        aggregator.activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, controller.getAppliedVersion());
+        aggregator.updateWaitState(
+                ThrottlePhase.CDC,
+                ThrottleDirection.INPUT,
+                WaitReason.NONE,
+                EnumSet.noneOf(ThrottleDimension.class),
+                inFlightBudget.currentWatermarkRatio(),
+                LogPositionStatus.EXPIRED
+        );
+        pendingCriticalTelemetryFlush.set(true);
+        return assessment;
+    }
+
+    public boolean hasPendingCriticalTelemetry() {
+        return pendingCriticalTelemetryFlush.get();
+    }
+
+    public TaskThrottlePolicyDto getLatestPolicyDto() {
+        return latestPolicyDto.get();
+    }
+
     public ThrottleMetricsWindowAggregator getAggregator() {
         return aggregator;
     }
@@ -322,11 +358,25 @@ public class TaskThrottleRuntime {
         if (currentAgentId != null && !currentAgentId.isBlank()) {
             this.agentId = currentAgentId;
         }
+        boolean wasFullEnabled = controller.isPhaseEnabled(ThrottlePhase.FULL);
+        boolean wasCdcEnabled = controller.isPhaseEnabled(ThrottlePhase.CDC);
         TaskThrottleApplyReceipt receipt = controller.applyPolicy(dto, this.agentId, skippedVersions);
+        if (dto != null) {
+            latestPolicyDto.set(dto);
+        }
+        boolean nowFullEnabled = controller.isPhaseEnabled(ThrottlePhase.FULL);
+        boolean nowCdcEnabled = controller.isPhaseEnabled(ThrottlePhase.CDC);
         if (runKey.getRunEpoch() > 0L
                 && dto != null && dto.getPhases() != null
                 && dto.getPhases().values().stream().anyMatch(p -> p != null && p.isEnabled())) {
             this.protectedRun = true;
+        }
+        if ((wasFullEnabled && !nowFullEnabled) || (wasCdcEnabled && !nowCdcEnabled)) {
+            if (!nowFullEnabled && !nowCdcEnabled) {
+                backpressureSignal.clearAllTargetWaiting();
+            }
+            inFlightBudget.cancelWaiting();
+            backpressureSignal.signalDrainProgress();
         }
         return receipt;
     }
@@ -419,58 +469,14 @@ public class TaskThrottleRuntime {
         boolean phaseEnabled = controller.isPhaseEnabled(resolvedPhase);
         aggregator.activateSlot(resolvedPhase, ThrottleDirection.INPUT, controller.getAppliedVersion());
 
+        if (!phaseEnabled) {
+            return bypassDisabledSourceBatch(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, cancelled, sliceDispatcher);
+        }
+
         long maxLeaseBytes = inFlightBudget.maxSingleLeaseBytes();
         long budgetMaxBytes = Math.max(1L, maxLeaseBytes / 2L);
         long budgetMaxRecords = Math.min(inFlightBudget.maxSingleLeaseRecords(),
                 Math.max(1L, maxLeaseBytes / MIN_FALLBACK_RECORD_MEM_BYTES));
-
-        if (!phaseEnabled) {
-            BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, false, true);
-            long fullMemBytes = estimateConservativeMemoryBytes(probe, events.size());
-            if (events.size() <= 1 || inFlightBudget.canEverFit(fullMemBytes, events.size(), 1L)) {
-                AdmitOutcome singleOut = admitSingleSlice(
-                        sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, probe, true, true, cancelled, sliceDispatcher);
-                TaskThrottleRuntime migratedNow = this.migratedTarget.get();
-                if (singleOut != AdmitOutcome.ADMITTED && migratedNow != null) {
-                    return migratedNow.admitSourceBatch(sourceNodeId, endpointId, resolvedPhase, events, tableNormalizer, cancelled, sliceDispatcher);
-                }
-                return singleOut;
-            }
-            int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, budgetMaxRecords, budgetMaxBytes);
-            int offset = 0;
-            while (offset < events.size()) {
-                TaskThrottleRuntime migratedNow = this.migratedTarget.get();
-                if (migratedNow != null) {
-                    return migratedNow.admitSourceBatch(
-                            sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
-                            tableNormalizer, cancelled, sliceDispatcher);
-                }
-                if (fenced || closed) {
-                    return AdmitOutcome.FENCED_OR_STOPPED;
-                }
-                if (cancelled != null && cancelled.getAsBoolean()) {
-                    return AdmitOutcome.CANCELLED;
-                }
-                SubSlice<T> next = nextBoundedSlice(
-                        events, offset, estimatedSliceSize, inputMeter, resolvedPhase, endpointId,
-                        tableNormalizer, budgetMaxRecords, budgetMaxBytes, probe, false, true);
-                boolean finalSlice = next.nextOffset() >= events.size();
-                AdmitOutcome outcome = admitSingleSlice(
-                        sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(),
-                        next.events().size() > 1, finalSlice, cancelled, sliceDispatcher);
-                if (outcome != AdmitOutcome.ADMITTED) {
-                    TaskThrottleRuntime migratedAfter = this.migratedTarget.get();
-                    if (migratedAfter != null) {
-                        return migratedAfter.admitSourceBatch(
-                                sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
-                                tableNormalizer, cancelled, sliceDispatcher);
-                    }
-                    return outcome;
-                }
-                offset = next.nextOffset();
-            }
-            return AdmitOutcome.ADMITTED;
-        }
 
         // Throttling enabled: slice large splittable batches so each piece stays within QPS/BYTES burst limits and hard capacity bounds.
         long chunkMaxEvents = Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords);
@@ -493,6 +499,10 @@ public class TaskThrottleRuntime {
             if (cancelled != null && cancelled.getAsBoolean()) {
                 return AdmitOutcome.CANCELLED;
             }
+            if (!controller.isPhaseEnabled(resolvedPhase)) {
+                List<T> remaining = (offset == 0) ? events : new ArrayList<>(events.subList(offset, events.size()));
+                return bypassDisabledSourceBatch(sourceNodeId, endpointId, resolvedPhase, remaining, tableNormalizer, cancelled, sliceDispatcher);
+            }
             SubSlice<T> next = nextBoundedSlice(
                     events, offset, estimatedSliceSize, inputMeter, resolvedPhase, endpointId,
                     tableNormalizer, chunkMaxEvents, chunkMaxBytes, probe, true, true);
@@ -511,6 +521,41 @@ public class TaskThrottleRuntime {
             }
             offset = next.nextOffset();
         }
+        return AdmitOutcome.ADMITTED;
+    }
+
+    private <T extends TapEvent> AdmitOutcome bypassDisabledSourceBatch(
+            String sourceNodeId,
+            String endpointId,
+            ThrottlePhase phase,
+            List<T> events,
+            Function<TapEvent, String> tableNormalizer,
+            BooleanSupplier cancelled,
+            Consumer<AdmittedSourceSlice<T>> sliceDispatcher) {
+        if (fenced || closed) {
+            return AdmitOutcome.FENCED_OR_STOPPED;
+        }
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            return AdmitOutcome.CANCELLED;
+        }
+        BatchMeteringResult probe = meterBatch(inputMeter, phase, endpointId, events, tableNormalizer, false, true);
+        long seq = batchSeqGenerator.getAndIncrement();
+        if (sliceDispatcher != null) {
+            try {
+                sliceDispatcher.accept(new AdmittedSourceSlice<>(events, null, sourceNodeId, seq, true));
+            } catch (SliceDispatchCancelledException cancelledEx) {
+                return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+            }
+        }
+        aggregator.updateWaitState(
+                phase,
+                ThrottleDirection.INPUT,
+                WaitReason.NONE,
+                EnumSet.noneOf(ThrottleDimension.class),
+                inFlightBudget.currentWatermarkRatio(),
+                logRetentionMonitor.worstStatus()
+        );
+        aggregator.recordAdmitted(probe, controller.getAppliedVersion());
         return AdmitOutcome.ADMITTED;
     }
 
@@ -540,7 +585,32 @@ public class TaskThrottleRuntime {
 
         CapacityLease lease = acquireCapacityWithBackpressure(sourceNodeId, seq, phase, effectiveMemBytes, effectiveRecordCount, cancelled);
         if (lease == null) {
-            return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+            if (fenced || closed) {
+                return AdmitOutcome.FENCED_OR_STOPPED;
+            }
+            if (migratedTarget.get() == null
+                    && !controller.isPhaseEnabled(phase)
+                    && !Thread.currentThread().isInterrupted()
+                    && (cancelled == null || !cancelled.getAsBoolean())) {
+                if (sliceDispatcher != null) {
+                    try {
+                        sliceDispatcher.accept(new AdmittedSourceSlice<>(sliceEvents, null, sourceNodeId, seq, finalSlice));
+                    } catch (SliceDispatchCancelledException cancelledEx) {
+                        return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+                    }
+                }
+                aggregator.updateWaitState(
+                        phase,
+                        ThrottleDirection.INPUT,
+                        WaitReason.NONE,
+                        EnumSet.noneOf(ThrottleDimension.class),
+                        inFlightBudget.currentWatermarkRatio(),
+                        logRetentionMonitor.worstStatus()
+                );
+                aggregator.recordAdmitted(meterResult, controller.getAppliedVersion());
+                return AdmitOutcome.ADMITTED;
+            }
+            return AdmitOutcome.CANCELLED;
         }
 
         boolean leaseTransferredToDispatcher = false;
@@ -644,6 +714,10 @@ public class TaskThrottleRuntime {
             BooleanSupplier cancelled) {
         while (true) {
             if (migratedTarget.get() != null || inFlightBudget.isInvalidated()) {
+                return null;
+            }
+            if (!controller.isPhaseEnabled(phase)) {
+                inFlightBudget.cancelWaiting();
                 return null;
             }
             if (fenced || closed || Thread.currentThread().isInterrupted() || (cancelled != null && cancelled.getAsBoolean())) {
@@ -915,43 +989,26 @@ public class TaskThrottleRuntime {
         try {
             writer.write(chunk);
             backpressureSignal.clearTargetWaiting(targetNodeId);
-            refreshActiveLeasesForTarget(targetNodeId);
         } catch (Exception ex) {
             if (tokenDebited && cancelled != null && cancelled.getAsBoolean()) {
                 aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
             }
-            backpressureSignal.markTargetWaiting(targetNodeId, WaitReason.WRITE_IO_WAIT);
-            aggregator.updateWaitState(
-                    phase,
-                    ThrottleDirection.OUTPUT,
-                    WaitReason.WRITE_IO_WAIT,
-                    EnumSet.noneOf(ThrottleDimension.class),
-                    inFlightBudget.currentWatermarkRatio(),
-                    logRetentionMonitor.worstStatus()
-            );
+            if (controller.isPhaseEnabled(phase)) {
+                backpressureSignal.markTargetWaiting(targetNodeId, WaitReason.WRITE_IO_WAIT);
+                aggregator.updateWaitState(
+                        phase,
+                        ThrottleDirection.OUTPUT,
+                        WaitReason.WRITE_IO_WAIT,
+                        EnumSet.noneOf(ThrottleDimension.class),
+                        inFlightBudget.currentWatermarkRatio(),
+                        logRetentionMonitor.worstStatus()
+                );
+            }
             throw ex;
         } finally {
             if (activeCounter.decrementAndGet() <= 0) {
                 activeTargetWriters.remove(writerKey, activeCounter);
             }
-        }
-    }
-
-    private void refreshActiveLeasesForTarget(String targetNodeId) {
-        if (sourceToTargets.isEmpty() || targetNodeId == null || targetNodeId.isBlank()) {
-            inFlightBudget.refreshActiveLeasesForSource(null);
-            return;
-        }
-        boolean matchedAny = false;
-        for (Map.Entry<String, Set<String>> entry : sourceToTargets.entrySet()) {
-            Set<String> targets = entry.getValue();
-            if (targets != null && targets.contains(targetNodeId)) {
-                inFlightBudget.refreshActiveLeasesForSource(entry.getKey());
-                matchedAny = true;
-            }
-        }
-        if (!matchedAny) {
-            inFlightBudget.refreshActiveLeasesForSource(null);
         }
     }
 
@@ -1110,6 +1167,7 @@ public class TaskThrottleRuntime {
     }
 
     public List<TaskThrottleTelemetrySample> snapshotAndRollTelemetry() {
+        pendingCriticalTelemetryFlush.set(false);
         return aggregator.snapshotAndRollWindow();
     }
 
@@ -1193,14 +1251,22 @@ public class TaskThrottleRuntime {
                 }
             }
             if (currentMeter.getEstimatedBytes() == null) {
-                logger.warn("Degrading unknown byte metering to QPS-only/unthrottled pass for task={} phase={} dir={}",
-                        runKey, phase, direction);
+                logger.warn("Degrading unknown byte metering to conservative fallback bytes ({}B/record) for task={} phase={} dir={}",
+                        FALLBACK_UNKNOWN_RECORD_BYTES, runKey, phase, direction);
             }
         }
 
-        // Known null bytes after bounded CDC retries or FULL unmeterables bypass BYTES blocking without spinning.
-        long bytesCost = currentMeter.getEstimatedBytes() == null ? 0L : Math.max(0L, currentMeter.getEstimatedBytes());
+        // Known null bytes after bounded CDC retries or FULL unmeterables use a conservative per-record fallback
+        // instead of 0 bytes so bytes-only throttled tasks cannot bypass bandwidth caps while avoiding spin deadlocks.
         long eventsCost = currentMeter.getDmlCount();
+        long bytesCost;
+        if (currentMeter.getEstimatedBytes() != null) {
+            bytesCost = Math.max(0L, currentMeter.getEstimatedBytes());
+        } else if (bytesOn && eventsCost > 0L) {
+            bytesCost = safeMultiply(eventsCost, FALLBACK_UNKNOWN_RECORD_BYTES);
+        } else {
+            bytesCost = 0L;
+        }
         BooleanSupplier stopSignal = () -> fenced || closed || (cancelled != null && cancelled.getAsBoolean());
         TaskThrottleController.AcquireResult acq = controller.acquireBlocking(
                 Collections.singletonList(new TaskThrottleController.SlotDemand(
@@ -1299,6 +1365,14 @@ public class TaskThrottleRuntime {
             return Math.max(minFloor, Math.multiplyExact(meter.getEstimatedBytes(), 2L));
         } catch (ArithmeticException ex) {
             return Math.max(minFloor, meter.getEstimatedBytes());
+        }
+    }
+
+    private static long safeMultiply(long a, long b) {
+        try {
+            return Math.multiplyExact(a, b);
+        } catch (ArithmeticException ex) {
+            return Long.MAX_VALUE;
         }
     }
 

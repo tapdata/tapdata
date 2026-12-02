@@ -80,6 +80,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -1148,6 +1149,7 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 							.dataProcessorContext(dataProcessorContext)
 							.start();
 				}, writeRecordFuncAspect -> {
+						final AtomicInteger committedChunkOffset = new AtomicInteger(0);
 						CommonUtils.AnyError writeRunnable = () -> {
 											if (!assertConnectorNodeActive(connectorNode, pdkMethodInvoker)) return;
 											TaskThrottleRuntime throttleRuntime = null;
@@ -1167,6 +1169,13 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 															connectorNode, writeRecordFunction, currentWritePolicyService,
 															tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
 												} else {
+													int alreadyCommitted = committedChunkOffset.get();
+													if (alreadyCommitted >= tapRecordEvents.size()) {
+														return;
+													}
+													List<TapRecordEvent> remainingEvents = alreadyCommitted == 0
+															? tapRecordEvents
+															: new ArrayList<>(tapRecordEvents.subList(alreadyCommitted, tapRecordEvents.size()));
 													throttlePhase = resolveTargetThrottlePhase(firstEvent);
 													Node<?> currentNode = getNode();
 													String rawNodeId = currentNode != null ? currentNode.getId() : null;
@@ -1176,13 +1185,16 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 															throttleTargetNodeId,
 															targetEndpointId,
 															throttlePhase,
-															tapRecordEvents,
+															remainingEvents,
 															e -> (e instanceof TapRecordEvent rec && rec.getTableId() != null) ? rec.getTableId() : tapTable.getId(),
 															isRetry,
 															() -> !isRunning(),
-															chunk -> writeTargetChunkWithAspects(
-																	connectorNode, writeRecordFunction, currentWritePolicyService,
-																	tapTable, chunk, pdkMethodInvoker, writeRecordFuncAspect)
+															chunk -> {
+																writeTargetChunkWithAspects(
+																		connectorNode, writeRecordFunction, currentWritePolicyService,
+																		tapTable, chunk, pdkMethodInvoker, writeRecordFuncAspect);
+																committedChunkOffset.addAndGet(chunk.size());
+															}
 													);
 												}
 											} catch (TaskThrottleRuntime.ThrottleRunFencedException fencedEx) {

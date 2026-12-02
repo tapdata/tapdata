@@ -271,6 +271,12 @@ public class TaskThrottleRuntimeRegistry {
         if (removed == null) {
             return null;
         }
+        if (!removed.isFenced() && removed.hasPendingCriticalTelemetry()) {
+            List<TaskThrottleTelemetrySample> finalTelemetry = removed.snapshotAndRollTelemetry();
+            if (finalTelemetry != null && !finalTelemetry.isEmpty()) {
+                requeueTelemetry(Map.of(taskId, finalTelemetry));
+            }
+        }
         ThrottleAggregatorRegistry.unregister(taskId, removed.getAggregator());
         TaskThrottleStopEvidenceDto evidence = signStopEvidence(
                 removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note));

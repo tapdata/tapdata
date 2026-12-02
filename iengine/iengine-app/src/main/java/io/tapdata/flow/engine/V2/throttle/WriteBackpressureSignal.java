@@ -82,6 +82,13 @@ public class WriteBackpressureSignal {
         }
     }
 
+    public void clearAllTargetWaiting() {
+        if (!waitingTargets.isEmpty()) {
+            waitingTargets.clear();
+            signalDrainProgress();
+        }
+    }
+
     public void signalDrainProgress() {
         lock.lock();
         try {

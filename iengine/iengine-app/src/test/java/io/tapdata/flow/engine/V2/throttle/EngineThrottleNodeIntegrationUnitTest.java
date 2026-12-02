@@ -924,6 +924,10 @@ class EngineThrottleNodeIntegrationUnitTest {
                 0L,
                 TimeUnit.MILLISECONDS.toNanos(50L));
         runtime.registerTopology(Map.of("src-1", java.util.Set.of("tgt-active", "tgt-silent")));
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> silentPhases = new EnumMap<>(ThrottlePhase.class);
+        silentPhases.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
+        runtime.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId(taskId).desiredVersion(1L).phases(silentPhases).build(), "agent-1", null);
 
         List<TapdataEvent> dispatchedBatch1 = new ArrayList<>();
         TaskThrottleRuntime.AdmitOutcome out1 = runtime.admitSourceBatch(
@@ -1359,6 +1363,10 @@ class EngineThrottleNodeIntegrationUnitTest {
 
         TaskThrottleRuntime blockedHeadRt = new TaskThrottleRuntime(
                 new TaskRunKey("t1", "sync", "task-head", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> headPhases = new EnumMap<>(ThrottlePhase.class);
+        headPhases.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
+        blockedHeadRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-head").desiredVersion(1L).phases(headPhases).build(), "agent-1", null);
         TaskThrottleRuntime peerRt = new TaskThrottleRuntime(
                 new TaskRunKey("t1", "sync", "task-peer", 1L), smallPool, MonotonicClock.SYSTEM, true);
 
@@ -1534,8 +1542,14 @@ class EngineThrottleNodeIntegrationUnitTest {
 
         TaskThrottleRuntime placeholder = new TaskThrottleRuntime(
                 new TaskRunKey("t1", "migrate", "task-r9-handoff", 0L), smallPool, MonotonicClock.SYSTEM, false);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> handoffPhases = new EnumMap<>(ThrottlePhase.class);
+        handoffPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
+        placeholder.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-r9-handoff").desiredVersion(1L).phases(handoffPhases).build(), "agent-1", null);
         TaskThrottleRuntime migrated = new TaskThrottleRuntime(
                 new TaskRunKey("t1", "migrate", "task-r9-handoff", 1L), smallPool, MonotonicClock.SYSTEM, true);
+        migrated.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-r9-handoff").desiredVersion(1L).phases(handoffPhases).build(), "agent-1", null);
 
         List<Integer> dispatchedCounts = java.util.Collections.synchronizedList(new ArrayList<>());
         java.util.concurrent.atomic.AtomicReference<TaskThrottleRuntime.AdmitOutcome> outcomeRef =
@@ -1870,10 +1884,194 @@ class EngineThrottleNodeIntegrationUnitTest {
             releaseWrite.countDown();
             writerThread.join(5_000L);
         }
-        // After chunk completed, observedBehindAtNanos was reset -> immediate sweep still returns 0!
-        assertEquals(0, slowRt.getInFlightBudget().flushOlderLeasesForSource("src-1", 2L));
-        assertFalse(slowLease.isReleased());
-        slowLease.release(slowLease.getHolderVersion());
+        // After chunk completed, filtered/unacked old leases MUST still reclaim once past grace (not endlessly reset by traffic)
+        Integer sweptAfterWrite = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                slowRt, "sweepSilentBranchesIfNeeded", "src-1", 2L, false);
+        assertEquals(1, sweptAfterWrite, "Filtered/stale lease past 30s grace must reclaim once active target write finishes");
+        assertTrue(slowLease.isReleased());
+    }
+
+    @Test
+    void r16Fixes_disableThrottleBypassesBudgetExpiredEntersTelemetryMemoryPoolAntiStarvationReceiptsAndRetryGuard() throws Exception {
+        // 1. Disabling throttle at runtime immediately wakes blocked source & bypasses budget/backpressure
+        AgentMemoryBudgetPool tightPool = new AgentMemoryBudgetPool(2_000L, 1_000L, 100L, 0L, MonotonicClock.SYSTEM);
+        TaskThrottleRuntime holder = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-r16-holder", 1L), tightPool, MonotonicClock.SYSTEM, true);
+        CapacityLease held = holder.getInFlightBudget().tryAcquireLease(
+                1_800L, 1L, 1L, "src-h", "src-h", 1L, java.util.Set.of(), true);
+        assertNotNull(held);
+
+        TaskThrottleRuntime toggleRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-r16-toggle", 1L), tightPool, MonotonicClock.SYSTEM, true);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> enabledFull = new EnumMap<>(ThrottlePhase.class);
+        enabledFull.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
+        toggleRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-r16-toggle").desiredVersion(1L).phases(enabledFull).build(), "agent-r16", null);
+
+        java.util.concurrent.atomic.AtomicReference<TaskThrottleRuntime.AdmitOutcome> blockedOutcome =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicReference<CapacityLease> dispatchedLease =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicInteger dispatchedCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        Thread blockedSrc = new Thread(() -> blockedOutcome.set(toggleRt.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, insertEvents(4), e -> "orders", () -> false, slice -> {
+                    dispatchedLease.set(slice.lease());
+                    dispatchedCount.addAndGet(slice.events().size());
+                })));
+        blockedSrc.start();
+        Thread.sleep(60L);
+        assertTrue(blockedSrc.isAlive(), "Enabled phase should block when memory pool is saturated");
+
+        // Disable FULL throttling at runtime -> blocked thread must wake up and bypass budget with null lease!
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> disabledAll = new EnumMap<>(ThrottlePhase.class);
+        disabledAll.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(false).build());
+        disabledAll.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).build());
+        toggleRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-r16-toggle").desiredVersion(2L).phases(disabledAll).build(), "agent-r16", null);
+        blockedSrc.join(3_000L);
+        assertFalse(blockedSrc.isAlive(), "Disabling throttling must wake blocked source immediately");
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, blockedOutcome.get());
+        assertNull(dispatchedLease.get(), "Disabled phase must not hold an in-flight budget lease");
+        assertEquals(4, dispatchedCount.get());
+
+        // Subsequent batches while disabled must also bypass budget & backpressure completely
+        toggleRt.getBackpressureSignal().markTargetWaiting("tgt-1", WaitReason.WRITE_IO_WAIT);
+        java.util.concurrent.atomic.AtomicInteger bypassCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        TaskThrottleRuntime.AdmitOutcome bypassOut = toggleRt.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, insertEvents(5), e -> "orders", () -> false, slice -> {
+                    assertNull(slice.lease());
+                    bypassCount.addAndGet(slice.events().size());
+                });
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, bypassOut);
+        assertEquals(5, bypassCount.get());
+        assertEquals(0L, toggleRt.getInFlightBudget().snapshot().usedBytes());
+        held.release(held.getHolderVersion());
+
+        // 2. EXPIRED log position enters telemetry immediately and survives closeRuntime()
+        TaskThrottleRuntimeRegistry localReg = new TaskThrottleRuntimeRegistry();
+        localReg.setAgentId("agent-r16-exp");
+        String expTaskId = "65f000000000000000000991";
+        TaskThrottleRuntime expRt = localReg.openRuntime(new TaskRunKey("t1", "sync", expTaskId, 2L), null, true);
+        expRt.recordLogPositionExpired("share-log:orders", "1234", "evicted by TTL");
+        assertTrue(expRt.getLogRetentionMonitor().shouldStopAutoRetry());
+        localReg.closeRuntime(expTaskId, true, "stopped after EXPIRED");
+        Map<String, List<TaskThrottleTelemetrySample>> pendingTelemetry = localReg.snapshotTelemetryAll();
+        assertTrue(pendingTelemetry.containsKey(expTaskId), "EXPIRED telemetry must be preserved across closeRuntime");
+        assertTrue(pendingTelemetry.get(expTaskId).stream()
+                        .anyMatch(s -> s.getLogPositionStatus() == com.tapdata.tm.commons.throttle.LogPositionStatus.EXPIRED),
+                "Final telemetry snapshot after closeRuntime must carry LogPositionStatus.EXPIRED");
+
+        // 3. AgentMemoryBudgetPool pins large waiter after MAX_HEAD_YIELDS_BEFORE_PIN to prevent starvation
+        AgentMemoryBudgetPool antiStarvePool = new AgentMemoryBudgetPool(1_000L, 1_000L, 100L, 0L, MonotonicClock.SYSTEM);
+        assertTrue(antiStarvePool.tryReserve("holder", 600L, 1L, 1L, false, false)); // 400B free
+        assertFalse(antiStarvePool.tryReserve("big-task", 800L, 1L, 1L, false, true)); // big-task queued at head
+        assertFalse(antiStarvePool.tryReserve("small-task", 200L, 1L, 1L, false, true)); // small-task behind big-task
+        for (int i = 0; i < AgentMemoryBudgetPool.MAX_HEAD_YIELDS_BEFORE_PIN; i++) {
+            assertFalse(antiStarvePool.tryReserve("big-task", 800L, 1L, 1L, false, true));
+            assertTrue(antiStarvePool.tryReserve("small-task", 200L, 1L, 1L, false, true));
+            antiStarvePool.release(200L, 1L, 1L, false);
+            assertFalse(antiStarvePool.tryReserve("small-task", 200L, 1L, 1L, false, true));
+        }
+        // Now big-task has reached MAX_HEAD_YIELDS_BEFORE_PIN: it MUST stay pinned at head and block small-task
+        assertFalse(antiStarvePool.tryReserve("big-task", 800L, 1L, 1L, false, true));
+        assertFalse(antiStarvePool.tryReserve("small-task", 200L, 1L, 1L, false, true),
+                "Small peer must not starve pinned large waiter once head-yield limit is reached");
+        antiStarvePool.release(600L, 1L, 1L, false);
+        assertTrue(antiStarvePool.tryReserve("big-task", 800L, 1L, 1L, false, true),
+                "Pinned large waiter must acquire once memory is freed");
+        antiStarvePool.release(800L, 1L, 1L, false);
+
+        // 4. flushPendingReceipts drops non-retryable NotAuthorized error instead of infinite requeue
+        TaskThrottleRuntimeRegistry rcptReg = new TaskThrottleRuntimeRegistry();
+        rcptReg.setAgentId("agent-r16-rcpt");
+        rcptReg.openRuntime(new TaskRunKey("t1", "sync", "task-rcpt-poison", 1L),
+                TaskThrottlePolicyDto.builder().taskId("task-rcpt-poison").desiredVersion(1L).phases(enabledFull).build(),
+                true);
+        com.tapdata.mongo.ClientMongoOperator mockOp = mock(com.tapdata.mongo.ClientMongoOperator.class);
+        doThrow(new RuntimeException("NotAuthorized: stale agent"))
+                .when(mockOp).postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_RECEIPTS), eq(Object.class));
+        AgentThrottleSyncClient rcptClient = new AgentThrottleSyncClient(mockOp, rcptReg);
+        assertFalse(rcptClient.flushPendingReceipts());
+        assertTrue(rcptReg.drainPendingReceipts().isEmpty(),
+                "Permanently rejected receipts (NotAuthorized) must be dropped instead of requeued forever");
+
+        // 5. Unknown byte metering charges conservative fallback bytes (1024B/record) instead of 0 under bytes-only throttle
+        AtomicLong monoClock = new AtomicLong(1_000_000_000L);
+        MonotonicClock fixedClock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return monoClock.get();
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return TimeUnit.NANOSECONDS.toMillis(monoClock.get());
+            }
+        };
+        TaskThrottleRuntime fallbackBytesRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-r16-bytes", 1L),
+                new AgentMemoryBudgetPool(10_000_000L, 10_000L, 1_000L, 0L, fixedClock),
+                fixedClock, true);
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> tightBytesOnly = new EnumMap<>(ThrottlePhase.class);
+        tightBytesOnly.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder()
+                .enabled(true)
+                .bytesPerSec(1_024L) // 1KB/s burst -> 1 unmeterable cyclic record consumes the full 1KB burst!
+                .build());
+        fallbackBytesRt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-r16-bytes").desiredVersion(1L).phases(tightBytesOnly).build(), "agent-r16", null);
+        Map<String, Object> cyclic = new java.util.HashMap<>();
+        cyclic.put("self", cyclic);
+        List<TapRecordEvent> cyclicOne = List.of(TapInsertRecordEvent.create().init().table("c").after(cyclic));
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, fallbackBytesRt.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, cyclicOne, e -> "c", () -> false,
+                slice -> slice.lease().release(slice.lease().getHolderVersion())));
+        // Second immediate call at the exact same timestamp MUST see depleted byte bucket (not 0-byte bypass)!
+        TaskThrottleController.AcquireResult secondProbe = fallbackBytesRt.getController().tryAcquire(
+                ThrottlePhase.FULL, ThrottleDirection.INPUT, 512L, 1L, true, true, null);
+        assertEquals(TaskThrottleController.Outcome.RATE_WAIT, secondProbe.outcome(),
+                "Unknown byte metering must deduct conservative fallback bytes instead of 0-byte bypass");
+
+        // 6. Local auto-retry throttle guard blocks fenced, EXPIRED, reassigned agent, and changed runEpoch; preserves latest policy
+        io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler scheduler = new io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler();
+        org.springframework.test.util.ReflectionTestUtils.setField(scheduler, "instanceNo", "agent-local-1");
+        TaskThrottleRuntime liveRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-retry-guard", 3L), registry.getAgentMemoryPool(), MonotonicClock.SYSTEM, true);
+        TaskThrottlePolicyDto latestPolicy = TaskThrottlePolicyDto.builder()
+                .taskId("task-retry-guard").desiredVersion(7L).phases(enabledFull).build();
+        liveRt.applyPolicy(latestPolicy, "agent-local-1", null);
+
+        TaskDto sameOwnerDto = new TaskDto();
+        sameOwnerDto.setAgentId("agent-local-1");
+        sameOwnerDto.setStatus(TaskDto.STATUS_RUNNING);
+        sameOwnerDto.setAttrs(new java.util.HashMap<>()); // simulates lazy activation where TaskDto.attrs lacked throttle attrs
+        assertTrue(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                scheduler, "canProceedLocalAutoRetryWithThrottleGuard", sameOwnerDto, liveRt)));
+        assertEquals(3L, sameOwnerDto.getAttrs().get("throttleRunEpoch"));
+        assertEquals(Boolean.TRUE, sameOwnerDto.getAttrs().get("throttleProtected"));
+        assertEquals(latestPolicy, sameOwnerDto.getAttrs().get("throttlePolicy"));
+
+        TaskDto reassignedDto = new TaskDto();
+        reassignedDto.setAgentId("agent-other-2");
+        reassignedDto.setStatus(TaskDto.STATUS_RUNNING);
+        assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                scheduler, "canProceedLocalAutoRetryWithThrottleGuard", reassignedDto, liveRt)));
+
+        TaskDto newerEpochDto = new TaskDto();
+        newerEpochDto.setAgentId("agent-local-1");
+        newerEpochDto.setStatus(TaskDto.STATUS_RUNNING);
+        newerEpochDto.setAttrs(Map.of("throttleRunEpoch", 4L, "throttleProtected", true));
+        assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                scheduler, "canProceedLocalAutoRetryWithThrottleGuard", newerEpochDto, liveRt)));
+
+        liveRt.recordLogPositionExpired("share-log:orders", "100", "expired");
+        assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                scheduler, "canProceedLocalAutoRetryWithThrottleGuard", sameOwnerDto, liveRt)));
+
+        TaskThrottleRuntime fencedRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "sync", "task-retry-fenced", 3L), registry.getAgentMemoryPool(), MonotonicClock.SYSTEM, true);
+        fencedRt.markFenced("displaced");
+        assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                scheduler, "canProceedLocalAutoRetryWithThrottleGuard", sameOwnerDto, fencedRt)));
     }
 
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {

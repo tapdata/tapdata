@@ -4,7 +4,9 @@ import io.tapdata.observable.metric.throttle.MonotonicClock;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -17,6 +19,8 @@ public class AgentMemoryBudgetPool {
 
     private static final long MIN_DEFAULT_POOL_BYTES = 64L * 1024L * 1024L;
     private static final long MAX_DEFAULT_POOL_BYTES = 512L * 1024L * 1024L;
+    /** Maximum times a head-of-line waiter yields to smaller peer requests before pinning at the head to prevent starvation. */
+    static final int MAX_HEAD_YIELDS_BEFORE_PIN = 4;
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition releasedCondition = lock.newCondition();
@@ -35,6 +39,8 @@ public class AgentMemoryBudgetPool {
     /** Round-robin waiting queue: at most one entry per taskId. */
     private final Deque<String> waitingTasks = new ArrayDeque<>();
     private final Set<String> waitingTaskSet = new HashSet<>();
+    /** Tracks consecutive head-of-line yields per task so large requests cannot be starved indefinitely. */
+    private final Map<String, Integer> headYieldCounts = new HashMap<>();
 
     public AgentMemoryBudgetPool() {
         this(defaultPoolBytes(), 2_000_000L, 100_000L, 4L * 1024L * 1024L, MonotonicClock.SYSTEM);
@@ -85,9 +91,16 @@ public class AgentMemoryBudgetPool {
                 if (registerWaiter && taskId != null) {
                     enqueueWaiter(taskId);
                     if (waitingTasks.size() > 1 && taskId.equals(waitingTasks.peekFirst())) {
-                        waitingTasks.pollFirst();
-                        waitingTasks.offerLast(taskId);
-                        releasedCondition.signalAll();
+                        int yields = headYieldCounts.getOrDefault(taskId, 0);
+                        boolean potentiallyFits = bytes + drainReserveBytes <= maxMemoryBytes
+                                && records <= maxRecords
+                                && batches <= maxBatches;
+                        if (!potentiallyFits || yields < MAX_HEAD_YIELDS_BEFORE_PIN) {
+                            headYieldCounts.put(taskId, yields + 1);
+                            waitingTasks.pollFirst();
+                            waitingTasks.offerLast(taskId);
+                            releasedCondition.signalAll();
+                        }
                     }
                 }
                 return false;
@@ -101,7 +114,10 @@ public class AgentMemoryBudgetPool {
             occupiedBatches = safeAdd(occupiedBatches, batches);
             if (taskId != null && waitingTaskSet.remove(taskId)) {
                 waitingTasks.remove(taskId);
+                headYieldCounts.remove(taskId);
                 rotateIfNecessary();
+            } else if (taskId != null) {
+                headYieldCounts.remove(taskId);
             }
             return true;
         } finally {
@@ -165,7 +181,6 @@ public class AgentMemoryBudgetPool {
             }
             occupiedRecords = Math.max(0L, occupiedRecords - Math.max(0L, records));
             occupiedBatches = Math.max(0L, occupiedBatches - Math.max(0L, batches));
-            releasedCondition.signalAll();
             releasedCondition.signalAll();
         } finally {
             lock.unlock();
@@ -298,6 +313,7 @@ public class AgentMemoryBudgetPool {
         if (waitingTaskSet.remove(taskId)) {
             waitingTasks.remove(taskId);
         }
+        headYieldCounts.remove(taskId);
     }
 
     private void rotateIfNecessary() {

@@ -390,24 +390,6 @@ public class InFlightBudget {
         return flushLeasesForSourceUpTo(sourceNodeId, maxSeqInclusive);
     }
 
-    /**
-     * Resets the stale-lag timer on all active leases for {@code sourceNodeId} (or all active leases
-     * when {@code sourceNodeId} is null), signaling that downstream target writes are still actively
-     * making progress (e.g., slow DB chunks taking > 30s) so in-flight memory leases are not prematurely reclaimed.
-     */
-    public void refreshActiveLeasesForSource(String sourceNodeId) {
-        lock.lock();
-        try {
-            for (CapacityLease lease : activeLeases.values()) {
-                if (sourceNodeId == null || sourceNodeId.equals(lease.getSourceNodeId())) {
-                    lease.resetObservedBehind();
-                }
-            }
-        } finally {
-            lock.unlock();
-        }
-    }
-
     private int flushLeasesForSourceUpTo(String sourceNodeId, long maxSeqInclusive) {
         int reclaimedCount = 0;
         long nowNanos = clock.nanoTime();

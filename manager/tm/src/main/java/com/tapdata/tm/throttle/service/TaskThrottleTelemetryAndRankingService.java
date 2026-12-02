@@ -215,8 +215,17 @@ public class TaskThrottleTelemetryAndRankingService {
                         TaskThrottlePolicyEntity.class);
             }
 
-            if (!verifyReceiptAuthorization(normalizedAgentId, policy, caller)) {
-                continue;
+            try {
+                if (!verifyReceiptAuthorization(normalizedAgentId, policy, caller)) {
+                    continue;
+                }
+            } catch (BizException authEx) {
+                if (ERR_NOT_AUTHORIZED.equals(authEx.getErrorCode())) {
+                    log.warn("Skipping unauthorized throttle apply receipt for taskKey={}, agentId={}: {}",
+                            rawTaskKey, normalizedAgentId, authEx.getMessage());
+                    continue;
+                }
+                throw authEx;
             }
             if (policy != null && (receipt.getPolicyVersion() <= 0L || receipt.getPolicyVersion() > policy.getDesiredVersion())) {
                 continue;

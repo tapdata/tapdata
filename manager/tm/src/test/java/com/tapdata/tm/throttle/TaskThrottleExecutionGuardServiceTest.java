@@ -745,6 +745,14 @@ class TaskThrottleExecutionGuardServiceTest {
         TaskThrottlePolicyEntity policyAfter = guardService.findPolicyByTaskId(taskId);
         assertTrue(policyAfter.getDeltaSeq() > concurrentHigherSeq,
                 "Overtaken policy write must be re-stamped above concurrentHigherSeq so polling agents never miss it");
+
+        // Best-effort restamp failure must NOT throw after casAdvanceEpoch/policy write has already committed
+        org.springframework.data.mongodb.core.MongoOperations brokenRestampOps =
+                mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        when(brokenRestampOps.findOne(org.mockito.ArgumentMatchers.any(), eq(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class)))
+                .thenThrow(new RuntimeException("transient mongo error during restamp"));
+        assertDoesNotThrow(() -> TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(
+                brokenRestampOps, policyBefore.getId(), oldSeq));
     }
 
     private void registerCompatibleAgent(String agentId) {

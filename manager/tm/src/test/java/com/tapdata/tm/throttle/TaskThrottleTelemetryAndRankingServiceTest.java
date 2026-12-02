@@ -915,6 +915,38 @@ class TaskThrottleTelemetryAndRankingServiceTest {
         assertEquals(3,
                 avg.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK).intValue(),
                 "Bitmask must combine via bitwise OR (1 | 2 = 3), never averaged");
+
+        // Poison receipt isolation: an unauthorized receipt in the same batch must be skipped without blocking valid receipts
+        registerAgent("agent-good-rcpt");
+        registerAgent("agent-other-rcpt");
+        ObjectId rcptGoodOid = MongoUtils.toObjectId("65f000000000000000000971");
+        ObjectId rcptStolenOid = MongoUtils.toObjectId("65f000000000000000000972");
+        String rcptGoodId = rcptGoodOid.toHexString();
+        String rcptStolenId = rcptStolenOid.toHexString();
+        policyService.updatePolicy("sync", rcptGoodId, updateReq(0L, 1_000_000L), user);
+        policyService.updatePolicy("sync", rcptStolenId, updateReq(0L, 1_000_000L), user);
+        guardService.authorizeStartOrTakeover(buildTask(rcptGoodOid, "sync", "rcpt-good"), "agent-good-rcpt");
+        guardService.authorizeStartOrTakeover(buildTask(rcptStolenOid, "sync", "rcpt-stolen"), "agent-other-rcpt");
+
+        UserDetail agentCaller = mock(UserDetail.class);
+        when(agentCaller.getCustomerId()).thenReturn("tenant-1");
+        when(agentCaller.getUserId()).thenReturn("user-1");
+        when(agentCaller.isRoot()).thenReturn(false);
+
+        List<TaskThrottleApplyReceipt> mixedReceipts = List.of(
+                TaskThrottleApplyReceipt.builder()
+                        .taskKey(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", rcptStolenId))
+                        .runEpoch(1L).policyVersion(1L).outcome("APPLIED").appliedAt(now).build(),
+                TaskThrottleApplyReceipt.builder()
+                        .taskKey(TaskThrottlePolicyEntity.buildTaskKey("tenant-1", "sync", rcptGoodId))
+                        .runEpoch(1L).policyVersion(1L).outcome("APPLIED").appliedAt(now).build()
+        );
+        assertDoesNotThrow(() -> telemetryService.ingestReceipts("agent-good-rcpt", mixedReceipts, agentCaller));
+        TaskThrottlePolicyView goodView = policyService.getPolicyView("sync", rcptGoodId, user);
+        assertEquals(1L, goodView.getAppliedVersion(), "Valid receipt after poison receipt must still be applied");
+        assertEquals(TaskThrottlePolicyEntity.APPLY_APPLIED, goodView.getApplyStatus());
+        TaskThrottlePolicyView stolenView = policyService.getPolicyView("sync", rcptStolenId, user);
+        assertEquals(0L, stolenView.getAppliedVersion(), "Unauthorized poison receipt must be skipped");
     }
 
     private static TaskDto buildTask(ObjectId id, String syncType, String name) {

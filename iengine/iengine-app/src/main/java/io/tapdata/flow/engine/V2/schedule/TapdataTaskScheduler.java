@@ -806,29 +806,57 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 							}
 						} else {
 							logger.warn("Task status to error: {}", terminalMode);
-							TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
-							if (null != taskRetryService) {
-								TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry();
-								if (taskRetryResult.isCanRetry()) {
-									boolean stop = taskClient.stop();
-									if (stop) {
-										TaskDto taskDto = safeQueryTaskById(taskId);
-										ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
-										clearTaskCacheAfterStopped(taskClient);
-										ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
-										long retryStartTime = System.currentTimeMillis();
-										sendStartTask(taskDto);
-										taskRetryTimeMap.put(taskId, retryStartTime);
+							TaskThrottleRuntime activeThrottle = TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
+							if (activeThrottle != null && activeThrottle.isFenced()) {
+								ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+										.warn("Task [{}] local auto-retry skipped because throttle runtime is fenced: {}",
+												taskClient.getTask().getName(), activeThrottle.getFenceReason());
+								if (taskClient.stop()) {
+									clearTaskCacheAfterStopped(taskClient);
+									clearTaskRetryCache(taskId);
+									closeThrottleRuntimeOnStop(taskClient.getTask(), true,
+											"Local task stopped after throttle fence: " + activeThrottle.getFenceReason());
+								}
+							} else if (activeThrottle != null && activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry()) {
+								stopTaskResource = StopTaskResource.RUN_ERROR;
+								ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+										.warn("Task [{}] cannot auto-retry because CDC log position expired: {}",
+												taskClient.getTask().getName(), activeThrottle.getLogRetentionMonitor().getExpiredReason());
+							} else {
+								TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
+								if (null != taskRetryService) {
+									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry();
+									if (taskRetryResult.isCanRetry()) {
+										boolean stop = taskClient.stop();
+										if (stop) {
+											TaskDto taskDto = safeQueryTaskById(taskId);
+											if (canProceedLocalAutoRetryWithThrottleGuard(taskDto, activeThrottle)) {
+												ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
+												clearTaskCacheAfterStopped(taskClient);
+												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
+												long retryStartTime = System.currentTimeMillis();
+												sendStartTask(taskDto);
+												taskRetryTimeMap.put(taskId, retryStartTime);
+											} else {
+												clearTaskCacheAfterStopped(taskClient);
+												clearTaskRetryCache(taskId);
+												closeThrottleRuntimeOnStop(taskClient.getTask(), true,
+														"Local auto-retry aborted: throttle authorization or task ownership changed");
+												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+														.warn("Task [{}] local auto-retry aborted because throttle authorization or task ownership changed",
+																taskClient.getTask().getName());
+											}
+										}
+									} else {
+										stopTaskResource = StopTaskResource.RUN_ERROR;
+										if (StringUtils.isNotBlank(taskRetryResult.getCantRetryReason())) {
+											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+													.info("Task [{}] cannot retry, reason: {}", taskClient.getTask().getName(), taskRetryResult.getCantRetryReason());
+										}
 									}
 								} else {
 									stopTaskResource = StopTaskResource.RUN_ERROR;
-									if (StringUtils.isNotBlank(taskRetryResult.getCantRetryReason())) {
-										ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-												.info("Task [{}] cannot retry, reason: {}", taskClient.getTask().getName(), taskRetryResult.getCantRetryReason());
-									}
 								}
-							} else {
-								stopTaskResource = StopTaskResource.RUN_ERROR;
 							}
 						}
 						if (null != stopTaskResource) {
@@ -1202,6 +1230,52 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			return taskDto.getUserId().trim();
 		}
 		return "";
+	}
+
+	protected boolean canProceedLocalAutoRetryWithThrottleGuard(TaskDto freshTaskDto, TaskThrottleRuntime activeThrottle) {
+		if (freshTaskDto == null) {
+			return false;
+		}
+		String status = freshTaskDto.getStatus();
+		if (TaskDto.STATUS_STOPPING.equals(status) || TaskDto.STATUS_STOP.equals(status)) {
+			return false;
+		}
+		if (activeThrottle != null
+				&& (activeThrottle.isFenced() || activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry())) {
+			return false;
+		}
+		Map<String, Object> attrs = freshTaskDto.getAttrs();
+		boolean freshProtected = attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
+		boolean runtimeProtected = activeThrottle != null && activeThrottle.isProtectedRun();
+		if (!freshProtected && !runtimeProtected) {
+			return true;
+		}
+		String assignedAgent = freshTaskDto.getAgentId();
+		if (assignedAgent != null && !assignedAgent.isBlank()
+				&& instanceNo != null && !instanceNo.isBlank()
+				&& !instanceNo.equals(assignedAgent)) {
+			return false;
+		}
+		if (activeThrottle != null) {
+			long localEpoch = activeThrottle.getRunKey().getRunEpoch();
+			Object freshEpochObj = attrs != null ? attrs.get("throttleRunEpoch") : null;
+			long freshEpoch = (freshEpochObj instanceof Number num) ? num.longValue() : -1L;
+			if (freshEpoch > 0L && localEpoch > 0L && freshEpoch != localEpoch) {
+				return false;
+			}
+			// Preserve active runEpoch & latest applied policy across local auto-retry (e.g. after runtime lazy activation or hot update).
+			Map<String, Object> mutableAttrs = attrs != null ? new HashMap<>(attrs) : new HashMap<>();
+			if (localEpoch > 0L) {
+				mutableAttrs.put("throttleRunEpoch", localEpoch);
+			}
+			mutableAttrs.put("throttleProtected", true);
+			TaskThrottlePolicyDto latestPolicy = activeThrottle.getLatestPolicyDto();
+			if (latestPolicy != null) {
+				mutableAttrs.put("throttlePolicy", latestPolicy);
+			}
+			freshTaskDto.setAttrs(mutableAttrs);
+		}
+		return true;
 	}
 
 	private void openThrottleRuntimeIfConfigured(TaskDto taskDto) {

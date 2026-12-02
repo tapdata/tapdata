@@ -805,17 +805,22 @@ public class TaskThrottleExecutionGuardService {
         if (mongoOps == null || isBlank(policyId) || allocatedSeq <= 0L) {
             return;
         }
-        TaskThrottleSequenceEntity current = mongoOps.findOne(
-                Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
-                TaskThrottleSequenceEntity.class);
-        if (current == null || current.getSeq() <= allocatedSeq) {
-            return;
+        try {
+            TaskThrottleSequenceEntity current = mongoOps.findOne(
+                    Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
+                    TaskThrottleSequenceEntity.class);
+            if (current == null || current.getSeq() <= allocatedSeq) {
+                return;
+            }
+            long committedSeq = nextGlobalDeltaSeq(mongoOps);
+            mongoOps.updateFirst(
+                    Query.query(Criteria.where("_id").is(policyId).and("deltaSeq").is(allocatedSeq)),
+                    new Update().set("deltaSeq", committedSeq),
+                    TaskThrottlePolicyEntity.class);
+        } catch (RuntimeException ex) {
+            log.warn("Best-effort restamp deltaSeq failed for policyId={}, allocatedSeq={}; relying on preSeq and periodic full sync: {}",
+                    policyId, allocatedSeq, ex.getMessage());
         }
-        long committedSeq = nextGlobalDeltaSeq(mongoOps);
-        mongoOps.updateFirst(
-                Query.query(Criteria.where("_id").is(policyId).and("deltaSeq").is(allocatedSeq)),
-                new Update().set("deltaSeq", committedSeq),
-                TaskThrottlePolicyEntity.class);
     }
 
     private static TaskThrottleSequenceEntity findAndModifySequenceWithRetry(

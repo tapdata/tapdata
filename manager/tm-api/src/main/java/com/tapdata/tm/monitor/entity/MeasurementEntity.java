@@ -98,6 +98,9 @@ public class MeasurementEntity {
         Integer worstLogPositionStatusCode = null;
         Integer worstWaitReasonCode = null;
         Integer combinedWaitingDimMask = null;
+        Long maxThrottleRunEpoch = null;
+        Long maxThrottleAppliedVersion = null;
+        Long maxThrottleSampleSeq = null;
         boolean sawMissingEstimatedRate = false;
 
         for (Sample sample : samples) {
@@ -156,6 +159,33 @@ public class MeasurementEntity {
                     }
                     continue;
                 }
+                if (MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxThrottleRunEpoch == null || v > maxThrottleRunEpoch) {
+                            maxThrottleRunEpoch = v;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxThrottleAppliedVersion == null || v > maxThrottleAppliedVersion) {
+                            maxThrottleAppliedVersion = v;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxThrottleSampleSeq == null || v > maxThrottleSampleSeq) {
+                            maxThrottleSampleSeq = v;
+                        }
+                    }
+                    continue;
+                }
 
                 // 处理特殊指标（最大值和分位数）
                 tracker.processMetric(key, value, isMinuteGranularity, keyDigestMap);
@@ -192,6 +222,15 @@ public class MeasurementEntity {
         }
         if (combinedWaitingDimMask != null) {
             finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK, combinedWaitingDimMask);
+        }
+        if (maxThrottleRunEpoch != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH, maxThrottleRunEpoch);
+        }
+        if (maxThrottleAppliedVersion != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION, maxThrottleAppliedVersion);
+        }
+        if (maxThrottleSampleSeq != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ, maxThrottleSampleSeq);
         }
 
         // 添加最大值

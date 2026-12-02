@@ -285,6 +285,99 @@ class HazelcastTargetPdkDataNodeTest extends BaseTaskTest {
 			}
 		}
 
+		@Test
+		void chunkedWriteRecordRetrySkipsAlreadyCommittedChunksWithoutReplay() throws Throwable {
+			ObjectId taskOid = new ObjectId();
+			TaskDto taskDto = new TaskDto();
+			taskDto.setId(taskOid);
+			taskDto.setSyncType("migrate");
+			DataProcessorContext ctx = (DataProcessorContext) ReflectionTestUtils.getField(hazelcastTargetPdkDataNode, "dataProcessorContext");
+			when(ctx.getTaskDto()).thenReturn(taskDto);
+			TapTable table = new TapTable("t1");
+			table.setName("t1");
+			table.setAncestorsName("t1");
+			TapTableMap<String, TapTable> tapTableMap = ctx.getTapTableMap();
+			when(tapTableMap.get("t1")).thenReturn(table);
+			when(hazelcastTargetPdkDataNode.getTgtTableNameFromTapEvent(any())).thenReturn("t1");
+			ConnectorNode activeConnector = hazelcastTargetPdkDataNode.getConnectorNode();
+			io.tapdata.pdk.core.tapnode.TapNodeInfo nodeInfo = mock(io.tapdata.pdk.core.tapnode.TapNodeInfo.class);
+			io.tapdata.pdk.apis.spec.TapNodeSpecification nodeSpec = new io.tapdata.pdk.apis.spec.TapNodeSpecification();
+			nodeSpec.setId("mock-target");
+			nodeSpec.setName("mock-target");
+			when(nodeInfo.getTapNodeSpecification()).thenReturn(nodeSpec);
+			when(activeConnector.getTapNodeInfo()).thenReturn(nodeInfo);
+			ReflectionTestUtils.setField(hazelcastTargetPdkDataNode, "logger", org.apache.logging.log4j.LogManager.getLogger(HazelcastTargetPdkDataNode.class));
+			ReflectionTestUtils.setField(hazelcastTargetPdkDataNode, "syncMetricCollector", mock(io.tapdata.metric.collector.ISyncMetricCollector.class));
+			io.tapdata.flow.engine.V2.policy.WritePolicyService mockWritePolicy = mock(io.tapdata.flow.engine.V2.policy.WritePolicyService.class);
+			doAnswer(inv -> {
+				List<TapRecordEvent> recs = inv.getArgument(1);
+				@SuppressWarnings("unchecked")
+				com.tapdata.tm.commons.function.ThrowableFunction<Void, List<TapRecordEvent>, Throwable> runner = inv.getArgument(2);
+				runner.apply(recs);
+				return null;
+			}).when(mockWritePolicy).writeRecordWithPolicyControl(anyString(), anyList(), any());
+			ReflectionTestUtils.setField(hazelcastTargetPdkDataNode, "writePolicyService", mockWritePolicy);
+			doCallRealMethod().when(hazelcastTargetPdkDataNode).writeRecord(anyList(), anyBoolean());
+			doCallRealMethod().when(hazelcastTargetPdkDataNode).resolveTargetThrottlePhase(any());
+			doCallRealMethod().when(hazelcastTargetPdkDataNode).executeDataFuncAspect(eq(WriteRecordFuncAspect.class), any(), any());
+
+			List<Integer> writtenIds = new ArrayList<>();
+			java.util.concurrent.atomic.AtomicBoolean failedChunk2Once = new java.util.concurrent.atomic.AtomicBoolean(false);
+			doAnswer(inv -> {
+				List<TapRecordEvent> chunk = inv.getArgument(1);
+				int firstId = ((Number) ((TapInsertRecordEvent) chunk.get(0)).getAfter().get("id")).intValue();
+				if (firstId == 3 && failedChunk2Once.compareAndSet(false, true)) {
+					throw new RuntimeException("transient target timeout on chunk 2");
+				}
+				for (TapRecordEvent rec : chunk) {
+					writtenIds.add(((Number) ((TapInsertRecordEvent) rec).getAfter().get("id")).intValue());
+				}
+				return null;
+			}).when(writeCache).writeRecord(any(), anyList(), any(), any());
+
+			io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry reg =
+					io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry.getInstance();
+			reg.setAgentId("agent-chunk-retry");
+			java.util.EnumMap<com.tapdata.tm.commons.throttle.ThrottlePhase, com.tapdata.tm.commons.throttle.ThrottlePhaseLimit> phases =
+					new java.util.EnumMap<>(com.tapdata.tm.commons.throttle.ThrottlePhase.class);
+			// 2 events/s burst -> 6 records split into 3 chunks of 2 records each
+			phases.put(com.tapdata.tm.commons.throttle.ThrottlePhase.FULL,
+					com.tapdata.tm.commons.throttle.ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(2L).build());
+			reg.openRuntime(
+					new io.tapdata.flow.engine.V2.throttle.TaskRunKey("t1", "migrate", taskOid.toHexString(), 1L),
+					com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+							.taskId(taskOid.toHexString()).desiredVersion(1L).phases(phases).build(),
+					true);
+			try {
+				List<TapEvent> sixRecords = new ArrayList<>();
+				for (int i = 1; i <= 6; i++) {
+					TapInsertRecordEvent rec = TapInsertRecordEvent.create().init().table("t1").after(Map.of("id", i));
+					rec.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+					sixRecords.add(rec);
+				}
+				try (MockedStatic<CpuMemoryCollector> cm = mockStatic(CpuMemoryCollector.class);
+					 MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
+					monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {
+						PDKMethodInvoker invoker = invocation.getArgument(2);
+						try {
+							invoker.getRunnable().run();
+						} catch (Throwable retryable) {
+							// Simulate PDKMethodInvoker retrying the runnable after chunk 2 transient error
+							invoker.getRunnable().run();
+						}
+						return null;
+					});
+					hazelcastTargetPdkDataNode.writeRecord(sixRecords, true);
+				}
+				assertTrue(failedChunk2Once.get(), "Test must actually exercise retry on chunk 2");
+				assertEquals(List.of(1, 2, 3, 4, 5, 6), writtenIds,
+						"Committed chunk 1 (ids 1,2) must NEVER be replayed when PDK retries after chunk 2 failure");
+			} finally {
+				reg.closeRuntime(taskOid.toHexString(), true, "test cleanup");
+				reg.drainPendingStopEvidences();
+			}
+		}
+
 		private void writeBatch() {
 			try (MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
 				monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {
