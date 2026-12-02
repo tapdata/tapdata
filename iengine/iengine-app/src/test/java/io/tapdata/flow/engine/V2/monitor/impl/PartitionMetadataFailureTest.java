@@ -303,7 +303,13 @@ class PartitionMetadataFailureTest {
                     new HashSet<>(monitor.tableResult.getAddList()));
             assertTrue(monitor.tableResult.getRemoveList().isEmpty());
             assertFalse(monitor.lock.isLocked());
-            // Once reported, a subsequent tick may retry, but must report a fresh failure.
+            // Failed reporting must retain the same failure and prevent another scan.
+            scan.getValue().run();
+            assertSame(failure, assertThrows(TableMonitor.MetadataQueryException.class,
+                    () -> monitor.consume(consumer)));
+            verify(query, times(1)).query(any(), anyList(), any());
+            monitor.acknowledgeMetadataFailure(failure);
+            // Once acknowledged, a subsequent tick can produce a fresh failure.
             scan.getValue().run();
             assertNotSame(failure, assertThrows(TableMonitor.MetadataQueryException.class,
                     () -> monitor.consume(consumer)));

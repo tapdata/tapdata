@@ -963,10 +963,12 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     protected void handleTableMonitorResult() {
+        if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
         Thread.currentThread().setName("Handle-Table-Monitor-Result-" + this.associateId);
+        Object tableMonitor = null;
         try {
             // Handle dynamic table change
-            Object tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
+            tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
             if (null == tableMonitor) {
                 tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
             }
@@ -1025,6 +1027,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 });
             }
         } catch (Throwable throwable) {
+            if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
             try {
                 if (throwable instanceof TableMonitor.MetadataQueryException) {
                     Runnable startRetry = () -> {};
@@ -1036,6 +1039,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                     }
                     // The scheduler retries metadata failures in either phase within the configured retry window.
                     errorHandle(throwable, throwable.getMessage(), startRetry);
+                    ((TableMonitor) tableMonitor).acknowledgeMetadataFailure(throwable);
                 } else {
                     errorHandle(throwable, throwable.getMessage());
                 }

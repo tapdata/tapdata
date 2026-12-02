@@ -4,6 +4,9 @@ import com.tapdata.constant.ExecutorUtil;
 import com.tapdata.entity.Connections;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.Runnable.LoadSchemaRunner;
+import io.tapdata.exception.TapCodeException;
+import io.tapdata.error.TaskProcessorExCode_11;
+import io.tapdata.pdk.core.utils.CommonUtils;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.partition.TapPartition;
 import io.tapdata.entity.schema.partition.TapSubPartitionTableInfo;
@@ -308,10 +311,10 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				}
 				if (metadataFailure != null) {
 					MetadataQueryException failure = metadataFailure;
-					metadataFailure = null;
 					if (Objects.equals(metadataFailureAssociateId, associateId)) {
 						throw failure;
 					}
+					metadataFailure = null;
 					logger.info("Discarding metadata failure from replaced connector: " + metadataFailureAssociateId, failure);
 				}
 				consumer.accept(tableResult);
@@ -326,10 +329,32 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		}
 	}
 
+	/** Clear only the failure that the source successfully handled (including explicit skip). */
+	public void acknowledgeMetadataFailure(Throwable failure) {
+		lock.lock();
+		try {
+			if (metadataFailure == failure) {
+				metadataFailure = null;
+			}
+		} finally {
+			lock.unlock();
+		}
+	}
+
 	/** Propagates background metadata failures to the source node error/retry path. */
-	public static class MetadataQueryException extends RuntimeException {
+	public static class MetadataQueryException extends TapCodeException {
 		public MetadataQueryException(Throwable cause) {
-			super("Source table metadata query failed: " + cause.getMessage(), cause);
+			this(cause, (TapCodeException) CommonUtils.matchThrowable(cause, TapCodeException.class));
+		}
+
+		private MetadataQueryException(Throwable cause, TapCodeException pdkFailure) {
+			super(pdkFailure == null ? TaskProcessorExCode_11.UNKNOWN_ERROR : pdkFailure.getCode(),
+					pdkFailure == null ? "Source table metadata query failed: "
+							+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage())
+							: pdkFailure.getMessage(), cause);
+			if (pdkFailure != null) {
+				dynamicDescriptionParameters((Object[]) pdkFailure.getDynamicDescriptionParameters());
+			}
 		}
 	}
 
