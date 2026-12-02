@@ -758,7 +758,9 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 			return null;
 		}
 		try {
-			if (globalErrorIsNull()) {
+			// A retained metadata failure may retry an interrupted error-reporting attempt.
+			if (globalErrorIsNull() || (currentEx instanceof io.tapdata.flow.engine.V2.monitor.impl.TableMonitor.MetadataQueryException
+					&& this.error == currentEx)) {
 				beforeStop.run();
 				this.error = currentEx;
 				getErrorMessage(errorMessage, currentEx);

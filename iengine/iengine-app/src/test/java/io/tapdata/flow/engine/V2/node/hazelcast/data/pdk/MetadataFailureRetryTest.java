@@ -73,13 +73,24 @@ class MetadataFailureRetryTest {
     @Test
     void errorHandlerFailureIsLoggedAndLaterTicksStillRun() {
         Fixture f = new Fixture(SyncStage.CDC);
+        // Exercise real consume/acknowledge state, rather than a mock that throws forever.
+        TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
+        ReflectionTestUtils.setField(monitor, "lock", new java.util.concurrent.locks.ReentrantLock());
+        ReflectionTestUtils.setField(monitor, "associateId", "source");
+        ReflectionTestUtils.setField(monitor, "metadataFailureAssociateId", "source");
+        ReflectionTestUtils.setField(monitor, "metadataFailure", f.failure);
+        ReflectionTestUtils.setField(monitor, "tableResult", TableMonitor.TableResult.create());
+        MonitorManager manager = (MonitorManager) ReflectionTestUtils.getField(f.source, "monitorManager");
+        doReturn(monitor).when(manager).getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
         RuntimeException reportingFailure = new io.tapdata.flow.engine.V2.exception.ErrorHandleException(
                 new IllegalStateException("report failed"), f.failure);
         doThrow(reportingFailure).doReturn(null).when(f.source)
                 .errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
         try (MockedStatic<TaskRetryFactory> factories = f.mockFactory()) {
             assertDoesNotThrow(f.source::handleTableMonitorResult);
+            org.junit.jupiter.api.Assertions.assertSame(f.failure, ReflectionTestUtils.getField(monitor, "metadataFailure"));
             assertDoesNotThrow(f.source::handleTableMonitorResult);
+            org.junit.jupiter.api.Assertions.assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"));
             verify(f.source, times(2)).errorHandle(same(f.failure), anyString(), any(Runnable.class));
             verify(f.logger).warn("Failed to report table monitor error", reportingFailure);
             verify(f.logger).warn("Original table monitor error", f.failure);
@@ -101,6 +112,18 @@ class MetadataFailureRetryTest {
             assertDoesNotThrow(beforeStop.getValue()::run);
             verify(f.retry, never()).start();
         }
+    }
+
+    @Test
+    void shutdownDuringConsumptionDoesNotReportTaskError() {
+        Fixture f = new Fixture(SyncStage.CDC);
+        java.util.concurrent.ScheduledExecutorService executor = mock(java.util.concurrent.ScheduledExecutorService.class);
+        ReflectionTestUtils.setField(f.source, "tableMonitorResultHandler", executor);
+        // close() shuts down the handler before the connector is removed.
+        when(executor.isShutdown()).thenReturn(false, true);
+        assertDoesNotThrow(f.source::handleTableMonitorResult);
+        verify(f.source, never()).errorHandle(any(Throwable.class), anyString(), any(Runnable.class));
+        verify(f.source, never()).errorHandle(any(Throwable.class), anyString());
     }
 
     private void verifyRetry(boolean partitionOnly) {
