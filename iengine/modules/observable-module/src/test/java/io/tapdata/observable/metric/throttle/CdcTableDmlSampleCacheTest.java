@@ -310,6 +310,65 @@ class CdcTableDmlSampleCacheTest {
         assertEquals(220L, t1Resampled.getEstimatedBytes());
     }
 
+    @Test
+    void lowTrafficCoveredResetsAfterIdlePruneAndConcurrentMultiTableSortStaysContractSafe() throws Exception {
+        // #8: lowTrafficCovered must reset once all previous samples expire past 2 * refreshInterval
+        MutableClock idleClock = new MutableClock();
+        CdcTableDmlSampleCache idleCache = new CdcTableDmlSampleCache(
+                "low-traffic-reset", 1L, ThrottleDirection.INPUT, idleClock, costMeter,
+                CdcTableDmlSampleCache.CacheConfig.builder().refreshIntervalSeconds(5).build());
+        ContinuousBatchMeter idleMeter = new ContinuousBatchMeter(
+                "low-traffic-reset", 1L, ThrottleDirection.INPUT, costMeter, idleCache);
+        TapInsertRecordEvent ev = insertWithExactBytes("t_idle", 120);
+
+        // Build 2 samples so group becomes VALID (lowTrafficCovered=true)
+        idleMeter.meterCdcBatch("ep", List.of(ev), null, false);
+        idleClock.advanceSeconds(1);
+        BatchMeteringResult second = idleMeter.meterCdcBatch("ep", List.of(ev), null, false);
+        assertEquals(SampleQuality.VALID, second.getSampleQuality());
+
+        // Go idle past 2 * 5s = 10s -> all prior samples pruned; next first sample MUST report ACCUMULATING (not VALID)
+        idleClock.advanceSeconds(15);
+        BatchMeteringResult afterIdle = idleMeter.meterCdcBatch("ep", List.of(ev), null, false);
+        assertEquals(SampleQuality.ACCUMULATING, afterIdle.getSampleQuality(),
+                "After idle expiry clears group samples, lowTrafficCovered must reset so first new sample reports ACCUMULATING");
+
+        // #4: >= 40 due groups sorted concurrently while another thread updates snapshots must never throw TimSort IAE
+        MutableClock concClock = new MutableClock();
+        CdcTableDmlSampleCache concCache = new CdcTableDmlSampleCache(
+                "timsort-safe", 1L, ThrottleDirection.INPUT, concClock, costMeter,
+                CdcTableDmlSampleCache.CacheConfig.builder().refreshIntervalSeconds(5).normalSamplesPerBatch(4).build());
+        ContinuousBatchMeter concMeter = new ContinuousBatchMeter(
+                "timsort-safe", 1L, ThrottleDirection.INPUT, costMeter, concCache);
+        List<TapEvent> manyTables = new ArrayList<>();
+        for (int i = 0; i < 45; i++) {
+            manyTables.add(insertWithExactBytes("tbl_" + i, 120));
+        }
+        // Warm all 45 groups to VALID
+        for (int round = 0; round < 30; round++) {
+            concMeter.meterCdcBatch("ep", manyTables, null, false);
+            concClock.advanceSeconds(1);
+        }
+        concClock.advanceSeconds(10); // Make all 45 groups priority-2 due (>32 elements triggers TimSort merge)
+
+        java.util.concurrent.ExecutorService exec = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int t = 0; t < 4; t++) {
+                futures.add(exec.submit(() -> {
+                    for (int iter = 0; iter < 15; iter++) {
+                        assertNotNull(concMeter.meterCdcBatch("ep", manyTables, null, false));
+                    }
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            exec.shutdownNow();
+        }
+    }
+
     private TapInsertRecordEvent insertWithExactBytes(String table, int targetTotalBytes) {
         TapInsertRecordEvent base = new TapInsertRecordEvent().table(table).referenceTime(0L);
         Map<String, Object> after = new HashMap<>();

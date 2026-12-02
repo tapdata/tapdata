@@ -393,20 +393,24 @@ public class TaskThrottleExecutionGuardService {
             }
             long nextEpoch = oldEpoch + 1L;
             long now = clock.millis();
-            // 1. Atomic CAS consume stop evidence so concurrent restarts cannot double-consume.
-            Query evQuery = Query.query(Criteria.where("_id").is(evidence.getId()).and("consumed").is(false));
-            Update evUpdate = new Update()
-                    .set("consumed", true)
-                    .set("consumedAt", now)
-                    .set("consumedByRunEpoch", nextEpoch);
-            UpdateResult evRes = mongo.updateFirst(evQuery, evUpdate, TaskThrottleStopEvidenceEntity.class);
-            if (evRes == null || evRes.getModifiedCount() == 0L) {
-                return AuthorizationDecision.block(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED, "Stop evidence already consumed concurrently");
-            }
-            // 2. Atomic CAS advance runEpoch and bind new agent + frozen public key.
+            // 1. Atomic CAS advance runEpoch FIRST on (currentRunEpoch == oldEpoch).
+            //    This guarantees at most one concurrent caller advances oldEpoch -> nextEpoch,
+            //    and prevents permanently stranding a task in WAITING_STOP_EVIDENCE if advancing fails.
             TaskThrottlePolicyEntity updated = casAdvanceEpoch(policy, oldEpoch, nextEpoch, oldAgent, targetAgentId, targetPublicKey, hasEnabled);
             if (updated == null) {
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STALE_RUN_EPOCH, "Concurrent epoch takeover detected");
+            }
+            // 2. Mark stop evidence consumed after epoch transition succeeded (idempotent audit record).
+            try {
+                Query evQuery = Query.query(Criteria.where("_id").is(evidence.getId()).and("consumed").is(false));
+                Update evUpdate = new Update()
+                        .set("consumed", true)
+                        .set("consumedAt", now)
+                        .set("consumedByRunEpoch", nextEpoch);
+                mongo.updateFirst(evQuery, evUpdate, TaskThrottleStopEvidenceEntity.class);
+            } catch (RuntimeException ex) {
+                log.warn("Epoch {} advanced for task {}, but marking stop evidence {} consumed failed (harmless because epoch moved past {}): {}",
+                        nextEpoch, taskId, evidence.getId(), oldEpoch, ex.getMessage());
             }
             return hasEnabled
                     ? AuthorizationDecision.allowProtected(nextEpoch, toPolicyDto(updated))
@@ -576,6 +580,7 @@ public class TaskThrottleExecutionGuardService {
             String targetAgentPublicKey,
             boolean nextProtected) {
         Query q = Query.query(Criteria.where("_id").is(policy.getId()).and("currentRunEpoch").is(expectedOldEpoch));
+        long preSeq = nextDeltaSeq();
         Update u = new Update()
                 .set("currentRunEpoch", nextEpoch)
                 .set("previousAgentId", oldAgentId)
@@ -586,8 +591,12 @@ public class TaskThrottleExecutionGuardService {
                 .set("lazyActivatedTargetVersion", 0L)
                 .set("stopGateStatus", TaskThrottlePolicyEntity.STOP_GATE_NONE)
                 .set("stopGateReason", null)
-                .set("deltaSeq", nextDeltaSeq());
-        return mongo.findAndModify(q, u, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
+                .set("deltaSeq", preSeq);
+        TaskThrottlePolicyEntity updated = mongo.findAndModify(q, u, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
+        if (updated != null) {
+            restampDeltaSeqIfOvertaken(mongo, policy.getId(), preSeq);
+        }
+        return updated;
     }
 
     private void verifyAgentStopEvidenceCaller(
@@ -785,6 +794,28 @@ public class TaskThrottleExecutionGuardService {
             throw new IllegalStateException("Failed to allocate global throttle deltaSeq from MongoDB");
         }
         return seqDoc.getSeq();
+    }
+
+    /**
+     * If a concurrent TM write allocated a higher {@code deltaSeq} and committed before this write
+     * finished committing, re-stamps this policy document with a fresh {@code deltaSeq} strictly
+     * after the concurrent commit so polling Agents with an advanced cursor never skip this document.
+     */
+    public static void restampDeltaSeqIfOvertaken(MongoOperations mongoOps, String policyId, long allocatedSeq) {
+        if (mongoOps == null || isBlank(policyId) || allocatedSeq <= 0L) {
+            return;
+        }
+        TaskThrottleSequenceEntity current = mongoOps.findOne(
+                Query.query(Criteria.where("_id").is(TaskThrottleSequenceEntity.KEY_DELTA_SEQ)),
+                TaskThrottleSequenceEntity.class);
+        if (current == null || current.getSeq() <= allocatedSeq) {
+            return;
+        }
+        long committedSeq = nextGlobalDeltaSeq(mongoOps);
+        mongoOps.updateFirst(
+                Query.query(Criteria.where("_id").is(policyId).and("deltaSeq").is(allocatedSeq)),
+                new Update().set("deltaSeq", committedSeq),
+                TaskThrottlePolicyEntity.class);
     }
 
     private static TaskThrottleSequenceEntity findAndModifySequenceWithRetry(

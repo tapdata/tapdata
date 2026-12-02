@@ -330,6 +330,8 @@ public class TaskThrottleTelemetryAndRankingService {
         }
         String normalizedAgentId = trimToNull(agentId);
         long nowUtc = clock.millis();
+        int acceptedTasks = 0;
+        BizException firstAuthFailure = null;
         for (Map.Entry<String, List<TaskThrottleTelemetrySample>> entry : samplesByTask.entrySet()) {
             String rawTaskId = entry.getKey();
             String taskId = trimToNull(rawTaskId);
@@ -340,7 +342,18 @@ public class TaskThrottleTelemetryAndRankingService {
 
             TaskThrottlePolicyEntity policy = mongo == null ? null : mongo.findOne(
                     Query.query(Criteria.where("taskId").is(taskId)), TaskThrottlePolicyEntity.class);
-            TaskDto verifiedTask = verifyTelemetryTaskAuthorization(taskId, normalizedAgentId, policy, caller);
+            TaskDto verifiedTask;
+            try {
+                verifiedTask = verifyTelemetryTaskAuthorization(taskId, normalizedAgentId, policy, caller);
+            } catch (BizException authEx) {
+                if (firstAuthFailure == null) {
+                    firstAuthFailure = authEx;
+                }
+                log.warn("Skipping unauthorized or deleted task {} telemetry from agent {}: {}",
+                        taskId, normalizedAgentId, authEx.getMessage());
+                continue;
+            }
+            acceptedTasks++;
             String resolvedTenantId = policy != null
                     ? policy.getTenantId()
                     : resolveTaskTenantId(verifiedTask, caller);
@@ -418,6 +431,9 @@ public class TaskThrottleTelemetryAndRankingService {
                     }
                 }
             }
+        }
+        if (acceptedTasks == 0 && firstAuthFailure != null) {
+            throw firstAuthFailure;
         }
     }
 

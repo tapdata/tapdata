@@ -175,10 +175,27 @@ public class AgentThrottleSyncClient {
             clientMongoOperator.postOne(payload, RESOURCE_TELEMETRY, Object.class);
             return true;
         } catch (Exception e) {
+            if (isNonRetryableTelemetryError(e)) {
+                logger.warn("Dropping permanently rejected throttle telemetry batch ({} tasks): {}",
+                        telemetry.size(), e.getMessage());
+                return false;
+            }
             registry.requeueTelemetry(telemetry);
             logger.warn("Upload throttle telemetry samples failed (requeued {} tasks): {}", telemetry.size(), e.getMessage());
             return false;
         }
+    }
+
+    private static boolean isNonRetryableTelemetryError(Throwable error) {
+        Throwable cur = error;
+        for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("NotAuthorized")
+                    || msg.contains(ThrottleConstants.ERR_STALE_RUN_EPOCH))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean reportStopEvidence(TaskThrottleStopEvidenceDto evidence) {

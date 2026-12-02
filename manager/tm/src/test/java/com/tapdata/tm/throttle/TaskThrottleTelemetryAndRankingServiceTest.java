@@ -877,6 +877,44 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                                 ThrottleDirection.OUTPUT, now - 5000L, now, WaitReason.RATE_WAIT,
                                 Set.of(ThrottleDimension.QPS), 1024L, SampleQuality.VALID, TimeQuality.ALIGNED))
                 )))).getErrorCode());
+
+        // #3638-2: Mixed batch containing one deleted/unauthorized poison task + one healthy task isolates the poison task
+        Map<String, Object> mixedMap = new java.util.LinkedHashMap<>();
+        mixedMap.put(foreignTaskOid.toHexString(), List.of(sample(foreignTaskOid.toHexString(), 1L, 2L, ThrottlePhase.CDC,
+                ThrottleDirection.OUTPUT, now - 5000L, now, WaitReason.RATE_WAIT,
+                Set.of(ThrottleDimension.QPS), 1024L, SampleQuality.VALID, TimeQuality.ALIGNED)));
+        mixedMap.put(unthrottledId, List.of(sample(unthrottledId, 0L, 2L, ThrottlePhase.CDC,
+                ThrottleDirection.OUTPUT, now - 5000L, now, WaitReason.RATE_WAIT,
+                Set.of(ThrottleDimension.BYTES), 8192L, SampleQuality.VALID, TimeQuality.ALIGNED)));
+        assertDoesNotThrow(() -> securedCtrl.uploadTelemetry(Map.of("agentId", "agent-tenant1", "samplesByTask", mixedMap)));
+        assertTrue(telemetryService.evaluateLiveStatus(unthrottledId).isThrottlingActive(),
+                "Healthy task in the same batch must still be ingested when another task is deleted/unauthorized");
+
+        // #3638-7: MeasurementEntity.averageValues aggregates categorical codes by worst rank & bitmask by bitwise OR (never averages)
+        com.tapdata.tm.monitor.entity.MeasurementEntity meas = new com.tapdata.tm.monitor.entity.MeasurementEntity();
+        io.tapdata.common.sample.request.Sample s1 = new io.tapdata.common.sample.request.Sample();
+        s1.setDate(new Date(now - 5000L));
+        s1.setVs(Map.of(
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE, LogPositionStatus.NORMAL.code(),
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, WaitReason.NONE.code(),
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK, 1));
+        io.tapdata.common.sample.request.Sample s2 = new io.tapdata.common.sample.request.Sample();
+        s2.setDate(new Date(now));
+        s2.setVs(Map.of(
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE, LogPositionStatus.UNKNOWN.code(),
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, WaitReason.BUFFER_WAIT.code(),
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK, 2));
+        meas.setSamples(List.of(s1, s2));
+        Map<String, Number> avg = meas.averageValues();
+        assertEquals(LogPositionStatus.UNKNOWN.code(),
+                avg.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE).intValue(),
+                "NORMAL(0) + UNKNOWN(3) must aggregate to worst status UNKNOWN(3), never averaged to 1.5/WARN_70");
+        assertEquals(WaitReason.BUFFER_WAIT.code(),
+                avg.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE).intValue(),
+                "NONE(0) + BUFFER_WAIT(3) must aggregate to worst reason BUFFER_WAIT(3), never averaged");
+        assertEquals(3,
+                avg.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK).intValue(),
+                "Bitmask must combine via bitwise OR (1 | 2 = 3), never averaged");
     }
 
     private static TaskDto buildTask(ObjectId id, String syncType, String name) {

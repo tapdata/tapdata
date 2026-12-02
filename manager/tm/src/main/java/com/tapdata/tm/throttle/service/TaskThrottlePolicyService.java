@@ -376,6 +376,7 @@ public class TaskThrottlePolicyService {
             String boundPublicKey = (activateRunningProtection && executionGuardService != null)
                     ? executionGuardService.getAgentPublicKey(targetAgentId)
                     : null;
+            long preSeq = nextDeltaSeq();
             TaskThrottlePolicyEntity created = TaskThrottlePolicyEntity.builder()
                     .id(taskKey)
                     .tenantId(tenantId)
@@ -394,7 +395,7 @@ public class TaskThrottlePolicyService {
                     .lazyActivatedTargetVersion(activateRunningProtection ? nextVer : 0L)
                     .stopGateStatus(nextGateStatus)
                     .stopGateReason(nextGateReason)
-                    .deltaSeq(nextDeltaSeq())
+                    .deltaSeq(preSeq)
                     .appliedVersion(0L)
                     .appliedPhases(null)
                     .applyStatus(nextApplyStatus)
@@ -409,6 +410,7 @@ public class TaskThrottlePolicyService {
                         latest != null ? latest.getDesiredVersion() : 0L,
                         toView(latest, tenantId, kind, taskId, taskKey));
             }
+            TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(mongo, taskKey, preSeq);
             if (activateRunningProtection) {
                 syncRunningTaskThrottleAttrs(taskId, initialRunEpoch, true);
             }
@@ -445,13 +447,14 @@ public class TaskThrottlePolicyService {
                     .detail("Policy updated from v" + expectedVer + " to v" + nextVer)
                     .build();
 
+            long preSeq = nextDeltaSeq();
             Criteria casCriteria = Criteria.where("_id").is(taskKey).and("desiredVersion").is(expectedVer);
             Update casUpdate = new Update()
                     .set("desiredVersion", nextVer)
                     .set("phases", sanitizedPhases)
                     .set("updatedBy", operator)
                     .set("updatedAt", now)
-                    .set("deltaSeq", nextDeltaSeq())
+                    .set("deltaSeq", preSeq)
                     .set("applyStatus", nextApplyStatus)
                     .set("stopGateStatus", nextGateStatus)
                     .set("stopGateReason", nextGateReason)
@@ -487,6 +490,7 @@ public class TaskThrottlePolicyService {
                     FindAndModifyOptions.options().returnNew(true),
                     TaskThrottlePolicyEntity.class);
             if (updated != null) {
+                TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(mongo, taskKey, preSeq);
                 syncedRunningProtection = needRunningProtectionSync;
                 syncedEffectiveEpoch = effectiveEpoch;
                 break;

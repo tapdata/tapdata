@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -81,6 +82,7 @@ public class TaskThrottleRuntime {
     private final AtomicLong batchSeqGenerator = new AtomicLong(1L);
     private final ConcurrentHashMap<String, Set<String>> sourceToTargets = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> maxCompletedSeqBySourceAndTarget = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, AtomicInteger> activeTargetWriters = new ConcurrentHashMap<>();
 
     private volatile boolean protectedRun;
     private volatile boolean fenced;
@@ -907,9 +909,13 @@ public class TaskThrottleRuntime {
         }
 
         aggregator.recordAdmitted(meter, appliedVersion);
+        String writerKey = (targetNodeId == null || targetNodeId.isBlank()) ? "__default__" : targetNodeId;
+        AtomicInteger activeCounter = activeTargetWriters.computeIfAbsent(writerKey, k -> new AtomicInteger(0));
+        activeCounter.incrementAndGet();
         try {
             writer.write(chunk);
             backpressureSignal.clearTargetWaiting(targetNodeId);
+            refreshActiveLeasesForTarget(targetNodeId);
         } catch (Exception ex) {
             if (tokenDebited && cancelled != null && cancelled.getAsBoolean()) {
                 aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
@@ -924,6 +930,28 @@ public class TaskThrottleRuntime {
                     logRetentionMonitor.worstStatus()
             );
             throw ex;
+        } finally {
+            if (activeCounter.decrementAndGet() <= 0) {
+                activeTargetWriters.remove(writerKey, activeCounter);
+            }
+        }
+    }
+
+    private void refreshActiveLeasesForTarget(String targetNodeId) {
+        if (sourceToTargets.isEmpty() || targetNodeId == null || targetNodeId.isBlank()) {
+            inFlightBudget.refreshActiveLeasesForSource(null);
+            return;
+        }
+        boolean matchedAny = false;
+        for (Map.Entry<String, Set<String>> entry : sourceToTargets.entrySet()) {
+            Set<String> targets = entry.getValue();
+            if (targets != null && targets.contains(targetNodeId)) {
+                inFlightBudget.refreshActiveLeasesForSource(entry.getKey());
+                matchedAny = true;
+            }
+        }
+        if (!matchedAny) {
+            inFlightBudget.refreshActiveLeasesForSource(null);
         }
     }
 
@@ -1022,7 +1050,14 @@ public class TaskThrottleRuntime {
 
     private boolean hasWaitingTargetForSource(String sourceNodeId) {
         Set<String> waitingTargets = backpressureSignal.getWaitingTargetIds();
-        if (waitingTargets.isEmpty()) {
+        boolean anyActiveWriter = false;
+        for (AtomicInteger count : activeTargetWriters.values()) {
+            if (count != null && count.get() > 0) {
+                anyActiveWriter = true;
+                break;
+            }
+        }
+        if (waitingTargets.isEmpty() && !anyActiveWriter) {
             return false;
         }
         Set<String> expectedTargets = sourceToTargets.get(sourceNodeId);
@@ -1031,6 +1066,10 @@ public class TaskThrottleRuntime {
         }
         for (String target : expectedTargets) {
             if (waitingTargets.contains(target)) {
+                return true;
+            }
+            AtomicInteger writerCount = activeTargetWriters.get(target);
+            if (writerCount != null && writerCount.get() > 0) {
                 return true;
             }
         }

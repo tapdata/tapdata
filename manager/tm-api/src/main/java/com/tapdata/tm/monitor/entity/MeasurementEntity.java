@@ -95,6 +95,9 @@ public class MeasurementEntity {
         boolean isMinuteGranularity = Granularity.GRANULARITY_MINUTE.equals(granularity);
         Number worstSampleQualityCode = null;
         boolean sawSampleQualityCode = false;
+        Integer worstLogPositionStatusCode = null;
+        Integer worstWaitReasonCode = null;
+        Integer combinedWaitingDimMask = null;
         boolean sawMissingEstimatedRate = false;
 
         for (Sample sample : samples) {
@@ -126,6 +129,33 @@ public class MeasurementEntity {
                     }
                     continue;
                 }
+                if (MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE.equals(key)) {
+                    if (value != null) {
+                        int codeVal = value.intValue();
+                        if (worstLogPositionStatusCode == null
+                                || logPositionSeverity(codeVal) > logPositionSeverity(worstLogPositionStatusCode)) {
+                            worstLogPositionStatusCode = codeVal;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE.equals(key)) {
+                    if (value != null) {
+                        int codeVal = value.intValue();
+                        if (worstWaitReasonCode == null
+                                || waitReasonSeverity(codeVal) > waitReasonSeverity(worstWaitReasonCode)) {
+                            worstWaitReasonCode = codeVal;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK.equals(key)) {
+                    if (value != null) {
+                        int maskVal = value.intValue();
+                        combinedWaitingDimMask = (combinedWaitingDimMask == null) ? maskVal : (combinedWaitingDimMask | maskVal);
+                    }
+                    continue;
+                }
 
                 // 处理特殊指标（最大值和分位数）
                 tracker.processMetric(key, value, isMinuteGranularity, keyDigestMap);
@@ -154,6 +184,15 @@ public class MeasurementEntity {
             }
             finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE, resolvedQuality);
         }
+        if (worstLogPositionStatusCode != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE, worstLogPositionStatusCode);
+        }
+        if (worstWaitReasonCode != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, worstWaitReasonCode);
+        }
+        if (combinedWaitingDimMask != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK, combinedWaitingDimMask);
+        }
 
         // 添加最大值
         tracker.addMaxValues(finalKeyValueMap);
@@ -162,6 +201,37 @@ public class MeasurementEntity {
         tracker.saveDigestBytes(digestBytes);
 
         return finalKeyValueMap;
+    }
+
+    /**
+     * Severity rank matching LogRetentionMonitor & LogCollectorThrottleOverviewService:
+     * NORMAL(0) < UNKNOWN(3) < WARN_70(1) < CRITICAL_90(2) < EXPIRED(4).
+     */
+    private static int logPositionSeverity(int code) {
+        return switch (code) {
+            case 0 -> 0; // NORMAL
+            case 3 -> 1; // UNKNOWN
+            case 1 -> 2; // WARN_70
+            case 2 -> 3; // CRITICAL_90
+            case 4 -> 4; // EXPIRED
+            default -> -1;
+        };
+    }
+
+    /**
+     * Severity rank for categorical WaitReason codes so minute/hour rollups never average enum codes.
+     */
+    private static int waitReasonSeverity(int code) {
+        return switch (code) {
+            case 0 -> 0; // NONE
+            case 1 -> 1; // RATE_WAIT
+            case 2 -> 2; // SAMPLE_WAIT
+            case 3 -> 3; // BUFFER_WAIT
+            case 6 -> 4; // BACKPRESSURE_WAIT
+            case 4 -> 5; // WRITE_IO_WAIT
+            case 5 -> 6; // LOG_RISK_WAIT
+            default -> -1;
+        };
     }
 
     /**

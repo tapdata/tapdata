@@ -623,4 +623,34 @@ public class TaskRestartScheduleTest {
                     "active-ping window must be tight (<=60s) to detect a just-stopped task; was " + windowMs + "ms");
         }
     }
+
+    @Test
+    void cloudRestartAuthorizesAndAdvancesEpochBeforeSendingStartMsg() {
+        TaskRestartSchedule schedule = new TaskRestartSchedule();
+        TaskService taskService = mock(TaskService.class);
+        TaskScheduleService taskScheduleService = mock(TaskScheduleService.class);
+        WorkerService workerService = mock(WorkerService.class);
+        com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService guard =
+                mock(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskService", taskService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskScheduleService", taskScheduleService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "workerService", workerService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskThrottleExecutionGuardService", guard);
+
+        ObjectId oid = new ObjectId();
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(oid);
+        taskDto.setAgentId("agent-cloud-1");
+        UserDetail user = mock(UserDetail.class);
+        when(taskScheduleService.rejectUnknownNodes(taskDto, user)).thenReturn(false);
+        when(workerService.checkUsedAgent("agent-cloud-1", user)).thenReturn("online");
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(2L, null));
+
+        Boolean handled = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handled);
+        verify(guard, times(1)).authorizeStartOrTakeover(taskDto, "agent-cloud-1");
+        verify(taskService, times(1)).update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class));
+        verify(taskScheduleService, times(1)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+    }
 }

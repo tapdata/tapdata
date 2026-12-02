@@ -242,7 +242,8 @@ public final class CdcTableDmlSampleCache {
             GroupSlot slot,
             GroupBatchEvents groupEvents,
             int priority, // 0 = MISSING, 1 = ACCUMULATING (1 sample), 2 = STALE/MUTATION/DUE
-            boolean mutationProbeOnly
+            boolean mutationProbeOnly,
+            long sortKeyNanos
     ) {
     }
 
@@ -391,17 +392,18 @@ public final class CdcTableDmlSampleCache {
             List<SampleEntry> valid = pruneExpired(snap.samples, nowNanos, cfg.refreshIntervalNanos());
             if (valid.isEmpty()) {
                 hasColdStartCandidate = true;
-                candidates.add(new CandidateEvaluation(slot, g, 0, false));
+                candidates.add(new CandidateEvaluation(slot, g, 0, false, 0L));
             } else if (valid.size() == 1 && !snap.lowTrafficCovered) {
                 hasColdStartCandidate = true;
-                candidates.add(new CandidateEvaluation(slot, g, 1, false));
+                candidates.add(new CandidateEvaluation(slot, g, 1, false, 0L));
             } else {
                 long newestAge = nowNanos - valid.get(valid.size() - 1).sampledAtNanos();
                 boolean regularDue = newestAge >= cfg.refreshIntervalNanos();
                 boolean mutationEligible = !regularDue
                         && isMutationProbeEligible(snap, valid, g.size(), nowNanos, rateWaiting);
                 if (regularDue || mutationEligible) {
-                    candidates.add(new CandidateEvaluation(slot, g, 2, mutationEligible && !regularDue));
+                    long fixedSortKey = snap.lastSampledAtNanos + staggerOffsetNanos(slot, cfg.refreshIntervalNanos());
+                    candidates.add(new CandidateEvaluation(slot, g, 2, mutationEligible && !regularDue, fixedSortKey));
                 }
             }
         }
@@ -431,9 +433,7 @@ public final class CdcTableDmlSampleCache {
                     return pCmp;
                 }
                 if (a.priority() == 2) {
-                    return Long.compare(
-                            a.slot().snapshot.get().lastSampledAtNanos + staggerOffsetNanos(a.slot(), cfg.refreshIntervalNanos()),
-                            b.slot().snapshot.get().lastSampledAtNanos + staggerOffsetNanos(b.slot(), cfg.refreshIntervalNanos()));
+                    return Long.compare(a.sortKeyNanos(), b.sortKeyNanos());
                 }
                 return 0;
             });
@@ -621,7 +621,7 @@ public final class CdcTableDmlSampleCache {
                     nowNanos,
                     null,
                     0,
-                    prev.lowTrafficCovered || updated.size() >= 2);
+                    (!active.isEmpty() && prev.lowTrafficCovered) || updated.size() >= 2);
         });
     }
 

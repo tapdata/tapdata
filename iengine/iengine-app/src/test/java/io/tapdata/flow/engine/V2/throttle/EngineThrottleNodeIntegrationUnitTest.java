@@ -1804,6 +1804,78 @@ class EngineThrottleNodeIntegrationUnitTest {
         }
     }
 
+    @Test
+    void permanentTelemetryRejectionIsNotRequeuedAndActiveSlowTargetWriteProtectsInFlightLease() throws Exception {
+        // #3638-2 Agent side: NotAuthorized rejection on telemetry upload drops poisoned batch instead of requeuing forever
+        TaskThrottleRuntimeRegistry localReg = new TaskThrottleRuntimeRegistry();
+        localReg.setAgentId("agent-poison-test");
+        TaskThrottleRuntime rt = localReg.openRuntime(new TaskRunKey("t1", "migrate", "task-poison", 1L), null, true);
+        rt.getAggregator().activateSlot(ThrottlePhase.CDC, ThrottleDirection.OUTPUT, 1L);
+        ClientMongoOperator mockOp = mock(ClientMongoOperator.class);
+        doThrow(new RuntimeException("NotAuthorized: deleted task"))
+                .when(mockOp).postOne(anyMap(), eq(AgentThrottleSyncClient.RESOURCE_TELEMETRY), eq(Object.class));
+        AgentThrottleSyncClient syncClient = new AgentThrottleSyncClient(mockOp, localReg);
+        assertFalse(syncClient.flushTelemetrySamples());
+        localReg.closeRuntime("task-poison", true, "done");
+        assertTrue(localReg.snapshotTelemetryAll().isEmpty(),
+                "Permanently rejected telemetry batch (NotAuthorized) must not stay requeued to poison future tasks");
+
+        // #3638-5: Active slow target write prevents source sweep from reclaiming in-flight lease past 30s grace
+        java.util.concurrent.atomic.AtomicLong nanoClock = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+        MonotonicClock clock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return nanoClock.get();
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(nanoClock.get());
+            }
+        };
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(100_000L, 1_000L, 100L, 0L, clock);
+        TaskThrottleRuntime slowRt = new TaskThrottleRuntime(
+                new TaskRunKey("t1", "migrate", "task-slow-write", 1L), pool, clock, true);
+        slowRt.registerTopology(Map.of("src-1", java.util.Set.of("tgt-slow")));
+        CapacityLease slowLease = slowRt.getInFlightBudget().tryAcquireLease(
+                1_000L, 10L, 1L, "src-1", "src-1", 1L, java.util.Set.of("tgt-slow"), false);
+        assertNotNull(slowLease);
+        // Mark lease observed behind at t=0
+        assertEquals(0, slowRt.getInFlightBudget().flushOlderLeasesForSource("src-1", 2L));
+        nanoClock.addAndGet(java.util.concurrent.TimeUnit.SECONDS.toNanos(35L));
+
+        // While tgt-slow is actively writing a slow chunk (>30s), sweep MUST NOT reclaim slowLease,
+        // and completing the chunk refreshes the lease lag timer!
+        java.util.concurrent.CountDownLatch insideWrite = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseWrite = new java.util.concurrent.CountDownLatch(1);
+        Thread writerThread = new Thread(() -> {
+            try {
+                slowRt.executeTargetWriteChunked("tgt-slow", "ep-1", ThrottlePhase.CDC, insertEvents(2), e -> "orders",
+                        false, () -> false, chunk -> {
+                            insideWrite.countDown();
+                            releaseWrite.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        });
+            } catch (Exception ignored) {
+            }
+        });
+        writerThread.start();
+        assertTrue(insideWrite.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        try {
+            // While slow target write is in flight, source sweep returns 0 and keeps slowLease intact
+            Integer sweptWhileWriting = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    slowRt, "sweepSilentBranchesIfNeeded", "src-1", 2L, false);
+            assertEquals(0, sweptWhileWriting);
+            assertFalse(slowLease.isReleased(), "In-flight lease must not be reclaimed while target write is active");
+        } finally {
+            releaseWrite.countDown();
+            writerThread.join(5_000L);
+        }
+        // After chunk completed, observedBehindAtNanos was reset -> immediate sweep still returns 0!
+        assertEquals(0, slowRt.getInFlightBudget().flushOlderLeasesForSource("src-1", 2L));
+        assertFalse(slowLease.isReleased());
+        slowLease.release(slowLease.getHolderVersion());
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

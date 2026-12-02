@@ -684,6 +684,69 @@ class TaskThrottleExecutionGuardServiceTest {
         assertTrue(guardService.validateCheckpointWrite(taskId, 2L, "agent-lazy"));
     }
 
+    @Test
+    void failedEpochAdvanceLeavesStopEvidenceUnconsumedAndOvertakenDeltaSeqIsRestamped() {
+        // #3638-1: If casAdvanceEpoch throws (e.g. transient Mongo error), stop evidence MUST remain unconsumed for retry
+        registerCompatibleAgent("agent-fail-1");
+        registerCompatibleAgent("agent-fail-2");
+        TaskDto task = new TaskDto();
+        task.setId(taskOid);
+        task.setSyncType("sync");
+        task.setType("initial_sync+cdc");
+        task.setCustomId("tenant-1");
+        task.setUserId("u1");
+        UserDetail opUser = mock(UserDetail.class);
+        when(opUser.isRoot()).thenReturn(true);
+        TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
+        when(mockTaskSvc.checkExistById(eq(taskOid), eq(opUser))).thenReturn(task);
+        policyService.setTaskService(mockTaskSvc);
+        policyService.updatePolicy("sync", taskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(0L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build(), opUser);
+        assertTrue(guardService.authorizeStartOrTakeover(task, "agent-fail-1").allowed());
+        guardService.submitStopEvidence(TaskThrottleStopEvidenceDto.builder()
+                .taskId(taskId).oldAgentId("agent-fail-1").oldRunEpoch(1L)
+                .evidenceRef("ev-atomic-1").processExited(true).writeSettled(true).build(), true);
+
+        org.springframework.data.mongodb.core.MongoOperations flakyOps =
+                mock(org.springframework.data.mongodb.core.MongoOperations.class);
+        org.springframework.data.mongodb.core.MongoOperations realOps = mongo.ops();
+        when(flakyOps.findOne(org.mockito.ArgumentMatchers.any(), eq(TaskThrottlePolicyEntity.class)))
+                .thenAnswer(inv -> realOps.findOne(inv.getArgument(0), TaskThrottlePolicyEntity.class));
+        when(flakyOps.findOne(org.mockito.ArgumentMatchers.any(), eq(com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity.class)))
+                .thenAnswer(inv -> realOps.findOne(inv.getArgument(0), com.tapdata.tm.throttle.entity.AgentThrottleCapabilityEntity.class));
+        when(flakyOps.find(org.mockito.ArgumentMatchers.any(), eq(com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity.class)))
+                .thenAnswer(inv -> realOps.find(inv.getArgument(0), com.tapdata.tm.throttle.entity.TaskThrottleStopEvidenceEntity.class));
+        when(flakyOps.findAndModify(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), eq(com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class)))
+                .thenAnswer(inv -> realOps.findAndModify(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2),
+                        com.tapdata.tm.throttle.entity.TaskThrottleSequenceEntity.class));
+        when(flakyOps.findAndModify(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), eq(TaskThrottlePolicyEntity.class)))
+                .thenThrow(new RuntimeException("transient mongo timeout on casAdvanceEpoch"));
+
+        TaskThrottleExecutionGuardService flakyGuard = new TaskThrottleExecutionGuardService(
+                flakyOps, Clock.fixed(Instant.ofEpochMilli(FIXED_NOW), ZoneOffset.UTC));
+        assertThrows(RuntimeException.class, () -> flakyGuard.authorizeStartOrTakeover(task, "agent-fail-2"));
+
+        // Retry on healthy guard MUST succeed using the still-unconsumed stop evidence!
+        TaskThrottleExecutionGuardService.AuthorizationDecision retryDecision =
+                guardService.authorizeStartOrTakeover(task, "agent-fail-2");
+        assertTrue(retryDecision.allowed(), "Stop evidence must stay unconsumed when casAdvanceEpoch fails");
+        assertEquals(2L, retryDecision.runEpoch());
+
+        // #3638-6: When a concurrent write overtakes allocatedSeq before commit, restampDeltaSeqIfOvertaken pushes policy past it
+        TaskThrottlePolicyEntity policyBefore = guardService.findPolicyByTaskId(taskId);
+        long oldSeq = policyBefore.getDeltaSeq();
+        long concurrentHigherSeq = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(realOps);
+        assertTrue(concurrentHigherSeq > oldSeq);
+        TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(realOps, policyBefore.getId(), oldSeq);
+        TaskThrottlePolicyEntity policyAfter = guardService.findPolicyByTaskId(taskId);
+        assertTrue(policyAfter.getDeltaSeq() > concurrentHigherSeq,
+                "Overtaken policy write must be re-stamped above concurrentHigherSeq so polling agents never miss it");
+    }
+
     private void registerCompatibleAgent(String agentId) {
         KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
         String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());

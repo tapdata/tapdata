@@ -277,6 +277,10 @@ public final class CapacityLease {
         return observedBehindAtNanos;
     }
 
+    synchronized void resetObservedBehind() {
+        observedBehindAtNanos = 0L;
+    }
+
     /**
      * Force-reclaims remaining budget held by this lease upon invalidation, stop, or sequence sweep.
      * Returns an array {bytes, records, batches} or null if already released.

@@ -74,7 +74,14 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 		}
 		TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
 		if (throttleRuntime == null) {
-			this.processorNode.processShareLog(tapdataShareLogEvents);
+			try {
+				this.processorNode.processShareLog(tapdataShareLogEvents);
+			} catch (java.util.concurrent.CancellationException ce) {
+				if (!isRunning()) {
+					throw new TaskThrottleRuntime.ThrottleWriteCancelledException(ce.getMessage());
+				}
+				throw ce;
+			}
 			return;
 		}
 		IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent = new IdentityHashMap<>();
@@ -172,6 +179,11 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			if (!isRunning()) {
 				throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled after segment");
 			}
+		} catch (java.util.concurrent.CancellationException ce) {
+			if (!isRunning()) {
+				throw new TaskThrottleRuntime.ThrottleWriteCancelledException(ce.getMessage());
+			}
+			throw ce;
 		} catch (RuntimeException re) {
 			throw re;
 		} catch (Exception e) {

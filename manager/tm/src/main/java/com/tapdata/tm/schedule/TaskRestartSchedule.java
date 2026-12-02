@@ -554,7 +554,34 @@ public class TaskRestartSchedule {
                 log.debug("The cloud version does not need this rescheduling");
                 return true;
             } else if ("online".equals(status)) {
-                taskScheduleService.sendStartMsg(taskDto.getId().toHexString(), taskDto.getAgentId(), user);
+                var taskId = taskDto.getId();
+                if (taskId == null) {
+                    return true;
+                }
+                TaskThrottleExecutionGuardService.AuthorizationDecision decision = null;
+                if (taskThrottleExecutionGuardService != null) {
+                    decision = taskThrottleExecutionGuardService.authorizeStartOrTakeover(taskDto, taskDto.getAgentId());
+                    if (!decision.allowed()) {
+                        logSkipReschedule("restartInCloud", taskDto, "throttle_guard_blocked:" + decision.errorCode());
+                        return true;
+                    }
+                    if (decision.protectedRun()) {
+                        Update attrUpdate = new Update()
+                                .set("attrs.throttleRunEpoch", decision.runEpoch())
+                                .set("attrs.throttleProtectedRun", true);
+                        taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
+                    }
+                }
+                try {
+                    taskScheduleService.sendStartMsg(taskId.toHexString(), taskDto.getAgentId(), user);
+                } catch (RuntimeException ex) {
+                    if (taskThrottleExecutionGuardService != null && decision != null && decision.protectedRun()) {
+                        taskThrottleExecutionGuardService.releaseUnstartedEpoch(
+                                taskId.toHexString(), decision.runEpoch(), taskDto.getAgentId(),
+                                "Cloud restart sendStartMsg failed: " + ex.getMessage());
+                    }
+                    throw ex;
+                }
                 return true;
             }
         }
