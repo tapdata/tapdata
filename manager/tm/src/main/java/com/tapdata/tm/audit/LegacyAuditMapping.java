@@ -84,6 +84,7 @@ public final class LegacyAuditMapping {
 			case ACCESS_CODE -> USER_RESET_ACCESS_CODE;
 			case CUSTOMER -> CUSTOMER_UPDATE;
 			case MCP -> API_AUTHENTICATE;
+			case SYSTEM -> operation == Operation.LOGOUT ? LOGOUT : null;
 			default -> null;
 		};
 	}
