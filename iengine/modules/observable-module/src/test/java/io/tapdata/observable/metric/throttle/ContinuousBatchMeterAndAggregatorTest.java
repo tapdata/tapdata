@@ -317,4 +317,27 @@ class ContinuousBatchMeterAndAggregatorTest {
         assertEquals(1L, meter.currentGeneration("ep-1", "orders"),
                 "Slice re-metering and retries must keep schema generation at 1 instead of bumping it repeatedly");
     }
+
+    @Test
+    void initialSampleSeqAndAdvanceEnsureMonotonicSequenceAcrossSameEpochReopen() {
+        DriftClock clock = new DriftClock();
+        ThrottleMetricsWindowAggregator agg = new ThrottleMetricsWindowAggregator(
+                2L, com.tapdata.tm.commons.throttle.ThrottleConstants.METER_VERSION, clock, 500_000L);
+        agg.activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, 1L);
+        assertEquals(500_000L, agg.getCurrentSampleSeq());
+
+        clock.stepNormalSeconds(5L);
+        List<TaskThrottleTelemetrySample> s1 = agg.snapshotAndRollWindow();
+        assertEquals(1, s1.size());
+        assertEquals(500_001L, s1.get(0).getSampleSeq());
+        assertEquals(500_001L, agg.getCurrentSampleSeq());
+
+        // Advancing below current does not regress; advancing above jumps monotonically
+        agg.advanceSampleSeqAtLeast(100L);
+        assertEquals(500_001L, agg.getCurrentSampleSeq());
+        agg.advanceSampleSeqAtLeast(600_000L);
+        clock.stepNormalSeconds(5L);
+        List<TaskThrottleTelemetrySample> s2 = agg.snapshotAndRollWindow();
+        assertEquals(600_001L, s2.get(0).getSampleSeq());
+    }
 }

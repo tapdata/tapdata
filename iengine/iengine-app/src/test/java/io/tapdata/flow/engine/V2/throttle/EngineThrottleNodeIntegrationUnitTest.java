@@ -2072,6 +2072,56 @@ class EngineThrottleNodeIntegrationUnitTest {
         fencedRt.markFenced("displaced");
         assertFalse(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
                 scheduler, "canProceedLocalAutoRetryWithThrottleGuard", sameOwnerDto, fencedRt)));
+
+        // 7. Same-epoch local auto-retry / reopen must NEVER reset sampleSeq back to 1 (even under same ms or clock jump back)
+        AtomicLong wallMs = new AtomicLong(1_796_000_000_000L);
+        MonotonicClock retryClock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return wallMs.get() * 1_000_000L;
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return wallMs.get();
+            }
+        };
+        TaskThrottleRuntimeRegistry retryReg = new TaskThrottleRuntimeRegistry(
+                new AgentMemoryBudgetPool(10_000_000L, 10_000L, 1_000L, 0L, retryClock), retryClock);
+        retryReg.setAgentId("agent-seq-retry");
+        TaskRunKey retryKey = new TaskRunKey("t1", "sync", "task-retry-seq", 5L);
+
+        TaskThrottleRuntime run1 = retryReg.openRuntime(retryKey, latestPolicy, true);
+        run1.getAggregator().activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, 7L);
+        long run1Seq1 = run1.snapshotAndRollTelemetry().get(0).getSampleSeq();
+        long run1Seq2 = run1.snapshotAndRollTelemetry().get(0).getSampleSeq();
+        assertTrue(run1Seq2 > run1Seq1);
+
+        // Local auto-retry replaces runtime directly with the exact same runEpoch=5 even when wall clock moved backward!
+        wallMs.addAndGet(-5_000L);
+        TaskThrottleRuntime run2 = retryReg.openRuntime(retryKey, latestPolicy, true);
+        run2.getAggregator().activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, 7L);
+        long run2Seq1 = run2.snapshotAndRollTelemetry().get(0).getSampleSeq();
+        assertTrue(run2Seq1 > run1Seq2,
+                "Local auto-retry reopening same runEpoch must continue strictly above previous sampleSeq (" + run1Seq2 + "), got " + run2Seq1);
+
+        // Close and reopen same runEpoch=5 (e.g. heartbeat recovery / local stop+start) also preserves monotonic sampleSeq
+        retryReg.closeRuntime("task-retry-seq", true, "retry close");
+        TaskThrottleRuntime run3 = retryReg.openRuntime(retryKey, latestPolicy, true);
+        run3.getAggregator().activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, 7L);
+        long run3Seq1 = run3.snapshotAndRollTelemetry().get(0).getSampleSeq();
+        assertTrue(run3Seq1 > run2Seq1,
+                "Reopening same runEpoch after closeRuntime must remain strictly monotonic (" + run2Seq1 + "), got " + run3Seq1);
+
+        // Cross-process restart with a fresh registry at a later wall clock starts strictly above prior process's timestamp base
+        wallMs.addAndGet(10_000L);
+        TaskThrottleRuntimeRegistry freshProcessReg = new TaskThrottleRuntimeRegistry(
+                new AgentMemoryBudgetPool(10_000_000L, 10_000L, 1_000L, 0L, retryClock), retryClock);
+        TaskThrottleRuntime run4 = freshProcessReg.openRuntime(retryKey, latestPolicy, true);
+        run4.getAggregator().activateSlot(ThrottlePhase.CDC, ThrottleDirection.INPUT, 7L);
+        long run4Seq1 = run4.snapshotAndRollTelemetry().get(0).getSampleSeq();
+        assertTrue(run4Seq1 > run3Seq1,
+                "Fresh process reopening same runEpoch at later wall time must start strictly above prior sampleSeq");
     }
 
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {

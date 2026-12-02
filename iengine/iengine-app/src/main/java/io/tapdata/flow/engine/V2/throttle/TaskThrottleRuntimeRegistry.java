@@ -43,6 +43,7 @@ public class TaskThrottleRuntimeRegistry {
     private final String agentPublicKeyBase64 = AgentThrottleSignature.encodePublicKey(agentKeyPair.getPublic());
     private final ConcurrentHashMap<String, TaskThrottleRuntime> activeRuntimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RunningTaskMeta> runningTasks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> maxSampleSeqByTaskEpoch = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<TaskThrottleApplyReceipt> pendingReceipts = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<TaskThrottleStopEvidenceDto> pendingStopEvidences = new ConcurrentLinkedQueue<>();
     private final Object telemetryQueueLock = new Object();
@@ -87,6 +88,7 @@ public class TaskThrottleRuntimeRegistry {
         }
         activeRuntimes.clear();
         runningTasks.clear();
+        maxSampleSeqByTaskEpoch.clear();
         pendingReceipts.clear();
         pendingStopEvidences.clear();
         synchronized (telemetryQueueLock) {
@@ -162,21 +164,77 @@ public class TaskThrottleRuntimeRegistry {
      * is synchronously fenced and drained so old leases never leak across restarts.
      */
     public TaskThrottleRuntime openRuntime(TaskRunKey runKey, TaskThrottlePolicyDto initialPolicy, boolean protectedRun) {
-        TaskThrottleRuntime created = new TaskThrottleRuntime(runKey, agentMemoryPool, clock, protectedRun);
+        String taskId = runKey.getTaskId();
+        long runEpoch = runKey.getRunEpoch();
+        TaskThrottleRuntime current = activeRuntimes.get(taskId);
+        if (current != null) {
+            recordSampleSeqHighWater(taskId, current.getRunKey().getRunEpoch(), current.getAggregator().getCurrentSampleSeq());
+        }
+        long initialSeq = allocateInitialSampleSeq(taskId, runEpoch);
+        TaskThrottleRuntime created = new TaskThrottleRuntime(runKey, agentMemoryPool, clock, protectedRun, initialSeq);
         created.setAgentId(agentId);
         created.updateCdcSampleInterval(cdcSampleRefreshIntervalSeconds, cdcSampleConfigVersion);
         if (initialPolicy != null) {
             TaskThrottleApplyReceipt receipt = created.applyPolicy(initialPolicy, agentId, null);
             pendingReceipts.offer(receipt);
         }
-        TaskThrottleRuntime previous = activeRuntimes.put(runKey.getTaskId(), created);
-        ThrottleAggregatorRegistry.register(runKey.getTaskId(), created.getAggregator());
+        TaskThrottleRuntime previous = activeRuntimes.put(taskId, created);
+        ThrottleAggregatorRegistry.register(taskId, created.getAggregator());
         if (previous != null && previous != created) {
-            ThrottleAggregatorRegistry.unregister(runKey.getTaskId(), previous.getAggregator());
-            previous.markFenced("Replaced by newer runEpoch " + runKey.getRunEpoch());
+            ThrottleAggregatorRegistry.unregister(taskId, previous.getAggregator());
+            previous.markFenced("Replaced by newer runEpoch " + runEpoch);
             previous.shutdownAndBuildStopEvidence(agentId, false, "Replaced locally by newer runEpoch");
+            long prevEpoch = previous.getRunKey().getRunEpoch();
+            long prevFinalSeq = previous.getAggregator().getCurrentSampleSeq();
+            recordSampleSeqHighWater(taskId, prevEpoch, prevFinalSeq);
+            if (prevEpoch == runEpoch) {
+                created.getAggregator().advanceSampleSeqAtLeast(prevFinalSeq);
+            } else if (runEpoch > prevEpoch) {
+                pruneOlderSampleSeqEntries(taskId, runEpoch);
+            }
         }
         return created;
+    }
+
+    private static String taskEpochSeqKey(String taskId, long runEpoch) {
+        return taskId + ":" + runEpoch;
+    }
+
+    private long allocateInitialSampleSeq(String taskId, long runEpoch) {
+        long nowMs = Math.max(0L, clock.currentTimeMillis());
+        long timeBase;
+        try {
+            timeBase = Math.multiplyExact(nowMs, 1_000L);
+        } catch (ArithmeticException ex) {
+            timeBase = nowMs;
+        }
+        String key = taskEpochSeqKey(taskId, runEpoch);
+        long recorded = maxSampleSeqByTaskEpoch.getOrDefault(key, 0L);
+        long chosen = Math.max(recorded, timeBase);
+        maxSampleSeqByTaskEpoch.merge(key, chosen, Math::max);
+        return chosen;
+    }
+
+    private void recordSampleSeqHighWater(String taskId, long runEpoch, long seq) {
+        if (taskId == null || seq <= 0L) {
+            return;
+        }
+        maxSampleSeqByTaskEpoch.merge(taskEpochSeqKey(taskId, runEpoch), seq, Math::max);
+    }
+
+    private void pruneOlderSampleSeqEntries(String taskId, long activeEpoch) {
+        String prefix = taskId + ":";
+        maxSampleSeqByTaskEpoch.keySet().removeIf(k -> {
+            if (!k.startsWith(prefix)) {
+                return false;
+            }
+            try {
+                long ep = Long.parseLong(k.substring(prefix.length()));
+                return ep < activeEpoch;
+            } catch (NumberFormatException ignored) {
+                return false;
+            }
+        });
     }
 
     public TaskThrottleRuntime getActive(String taskId) {
@@ -227,7 +285,8 @@ public class TaskThrottleRuntimeRegistry {
             TaskRunKey newRunKey,
             TaskThrottlePolicyDto policy,
             boolean protectedRun) {
-        TaskThrottleRuntime migrated = new TaskThrottleRuntime(newRunKey, agentMemoryPool, clock, protectedRun);
+        long initialSeq = allocateInitialSampleSeq(newRunKey.getTaskId(), newRunKey.getRunEpoch());
+        TaskThrottleRuntime migrated = new TaskThrottleRuntime(newRunKey, agentMemoryPool, clock, protectedRun, initialSeq);
         migrated.setAgentId(agentId);
         migrated.updateCdcSampleInterval(cdcSampleRefreshIntervalSeconds, cdcSampleConfigVersion);
         Map<String, Set<String>> prevTopology = placeholder.getSourceToTargetsSnapshot();
@@ -280,6 +339,7 @@ public class TaskThrottleRuntimeRegistry {
         ThrottleAggregatorRegistry.unregister(taskId, removed.getAggregator());
         TaskThrottleStopEvidenceDto evidence = signStopEvidence(
                 removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note));
+        recordSampleSeqHighWater(taskId, removed.getRunKey().getRunEpoch(), removed.getAggregator().getCurrentSampleSeq());
         if (removed.isProtectedRun()) {
             pendingStopEvidences.offer(evidence);
         }

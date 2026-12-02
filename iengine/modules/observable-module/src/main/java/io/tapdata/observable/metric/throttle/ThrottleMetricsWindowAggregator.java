@@ -54,16 +54,21 @@ public final class ThrottleMetricsWindowAggregator {
     private volatile Long cumulativeCancelledBytes = 0L;
 
     public ThrottleMetricsWindowAggregator(long runEpoch, MonotonicClock clock) {
-        this(runEpoch, ThrottleConstants.METER_VERSION, clock);
+        this(runEpoch, ThrottleConstants.METER_VERSION, clock, 0L);
     }
 
     public ThrottleMetricsWindowAggregator(long runEpoch, String meterVersion, MonotonicClock clock) {
+        this(runEpoch, meterVersion, clock, 0L);
+    }
+
+    public ThrottleMetricsWindowAggregator(long runEpoch, String meterVersion, MonotonicClock clock, long initialSampleSeq) {
         if (clock == null) {
             throw new IllegalArgumentException("MonotonicClock must not be null");
         }
         this.runEpoch = runEpoch;
         this.meterVersion = meterVersion != null ? meterVersion : ThrottleConstants.METER_VERSION;
         this.clock = clock;
+        this.sampleSeq = Math.max(0L, initialSampleSeq);
         long mono = clock.nanoTime();
         long utc = clock.currentTimeMillis();
         this.anchorMonoNanos = mono;
@@ -76,6 +81,16 @@ public final class ThrottleMetricsWindowAggregator {
                 byDir.put(dir, new SlotAccumulator(phase, dir));
             }
             slots.put(phase, byDir);
+        }
+    }
+
+    public synchronized long getCurrentSampleSeq() {
+        return sampleSeq;
+    }
+
+    public synchronized void advanceSampleSeqAtLeast(long minSeq) {
+        if (minSeq > this.sampleSeq) {
+            this.sampleSeq = minSeq;
         }
     }
 

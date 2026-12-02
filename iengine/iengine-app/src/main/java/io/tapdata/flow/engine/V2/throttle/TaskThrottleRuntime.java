@@ -100,6 +100,15 @@ public class TaskThrottleRuntime {
             AgentMemoryBudgetPool agentPool,
             MonotonicClock clock,
             boolean protectedRun) {
+        this(runKey, agentPool, clock, protectedRun, 0L);
+    }
+
+    public TaskThrottleRuntime(
+            TaskRunKey runKey,
+            AgentMemoryBudgetPool agentPool,
+            MonotonicClock clock,
+            boolean protectedRun,
+            long initialSampleSeq) {
         this(
                 runKey,
                 agentPool,
@@ -108,7 +117,9 @@ public class TaskThrottleRuntime {
                 DEFAULT_TASK_BUDGET_BYTES,
                 DEFAULT_TASK_BUDGET_RECORDS,
                 DEFAULT_TASK_BUDGET_BATCHES,
-                DEFAULT_DRAIN_RESERVE_BYTES
+                DEFAULT_DRAIN_RESERVE_BYTES,
+                InFlightBudget.DEFAULT_STALE_LEASE_GRACE_NANOS,
+                initialSampleSeq
         );
     }
 
@@ -130,7 +141,8 @@ public class TaskThrottleRuntime {
                 taskMaxRecords,
                 taskMaxBatches,
                 taskDrainReserveBytes,
-                InFlightBudget.DEFAULT_STALE_LEASE_GRACE_NANOS
+                InFlightBudget.DEFAULT_STALE_LEASE_GRACE_NANOS,
+                0L
         );
     }
 
@@ -144,6 +156,31 @@ public class TaskThrottleRuntime {
             long taskMaxBatches,
             long taskDrainReserveBytes,
             long staleLeaseGraceNanos) {
+        this(
+                runKey,
+                agentPool,
+                clock,
+                protectedRun,
+                taskMaxBytes,
+                taskMaxRecords,
+                taskMaxBatches,
+                taskDrainReserveBytes,
+                staleLeaseGraceNanos,
+                0L
+        );
+    }
+
+    public TaskThrottleRuntime(
+            TaskRunKey runKey,
+            AgentMemoryBudgetPool agentPool,
+            MonotonicClock clock,
+            boolean protectedRun,
+            long taskMaxBytes,
+            long taskMaxRecords,
+            long taskMaxBatches,
+            long taskDrainReserveBytes,
+            long staleLeaseGraceNanos,
+            long initialSampleSeq) {
         if (runKey == null || agentPool == null) {
             throw new IllegalArgumentException("runKey and agentPool must not be null");
         }
@@ -168,7 +205,8 @@ public class TaskThrottleRuntime {
                 CdcTableDmlSampleCache.CacheConfig.defaults());
         this.inputMeter = new ContinuousBatchMeter(runKey.getTaskId(), runKey.getRunEpoch(), ThrottleDirection.INPUT, costMeter, inputSampleCache);
         this.outputMeter = new ContinuousBatchMeter(runKey.getTaskId(), runKey.getRunEpoch(), ThrottleDirection.OUTPUT, costMeter, outputSampleCache);
-        this.aggregator = new ThrottleMetricsWindowAggregator(runKey.getRunEpoch(), this.clock);
+        this.aggregator = new ThrottleMetricsWindowAggregator(
+                runKey.getRunEpoch(), ThrottleConstants.METER_VERSION, this.clock, initialSampleSeq);
         this.controller = new TaskThrottleController(runKey, this.clock);
         this.inFlightBudget = new InFlightBudget(
                 runKey,
