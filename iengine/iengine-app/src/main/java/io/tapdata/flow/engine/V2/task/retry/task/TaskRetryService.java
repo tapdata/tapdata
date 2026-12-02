@@ -7,6 +7,8 @@ import com.tapdata.entity.dataflow.SyncProgress;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.flow.engine.V2.task.retry.RetryService;
+import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import io.tapdata.flow.engine.V2.util.SyncTypeEnum;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -91,6 +93,10 @@ public class TaskRetryService extends RetryService implements Serializable {
 	}
 
 	public TaskRetryResult canTaskRetry() {
+		return canTaskRetry(null);
+	}
+
+	public TaskRetryResult canTaskRetry(Throwable failure) {
 		if (((TaskRetryContext) retryContext).getRetryDurationMs().compareTo(0L) <= 0) {
 			return new TaskRetryResult(false, "Max retry duration set to 0");
 		}
@@ -108,6 +114,10 @@ public class TaskRetryService extends RetryService implements Serializable {
 		TaskDto findTask = clientMongoOperator.findOne(query, ConnectorConstant.TASK_COLLECTION, TaskDto.class);
 		if (findTask == null) {
 			return new TaskRetryResult(false, "Task not found, maybe deleted");
+		}
+		// Metadata query failures retry in either phase; keep the configured time limit above.
+		if (ExceptionUtils.getThrowableList(failure).stream().anyMatch(TableMonitor.MetadataQueryException.class::isInstance)) {
+			return new TaskRetryResult(true);
 		}
 		Map<String, Object> attrs = findTask.getAttrs();
 		SyncTypeEnum syncType = SyncTypeEnum.get(findTask.getType());
