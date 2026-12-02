@@ -184,9 +184,10 @@ public class LogCollectorController extends BaseController {
                         }
                         long total = filtered.size();
                         int skip = Math.max(0, taskFilter.getSkip());
-                        int limit = taskFilter.getLimit() > 0 ? taskFilter.getLimit() : filtered.size();
                         int from = Math.min(skip, filtered.size());
-                        int to = Math.min(from + limit, filtered.size());
+                        int remaining = filtered.size() - from;
+                        int limit = taskFilter.getLimit() > 0 ? taskFilter.getLimit() : remaining;
+                        int to = from + Math.min(limit, remaining);
                         return new Page<>(total, filtered.subList(from, to));
                     }
                     return logCollectorService.findByConnectionName(taskName, connectionName, userDetail, taskFilter.getSkip(), taskFilter.getLimit(), taskFilter.getSort());

@@ -517,6 +517,12 @@ class TaskThrottlePolicyServiceAndControllerTest {
             assertEquals(1L, fallbackPage.getTotal());
             assertEquals(1, fallbackPage.getItems().size());
             assertEquals(lc1.toHexString(), fallbackPage.getItems().get(0).getId());
+
+            // Overflow regression: skip > 0 with limit=Integer.MAX_VALUE must NOT overflow (from + limit) into negative index
+            String hugeLimitFilterJson = "{\"skip\":1,\"limit\":2147483647,\"where\":{\"connectionName\":\"mysql-src\",\"throttleStatus\":\"configured_idle\"}}";
+            com.tapdata.tm.base.dto.Page<com.tapdata.tm.task.bean.LogCollectorVo> overflowSafePage = lcController.find(hugeLimitFilterJson).getData();
+            assertEquals(1L, overflowSafePage.getTotal());
+            assertTrue(overflowSafePage.getItems().isEmpty());
         } finally {
             org.springframework.test.util.ReflectionTestUtils.setField(
                     com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper", prevHelper);

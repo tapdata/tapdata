@@ -642,15 +642,39 @@ public class TaskRestartScheduleTest {
         taskDto.setId(oid);
         taskDto.setAgentId("agent-cloud-1");
         UserDetail user = mock(UserDetail.class);
+        com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto policyDto =
+                com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+                        .tenantId("t1").taskKind("sync").taskId(oid.toHexString()).desiredVersion(3L).build();
         when(taskScheduleService.rejectUnknownNodes(taskDto, user)).thenReturn(false);
         when(workerService.checkUsedAgent("agent-cloud-1", user)).thenReturn("online");
         when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
-                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(2L, null));
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(2L, policyDto));
 
+        ArgumentCaptor<org.springframework.data.mongodb.core.query.Update> updateCap =
+                ArgumentCaptor.forClass(org.springframework.data.mongodb.core.query.Update.class);
         Boolean handled = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
         org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handled);
         verify(guard, times(1)).authorizeStartOrTakeover(taskDto, "agent-cloud-1");
-        verify(taskService, times(1)).update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class));
+        verify(taskService, times(1)).update(any(Query.class), updateCap.capture());
+        Document setDoc = updateCap.getValue().getUpdateObject().get("$set", Document.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(setDoc);
+        org.junit.jupiter.api.Assertions.assertEquals(2L, setDoc.get("attrs.throttleRunEpoch"));
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, setDoc.get("attrs.throttleProtected"));
+        org.junit.jupiter.api.Assertions.assertEquals(policyDto, setDoc.get("attrs.throttlePolicy"));
+        org.junit.jupiter.api.Assertions.assertFalse(setDoc.containsKey("attrs.throttleProtectedRun"),
+                "Must write canonical attrs.throttleProtected key rather than dead attrs.throttleProtectedRun");
         verify(taskScheduleService, times(1)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+
+        // Unprotected restart clears stale throttle attrs from previous protected runs
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowUnprotected());
+        Boolean handledUnprotected = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledUnprotected);
+        verify(taskService, times(2)).update(any(Query.class), updateCap.capture());
+        Document unsetDoc = updateCap.getValue().getUpdateObject().get("$unset", Document.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(unsetDoc);
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleRunEpoch"));
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleProtected"));
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttlePolicy"));
     }
 }

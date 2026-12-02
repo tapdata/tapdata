@@ -67,6 +67,40 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 		throw new UnsupportedOperationException();
 	}
 
+	private static java.util.concurrent.CancellationException findCancellationCause(Throwable error) {
+		java.util.Set<Throwable> visited = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+		Throwable current = error;
+		while (current != null && visited.add(current)) {
+			if (current instanceof java.util.concurrent.CancellationException ce) {
+				return ce;
+			}
+			current = current.getCause();
+		}
+		return null;
+	}
+
+	private boolean isShareLogWriteStopped() {
+		return !isRunning() || Thread.currentThread().isInterrupted();
+	}
+
+	private void invokeProcessorShareLog(List<TapdataShareLogEvent> batch) {
+		try {
+			this.processorNode.processShareLog(batch);
+		} catch (Throwable t) {
+			java.util.concurrent.CancellationException cancelled = findCancellationCause(t);
+			if (cancelled != null && isShareLogWriteStopped()) {
+				throw new TaskThrottleRuntime.ThrottleWriteCancelledException(cancelled.getMessage());
+			}
+			if (t instanceof RuntimeException re) {
+				throw re;
+			}
+			if (t instanceof Error err) {
+				throw err;
+			}
+			throw new RuntimeException(t);
+		}
+	}
+
 	@Override
 	void processShareLog(List<TapdataShareLogEvent> tapdataShareLogEvents) {
 		if (tapdataShareLogEvents == null || tapdataShareLogEvents.isEmpty()) {
@@ -74,14 +108,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 		}
 		TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
 		if (throttleRuntime == null) {
-			try {
-				this.processorNode.processShareLog(tapdataShareLogEvents);
-			} catch (java.util.concurrent.CancellationException ce) {
-				if (!isRunning()) {
-					throw new TaskThrottleRuntime.ThrottleWriteCancelledException(ce.getMessage());
-				}
-				throw ce;
-			}
+			invokeProcessorShareLog(tapdataShareLogEvents);
 			return;
 		}
 		IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent = new IdentityHashMap<>();
@@ -93,10 +120,10 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			}
 			if (ev.getTapEvent() != null) {
 				if (!passthroughSegment.isEmpty()) {
-					if (!isRunning()) {
+					if (isShareLogWriteStopped()) {
 						throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before passthrough segment");
 					}
-					this.processorNode.processShareLog(passthroughSegment);
+					invokeProcessorShareLog(passthroughSegment);
 					passthroughSegment.clear();
 				}
 				TapEvent tapEvent = ev.getTapEvent();
@@ -115,10 +142,10 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			flushThrottledShareLogSegment(throttleRuntime, segmentTapEvents, wrapperQueuesByEvent);
 		}
 		if (!passthroughSegment.isEmpty()) {
-			if (!isRunning()) {
+			if (isShareLogWriteStopped()) {
 				throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before final passthrough segment");
 			}
-			this.processorNode.processShareLog(passthroughSegment);
+			invokeProcessorShareLog(passthroughSegment);
 		}
 	}
 
@@ -126,7 +153,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 			TaskThrottleRuntime throttleRuntime,
 			List<TapEvent> segmentTapEvents,
 			IdentityHashMap<TapEvent, Deque<TapdataShareLogEvent>> wrapperQueuesByEvent) {
-		if (!isRunning()) {
+		if (isShareLogWriteStopped()) {
 			throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled before throttled segment");
 		}
 		var currentNode = getNode();
@@ -161,7 +188,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 					segmentTapEvents,
 					tableNormalizer,
 					true,
-					() -> !isRunning(),
+					this::isShareLogWriteStopped,
 					chunk -> {
 						List<TapdataShareLogEvent> chunkShareEvents = new ArrayList<>(chunk.size());
 						for (TapEvent chunkEvent : chunk) {
@@ -172,22 +199,27 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 							}
 						}
 						if (!chunkShareEvents.isEmpty()) {
-							this.processorNode.processShareLog(chunkShareEvents);
+							invokeProcessorShareLog(chunkShareEvents);
 						}
 					}
 			);
-			if (!isRunning()) {
+			if (isShareLogWriteStopped()) {
 				throw new TaskThrottleRuntime.ThrottleWriteCancelledException("Share CDC target write cancelled after segment");
 			}
-		} catch (java.util.concurrent.CancellationException ce) {
-			if (!isRunning()) {
-				throw new TaskThrottleRuntime.ThrottleWriteCancelledException(ce.getMessage());
+		} catch (TaskThrottleRuntime.ThrottleWriteCancelledException cancelledEx) {
+			throw cancelledEx;
+		} catch (Throwable t) {
+			java.util.concurrent.CancellationException cancelled = findCancellationCause(t);
+			if (cancelled != null && isShareLogWriteStopped()) {
+				throw new TaskThrottleRuntime.ThrottleWriteCancelledException(cancelled.getMessage());
 			}
-			throw ce;
-		} catch (RuntimeException re) {
-			throw re;
-		} catch (Exception e) {
-			throw new RuntimeException(e);
+			if (t instanceof RuntimeException re) {
+				throw re;
+			}
+			if (t instanceof Error err) {
+				throw err;
+			}
+			throw new RuntimeException(t);
 		}
 	}
 

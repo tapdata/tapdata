@@ -568,8 +568,32 @@ public class TaskRestartSchedule {
                     if (decision.protectedRun()) {
                         Update attrUpdate = new Update()
                                 .set("attrs.throttleRunEpoch", decision.runEpoch())
-                                .set("attrs.throttleProtectedRun", true);
+                                .set("attrs.throttleProtected", true)
+                                .set("attrs.throttlePolicy", decision.policy());
+                        Map<String, Object> taskAttrs = taskDto.getAttrs();
+                        if (taskAttrs == null) {
+                            taskAttrs = new HashMap<>();
+                            taskDto.setAttrs(taskAttrs);
+                        }
+                        taskAttrs.put("throttleRunEpoch", decision.runEpoch());
+                        taskAttrs.put("throttleProtected", true);
+                        taskAttrs.put("throttlePolicy", decision.policy());
                         taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
+                    } else {
+                        Map<String, Object> existingAttrs = taskDto.getAttrs();
+                        if (existingAttrs != null
+                                && (existingAttrs.containsKey("throttleRunEpoch")
+                                || existingAttrs.containsKey("throttleProtected")
+                                || existingAttrs.containsKey("throttlePolicy"))) {
+                            Update unsetUpdate = new Update()
+                                    .unset("attrs.throttleRunEpoch")
+                                    .unset("attrs.throttleProtected")
+                                    .unset("attrs.throttlePolicy");
+                            existingAttrs.remove("throttleRunEpoch");
+                            existingAttrs.remove("throttleProtected");
+                            existingAttrs.remove("throttlePolicy");
+                            taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
+                        }
                     }
                 }
                 try {

@@ -1663,7 +1663,8 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 	}
 
 	protected boolean isStoppedThrottleWrite(Throwable error) {
-		return !isRunning() && TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error);
+		return (!isRunning() || Thread.currentThread().isInterrupted())
+				&& TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error);
 	}
 
     protected void handleTapdataAdjustMemoryEvent(TapdataAdjustMemoryEvent tapdataEvent) {

@@ -2150,6 +2150,55 @@ class EngineThrottleNodeIntegrationUnitTest {
         long run4Seq1 = run4.snapshotAndRollTelemetry().get(0).getSampleSeq();
         assertTrue(run4Seq1 > run3Seq1,
                 "Fresh process reopening same runEpoch at later wall time must start strictly above prior sampleSeq");
+
+        // 8. ShareCDC wrapped CancellationException (via AspectUtils RuntimeException) converts to ThrottleWriteCancelledException
+        //    both when !isRunning() and when thread is interrupted, and isStoppedThrottleWrite recognizes both cleanly
+        AtomicBoolean shareNodeRunning = new AtomicBoolean(false);
+        TaskDto shareTaskDto = new TaskDto();
+        shareTaskDto.setId(new ObjectId());
+        shareTaskDto.setSyncType("logCollector");
+        shareTaskDto.setType("cdc");
+        com.tapdata.tm.commons.dag.logCollector.LogCollectorNode lcNode = new com.tapdata.tm.commons.dag.logCollector.LogCollectorNode();
+        lcNode.setId("lc-cancel-node");
+        DataProcessorContext shareCtx = DataProcessorContext.newBuilder().withTaskDto(shareTaskDto).withNode(lcNode).build();
+        io.tapdata.node.pdk.processor.TapProcessorNode mockProc =
+                mock(io.tapdata.node.pdk.processor.TapProcessorNode.class);
+        doThrow(new RuntimeException("AspectUtils wrapper", new java.util.concurrent.CancellationException("stop write")))
+                .when(mockProc).processShareLog(anyList());
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode shareNode =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkShareCDCNode(shareCtx, mockProc) {
+                    @Override
+                    public boolean isRunning() {
+                        return shareNodeRunning.get();
+                    }
+                };
+
+        List<com.tapdata.entity.TapdataShareLogEvent> sampleShareLogs = List.of(shareLogEvent("e1", true));
+        // (a) Stopped (!isRunning()): wrapped CancellationException -> ThrottleWriteCancelledException & recognized by isStoppedThrottleWrite
+        shareNodeRunning.set(false);
+        TaskThrottleRuntime.ThrottleWriteCancelledException stoppedEx = assertThrows(
+                TaskThrottleRuntime.ThrottleWriteCancelledException.class,
+                () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
+        assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", stoppedEx));
+
+        // (b) Running=true but thread interrupted: must still convert and be recognized by isStoppedThrottleWrite
+        shareNodeRunning.set(true);
+        Thread.currentThread().interrupt();
+        try {
+            TaskThrottleRuntime.ThrottleWriteCancelledException interruptedEx = assertThrows(
+                    TaskThrottleRuntime.ThrottleWriteCancelledException.class,
+                    () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
+            assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", interruptedEx));
+        } finally {
+            Thread.interrupted();
+        }
+
+        // (c) Running=true and NOT interrupted: must propagate original RuntimeException instead of swallowing as stopped cancellation
+        RuntimeException activeEx = assertThrows(
+                RuntimeException.class,
+                () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
+        assertFalse(activeEx instanceof TaskThrottleRuntime.ThrottleWriteCancelledException);
+        assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", activeEx));
     }
 
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
