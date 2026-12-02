@@ -222,6 +222,8 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	}
 
 	@Override
+	// Keep scheduled scans alive after non-PDK linkage errors; only PDK failures enter task retry.
+	@SuppressWarnings("java:S1181")
 	public void start() {
 		threadPool.scheduleAtFixedRate(() -> {
 			String scanAssociateId = associateId;
@@ -344,6 +346,8 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	}
 
 	/** Propagates background metadata failures to the source node error/retry path. */
+	// Preserve TapCodeException handling and the metadata marker in the existing task retry path.
+	@SuppressWarnings("java:S110")
 	public static class MetadataQueryException extends TapCodeException {
 		public MetadataQueryException(Throwable cause) {
 			this(cause, (TapCodeException) CommonUtils.matchThrowable(cause, TapCodeException.class));
@@ -351,14 +355,25 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 
 		private MetadataQueryException(Throwable cause, TapCodeException pdkFailure) {
 			super(pdkFailure == null ? TaskProcessorExCode_11.UNKNOWN_ERROR : pdkFailure.getCode(),
-					pdkFailure == null ? "Source table metadata query failed: "
-							+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage())
-							: (pdkFailure.getMessage() == null || pdkFailure.getMessage().trim().isEmpty()
-							? pdkFailure.getClass().getSimpleName() : pdkFailure.getMessage()), cause);
+					failureMessage(cause, pdkFailure), cause);
 			if (pdkFailure != null) {
 				dynamicDescriptionParameters((Object[]) pdkFailure.getDynamicDescriptionParameters());
 			}
 		}
+
+		private static String failureMessage(Throwable cause, TapCodeException pdkFailure) {
+			if (pdkFailure == null) {
+				String message = cause.getMessage();
+				return "Source table metadata query failed: "
+						+ (message == null ? cause.getClass().getSimpleName() : message);
+			}
+			String message = pdkFailure.getMessage();
+			if (message == null || message.trim().isEmpty()) {
+				return pdkFailure.getClass().getSimpleName();
+			}
+			return message;
+		}
+
 	}
 
 	public static class TableResult {
