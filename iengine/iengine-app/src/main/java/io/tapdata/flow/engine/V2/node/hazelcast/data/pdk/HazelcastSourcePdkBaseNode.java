@@ -188,6 +188,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     protected CopyOnWriteArrayList<String> removeTables;
     protected AtomicBoolean sourceRunnerFirstTime;
     protected Future<?> sourceRunnerFuture;
+    private volatile boolean sourceRunnerRestarting;
     // on cdc step if TableMap not exists heartbeat table, add heartbeat table to cdc whitelist and filter heartbeat records
     protected ICdcDelay cdcDelayCalculation;
     private final Object waitObj = new Object();
@@ -528,7 +529,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
 
             if (needDynamicTable) {
                 tableMonitor.withSyncSourcePartitionTableEnable(syncSourcePartitionTableEnable);
-                tableMonitor.setConnectorRestarting(this::isSourceRunnerRestarting);
+                tableMonitor.setConnectorRestarting(() -> sourceRunnerRestarting);
                 this.newTables = new CopyOnWriteArrayList<>();
                 this.removeTables = new CopyOnWriteArrayList<>();
                 this.monitorManager.startMonitor(tableMonitor);
@@ -1268,32 +1269,37 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     abstract void startSourceRunner();
 
     synchronized void restartPdkConnector() {
-        logger.warn(this.associateId);
-        if (null != getConnectorNode()) {
-            //Release webhook waiting thread before stop connectorNode.
-            if (streamReadFuncAspect != null) {
-                streamReadFuncAspect.noMoreWaitRawData();
-                streamReadFuncAspect = null;
+        sourceRunnerRestarting = true;
+        try {
+            logger.warn(this.associateId);
+            if (null != getConnectorNode()) {
+                //Release webhook waiting thread before stop connectorNode.
+                if (streamReadFuncAspect != null) {
+                    streamReadFuncAspect.noMoreWaitRawData();
+                    streamReadFuncAspect = null;
+                }
+                Optional.ofNullable(this.sourceRunner).ifPresent(ExecutorService::shutdownNow);
+                PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.STOP, () -> getConnectorNode().connectorStop(), TAG);
+                PDKIntegration.releaseAssociateId(this.associateId);
+                ConnectorNodeService.getInstance().removeConnectorNode(this.associateId);
+                createPdkConnectorNode(dataProcessorContext, jetContext.hazelcastInstance());
+                connectorNodeInit(dataProcessorContext);
+                Monitor<?> monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
+                if (monitor == null) {
+                    monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
+                }
+                if (monitor instanceof TableMonitor) {
+                    ((TableMonitor) monitor).setAssociateId(this.associateId);
+                }
+                this.sourceRunner = AsyncUtils.createThreadPoolExecutor(String.format("Source-Runner-table-changed-%s[%s]", getNode().getName(), getNode().getId()), 2, connectorOnTaskThreadGroup, TAG);
+                CpuMemoryCollector.registerTask(getNode().getId(), (ThreadFactory) sourceRunner.getThreadFactory());
+                initAndStartSourceRunner();
+            } else {
+                String error = "Connector node is null";
+                errorHandle(new RuntimeException(error), error);
             }
-            Optional.ofNullable(this.sourceRunner).ifPresent(ExecutorService::shutdownNow);
-            PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.STOP, () -> getConnectorNode().connectorStop(), TAG);
-            PDKIntegration.releaseAssociateId(this.associateId);
-            ConnectorNodeService.getInstance().removeConnectorNode(this.associateId);
-            createPdkConnectorNode(dataProcessorContext, jetContext.hazelcastInstance());
-            connectorNodeInit(dataProcessorContext);
-            Monitor<?> monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
-            if (monitor == null) {
-                monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
-            }
-            if (monitor instanceof TableMonitor) {
-                ((TableMonitor) monitor).setAssociateId(this.associateId);
-            }
-            this.sourceRunner = AsyncUtils.createThreadPoolExecutor(String.format("Source-Runner-table-changed-%s[%s]", getNode().getName(), getNode().getId()), 2, connectorOnTaskThreadGroup, TAG);
-            CpuMemoryCollector.registerTask(getNode().getId(), (ThreadFactory) sourceRunner.getThreadFactory());
-            initAndStartSourceRunner();
-        } else {
-            String error = "Connector node is null";
-            errorHandle(new RuntimeException(error), error);
+        } finally {
+            sourceRunnerRestarting = false;
         }
     }
 

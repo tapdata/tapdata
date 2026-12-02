@@ -103,6 +103,34 @@ class MetadataFailureRetryTest {
         }
     }
 
+    @Test
+    void restartMarkerIsVisibleAndClearedAfterNormalReturn() {
+        verifyRestartMarker(false);
+    }
+
+    @Test
+    void restartMarkerIsClearedWhenRestartThrows() {
+        verifyRestartMarker(true);
+    }
+
+    private void verifyRestartMarker(boolean fail) {
+        Fixture f = new Fixture(SyncStage.CDC);
+        doReturn(null).when(f.source).errorHandle(any(Throwable.class), anyString());
+        doAnswer(call -> {
+            org.junit.jupiter.api.Assertions.assertEquals(true,
+                    ReflectionTestUtils.getField(f.source, "sourceRunnerRestarting"));
+            if (fail) throw new IllegalStateException("restart failed");
+            return null;
+        }).when(f.source).getConnectorNode();
+        if (fail) {
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, f.source::restartPdkConnector);
+        } else {
+            assertDoesNotThrow(f.source::restartPdkConnector);
+        }
+        org.junit.jupiter.api.Assertions.assertEquals(false,
+                ReflectionTestUtils.getField(f.source, "sourceRunnerRestarting"));
+    }
+
     private void verifyRetry(boolean partitionOnly) {
         Fixture f = new Fixture(SyncStage.CDC, partitionOnly);
         doAnswer(call -> {
