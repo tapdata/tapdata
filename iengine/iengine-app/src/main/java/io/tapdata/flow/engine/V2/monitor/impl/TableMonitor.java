@@ -1,7 +1,6 @@
 package io.tapdata.flow.engine.V2.monitor.impl;
 
 import com.tapdata.constant.ExecutorUtil;
-import com.tapdata.constant.Log4jUtil;
 import com.tapdata.entity.Connections;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.Runnable.LoadSchemaRunner;
@@ -33,7 +32,9 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -49,11 +50,18 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public static final String TAG = TableMonitor.class.getSimpleName();
 	public static final int BATCH_SIZE = 100;
 	protected TapTableMap<String, TapTable> tapTableMap;
-	protected String associateId;
+	protected volatile String associateId;
 	protected ReentrantLock lock;
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
+	// Bounds one complete metadata scan, not time spent waiting for the result consumer.
+	private static final long SCAN_TIMEOUT_NANOS = TimeUnit.MINUTES.toNanos(5);
+	private volatile long scanStartedNanos;
+	private boolean stallReported;
+	private MetadataQueryException metadataFailure;
+	private String metadataFailureAssociateId;
+	private BooleanSupplier connectorRestarting;
 	protected Connections connections;
 
 	protected Predicate<String> dynamicTableFilter;
@@ -147,34 +155,28 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			PDKMethod.QUERY_PARTITION_TABLES_BY_PARENT_NAME,
 			() -> {
 				TapConnectorContext connectorContext = connectorNode.getConnectorContext();
-				try {
-					final Set<String> masterTableId = masterTapTables.stream().map(TapTable::getId).collect(Collectors.toSet());
-					function.query(connectorContext, masterTapTables, partitionResult -> partitionResult.stream()
-							.filter(Objects::nonNull)
-							.filter(t -> parentTableAndSubIdMap.containsKey(t.getMasterTableName()))
-							.filter(t -> Objects.nonNull(t.getSubPartitionTableNames()) && !t.getSubPartitionTableNames().isEmpty())
-							.forEach(info -> {
-								String masterTableName = info.getMasterTableName();
-								finalTapTableNames.remove(masterTableName);
-								Set<String> oldSubTableIds = parentTableAndSubIdMap.get(masterTableName);
-								removeTables.removeAll(info.getSubPartitionTableNames());
-								List<String> newSubTable = info.getSubPartitionTableNames().stream()
-										.filter(id -> !oldSubTableIds.contains(id))
-										.filter(dbTableName -> filterPartitionTable(
-												finalTapTableNames,
-												masterTableId,
-												existsSubTable,
-												dbTableName)
-										).collect(Collectors.toList());
-								if(!newSubTable.isEmpty()) {
-									tableResult.add(masterTableName);
-								}
-							})
-					);
-				} catch (Exception e) {
-					logger.warn("Call QueryPartitionTablesByParentName function failed, will stop task after snapshot, errors: "
-							+ e.getClass().getSimpleName() + "  " + e.getMessage() + "\n" + Log4jUtil.getStackString(e));
-				}
+				final Set<String> masterTableId = masterTapTables.stream().map(TapTable::getId).collect(Collectors.toSet());
+				function.query(connectorContext, masterTapTables, partitionResult -> partitionResult.stream()
+						.filter(Objects::nonNull)
+						.filter(t -> parentTableAndSubIdMap.containsKey(t.getMasterTableName()))
+						.filter(t -> Objects.nonNull(t.getSubPartitionTableNames()) && !t.getSubPartitionTableNames().isEmpty())
+						.forEach(info -> {
+							String masterTableName = info.getMasterTableName();
+							finalTapTableNames.remove(masterTableName);
+							Set<String> oldSubTableIds = parentTableAndSubIdMap.get(masterTableName);
+							removeTables.removeAll(info.getSubPartitionTableNames());
+							List<String> newSubTable = info.getSubPartitionTableNames().stream()
+									.filter(id -> !oldSubTableIds.contains(id))
+									.filter(dbTableName -> filterPartitionTable(
+											finalTapTableNames,
+											masterTableId,
+											existsSubTable,
+											dbTableName)
+									).collect(Collectors.toList());
+							if(!newSubTable.isEmpty()) {
+								tableResult.add(masterTableName);
+							}
+						}));
 		}, TAG);
 	}
 
@@ -224,21 +226,39 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	@Override
 	public void start() {
 		threadPool.scheduleAtFixedRate(() -> {
+			String scanAssociateId = associateId;
 			try {
-				ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
-				Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
 				while (true) {
 					if (lock.tryLock(1L, TimeUnit.SECONDS)) {
 						break;
 					}
 				}
-				monitor(connectorNode);
-			} catch (Exception exception) {
-				logger.warn("Found add/remove table failed, will retry next time, error: {}, {}", exception.getMessage(), Log4jUtil.getStackString(exception));
+				if (!isConnectorRestarting() && metadataFailure == null) {
+					ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(scanAssociateId);
+					// Connector restarts temporarily remove the old node before publishing the new ID.
+					if (connectorNode == null) {
+						throw new IllegalStateException("Source connector node is unavailable: " + scanAssociateId);
+					}
+					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
+					scanStartedNanos = System.nanoTime();
+					monitor(connectorNode);
+				}
+			} catch (Throwable exception) {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
+				} else {
+					// A stopped connector can fail an in-flight scan during a normal restart.
+					if (!isConnectorRestarting() && Objects.equals(scanAssociateId, associateId)) {
+						metadataFailure = new MetadataQueryException(exception);
+						metadataFailureAssociateId = scanAssociateId;
+						logger.warn("Source table metadata query failed; awaiting task error handling", exception);
+					} else {
+						logger.info("Ignoring metadata query failure from a restarting or replaced connector: " + scanAssociateId, exception);
+					}
 				}
 			} finally {
+				scanStartedNanos = 0L;
+				stallReported = false;
 				try {
 					lock.unlock();
 				} catch (Exception ignored) {
@@ -291,8 +311,29 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	public void consume(Consumer<TableResult> consumer) {
 		try {
 			if (lock.tryLock(1L, TimeUnit.SECONDS)) {
+				if (isConnectorRestarting()) {
+					return;
+				}
+				if (metadataFailure != null) {
+					MetadataQueryException failure = metadataFailure;
+					metadataFailure = null;
+					if (Objects.equals(metadataFailureAssociateId, associateId)) {
+						throw failure;
+					}
+					logger.info("Discarding metadata failure from replaced connector: " + metadataFailureAssociateId, failure);
+				}
 				consumer.accept(tableResult);
 				tableResult.clear();
+			} else {
+				long started = scanStartedNanos;
+				if (started != 0L && System.nanoTime() - started >= SCAN_TIMEOUT_NANOS
+						&& scanStartedNanos == started && !isConnectorRestarting() && !stallReported) {
+					// Even an old connector's blocked scan prevents this monitor from progressing.
+					// Report once per stalled scan so skip-error policies do not re-save an error every 10 seconds.
+					stallReported = true;
+					logger.warn("Source table metadata scan has stalled for more than 5 minutes, associate id: " + associateId);
+					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded 5 minutes"));
+				}
 			}
 		} catch (InterruptedException ignored) {
 		} finally {
@@ -300,6 +341,13 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				lock.unlock();
 			} catch (Exception ignored) {
 			}
+		}
+	}
+
+	/** Propagates background metadata failures to the source node error/retry path. */
+	public static class MetadataQueryException extends RuntimeException {
+		public MetadataQueryException(Throwable cause) {
+			super("Source table metadata query failed: " + cause.getMessage(), cause);
 		}
 	}
 
@@ -351,6 +399,14 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		public List<String> getRemoveList() {
 			return removeList;
 		}
+	}
+
+	public void setConnectorRestarting(BooleanSupplier connectorRestarting) {
+		this.connectorRestarting = connectorRestarting;
+	}
+
+	private boolean isConnectorRestarting() {
+		return connectorRestarting != null && connectorRestarting.getAsBoolean();
 	}
 
 	public void setAssociateId(String associateId) {
