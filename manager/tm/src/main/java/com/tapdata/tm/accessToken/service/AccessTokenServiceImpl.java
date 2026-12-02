@@ -298,7 +298,7 @@ public class AccessTokenServiceImpl implements AccessTokenService {
             //增加操作日志
             try {
                 UserDetail userDetail = userService.loadUserById(userId);
-                userLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, "");
+                userLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, (String) null, "", "单会话登录挤占", false);
             } catch (Exception e) {
                 log.error("Logout and add operation log exception", e);
             }

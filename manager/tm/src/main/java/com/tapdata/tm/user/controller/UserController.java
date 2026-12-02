@@ -460,6 +460,7 @@ public class UserController extends BaseController {
     @Operation(summary = "User logout")
     @PostMapping("/logout")
     @Audited(value = AuditAction.LOGOUT,
+            action = "(#afterReturn && !(#result instanceof T(Number) && #result.longValue() > 0)) ? '-' : 'auth.logout'",
             objectId = "#root.getLoginUser()?.userId",
             objectName = "#root.getLoginUser()?.username ?: #root.getLoginUser()?.email")
     public ResponseMessage<Long> logout(HttpServletRequest request) {

@@ -455,7 +455,7 @@ public class UserLogServiceImplTest {
             when(userDetail.getUsername()).thenReturn("");
             when(userDetail.getEmail()).thenReturn("admin@admin.com");
 
-            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, "");
+            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, (String) null, "", "单会话登录挤占", false);
 
             ArgumentCaptor<AuditEvent> eventCaptor = ArgumentCaptor.forClass(AuditEvent.class);
             verify(auditEventService, times(1)).record(eventCaptor.capture(), eq(userDetail));
@@ -464,6 +464,7 @@ public class UserLogServiceImplTest {
             assertEquals(AuditAction.LOGOUT, event.getAction());
             assertEquals("62bc5008d4958d013d97c7a6", event.getObjectId());
             assertEquals("admin@admin.com", event.getObjectName());
+            assertEquals("单会话登录挤占", event.getSummary());
         }
 
         @Test
