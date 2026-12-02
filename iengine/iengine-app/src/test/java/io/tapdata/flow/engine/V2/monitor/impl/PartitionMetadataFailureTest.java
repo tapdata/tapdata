@@ -50,6 +50,7 @@ class PartitionMetadataFailureTest {
         monitor.lock = new ReentrantLock();
         monitor.threadPool = mock(ScheduledExecutorService.class);
         monitor.associateId = "source";
+        doReturn(TimeUnit.MINUTES.toNanos(5)).when(monitor).scanTimeoutNanos();
         monitor.connections = new com.tapdata.entity.Connections();
         monitor.tapTableMap = mock(io.tapdata.schema.TapTableMap.class);
         when(monitor.tapTableMap.keySet()).thenReturn(Collections.emptySet());
@@ -207,13 +208,15 @@ class PartitionMetadataFailureTest {
             executor.submit(() -> assertThrows(TableMonitor.MetadataQueryException.class,
                     () -> monitor.consume(result -> fail("Cannot consume an unfinished scan")))).get(5, TimeUnit.SECONDS);
             // A skip-error policy may leave the task running; the stalled scan must not re-save an error every tick.
-            monitor.consume(result -> fail("Cannot consume an unfinished scan"));
+            executor.submit(() -> monitor.consume(result -> fail("Cannot consume an unfinished scan")))
+                    .get(5, TimeUnit.SECONDS);
             return null;
         }).when(monitor).monitor(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
             captureScan(monitor).run();
-            verify(logger).warn("Source table metadata scan has stalled for more than 5 minutes, associate id: source");
+            assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"), "Scan must not swallow a failed assertion");
+            verify(logger).warn("Source table metadata scan exceeded configured timeout of 300 seconds, associate id: source");
         } finally {
             executor.shutdownNow();
         }
@@ -289,6 +292,47 @@ class PartitionMetadataFailureTest {
         }
     }
 
+    @Test
+    void scanTimeoutIsOptInAndConfigurable() {
+        TableMonitor monitor = newMonitor();
+        doCallRealMethod().when(monitor).scanTimeoutNanos();
+        String key = TableMonitor.SCAN_TIMEOUT_SECONDS_PROPERTY;
+        String previous = System.getProperty(key);
+        try {
+            System.clearProperty(key);
+            assertEquals(0L, monitor.scanTimeoutNanos());
+            System.setProperty(key, "1800");
+            assertEquals(TimeUnit.MINUTES.toNanos(30), monitor.scanTimeoutNanos());
+            System.setProperty(key, "0");
+            assertEquals(0L, monitor.scanTimeoutNanos());
+            System.setProperty(key, "-1");
+            assertEquals(0L, monitor.scanTimeoutNanos());
+            System.setProperty(key, "invalid");
+            assertEquals(0L, monitor.scanTimeoutNanos());
+        } finally {
+            if (previous == null) System.clearProperty(key);
+            else System.setProperty(key, previous);
+        }
+    }
+
+    @Test
+    void healthyLongScanDoesNotFailWhenTimeoutDisabledOrIncreased() throws Exception {
+        TableMonitor monitor = newMonitor();
+        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        monitor.lock.lock();
+        try {
+            ReflectionTestUtils.setField(monitor, "scanStartedNanos", System.nanoTime() - TimeUnit.MINUTES.toNanos(6));
+            for (long timeout : new long[] {0L, TimeUnit.MINUTES.toNanos(30)}) {
+                doReturn(timeout).when(monitor).scanTimeoutNanos();
+                executor.submit(() -> monitor.consume(result -> fail("Scan still holds lock")))
+                        .get(5, TimeUnit.SECONDS);
+            }
+        } finally {
+            monitor.lock.unlock();
+            executor.shutdownNow();
+        }
+    }
+
     private TableMonitor newMonitor() {
         TableMonitor monitor = mock(TableMonitor.class, CALLS_REAL_METHODS);
         ReflectionTestUtils.setField(monitor, "logger", mock(ObsLogger.class));
@@ -297,6 +341,7 @@ class PartitionMetadataFailureTest {
         monitor.lock = new ReentrantLock();
         monitor.threadPool = mock(ScheduledExecutorService.class);
         monitor.associateId = "source";
+        doReturn(TimeUnit.MINUTES.toNanos(5)).when(monitor).scanTimeoutNanos();
         return monitor;
     }
 
@@ -360,6 +405,7 @@ class PartitionMetadataFailureTest {
         ScheduledExecutorService executor = mock(ScheduledExecutorService.class);
         monitor.threadPool = executor;
         monitor.associateId = "source";
+        doReturn(TimeUnit.MINUTES.toNanos(5)).when(monitor).scanTimeoutNanos();
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         when(service.getConnectorNode("source")).thenReturn(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {

@@ -55,8 +55,8 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
-	// Bounds one complete metadata scan, not time spent waiting for the result consumer.
-	private static final long SCAN_TIMEOUT_NANOS = TimeUnit.MINUTES.toNanos(5);
+	// Opt in only: elapsed time cannot distinguish a blocked query from a healthy large scan.
+	static final String SCAN_TIMEOUT_SECONDS_PROPERTY = "tapdata.tableMonitor.scanTimeoutSeconds";
 	private volatile long scanStartedNanos;
 	private boolean stallReported;
 	private MetadataQueryException metadataFailure;
@@ -307,6 +307,11 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		}
 	}
 
+	protected long scanTimeoutNanos() {
+		long seconds = Long.getLong(SCAN_TIMEOUT_SECONDS_PROPERTY, 0L);
+		return seconds > 0L ? TimeUnit.SECONDS.toNanos(seconds) : 0L;
+	}
+
 	@Override
 	public void consume(Consumer<TableResult> consumer) {
 		try {
@@ -326,13 +331,14 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				tableResult.clear();
 			} else {
 				long started = scanStartedNanos;
-				if (started != 0L && System.nanoTime() - started >= SCAN_TIMEOUT_NANOS
+				long timeout = scanTimeoutNanos();
+				if (timeout > 0L && started != 0L && System.nanoTime() - started >= timeout
 						&& scanStartedNanos == started && !isConnectorRestarting() && !stallReported) {
 					// Even an old connector's blocked scan prevents this monitor from progressing.
 					// Report once per stalled scan so skip-error policies do not re-save an error every 10 seconds.
 					stallReported = true;
-					logger.warn("Source table metadata scan has stalled for more than 5 minutes, associate id: " + associateId);
-					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded 5 minutes"));
+					logger.warn("Source table metadata scan exceeded configured timeout of " + TimeUnit.NANOSECONDS.toSeconds(timeout) + " seconds, associate id: " + associateId);
+					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded configured timeout of " + TimeUnit.NANOSECONDS.toSeconds(timeout) + " seconds"));
 				}
 			}
 		} catch (InterruptedException ignored) {
