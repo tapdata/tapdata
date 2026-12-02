@@ -32,7 +32,6 @@ import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -55,10 +54,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 	protected ScheduledExecutorService threadPool;
 	protected TableResult tableResult;
 	protected Set<String> removeTables;
-	// Opt in only: elapsed time cannot distinguish a blocked query from a healthy large scan.
-	static final String SCAN_TIMEOUT_SECONDS_PROPERTY = "tapdata.tableMonitor.scanTimeoutSeconds";
-	private volatile long scanStartedNanos;
-	private boolean stallReported;
 	private MetadataQueryException metadataFailure;
 	private String metadataFailureAssociateId;
 	private BooleanSupplier connectorRestarting;
@@ -240,7 +235,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 						throw new IllegalStateException("Source connector node is unavailable: " + scanAssociateId);
 					}
 					Thread.currentThread().setName("Table-Monitor-" + connectorNode.getAssociateId());
-					scanStartedNanos = System.nanoTime();
 					monitor(connectorNode);
 				}
 			} catch (Throwable exception) {
@@ -257,8 +251,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 					}
 				}
 			} finally {
-				scanStartedNanos = 0L;
-				stallReported = false;
 				try {
 					lock.unlock();
 				} catch (Exception ignored) {
@@ -307,11 +299,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 		}
 	}
 
-	protected long scanTimeoutNanos() {
-		long seconds = Long.getLong(SCAN_TIMEOUT_SECONDS_PROPERTY, 0L);
-		return seconds > 0L ? TimeUnit.SECONDS.toNanos(seconds) : 0L;
-	}
-
 	@Override
 	public void consume(Consumer<TableResult> consumer) {
 		try {
@@ -329,17 +316,6 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				}
 				consumer.accept(tableResult);
 				tableResult.clear();
-			} else {
-				long started = scanStartedNanos;
-				long timeout = scanTimeoutNanos();
-				if (timeout > 0L && started != 0L && System.nanoTime() - started >= timeout
-						&& scanStartedNanos == started && !isConnectorRestarting() && !stallReported) {
-					// Even an old connector's blocked scan prevents this monitor from progressing.
-					// Report once per stalled scan so skip-error policies do not re-save an error every 10 seconds.
-					stallReported = true;
-					logger.warn("Source table metadata scan exceeded configured timeout of " + TimeUnit.NANOSECONDS.toSeconds(timeout) + " seconds, associate id: " + associateId);
-					throw new MetadataQueryException(new TimeoutException("Source table metadata scan exceeded configured timeout of " + TimeUnit.NANOSECONDS.toSeconds(timeout) + " seconds"));
-				}
 			}
 		} catch (InterruptedException ignored) {
 		} finally {

@@ -1136,7 +1136,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                         // Report anyway: without a retry window the scheduler stops the task with RUN_ERROR.
                         logger.warn("Unable to resolve the task retry window, reporting the metadata error without retry", retryLookupFailure);
                     }
-                    // Report in every phase. If canTaskRetry() rejects INITIAL_SYNC, the scheduler sets RUN_ERROR.
+                    // The scheduler retries metadata failures in either phase within the configured retry window.
                     errorHandle(throwable, throwable.getMessage(), startRetry);
                 } else {
                     errorHandle(throwable, throwable.getMessage());
