@@ -606,16 +606,17 @@ class EngineThrottleNodeIntegrationUnitTest {
     }
 
     @Test
-    void cdcOnlyPolicyFullLargeBatchSplitsAndSingleOversizedUnitClampsWithoutFailing() {
-        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(8_192L, 1_000L, 1_000L, 512L, MonotonicClock.SYSTEM);
+    void disabledPhaseBypassesBudgetWhileEnabledLargeBatchSplitsAndSingleOversizedUnitClampsWithoutFailing() {
+        TestClock vClock = new TestClock();
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(8_192L, 1_000L, 1_000L, 512L, vClock);
         TaskRunKey key = new TaskRunKey("t1", "sync", "task-hard-budget", 1L);
-        TaskThrottleRuntime runtime = new TaskThrottleRuntime(key, pool, MonotonicClock.SYSTEM, true,
+        TaskThrottleRuntime runtime = new TaskThrottleRuntime(key, pool, vClock, true,
                 4_096L, 500L, 500L, 512L);
 
-        // Policy enables CDC only (FULL is disabled, previously took unsplit !phaseEnabled path and threw)
-        EnumMap<ThrottlePhase, ThrottlePhaseLimit> phases = new EnumMap<>(ThrottlePhase.class);
-        phases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build());
-        runtime.applyPolicy(TaskThrottlePolicyDto.builder().taskId("task-hard-budget").desiredVersion(1L).phases(phases).build(), "agent-1", null);
+        // Policy enables CDC only: disabled FULL phase bypasses InFlightBudget and slicing completely
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> cdcOnlyPhases = new EnumMap<>(ThrottlePhase.class);
+        cdcOnlyPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build());
+        runtime.applyPolicy(TaskThrottlePolicyDto.builder().taskId("task-hard-budget").desiredVersion(1L).phases(cdcOnlyPhases).build(), "agent-1", null);
 
         List<TapRecordEvent> bigFullBatch = new ArrayList<>();
         for (int i = 0; i < 20; i++) {
@@ -625,6 +626,27 @@ class EngineThrottleNodeIntegrationUnitTest {
             bigFullBatch.add(ev);
         }
 
+        AtomicInteger bypassedEvents = new AtomicInteger();
+        AtomicInteger bypassedSlices = new AtomicInteger();
+        TaskThrottleRuntime.AdmitOutcome bypassOutcome = runtime.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, bigFullBatch,
+                e -> ((TapRecordEvent) e).getTableId(), () -> false,
+                slice -> {
+                    bypassedSlices.incrementAndGet();
+                    bypassedEvents.addAndGet(slice.events().size());
+                    assertNull(slice.lease(), "Disabled FULL phase must bypass InFlightBudget without allocating a lease");
+                });
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, bypassOutcome);
+        assertEquals(20, bypassedEvents.get());
+        assertEquals(1, bypassedSlices.get(), "Disabled FULL phase must pass through unsplit");
+
+        // Once FULL throttling is enabled, oversized batch splits into budget-safe slices and single huge event clamps cleanly
+        EnumMap<ThrottlePhase, ThrottlePhaseLimit> fullEnabledPhases = new EnumMap<>(ThrottlePhase.class);
+        fullEnabledPhases.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
+        fullEnabledPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build());
+        runtime.applyPolicy(TaskThrottlePolicyDto.builder().taskId("task-hard-budget").desiredVersion(2L).phases(fullEnabledPhases).build(), "agent-1", null);
+        vClock.advanceMillis(1_000L);
+
         AtomicInteger admittedEvents = new AtomicInteger();
         AtomicInteger sliceCount = new AtomicInteger();
         TaskThrottleRuntime.AdmitOutcome batchOutcome = runtime.admitSourceBatch(
@@ -633,11 +655,12 @@ class EngineThrottleNodeIntegrationUnitTest {
                 slice -> {
                     sliceCount.incrementAndGet();
                     admittedEvents.addAndGet(slice.events().size());
+                    assertNotNull(slice.lease());
                     slice.lease().release(slice.lease().getHolderVersion());
                 });
         assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, batchOutcome);
         assertEquals(20, admittedEvents.get());
-        assertTrue(sliceCount.get() > 1, "Oversized unthrottled FULL batch should be forced into multiple budget-safe slices");
+        assertTrue(sliceCount.get() > 1, "Oversized throttled FULL batch should be forced into multiple budget-safe slices");
 
         // Single huge event exceeding hard budget must clamp and still admit cleanly without throwing
         TapInsertRecordEvent singleHuge = TapInsertRecordEvent.create().init().table("orders")
@@ -649,6 +672,7 @@ class EngineThrottleNodeIntegrationUnitTest {
                 e -> ((TapRecordEvent) e).getTableId(), () -> false,
                 slice -> {
                     hugeCount.addAndGet(slice.events().size());
+                    assertNotNull(slice.lease());
                     slice.lease().release(slice.lease().getHolderVersion());
                 });
         assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, singleOutcome);
@@ -928,6 +952,8 @@ class EngineThrottleNodeIntegrationUnitTest {
         silentPhases.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(10_000L).build());
         runtime.applyPolicy(TaskThrottlePolicyDto.builder()
                 .taskId(taskId).desiredVersion(1L).phases(silentPhases).build(), "agent-1", null);
+        // Newly enabled dimensions start from an empty bucket; advance fake clock to refill QPS tokens.
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(1L));
 
         List<TapdataEvent> dispatchedBatch1 = new ArrayList<>();
         TaskThrottleRuntime.AdmitOutcome out1 = runtime.admitSourceBatch(
@@ -2019,6 +2045,8 @@ class EngineThrottleNodeIntegrationUnitTest {
                 .build());
         fallbackBytesRt.applyPolicy(TaskThrottlePolicyDto.builder()
                 .taskId("task-r16-bytes").desiredVersion(1L).phases(tightBytesOnly).build(), "agent-r16", null);
+        // Newly enabled dimensions start from an empty bucket; advance fixedClock by 1s to fill the 1KB burst.
+        monoClock.addAndGet(TimeUnit.SECONDS.toNanos(1L));
         Map<String, Object> cyclic = new java.util.HashMap<>();
         cyclic.put("self", cyclic);
         List<TapRecordEvent> cyclicOne = List.of(TapInsertRecordEvent.create().init().table("c").after(cyclic));
