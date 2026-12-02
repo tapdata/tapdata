@@ -322,39 +322,9 @@ public class TaskThrottlePolicyService {
         }
 
         boolean enablingAny = hasEnabledPhase(sanitizedPhases);
-        String targetAgentId = taskDto.getAgentId() != null ? taskDto.getAgentId()
-                : (existing != null ? existing.getCurrentAgentId() : null);
-        boolean compatibleAgent = !enablingAny
-                || targetAgentId == null
-                || executionGuardService == null
-                || executionGuardService.isAgentCompatible(targetAgentId, kind);
-
-        String taskStatus = taskDto.getStatus();
-        boolean taskRunningOnAgent = targetAgentId != null && !targetAgentId.isBlank()
-                && (TaskDto.STATUS_RUNNING.equals(taskStatus) || TaskDto.STATUS_WAIT_RUN.equals(taskStatus));
-        boolean activateRunningProtection = taskRunningOnAgent && enablingAny && compatibleAgent;
-
-        String nextApplyStatus = compatibleAgent
-                ? TaskThrottlePolicyEntity.APPLY_PENDING
-                : TaskThrottlePolicyEntity.APPLY_WAITING_COMPATIBLE_AGENT;
-        String nextGateStatus;
-        String nextGateReason;
-        if (compatibleAgent) {
-            if (existing != null
-                    && existing.getStopGateStatus() != null
-                    && !TaskThrottlePolicyEntity.STOP_GATE_WAITING_COMPATIBLE_AGENT.equals(existing.getStopGateStatus())) {
-                nextGateStatus = existing.getStopGateStatus();
-                nextGateReason = existing.getStopGateReason();
-            } else {
-                nextGateStatus = TaskThrottlePolicyEntity.STOP_GATE_NONE;
-                nextGateReason = null;
-            }
-        } else {
-            nextGateStatus = TaskThrottlePolicyEntity.STOP_GATE_WAITING_COMPATIBLE_AGENT;
-            nextGateReason = "Running/assigned Agent does not support throttling; awaiting compatible Agent";
-        }
 
         if (existing == null) {
+            RunningPolicyContext initialCtx = evaluateRunningPolicyContext(taskDto, null, kind, enablingAny);
             if (req.getExpectedVersion() != 0L) {
                 TaskThrottlePolicyView currentEmpty = toView(null, tenantId, kind, taskId, taskKey);
                 throw new TaskThrottleVersionConflictException(0L, currentEmpty);
@@ -372,9 +342,9 @@ public class TaskThrottlePolicyService {
                     .occurredAt(now)
                     .detail("Initial policy save")
                     .build();
-            long initialRunEpoch = activateRunningProtection ? 1L : 0L;
-            String boundPublicKey = (activateRunningProtection && executionGuardService != null)
-                    ? executionGuardService.getAgentPublicKey(targetAgentId)
+            long initialRunEpoch = initialCtx.activateRunningProtection() ? 1L : 0L;
+            String boundPublicKey = (initialCtx.activateRunningProtection() && executionGuardService != null)
+                    ? executionGuardService.getAgentPublicKey(initialCtx.targetAgentId())
                     : null;
             long preSeq = nextDeltaSeq();
             TaskThrottlePolicyEntity created = TaskThrottlePolicyEntity.builder()
@@ -388,17 +358,17 @@ public class TaskThrottlePolicyService {
                     .updatedBy(operator)
                     .updatedAt(now)
                     .currentRunEpoch(initialRunEpoch)
-                    .currentAgentId(targetAgentId)
+                    .currentAgentId(initialCtx.targetAgentId())
                     .currentAgentPublicKey(boundPublicKey)
-                    .protectedRunActive(activateRunningProtection)
-                    .lazyActivatedAt(activateRunningProtection ? now : 0L)
-                    .lazyActivatedTargetVersion(activateRunningProtection ? nextVer : 0L)
-                    .stopGateStatus(nextGateStatus)
-                    .stopGateReason(nextGateReason)
+                    .protectedRunActive(initialCtx.activateRunningProtection())
+                    .lazyActivatedAt(initialCtx.activateRunningProtection() ? now : 0L)
+                    .lazyActivatedTargetVersion(initialCtx.activateRunningProtection() ? nextVer : 0L)
+                    .stopGateStatus(initialCtx.nextGateStatus())
+                    .stopGateReason(initialCtx.nextGateReason())
                     .deltaSeq(preSeq)
                     .appliedVersion(0L)
                     .appliedPhases(null)
-                    .applyStatus(nextApplyStatus)
+                    .applyStatus(initialCtx.nextApplyStatus())
                     .pendingAuditOutbox(new ArrayList<>(List.of(outbox)))
                     .build();
             try {
@@ -411,7 +381,7 @@ public class TaskThrottlePolicyService {
                         toView(latest, tenantId, kind, taskId, taskKey));
             }
             TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(mongo, taskKey, preSeq);
-            if (activateRunningProtection) {
+            if (initialCtx.activateRunningProtection()) {
                 syncRunningTaskThrottleAttrs(taskId, initialRunEpoch, true);
             }
             flushOutboxForTask(created);
@@ -422,6 +392,7 @@ public class TaskThrottlePolicyService {
 
         long expectedVer = req.getExpectedVersion();
         TaskThrottlePolicyEntity currentExisting = existing;
+        TaskDto currentTaskDto = taskDto;
         TaskThrottlePolicyEntity updated = null;
         boolean syncedRunningProtection = false;
         long syncedEffectiveEpoch = 0L;
@@ -433,6 +404,7 @@ public class TaskThrottlePolicyService {
                         toView(currentExisting, tenantId, kind, taskId, taskKey));
             }
 
+            RunningPolicyContext ctx = evaluateRunningPolicyContext(currentTaskDto, currentExisting, kind, enablingAny);
             long nextVer = expectedVer + 1L;
             TaskThrottlePolicyEntity.AuditOutboxEntry outbox = TaskThrottlePolicyEntity.AuditOutboxEntry.builder()
                     .entryId(UUID.randomUUID().toString())
@@ -455,16 +427,16 @@ public class TaskThrottlePolicyService {
                     .set("updatedBy", operator)
                     .set("updatedAt", now)
                     .set("deltaSeq", preSeq)
-                    .set("applyStatus", nextApplyStatus)
-                    .set("stopGateStatus", nextGateStatus)
-                    .set("stopGateReason", nextGateReason)
+                    .set("applyStatus", ctx.nextApplyStatus())
+                    .set("stopGateStatus", ctx.nextGateStatus())
+                    .set("stopGateReason", ctx.nextGateReason())
                     .push("pendingAuditOutbox", outbox);
 
-            boolean needRunningProtectionSync = activateRunningProtection
-                    && targetAgentId != null
-                    && (currentExisting.getCurrentRunEpoch() <= 0L
-                    || !currentExisting.isProtectedRunActive()
-                    || !targetAgentId.equals(currentExisting.getCurrentAgentId()));
+            // Never overwrite an already active protected run's authorized agent/epoch/publicKey via PUT /throttle;
+            // agent handoff on an active protected run belongs exclusively to authorizeStartOrTakeover.
+            boolean needRunningProtectionSync = ctx.activateRunningProtection()
+                    && ctx.targetAgentId() != null
+                    && (currentExisting.getCurrentRunEpoch() <= 0L || !currentExisting.isProtectedRunActive());
             long effectiveEpoch = currentExisting.getCurrentRunEpoch() > 0L ? currentExisting.getCurrentRunEpoch() : 1L;
             if (needRunningProtectionSync) {
                 casCriteria = casCriteria
@@ -472,10 +444,10 @@ public class TaskThrottlePolicyService {
                         .and("protectedRunActive").is(currentExisting.isProtectedRunActive())
                         .and("currentAgentId").is(currentExisting.getCurrentAgentId());
                 String boundPublicKey = executionGuardService != null
-                        ? executionGuardService.getAgentPublicKey(targetAgentId)
+                        ? executionGuardService.getAgentPublicKey(ctx.targetAgentId())
                         : null;
                 casUpdate.set("currentRunEpoch", effectiveEpoch)
-                        .set("currentAgentId", targetAgentId)
+                        .set("currentAgentId", ctx.targetAgentId())
                         .set("currentAgentPublicKey", boundPublicKey)
                         .set("protectedRunActive", true);
                 if (!currentExisting.isProtectedRunActive()) {
@@ -503,8 +475,9 @@ public class TaskThrottlePolicyService {
                         toView(latest, tenantId, kind, taskId, taskKey));
             }
             // Only running-protection fields (e.g. currentRunEpoch/currentAgentId) advanced concurrently
-            // via authorizeStartOrTakeover while desiredVersion stayed unchanged; retry once on fresh snapshot.
+            // via authorizeStartOrTakeover while desiredVersion stayed unchanged; refresh both task & policy before retry.
             currentExisting = latest;
+            currentTaskDto = validateTaskAccess(taskId, kind, user);
         }
         if (updated == null) {
             TaskThrottlePolicyEntity latest = mongo.findOne(
@@ -667,6 +640,73 @@ public class TaskThrottlePolicyService {
             flushed++;
         }
         return flushed;
+    }
+
+    private record RunningPolicyContext(
+            String targetAgentId,
+            boolean compatibleAgent,
+            boolean activateRunningProtection,
+            String nextApplyStatus,
+            String nextGateStatus,
+            String nextGateReason) {
+    }
+
+    private RunningPolicyContext evaluateRunningPolicyContext(
+            TaskDto currentTaskDto,
+            TaskThrottlePolicyEntity currentExisting,
+            String kind,
+            boolean enablingAny) {
+        boolean hasActiveProtectedAgent = currentExisting != null
+                && currentExisting.isProtectedRunActive()
+                && currentExisting.getCurrentRunEpoch() > 0L
+                && currentExisting.getCurrentAgentId() != null
+                && !currentExisting.getCurrentAgentId().isBlank();
+        String targetAgentId;
+        if (hasActiveProtectedAgent) {
+            targetAgentId = currentExisting.getCurrentAgentId();
+        } else if (currentTaskDto != null && currentTaskDto.getAgentId() != null && !currentTaskDto.getAgentId().isBlank()) {
+            targetAgentId = currentTaskDto.getAgentId();
+        } else {
+            targetAgentId = currentExisting != null ? currentExisting.getCurrentAgentId() : null;
+        }
+        boolean compatibleAgent = !enablingAny
+                || targetAgentId == null
+                || executionGuardService == null
+                || executionGuardService.isAgentCompatible(targetAgentId, kind);
+
+        String taskStatus = currentTaskDto != null ? currentTaskDto.getStatus() : null;
+        boolean taskRunningOnAgent = targetAgentId != null && !targetAgentId.isBlank()
+                && (hasActiveProtectedAgent
+                || TaskDto.STATUS_RUNNING.equals(taskStatus)
+                || TaskDto.STATUS_WAIT_RUN.equals(taskStatus));
+        boolean activateRunningProtection = taskRunningOnAgent && enablingAny && compatibleAgent;
+
+        String nextApplyStatus = compatibleAgent
+                ? TaskThrottlePolicyEntity.APPLY_PENDING
+                : TaskThrottlePolicyEntity.APPLY_WAITING_COMPATIBLE_AGENT;
+        String nextGateStatus;
+        String nextGateReason;
+        if (compatibleAgent) {
+            if (currentExisting != null
+                    && currentExisting.getStopGateStatus() != null
+                    && !TaskThrottlePolicyEntity.STOP_GATE_WAITING_COMPATIBLE_AGENT.equals(currentExisting.getStopGateStatus())) {
+                nextGateStatus = currentExisting.getStopGateStatus();
+                nextGateReason = currentExisting.getStopGateReason();
+            } else {
+                nextGateStatus = TaskThrottlePolicyEntity.STOP_GATE_NONE;
+                nextGateReason = null;
+            }
+        } else {
+            nextGateStatus = TaskThrottlePolicyEntity.STOP_GATE_WAITING_COMPATIBLE_AGENT;
+            nextGateReason = "Running/assigned Agent does not support throttling; awaiting compatible Agent";
+        }
+        return new RunningPolicyContext(
+                targetAgentId,
+                compatibleAgent,
+                activateRunningProtection,
+                nextApplyStatus,
+                nextGateStatus,
+                nextGateReason);
     }
 
     private void syncRunningTaskThrottleAttrs(String taskId, long runEpoch, boolean protectedRun) {

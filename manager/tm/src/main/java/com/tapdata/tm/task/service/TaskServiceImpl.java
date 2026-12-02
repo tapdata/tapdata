@@ -5406,9 +5406,14 @@ public class TaskServiceImpl extends TaskService{
             return;
         }
 
-        if (TaskDto.STATUS_WAIT_RUN.equals(previousStatus) && taskThrottleExecutionGuardService != null) {
-            taskThrottleExecutionGuardService.releaseUnstartedEpochIfPresent(
-                    taskDto, "Paused while in WAIT_RUN before engine start");
+        if (taskThrottleExecutionGuardService != null) {
+            if (TaskDto.STATUS_WAIT_RUN.equals(previousStatus)) {
+                taskThrottleExecutionGuardService.releaseUnstartedEpochIfPresent(
+                        taskDto, "Paused while in WAIT_RUN before engine start");
+            } else {
+                taskThrottleExecutionGuardService.releaseUnmaterializedLazyEpochIfPresent(
+                        taskDto, "Paused before lazy-activated throttle runtime materialized on Agent");
+            }
         }
 
         //将状态改为暂停中，给flowengin发送暂停消息，在回调的消息中将任务改为已暂停

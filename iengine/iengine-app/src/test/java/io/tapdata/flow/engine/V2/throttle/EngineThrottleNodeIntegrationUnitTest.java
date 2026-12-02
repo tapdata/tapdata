@@ -2201,6 +2201,114 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", activeEx));
     }
 
+    @Test
+    void persistedIdentityRotationAndGracefulShutdownFlushOrReloadStopEvidence() throws Exception {
+        java.nio.file.Path tempWorkDir = java.nio.file.Files.createTempDirectory("tapdata-throttle-persist-test-");
+        try {
+            // 1. Keypair persistence across process restarts keeps publicKey & stop-evidence signatures identical
+            TaskThrottleRuntimeRegistry reg1 = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
+            reg1.configurePersistence("agent-persist-1", tempWorkDir);
+            String persistedPub = reg1.getAgentPublicKeyBase64();
+            assertNotNull(persistedPub);
+
+            TaskThrottleRuntimeRegistry reg2 = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
+            reg2.configurePersistence("agent-persist-1", tempWorkDir);
+            assertEquals(persistedPub, reg2.getAgentPublicKeyBase64(),
+                    "Restarted Agent process MUST reuse persisted Ed25519 key pair");
+
+            // Explicit key rotation produces valid previousKeyRotationSignature and clears once registered
+            String rotatedPub = reg2.rotateKeyPair();
+            assertNotEquals(persistedPub, rotatedPub);
+            var rotatedCap = reg2.buildCapabilities();
+            assertNotNull(rotatedCap.getPreviousKeyRotationSignature());
+            assertTrue(com.tapdata.tm.commons.throttle.AgentThrottleSignature.verify(
+                    persistedPub,
+                    com.tapdata.tm.commons.throttle.AgentThrottleSignature.keyRotationPayload("agent-persist-1", persistedPub, rotatedPub),
+                    rotatedCap.getPreviousKeyRotationSignature()));
+            reg2.acknowledgeCapabilitiesRegistered(rotatedPub);
+            assertNull(reg2.buildCapabilities().getPreviousKeyRotationSignature());
+
+            // 2. Graceful shutdown (@PreDestroy) closes active protected runtimes; if TM is unreachable during SIGTERM,
+            //    signed stop evidence is persisted to disk and replayed automatically after restart!
+            TaskThrottlePolicyDto cdcPolicy = TaskThrottlePolicyDto.builder()
+                    .tenantId("t1").taskKind("sync").taskId("task-graceful-1").desiredVersion(1L)
+                    .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                    .build();
+            reg2.registerRunningTask("task-graceful-1", "t1", "sync");
+            reg2.openRuntime(new TaskRunKey("t1", "sync", "task-graceful-1", 3L), cdcPolicy, true);
+
+            com.tapdata.mongo.ClientMongoOperator offlineMongo = mock(com.tapdata.mongo.ClientMongoOperator.class);
+            when(offlineMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE), eq(Object.class)))
+                    .thenThrow(new RuntimeException("TM temporarily unreachable during rolling restart"));
+            AgentThrottleSyncClient offlineClient = new AgentThrottleSyncClient(offlineMongo, reg2);
+            offlineClient.shutdownGracefully();
+
+            assertNull(reg2.getActive("task-graceful-1"), "Graceful shutdown must close active runtime");
+            java.nio.file.Path savedEvFile = tempWorkDir.resolve(".tapdata-throttle")
+                    .resolve("agent-persist-1").resolve("pending-stop-evidences.json");
+            assertTrue(java.nio.file.Files.isRegularFile(savedEvFile),
+                    "Undelivered graceful stop evidence must be persisted across JVM exit");
+
+            // Simulate fresh JVM startup loading persisted identity + pending stop evidences and delivering to TM
+            TaskThrottleRuntimeRegistry regRestarted = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
+            regRestarted.configurePersistence("agent-persist-1", tempWorkDir);
+            assertEquals(rotatedPub, regRestarted.getAgentPublicKeyBase64());
+            assertEquals(1, regRestarted.snapshotPendingStopEvidences().size());
+
+            com.tapdata.mongo.ClientMongoOperator onlineMongo = mock(com.tapdata.mongo.ClientMongoOperator.class);
+            List<Map<String, Object>> uploadedPayloads = new ArrayList<>();
+            when(onlineMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE), eq(Object.class)))
+                    .thenAnswer(inv -> {
+                        uploadedPayloads.add(inv.getArgument(0));
+                        return Map.of("ok", 1);
+                    });
+            AgentThrottleSyncClient onlineClient = new AgentThrottleSyncClient(onlineMongo, regRestarted);
+            onlineClient.flushPendingStopEvidences();
+
+            assertEquals(1, uploadedPayloads.size());
+            assertEquals("task-graceful-1", uploadedPayloads.get(0).get("taskId"));
+            assertEquals(Boolean.TRUE, uploadedPayloads.get(0).get("writeSettled"));
+            assertTrue(regRestarted.snapshotPendingStopEvidences().isEmpty());
+            assertFalse(java.nio.file.Files.exists(savedEvFile),
+                    "Persisted stop evidence file must be cleaned up once delivered to TM");
+
+            // 3. TapdataTaskScheduler#destroy (@PreDestroy) stops running TaskClients and flushes graceful stop evidences
+            this.registry.setAgentId("agent-sched-destroy");
+            this.registry.registerRunningTask("task-sched-destroy", "t1", "sync");
+            this.registry.openRuntime(new TaskRunKey("t1", "sync", "task-sched-destroy", 5L), cdcPolicy, true);
+            TapdataTaskScheduler scheduler = new TapdataTaskScheduler();
+            @SuppressWarnings("unchecked")
+            io.tapdata.flow.engine.V2.task.TaskClient<TaskDto> runningClient = mock(io.tapdata.flow.engine.V2.task.TaskClient.class);
+            when(runningClient.isRunning()).thenReturn(true);
+            when(runningClient.stop()).thenReturn(true);
+            Map<String, io.tapdata.flow.engine.V2.task.TaskClient<TaskDto>> clientMap = new java.util.concurrent.ConcurrentHashMap<>();
+            clientMap.put("task-sched-destroy", runningClient);
+            ReflectionTestUtils.setField(scheduler, "taskClientMap", clientMap);
+            List<Map<String, Object>> destroyUploaded = new ArrayList<>();
+            ClientMongoOperator schedMongo = mock(ClientMongoOperator.class);
+            when(schedMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE), eq(Object.class)))
+                    .thenAnswer(inv -> {
+                        destroyUploaded.add(inv.getArgument(0));
+                        return Map.of("ok", 1);
+                    });
+            ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", new AgentThrottleSyncClient(schedMongo, this.registry));
+            scheduler.destroy();
+            verify(runningClient, times(1)).stop();
+            assertNull(this.registry.getActive("task-sched-destroy"));
+            assertEquals(1, destroyUploaded.size());
+            assertEquals("task-sched-destroy", destroyUploaded.get(0).get("taskId"));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempWorkDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (java.io.IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

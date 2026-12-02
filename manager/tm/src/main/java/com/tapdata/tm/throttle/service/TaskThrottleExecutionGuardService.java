@@ -107,7 +107,7 @@ public class TaskThrottleExecutionGuardService {
                 existing == null ? null : existing.getOwnerTenantId(),
                 activeWorker == null ? null : activeWorker.getCustomId());
         String sessionLock = firstNonBlank(
-                activeWorker == null ? null : activeWorker.getSingletonLock(),
+                resolveWorkerSessionFingerprint(activeWorker),
                 existing == null ? null : existing.getWorkerSessionLock(),
                 null);
 
@@ -165,7 +165,7 @@ public class TaskThrottleExecutionGuardService {
         }
         if (existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)
                 && !existing.getPublicKey().equals(newPublicKey)) {
-            String activeLock = activeWorker == null ? null : activeWorker.getSingletonLock();
+            String activeLock = resolveWorkerSessionFingerprint(activeWorker);
             if (!isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock())) {
                 String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
                 if (!AgentThrottleSignature.verify(existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature())) {
@@ -174,6 +174,22 @@ public class TaskThrottleExecutionGuardService {
                 }
             }
         }
+    }
+
+    private static String resolveWorkerSessionFingerprint(Worker worker) {
+        if (worker == null) {
+            return null;
+        }
+        String rawLock = isBlank(worker.getSingletonLock()) ? null : worker.getSingletonLock().trim();
+        Long startTime = worker.getStartTime();
+        boolean hasStart = startTime != null && startTime > 0L;
+        if (rawLock != null && hasStart) {
+            return rawLock + "@" + startTime;
+        }
+        if (rawLock != null) {
+            return rawLock;
+        }
+        return hasStart ? ("start@" + startTime) : null;
     }
 
     private static String firstNonBlank(String a, String b, String c) {
@@ -386,7 +402,7 @@ public class TaskThrottleExecutionGuardService {
         String targetPublicKey = hasEnabled ? getAgentPublicKey(targetAgentId) : null;
         if (policy.isProtectedRunActive()) {
             TaskThrottleStopEvidenceEntity evidence = findUnconsumedVerifiedEvidence(taskId, oldAgent, oldEpoch);
-            if (evidence == null) {
+            if (evidence == null && !isUnmaterializedLazyActivation(policy)) {
                 updateStopGate(policy.getId(), TaskThrottlePolicyEntity.STOP_GATE_WAITING_EVIDENCE,
                         "Pending verified stop evidence for oldAgent=" + oldAgent + ", oldRunEpoch=" + oldEpoch);
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED, "等待确认旧执行已停止");
@@ -401,16 +417,21 @@ public class TaskThrottleExecutionGuardService {
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STALE_RUN_EPOCH, "Concurrent epoch takeover detected");
             }
             // 2. Mark stop evidence consumed after epoch transition succeeded (idempotent audit record).
-            try {
-                Query evQuery = Query.query(Criteria.where("_id").is(evidence.getId()).and("consumed").is(false));
-                Update evUpdate = new Update()
-                        .set("consumed", true)
-                        .set("consumedAt", now)
-                        .set("consumedByRunEpoch", nextEpoch);
-                mongo.updateFirst(evQuery, evUpdate, TaskThrottleStopEvidenceEntity.class);
-            } catch (RuntimeException ex) {
-                log.warn("Epoch {} advanced for task {}, but marking stop evidence {} consumed failed (harmless because epoch moved past {}): {}",
-                        nextEpoch, taskId, evidence.getId(), oldEpoch, ex.getMessage());
+            if (evidence != null) {
+                try {
+                    Query evQuery = Query.query(Criteria.where("_id").is(evidence.getId()).and("consumed").is(false));
+                    Update evUpdate = new Update()
+                            .set("consumed", true)
+                            .set("consumedAt", now)
+                            .set("consumedByRunEpoch", nextEpoch);
+                    mongo.updateFirst(evQuery, evUpdate, TaskThrottleStopEvidenceEntity.class);
+                } catch (RuntimeException ex) {
+                    log.warn("Epoch {} advanced for task {}, but marking stop evidence {} consumed failed (harmless because epoch moved past {}): {}",
+                            nextEpoch, taskId, evidence.getId(), oldEpoch, ex.getMessage());
+                }
+            } else {
+                log.info("Advancing unmaterialized lazy-activated runEpoch {} -> {} for task {} without stop evidence (agent runtime never materialized)",
+                        oldEpoch, nextEpoch, taskId);
             }
             return hasEnabled
                     ? AuthorizationDecision.allowProtected(nextEpoch, toPolicyDto(updated))
@@ -478,6 +499,62 @@ public class TaskThrottleExecutionGuardService {
     }
 
     /**
+     * Returns {@code true} when a running task enabled throttling via lazy activation,
+     * but the Agent has never acknowledged materializing a runtime for that target version/epoch.
+     */
+    public static boolean isUnmaterializedLazyActivation(TaskThrottlePolicyEntity policy) {
+        if (policy == null || !policy.isProtectedRunActive() || policy.getCurrentRunEpoch() <= 0L) {
+            return false;
+        }
+        long lazyAt = policy.getLazyActivatedAt();
+        if (lazyAt <= 0L) {
+            return false;
+        }
+        long targetVer = policy.getLazyActivatedTargetVersion();
+        return targetVer > 0L
+                ? policy.getAppliedVersion() < targetVer
+                : policy.getAppliedVersion() <= 0L;
+    }
+
+    /**
+     * Releases a lazy-activated protected epoch if the task stopped before the Agent ever materialized
+     * the throttle runtime (preventing permanent lockout in {@code WAITING_STOP_EVIDENCE}).
+     */
+    public boolean releaseUnmaterializedLazyEpochIfPresent(TaskDto taskDto, String reason) {
+        if (mongo == null || taskDto == null || taskDto.getId() == null) {
+            return false;
+        }
+        String taskId = taskDto.getId().toHexString();
+        TaskThrottlePolicyEntity policy = findPolicyByTaskId(taskId);
+        if (!isUnmaterializedLazyActivation(policy)) {
+            return false;
+        }
+        Criteria criteria = Criteria.where("_id").is(policy.getId())
+                .and("currentRunEpoch").is(policy.getCurrentRunEpoch())
+                .and("protectedRunActive").is(true)
+                .and("lazyActivatedAt").gt(0L);
+        if (policy.getLazyActivatedTargetVersion() > 0L) {
+            criteria = criteria.and("appliedVersion").lt(policy.getLazyActivatedTargetVersion());
+        } else {
+            criteria = criteria.and("appliedVersion").lte(0L);
+        }
+        Update update = new Update()
+                .set("protectedRunActive", false)
+                .set("lazyActivatedAt", 0L)
+                .set("lazyActivatedTargetVersion", 0L)
+                .set("stopGateStatus", TaskThrottlePolicyEntity.STOP_GATE_NONE)
+                .set("stopGateReason", null)
+                .set("deltaSeq", nextDeltaSeq());
+        UpdateResult res = mongo.updateFirst(Query.query(criteria), update, TaskThrottlePolicyEntity.class);
+        boolean released = res != null && res.getModifiedCount() > 0L;
+        if (released) {
+            log.info("Released unmaterialized lazy-activated runEpoch {} for task {} (reason={})",
+                    policy.getCurrentRunEpoch(), taskId, reason);
+        }
+        return released;
+    }
+
+    /**
      * Prevents heartbeat-timeout schedulers from reassigning a protected task solely on ping timeout
      * when verified stop evidence has not been recorded for an active protected runEpoch.
      */
@@ -493,6 +570,10 @@ public class TaskThrottleExecutionGuardService {
         TaskThrottleStopEvidenceEntity valid = findUnconsumedVerifiedEvidence(
                 taskId, policy.getCurrentAgentId(), policy.getCurrentRunEpoch());
         if (valid == null) {
+            if (isUnmaterializedLazyActivation(policy)) {
+                releaseUnmaterializedLazyEpochIfPresent(taskDto, "Heartbeat timeout before lazy throttle runtime materialized");
+                return false;
+            }
             updateStopGate(policy.getId(), TaskThrottlePolicyEntity.STOP_GATE_WAITING_EVIDENCE,
                     "Heartbeat timeout cannot override unconfirmed protected runEpoch=" + policy.getCurrentRunEpoch());
             return true;

@@ -755,6 +755,103 @@ class TaskThrottleExecutionGuardServiceTest {
                 brokenRestampOps, policyBefore.getId(), oldSeq));
     }
 
+    @Test
+    void cloudStaticSingletonLockRestartAllowsKeyReplacementViaStartTimeAndUnmaterializedLazyEpochNeverDeadlocks() {
+        UserDetail tenantCaller = new UserDetail("u-cloud", "tenant-cloud", "cloud-agent", "pwd", List.of());
+        tenantCaller.setAuthType(AuthType.ACCESS_CODE.getValue());
+
+        // 1. Cloud static singletonLock from env: same startTime rejects unsigned key replacement,
+        //    but a genuine JVM restart that advances Worker.startTime allows registering the new process key
+        Worker cloudWorker = new Worker();
+        cloudWorker.setId(new ObjectId());
+        cloudWorker.setProcessId("agent-cloud-static");
+        cloudWorker.setCustomId("tenant-cloud");
+        cloudWorker.setUserId("u-cloud");
+        cloudWorker.setSingletonLock("cloud-fixed-env-lock");
+        cloudWorker.setStartTime(1_000L);
+        mongo.ops().insert(cloudWorker);
+
+        KeyPair kp1 = AgentThrottleSignature.generateKeyPair();
+        String pub1 = AgentThrottleSignature.encodePublicKey(kp1.getPublic());
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-cloud-static")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW)
+                .publicKey(pub1)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kp1.getPrivate(), AgentThrottleSignature.capabilityPayload("agent-cloud-static", FIXED_NOW, pub1)))
+                .build(), tenantCaller);
+
+        KeyPair kp2 = AgentThrottleSignature.generateKeyPair();
+        String pub2 = AgentThrottleSignature.encodePublicKey(kp2.getPublic());
+        // Same singletonLock AND same startTime -> rejected without rotation signature
+        assertEquals(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED, assertThrows(BizException.class,
+                () -> guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                        .agentId("agent-cloud-static")
+                        .throttleSupported(true)
+                        .meterVersion(ThrottleConstants.METER_VERSION)
+                        .supportedTaskKinds(Set.of("sync", "migrate"))
+                        .reportedAt(FIXED_NOW + 500L)
+                        .publicKey(pub2)
+                        .registrationSignature(AgentThrottleSignature.sign(
+                                kp2.getPrivate(), AgentThrottleSignature.capabilityPayload("agent-cloud-static", FIXED_NOW + 500L, pub2)))
+                        .build(), tenantCaller)).getErrorCode());
+
+        // Process restarts with same env singletonLock ("cloud-fixed-env-lock"), advancing Worker.startTime via singleton-lock handshake
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(cloudWorker.getId())),
+                new org.springframework.data.mongodb.core.query.Update().set("startTime", 2_000L),
+                Worker.class);
+        assertNotNull(guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-cloud-static")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW + 1_000L)
+                .publicKey(pub2)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kp2.getPrivate(), AgentThrottleSignature.capabilityPayload("agent-cloud-static", FIXED_NOW + 1_000L, pub2)))
+                .build(), tenantCaller));
+        assertEquals(pub2, guardService.getAgentPublicKey("agent-cloud-static"));
+
+        // 2. Running task enables throttling (lazy activation), then stops or restarts BEFORE Agent pulls delta / materializes runtime
+        TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
+        ObjectId lazyTaskOid = MongoUtils.toObjectId("65f000000000000000000991");
+        String lazyTaskId = lazyTaskOid.toHexString();
+        TaskDto lazyTask = new TaskDto();
+        lazyTask.setId(lazyTaskOid);
+        lazyTask.setSyncType("migrate");
+        lazyTask.setType("initial_sync+cdc");
+        lazyTask.setStatus(TaskDto.STATUS_RUNNING);
+        lazyTask.setAgentId("agent-cloud-static");
+        lazyTask.setCustomId("tenant-cloud");
+        lazyTask.setUserId("u-cloud");
+        UserDetail opUser = mock(UserDetail.class);
+        when(opUser.isRoot()).thenReturn(true);
+        when(mockTaskSvc.checkExistById(eq(lazyTaskOid), eq(opUser))).thenReturn(lazyTask);
+        policyService.setTaskService(mockTaskSvc);
+
+        policyService.updatePolicy("migrate", lazyTaskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(0L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build(), opUser);
+        assertTrue(TaskThrottleExecutionGuardService.isUnmaterializedLazyActivation(guardService.findPolicyByTaskId(lazyTaskId)));
+
+        // Engine restarts / heartbeat times out before runtime ever materialized -> must NOT block reschedule or restart!
+        assertFalse(guardService.shouldBlockTimeoutReschedule(lazyTask));
+        TaskThrottleExecutionGuardService.AuthorizationDecision restarted =
+                guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static");
+        assertTrue(restarted.allowed());
+        assertEquals(2L, restarted.runEpoch());
+
+        // Now simulate materialized runtime (lazyActivatedAt == 0 on authorized epoch=2) -> missing stop evidence MUST block!
+        assertFalse(TaskThrottleExecutionGuardService.isUnmaterializedLazyActivation(guardService.findPolicyByTaskId(lazyTaskId)));
+        assertTrue(guardService.shouldBlockTimeoutReschedule(lazyTask));
+        assertFalse(guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static").allowed());
+    }
+
     private void registerCompatibleAgent(String agentId) {
         KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
         String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());

@@ -559,50 +559,61 @@ public class TaskRestartSchedule {
                     return true;
                 }
                 TaskThrottleExecutionGuardService.AuthorizationDecision decision = null;
-                if (taskThrottleExecutionGuardService != null) {
-                    decision = taskThrottleExecutionGuardService.authorizeStartOrTakeover(taskDto, taskDto.getAgentId());
-                    if (!decision.allowed()) {
-                        logSkipReschedule("restartInCloud", taskDto, "throttle_guard_blocked:" + decision.errorCode());
-                        return true;
-                    }
-                    if (decision.protectedRun()) {
-                        Update attrUpdate = new Update()
-                                .set("attrs.throttleRunEpoch", decision.runEpoch())
-                                .set("attrs.throttleProtected", true)
-                                .set("attrs.throttlePolicy", decision.policy());
-                        Map<String, Object> taskAttrs = taskDto.getAttrs();
-                        if (taskAttrs == null) {
-                            taskAttrs = new HashMap<>();
-                            taskDto.setAttrs(taskAttrs);
-                        }
-                        taskAttrs.put("throttleRunEpoch", decision.runEpoch());
-                        taskAttrs.put("throttleProtected", true);
-                        taskAttrs.put("throttlePolicy", decision.policy());
-                        taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
-                    } else {
-                        Map<String, Object> existingAttrs = taskDto.getAttrs();
-                        if (existingAttrs != null
-                                && (existingAttrs.containsKey("throttleRunEpoch")
-                                || existingAttrs.containsKey("throttleProtected")
-                                || existingAttrs.containsKey("throttlePolicy"))) {
-                            Update unsetUpdate = new Update()
-                                    .unset("attrs.throttleRunEpoch")
-                                    .unset("attrs.throttleProtected")
-                                    .unset("attrs.throttlePolicy");
-                            existingAttrs.remove("throttleRunEpoch");
-                            existingAttrs.remove("throttleProtected");
-                            existingAttrs.remove("throttlePolicy");
-                            taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
-                        }
-                    }
-                }
+                boolean startMsgSent = false;
+                boolean epochReleased = false;
                 try {
+                    if (taskThrottleExecutionGuardService != null) {
+                        decision = taskThrottleExecutionGuardService.authorizeStartOrTakeover(taskDto, taskDto.getAgentId());
+                        if (!decision.allowed()) {
+                            logSkipReschedule("restartInCloud", taskDto, "throttle_guard_blocked:" + decision.errorCode());
+                            return true;
+                        }
+                        if (decision.protectedRun()) {
+                            Update attrUpdate = new Update()
+                                    .set("attrs.throttleRunEpoch", decision.runEpoch())
+                                    .set("attrs.throttleProtected", true)
+                                    .set("attrs.throttlePolicy", decision.policy());
+                            Map<String, Object> taskAttrs = taskDto.getAttrs();
+                            if (taskAttrs == null) {
+                                taskAttrs = new HashMap<>();
+                                taskDto.setAttrs(taskAttrs);
+                            }
+                            taskAttrs.put("throttleRunEpoch", decision.runEpoch());
+                            taskAttrs.put("throttleProtected", true);
+                            taskAttrs.put("throttlePolicy", decision.policy());
+                            com.mongodb.client.result.UpdateResult attrUpdateResult =
+                                    taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
+                            if (attrUpdateResult != null && attrUpdateResult.getMatchedCount() == 0L) {
+                                releaseCloudRestartEpochIfNeeded(
+                                        decision, taskId.toHexString(), taskDto.getAgentId(),
+                                        "Cloud restart task no longer matched during throttle attrs update");
+                                epochReleased = true;
+                                return true;
+                            }
+                        } else {
+                            Map<String, Object> existingAttrs = taskDto.getAttrs();
+                            if (existingAttrs != null
+                                    && (existingAttrs.containsKey("throttleRunEpoch")
+                                    || existingAttrs.containsKey("throttleProtected")
+                                    || existingAttrs.containsKey("throttlePolicy"))) {
+                                Update unsetUpdate = new Update()
+                                        .unset("attrs.throttleRunEpoch")
+                                        .unset("attrs.throttleProtected")
+                                        .unset("attrs.throttlePolicy");
+                                existingAttrs.remove("throttleRunEpoch");
+                                existingAttrs.remove("throttleProtected");
+                                existingAttrs.remove("throttlePolicy");
+                                taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
+                            }
+                        }
+                    }
                     taskScheduleService.sendStartMsg(taskId.toHexString(), taskDto.getAgentId(), user);
+                    startMsgSent = true;
                 } catch (RuntimeException ex) {
-                    if (taskThrottleExecutionGuardService != null && decision != null && decision.protectedRun()) {
-                        taskThrottleExecutionGuardService.releaseUnstartedEpoch(
-                                taskId.toHexString(), decision.runEpoch(), taskDto.getAgentId(),
-                                "Cloud restart sendStartMsg failed: " + ex.getMessage());
+                    if (!startMsgSent && !epochReleased) {
+                        releaseCloudRestartEpochIfNeeded(
+                                decision, taskId.toHexString(), taskDto.getAgentId(),
+                                "Cloud restart failed before start message sent: " + ex.getMessage());
                     }
                     throw ex;
                 }
@@ -610,6 +621,22 @@ public class TaskRestartSchedule {
             }
         }
         return false;
+    }
+
+    private void releaseCloudRestartEpochIfNeeded(
+            TaskThrottleExecutionGuardService.AuthorizationDecision decision,
+            String taskId,
+            String agentId,
+            String reason) {
+        if (taskThrottleExecutionGuardService == null || decision == null || !decision.protectedRun()) {
+            return;
+        }
+        try {
+            taskThrottleExecutionGuardService.releaseUnstartedEpoch(taskId, decision.runEpoch(), agentId, reason);
+        } catch (RuntimeException releaseEx) {
+            log.warn("Failed to release unstarted cloud restart epoch {} for task {} ({}): {}",
+                    decision.runEpoch(), taskId, reason, releaseEx.getMessage());
+        }
     }
 
     private List<Worker> getUserWorkList(boolean isCloud, Map<String, List<Worker>> userWorkerMap, String userId) {

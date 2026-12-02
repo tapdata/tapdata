@@ -333,6 +333,14 @@ class CdcTableDmlSampleCacheTest {
         assertEquals(SampleQuality.ACCUMULATING, afterIdle.getSampleQuality(),
                 "After idle expiry clears group samples, lowTrafficCovered must reset so first new sample reports ACCUMULATING");
 
+        // Low-traffic single sample covering >= half refresh window (3s >= 2.5s) promotes to VALID without re-sampling cold-start!
+        idleClock.advanceSeconds(3);
+        BatchMeteringResult afterHalfWindow = idleMeter.meterCdcBatch("ep", List.of(ev), null, false);
+        assertEquals(0L, afterHalfWindow.getSampleCount(),
+                "Single sample after half refresh window must reuse warm estimate instead of repeating priority-1 cold-start sampling");
+        assertEquals(SampleQuality.VALID, afterHalfWindow.getSampleQuality(),
+                "Single sample covering >= half refresh window must transition from ACCUMULATING to VALID");
+
         // #4: >= 40 due groups sorted concurrently while another thread updates snapshots must never throw TimSort IAE
         MutableClock concClock = new MutableClock();
         CdcTableDmlSampleCache concCache = new CdcTableDmlSampleCache(

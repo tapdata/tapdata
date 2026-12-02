@@ -676,5 +676,25 @@ public class TaskRestartScheduleTest {
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleRunEpoch"));
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleProtected"));
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttlePolicy"));
+
+        // MatchedCount == 0 on attrs update (e.g. task concurrently deleted) releases advanced epoch without sending start msg
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(3L, policyDto));
+        when(taskService.update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+        Boolean handledMissing = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledMissing);
+        verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(3L), eq("agent-cloud-1"), anyString());
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+
+        // Exception during attrs update also releases advanced epoch
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(4L, policyDto));
+        when(taskService.update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenThrow(new RuntimeException("mongo write failure"));
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user));
+        verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(4L), eq("agent-cloud-1"), anyString());
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
     }
 }

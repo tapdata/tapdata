@@ -1204,7 +1204,46 @@ public class TaskThrottleRuntime {
                 .build();
     }
 
+    public boolean hasActiveTargetWriters() {
+        for (AtomicInteger count : activeTargetWriters.values()) {
+            if (count != null && count.get() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Halts new quota admissions and waits up to {@code timeoutMillis} for in-flight target writes to drain.
+     *
+     * @return {@code true} if all tracked target writers settled to zero within the deadline.
+     */
+    public boolean awaitActiveWritersSettled(long timeoutMillis) {
+        controller.shutdown();
+        inFlightBudget.cancelWaiting();
+        backpressureSignal.signalDrainProgress();
+        if (!hasActiveTargetWriters()) {
+            return true;
+        }
+        if (timeoutMillis <= 0L) {
+            return !hasActiveTargetWriters();
+        }
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (hasActiveTargetWriters() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(Math.min(25L, Math.max(1L, deadline - System.currentTimeMillis())));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        return !hasActiveTargetWriters();
+    }
+
     public List<TaskThrottleTelemetrySample> snapshotAndRollTelemetry() {
+        long nowNanos = clock.nanoTime();
+        inputMeter.getCdcSampleCache().markLowTrafficWindowCovered(nowNanos);
+        outputMeter.getCdcSampleCache().markLowTrafficWindowCovered(nowNanos);
         pendingCriticalTelemetryFlush.set(false);
         return aggregator.snapshotAndRollWindow();
     }

@@ -429,6 +429,14 @@ public class TaskThrottleTelemetryAndRankingService {
                 liveBatch.add(sample);
             }
             if (!liveBatch.isEmpty()) {
+                if (mongo != null && policy != null && authorizedEpoch > 0L && policy.getLazyActivatedAt() > 0L) {
+                    mongo.updateFirst(
+                            Query.query(Criteria.where("_id").is(policy.getId())
+                                    .and("currentRunEpoch").is(authorizedEpoch)
+                                    .and("lazyActivatedAt").gt(0L)),
+                            new Update().set("lazyActivatedAt", 0L),
+                            TaskThrottlePolicyEntity.class);
+                }
                 if (mongo != null) {
                     upsertPersistedLiveStatusBatch(taskId, liveBatch, authorizedEpoch, nowUtc);
                 } else {

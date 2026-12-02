@@ -316,16 +316,33 @@ public final class CdcTableDmlSampleCache {
      */
     public void markLowTrafficWindowCovered(long nowNanos) {
         ConfigState cfg = this.configState.get();
+        long halfWindowNanos = cfg.refreshIntervalNanos() / 2L;
         for (GroupSlot slot : groups.values()) {
-            slot.snapshot.updateAndGet(prev -> {
-                List<SampleEntry> active = pruneExpired(prev.samples, nowNanos, cfg.refreshIntervalNanos());
-                if (active.size() == 1 && (nowNanos - active.get(0).sampledAtNanos()) >= cfg.refreshIntervalNanos() / 2) {
-                    return new GroupSnapshot(active, prev.lastSampledAtNanos, prev.lastAccessedAtNanos,
-                            prev.lastProbeAtNanos, prev.pendingMutationSample, prev.pendingMutationDirection, true);
+            promoteSingleSampleIfHalfWindowCovered(slot, nowNanos, cfg.refreshIntervalNanos(), halfWindowNanos);
+        }
+    }
+
+    private static GroupSnapshot promoteSingleSampleIfHalfWindowCovered(
+            GroupSlot slot,
+            long nowNanos,
+            long refreshIntervalNanos,
+            long halfWindowNanos) {
+        return slot.snapshot.updateAndGet(prev -> {
+            List<SampleEntry> active = pruneExpired(prev.samples, nowNanos, refreshIntervalNanos);
+            if (active.isEmpty()) {
+                if (!prev.samples.isEmpty() || prev.lowTrafficCovered) {
+                    return new GroupSnapshot(List.of(), prev.lastSampledAtNanos, prev.lastAccessedAtNanos,
+                            prev.lastProbeAtNanos, null, 0, false);
                 }
                 return prev;
-            });
-        }
+            }
+            if (active.size() == 1 && !prev.lowTrafficCovered
+                    && (nowNanos - active.get(0).sampledAtNanos()) >= halfWindowNanos) {
+                return new GroupSnapshot(active, prev.lastSampledAtNanos, prev.lastAccessedAtNanos,
+                        prev.lastProbeAtNanos, prev.pendingMutationSample, prev.pendingMutationDirection, true);
+            }
+            return prev;
+        });
     }
 
     public BatchMeteringResult estimateBatch(
@@ -380,6 +397,7 @@ public final class CdcTableDmlSampleCache {
             slots.add(slot);
         }
 
+        long halfWindowNanos = cfg.refreshIntervalNanos() / 2L;
         List<CandidateEvaluation> candidates = new ArrayList<>();
         boolean hasColdStartCandidate = false;
         for (int i = 0; i < batchGroups.size(); i++) {
@@ -388,7 +406,8 @@ public final class CdcTableDmlSampleCache {
             if (slot == null || g.getEvents().isEmpty()) {
                 continue;
             }
-            GroupSnapshot snap = slot.snapshot.get();
+            GroupSnapshot snap = promoteSingleSampleIfHalfWindowCovered(
+                    slot, nowNanos, cfg.refreshIntervalNanos(), halfWindowNanos);
             List<SampleEntry> valid = pruneExpired(snap.samples, nowNanos, cfg.refreshIntervalNanos());
             if (valid.isEmpty()) {
                 hasColdStartCandidate = true;

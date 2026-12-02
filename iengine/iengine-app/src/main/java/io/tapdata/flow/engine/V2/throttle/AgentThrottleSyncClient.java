@@ -9,6 +9,7 @@ import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -91,6 +92,7 @@ public class AgentThrottleSyncClient {
             AgentThrottleCapabilities capabilities = registry.buildCapabilities();
             Map<String, Object> payload = OBJECT_MAPPER.convertValue(capabilities, MAP_TYPE);
             clientMongoOperator.postOne(payload, RESOURCE_CAPABILITIES, Object.class);
+            registry.acknowledgeCapabilitiesRegistered(capabilities.getPublicKey());
             lastCapabilityRegisteredAtMs = System.currentTimeMillis();
             return true;
         } catch (Exception e) {
@@ -260,12 +262,26 @@ public class AgentThrottleSyncClient {
     }
 
     public void flushPendingStopEvidences() {
-        if (clientMongoOperator == null) {
+        if (clientMongoOperator == null || registry == null) {
             return;
         }
-        List<TaskThrottleStopEvidenceDto> list = registry.drainPendingStopEvidences();
+        List<TaskThrottleStopEvidenceDto> list = registry.snapshotPendingStopEvidences();
         for (TaskThrottleStopEvidenceDto evidence : list) {
             reportStopEvidence(evidence);
         }
+    }
+
+    @PreDestroy
+    public void shutdownGracefully() {
+        if (registry == null) {
+            return;
+        }
+        registry.shutdownAllActiveRuntimes(2_000L, "Agent graceful shutdown");
+        if (clientMongoOperator != null) {
+            flushPendingReceipts();
+            flushTelemetrySamples();
+            flushPendingStopEvidences();
+        }
+        registry.persistPendingStopEvidences();
     }
 }

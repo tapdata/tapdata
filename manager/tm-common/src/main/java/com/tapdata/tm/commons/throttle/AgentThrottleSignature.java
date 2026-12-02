@@ -8,6 +8,7 @@ import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.Signature;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
 
@@ -35,6 +36,27 @@ public final class AgentThrottleSignature {
             return null;
         }
         return Base64.getEncoder().encodeToString(publicKey.getEncoded());
+    }
+
+    public static String encodePrivateKey(PrivateKey privateKey) {
+        if (privateKey == null) {
+            return null;
+        }
+        return Base64.getEncoder().encodeToString(privateKey.getEncoded());
+    }
+
+    public static KeyPair restoreKeyPair(String publicKeyBase64, String privateKeyBase64) {
+        PublicKey publicKey = decodePublicKey(publicKeyBase64);
+        PrivateKey privateKey = decodePrivateKey(privateKeyBase64);
+        if (publicKey == null || privateKey == null) {
+            return null;
+        }
+        String probe = "SELF_CHECK";
+        String sig = sign(privateKey, probe);
+        if (!verify(encodePublicKey(publicKey), probe, sig)) {
+            return null;
+        }
+        return new KeyPair(publicKey, privateKey);
     }
 
     public static boolean isValidPublicKey(String publicKeyBase64) {
@@ -105,6 +127,18 @@ public final class AgentThrottleSignature {
         try {
             byte[] decoded = Base64.getDecoder().decode(publicKeyBase64.trim());
             return KeyFactory.getInstance(ALGORITHM).generatePublic(new X509EncodedKeySpec(decoded));
+        } catch (GeneralSecurityException | IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private static PrivateKey decodePrivateKey(String privateKeyBase64) {
+        if (privateKeyBase64 == null || privateKeyBase64.isBlank()) {
+            return null;
+        }
+        try {
+            byte[] decoded = Base64.getDecoder().decode(privateKeyBase64.trim());
+            return KeyFactory.getInstance(ALGORITHM).generatePrivate(new PKCS8EncodedKeySpec(decoded));
         } catch (GeneralSecurityException | IllegalArgumentException ex) {
             return null;
         }

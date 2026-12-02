@@ -1,5 +1,7 @@
 package io.tapdata.flow.engine.V2.throttle;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
 import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
@@ -14,6 +16,14 @@ import io.tapdata.observable.metric.throttle.MonotonicClock;
 import io.tapdata.observable.metric.throttle.ThrottleAggregatorRegistry;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyPair;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -21,6 +31,7 @@ import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -37,10 +48,28 @@ public class TaskThrottleRuntimeRegistry {
     private static final AtomicReference<TaskThrottleRuntimeRegistry> INSTANCE =
             new AtomicReference<>(new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM));
 
+    private static final ObjectMapper PERSIST_MAPPER = new ObjectMapper();
+    private static final TypeReference<List<TaskThrottleStopEvidenceDto>> STOP_EVIDENCE_LIST_TYPE = new TypeReference<>() {
+    };
+    private static final String IDENTITY_FILE_NAME = "agent-identity.properties";
+    private static final String PENDING_STOP_EVIDENCE_FILE_NAME = "pending-stop-evidences.json";
+
+    private record KeyIdentityState(
+            KeyPair keyPair,
+            String publicKeyBase64,
+            String previousPublicKeyBase64,
+            String pendingRotationSignature) {
+        static KeyIdentityState fresh() {
+            KeyPair kp = AgentThrottleSignature.generateKeyPair();
+            return new KeyIdentityState(kp, AgentThrottleSignature.encodePublicKey(kp.getPublic()), null, null);
+        }
+    }
+
     private final MonotonicClock clock;
     private final AgentMemoryBudgetPool agentMemoryPool;
-    private final KeyPair agentKeyPair = AgentThrottleSignature.generateKeyPair();
-    private final String agentPublicKeyBase64 = AgentThrottleSignature.encodePublicKey(agentKeyPair.getPublic());
+    private final AtomicReference<KeyIdentityState> identityState = new AtomicReference<>(KeyIdentityState.fresh());
+    private final AtomicReference<Path> persistenceDir = new AtomicReference<>();
+    private final Object persistenceLock = new Object();
     private final ConcurrentHashMap<String, TaskThrottleRuntime> activeRuntimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RunningTaskMeta> runningTasks = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> maxSampleSeqByTaskEpoch = new ConcurrentHashMap<>();
@@ -94,6 +123,7 @@ public class TaskThrottleRuntimeRegistry {
         synchronized (telemetryQueueLock) {
             pendingTelemetryByTask.clear();
         }
+        persistenceDir.set(null);
         cdcSampleConfigVersion = 0L;
         cdcSampleRefreshIntervalSeconds = ThrottleConstants.DEFAULT_CDC_SAMPLE_REFRESH_INTERVAL_SECONDS;
         lastDeltaCursor = 0L;
@@ -310,7 +340,98 @@ public class TaskThrottleRuntimeRegistry {
     }
 
     public String getAgentPublicKeyBase64() {
-        return agentPublicKeyBase64;
+        return identityState.get().publicKeyBase64();
+    }
+
+    public List<String> getActiveTaskIds() {
+        return new ArrayList<>(activeRuntimes.keySet());
+    }
+
+    /**
+     * Binds local state persistence under {@code <workDir>/.tapdata-throttle/<agentId>/}:
+     * reuses persisted Ed25519 identity across JVM restarts (preventing key-mismatch lockouts when
+     * {@code singletonLock} is static) and reloads any offline graceful stop evidences queued before exit.
+     */
+    public void configurePersistence(String configuredAgentId, Path workDir) {
+        if (configuredAgentId != null && !configuredAgentId.isBlank()) {
+            this.agentId = configuredAgentId.trim();
+        }
+        if (workDir == null) {
+            return;
+        }
+        Path stateDir = workDir.resolve(".tapdata-throttle").resolve(sanitizePathSegment(this.agentId));
+        synchronized (persistenceLock) {
+            try {
+                Files.createDirectories(stateDir);
+                persistenceDir.set(stateDir);
+                loadOrPersistIdentityLocked(stateDir);
+                loadPersistedStopEvidencesLocked(stateDir);
+            } catch (IOException | RuntimeException ex) {
+                logger.warn("Failed to initialize throttle local persistence at {}: {}", stateDir, ex.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Explicitly rotates the Agent's Ed25519 key pair, signing the key-rotation payload with the previous
+     * private key so TM accepts the replacement while {@code singletonLock} remains active.
+     */
+    public String rotateKeyPair() {
+        synchronized (persistenceLock) {
+            KeyIdentityState prev = identityState.get();
+            KeyPair nextKp = AgentThrottleSignature.generateKeyPair();
+            String nextPub = AgentThrottleSignature.encodePublicKey(nextKp.getPublic());
+            String rotSig = AgentThrottleSignature.sign(
+                    prev.keyPair().getPrivate(),
+                    AgentThrottleSignature.keyRotationPayload(this.agentId, prev.publicKeyBase64(), nextPub));
+            KeyIdentityState rotated = new KeyIdentityState(nextKp, nextPub, prev.publicKeyBase64(), rotSig);
+            identityState.set(rotated);
+            Path dir = persistenceDir.get();
+            if (dir != null) {
+                persistIdentityLocked(dir, rotated);
+            }
+            return nextPub;
+        }
+    }
+
+    public void acknowledgeCapabilitiesRegistered(String registeredPublicKey) {
+        if (registeredPublicKey == null || registeredPublicKey.isBlank()) {
+            return;
+        }
+        synchronized (persistenceLock) {
+            KeyIdentityState cur = identityState.get();
+            if (registeredPublicKey.equals(cur.publicKeyBase64()) && cur.pendingRotationSignature() != null) {
+                KeyIdentityState settled = new KeyIdentityState(cur.keyPair(), cur.publicKeyBase64(), null, null);
+                identityState.set(settled);
+                Path dir = persistenceDir.get();
+                if (dir != null) {
+                    persistIdentityLocked(dir, settled);
+                }
+            }
+        }
+    }
+
+    /**
+     * Gracefully drains and closes all active runtimes on JVM/Spring shutdown, queuing signed
+     * {@code AGENT_GRACEFUL_STOP} evidences and persisting them to disk if configured.
+     */
+    public List<TaskThrottleStopEvidenceDto> shutdownAllActiveRuntimes(long settleTimeoutMillis, String note) {
+        List<TaskThrottleStopEvidenceDto> generated = new ArrayList<>();
+        String effectiveNote = (note == null || note.isBlank()) ? "Agent graceful shutdown" : note;
+        for (String taskId : new ArrayList<>(activeRuntimes.keySet())) {
+            TaskThrottleRuntime runtime = activeRuntimes.get(taskId);
+            if (runtime == null) {
+                continue;
+            }
+            boolean settled = runtime.awaitActiveWritersSettled(settleTimeoutMillis);
+            unregisterRunningTask(taskId);
+            TaskThrottleStopEvidenceDto ev = closeRuntime(taskId, settled, effectiveNote);
+            if (ev != null && runtime.isProtectedRun()) {
+                generated.add(ev);
+            }
+        }
+        persistPendingStopEvidences();
+        return generated;
     }
 
     public TaskThrottleStopEvidenceDto signStopEvidence(TaskThrottleStopEvidenceDto evidence) {
@@ -318,7 +439,7 @@ public class TaskThrottleRuntimeRegistry {
             return null;
         }
         String payload = AgentThrottleSignature.stopEvidencePayload(evidence);
-        evidence.setAgentSignature(AgentThrottleSignature.sign(agentKeyPair.getPrivate(), payload));
+        evidence.setAgentSignature(AgentThrottleSignature.sign(identityState.get().keyPair().getPrivate(), payload));
         return evidence;
     }
 
@@ -341,7 +462,7 @@ public class TaskThrottleRuntimeRegistry {
                 removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note));
         recordSampleSeqHighWater(taskId, removed.getRunKey().getRunEpoch(), removed.getAggregator().getCurrentSampleSeq());
         if (removed.isProtectedRun()) {
-            pendingStopEvidences.offer(evidence);
+            requeueStopEvidence(evidence);
         }
         return evidence;
     }
@@ -505,6 +626,10 @@ public class TaskThrottleRuntimeRegistry {
                 && a.getPolicyVersion() == b.getPolicyVersion();
     }
 
+    public List<TaskThrottleStopEvidenceDto> snapshotPendingStopEvidences() {
+        return new ArrayList<>(pendingStopEvidences);
+    }
+
     public List<TaskThrottleStopEvidenceDto> drainPendingStopEvidences() {
         List<TaskThrottleStopEvidenceDto> list = new ArrayList<>();
         TaskThrottleStopEvidenceDto item;
@@ -518,6 +643,11 @@ public class TaskThrottleRuntimeRegistry {
         if (evidence == null) {
             return;
         }
+        requeueStopEvidenceInMemory(evidence);
+        persistPendingStopEvidences();
+    }
+
+    private void requeueStopEvidenceInMemory(TaskThrottleStopEvidenceDto evidence) {
         String ref = evidence.getEvidenceRef();
         String taskId = evidence.getTaskId();
         for (TaskThrottleStopEvidenceDto existing : pendingStopEvidences) {
@@ -552,6 +682,7 @@ public class TaskThrottleRuntimeRegistry {
         if (ref != null) {
             pendingStopEvidences.removeIf(item -> ref.equals(item.getEvidenceRef()));
         }
+        persistPendingStopEvidences();
     }
 
     public void requeueTelemetry(Map<String, List<TaskThrottleTelemetrySample>> failedTelemetry) {
@@ -637,9 +768,10 @@ public class TaskThrottleRuntimeRegistry {
 
     public AgentThrottleCapabilities buildCapabilities() {
         long reportedAt = Math.max(1L, clock.currentTimeMillis());
+        KeyIdentityState keyState = identityState.get();
         String regSig = AgentThrottleSignature.sign(
-                agentKeyPair.getPrivate(),
-                AgentThrottleSignature.capabilityPayload(agentId, reportedAt, agentPublicKeyBase64));
+                keyState.keyPair().getPrivate(),
+                AgentThrottleSignature.capabilityPayload(agentId, reportedAt, keyState.publicKeyBase64()));
         return AgentThrottleCapabilities.builder()
                 .schemaVersion(1)
                 .agentId(agentId)
@@ -651,8 +783,133 @@ public class TaskThrottleRuntimeRegistry {
                 .cdcSampleConfigVersion(cdcSampleConfigVersion)
                 .cdcSampleRefreshIntervalSeconds(cdcSampleRefreshIntervalSeconds)
                 .reportedAt(reportedAt)
-                .publicKey(agentPublicKeyBase64)
+                .publicKey(keyState.publicKeyBase64())
                 .registrationSignature(regSig)
+                .previousKeyRotationSignature(keyState.pendingRotationSignature())
                 .build();
+    }
+
+    public void persistPendingStopEvidences() {
+        Path dir = persistenceDir.get();
+        if (dir == null) {
+            return;
+        }
+        synchronized (persistenceLock) {
+            Path currentDir = persistenceDir.get();
+            if (currentDir == null) {
+                return;
+            }
+            Path target = currentDir.resolve(PENDING_STOP_EVIDENCE_FILE_NAME);
+            List<TaskThrottleStopEvidenceDto> snapshot = new ArrayList<>(pendingStopEvidences);
+            try {
+                if (snapshot.isEmpty()) {
+                    Files.deleteIfExists(target);
+                    return;
+                }
+                Files.createDirectories(currentDir);
+                Path tmp = currentDir.resolve(PENDING_STOP_EVIDENCE_FILE_NAME + ".tmp");
+                byte[] bytes = PERSIST_MAPPER.writeValueAsBytes(snapshot);
+                Files.write(tmp, bytes);
+                restrictOwnerOnlyPermissions(tmp);
+                atomicMoveWithFallback(tmp, target);
+            } catch (IOException | RuntimeException ex) {
+                logger.warn("Failed to persist pending throttle stop evidences to {}: {}", target, ex.getMessage());
+            }
+        }
+    }
+
+    private void loadOrPersistIdentityLocked(Path stateDir) throws IOException {
+        Path idFile = stateDir.resolve(IDENTITY_FILE_NAME);
+        if (Files.isRegularFile(idFile)) {
+            Properties props = new Properties();
+            try (InputStream in = Files.newInputStream(idFile)) {
+                props.load(in);
+            }
+            String pub = props.getProperty("publicKey");
+            String priv = props.getProperty("privateKey");
+            KeyPair restored = AgentThrottleSignature.restoreKeyPair(pub, priv);
+            if (restored != null) {
+                String prevPub = blankToNull(props.getProperty("previousPublicKey"));
+                String rotSig = blankToNull(props.getProperty("pendingRotationSignature"));
+                identityState.set(new KeyIdentityState(
+                        restored,
+                        AgentThrottleSignature.encodePublicKey(restored.getPublic()),
+                        prevPub,
+                        rotSig));
+                return;
+            }
+            logger.warn("Corrupted throttle agent identity file at {}, regenerating new key pair", idFile);
+        }
+        persistIdentityLocked(stateDir, identityState.get());
+    }
+
+    private void persistIdentityLocked(Path stateDir, KeyIdentityState state) {
+        Path target = stateDir.resolve(IDENTITY_FILE_NAME);
+        try {
+            Files.createDirectories(stateDir);
+            Properties props = new Properties();
+            props.setProperty("publicKey", state.publicKeyBase64());
+            props.setProperty("privateKey", AgentThrottleSignature.encodePrivateKey(state.keyPair().getPrivate()));
+            if (state.previousPublicKeyBase64() != null) {
+                props.setProperty("previousPublicKey", state.previousPublicKeyBase64());
+            }
+            if (state.pendingRotationSignature() != null) {
+                props.setProperty("pendingRotationSignature", state.pendingRotationSignature());
+            }
+            Path tmp = stateDir.resolve(IDENTITY_FILE_NAME + ".tmp");
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                props.store(out, "TapData Agent Throttle Ed25519 Identity");
+            }
+            restrictOwnerOnlyPermissions(tmp);
+            atomicMoveWithFallback(tmp, target);
+        } catch (IOException | RuntimeException ex) {
+            logger.warn("Failed to persist throttle agent identity to {}: {}", target, ex.getMessage());
+        }
+    }
+
+    private void loadPersistedStopEvidencesLocked(Path stateDir) {
+        Path file = stateDir.resolve(PENDING_STOP_EVIDENCE_FILE_NAME);
+        if (!Files.isRegularFile(file)) {
+            return;
+        }
+        try {
+            List<TaskThrottleStopEvidenceDto> loaded = PERSIST_MAPPER.readValue(file.toFile(), STOP_EVIDENCE_LIST_TYPE);
+            if (loaded != null) {
+                for (TaskThrottleStopEvidenceDto ev : loaded) {
+                    if (ev != null) {
+                        requeueStopEvidenceInMemory(ev);
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException ex) {
+            logger.warn("Failed to load persisted throttle stop evidences from {}: {}", file, ex.getMessage());
+        }
+    }
+
+    private static void restrictOwnerOnlyPermissions(Path path) {
+        try {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-------"));
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // Non-POSIX filesystem (e.g., Windows)
+        }
+    }
+
+    private static void atomicMoveWithFallback(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException ex) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static String sanitizePathSegment(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "unknown-agent";
+        }
+        return raw.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+    }
+
+    private static String blankToNull(String val) {
+        return (val == null || val.isBlank()) ? null : val.trim();
     }
 }

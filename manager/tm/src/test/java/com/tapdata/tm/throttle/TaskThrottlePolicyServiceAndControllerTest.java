@@ -747,9 +747,8 @@ class TaskThrottlePolicyServiceAndControllerTest {
         racingService.setExecutionGuardService(guardService);
         racingService.setTelemetryAndRankingService(telemetryService);
 
-        // User enables CDC on v1 -> first CAS sees stale epoch=0 and fails cleanly instead of overwriting epoch=2!
-        // Refreshing the snapshot preserves epoch=2 and agent-new while still updating desiredVersion -> 2.
-        runningTask.setAgentId("agent-new");
+        // User enables CDC on v1 while TaskDto still reflects stale agent-old -> first CAS sees stale epoch=0 and fails cleanly.
+        // Retry MUST keep concurrently authorized epoch=2, agent-new, and pubNew rather than overwriting back to agent-old!
         TaskThrottlePolicyView v2 = racingService.updatePolicy("migrate", taskOid.toHexString(),
                 updateReq(1L, Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(80L).build())),
                 user);

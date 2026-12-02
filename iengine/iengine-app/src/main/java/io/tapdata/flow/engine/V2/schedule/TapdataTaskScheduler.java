@@ -186,9 +186,15 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	@PostConstruct
 	public void init() {
 		instanceNo = (String) configCenter.getConfig(ConfigurationCenter.AGENT_ID);
-		TaskThrottleRuntimeRegistry.getInstance().setAgentId(instanceNo);
+		Object rawWorkDir = configCenter.getConfig(ConfigurationCenter.WORK_DIR);
+		String configuredWorkDir = rawWorkDir instanceof String dirStr && StringUtils.isNotBlank(dirStr)
+				? dirStr.trim()
+				: System.getProperty("user.dir", ".");
+		TaskThrottleRuntimeRegistry.getInstance().configurePersistence(
+				instanceNo, java.nio.file.Paths.get(configuredWorkDir));
 		if (agentThrottleSyncClient != null) {
 			agentThrottleSyncClient.ensureCapabilitiesRegistered(true);
+			agentThrottleSyncClient.flushPendingStopEvidences();
 		}
 		logger.info("[Task scheduler] instance no: {}", instanceNo);
 
@@ -201,6 +207,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			try {
 				if (agentThrottleSyncClient != null) {
 					agentThrottleSyncClient.ensureCapabilitiesRegistered(true);
+					agentThrottleSyncClient.flushPendingStopEvidences();
 				}
 				scanAndInternalStopRescheduledTasks();
 			} catch (Exception e) {
@@ -1587,6 +1594,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		logger.info("Shutting down TapdataTaskScheduler resources");
 		destroying = true;
 		startsWaitingForCacheCleanup.clear();
+		shutdownActiveThrottleRuntimesOnDestroy();
 
 		// 关闭引擎启动任务调度器
 		if (engineStartTaskScheduler != null && !engineStartTaskScheduler.isShutdown()) {
@@ -1614,6 +1622,28 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		}
 
 		logger.info("TapdataTaskScheduler resources cleanup completed");
+	}
+
+	protected void shutdownActiveThrottleRuntimesOnDestroy() {
+		try {
+			TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
+			for (String taskId : registry.getActiveTaskIds()) {
+				TaskClient<TaskDto> client = taskClientMap == null ? null : taskClientMap.get(taskId);
+				if (client != null && client.isRunning()) {
+					try {
+						client.stop();
+					} catch (Exception stopEx) {
+						logger.warn("Stop running task {} during scheduler shutdown failed: {}", taskId, stopEx.getMessage());
+					}
+				}
+			}
+			registry.shutdownAllActiveRuntimes(5_000L, "Engine graceful shutdown");
+			if (agentThrottleSyncClient != null) {
+				agentThrottleSyncClient.shutdownGracefully();
+			}
+		} catch (Exception ex) {
+			logger.warn("Shutdown active throttle runtimes on scheduler destroy failed: {}", ex.getMessage());
+		}
 	}
 
 	public List<TaskDto> getRunningTaskInfos() {
