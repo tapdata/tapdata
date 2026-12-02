@@ -7,6 +7,8 @@ import com.tapdata.tm.audit.AuditAction;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.utils.MessageUtil;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
@@ -42,7 +44,16 @@ import java.util.Locale;
 @Setter(onMethod_ = {@Autowired})
 @Slf4j
 public class WebHookController extends BaseController {
+    static final String WEBHOOK_PERMISSION = "v2_alarm_settings_menu";
+
     WebHookService<WebHookInfoVo> webHookService;
+    ModuleAccess moduleAccess;
+
+    private UserDetail requireWebhookAccess() {
+        UserDetail user = getLoginUser();
+        moduleAccess.require(user, WEBHOOK_PERMISSION);
+        return user;
+    }
 
     @Operation(summary = "find all web hook info of current user")
     @GetMapping("list")
@@ -51,30 +62,32 @@ public class WebHookController extends BaseController {
     )
                                                                            @RequestParam(value = "filter", required = false) String filterJson,
                                                                            HttpServletRequest request) {
+        UserDetail user = requireWebhookAccess();
         Locale locale = WebUtils.getLocale(request);
-        return success(webHookService.list(parseFilter(filterJson), getLoginUser(), locale));
+        return success(webHookService.list(parseFilter(filterJson), user, locale));
     }
 
     @Operation(summary = "create a web hook info")
     @PostMapping("create")
     @Audited(value = AuditAction.WEBHOOK_CREATE, objectId = "#result?.id", objectName = "#dto.hookName")
     public ResponseMessage<WebHookInfoVo> create(@RequestBody WebHookInfoDto dto, HttpServletRequest request) {
+        UserDetail user = requireWebhookAccess();
         Locale locale = WebUtils.getLocale(request);
         dto.setLocale(locale);
-        return success(webHookService.create(dto, getLoginUser()));
+        return success(webHookService.create(dto, user));
     }
 
     @Operation(summary = "find web hook info by hook id")
     @GetMapping("{id}")
     public ResponseMessage<WebHookInfoVo> findWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        return success(webHookService.findWebHookByHookId(hookId, getLoginUser()));
+        return success(webHookService.findWebHookByHookId(hookId, requireWebhookAccess()));
     }
 
     @Operation(summary = "update web hook info")
     @PostMapping("update")
     @Audited(value = AuditAction.WEBHOOK_UPDATE, objectId = "#dto.id", objectName = "#dto.hookName")
     public ResponseMessage<WebHookInfoVo> update(@RequestBody WebHookInfoDto dto) {
-        return success(webHookService.update(dto, getLoginUser()));
+        return success(webHookService.update(dto, requireWebhookAccess()));
     }
 
 
@@ -82,7 +95,7 @@ public class WebHookController extends BaseController {
     @PostMapping("closeOne/{id}")
     @Audited(value = AuditAction.WEBHOOK_DISABLE, objectId = "#hookId")
     public ResponseMessage<WebHookInfoVo> closeOneWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        List<WebHookInfoVo> closed = webHookService.close(new String[]{hookId}, getLoginUser());
+        List<WebHookInfoVo> closed = webHookService.close(new String[]{hookId}, requireWebhookAccess());
         if (closed.isEmpty()) {
             return success(null);
         }
@@ -93,7 +106,7 @@ public class WebHookController extends BaseController {
     @PostMapping("close")
     @Audited(value = AuditAction.WEBHOOK_DISABLE, objectId = "#ids")
     public ResponseMessage<List<WebHookInfoVo>> closeWebHookByHookIds(@RequestParam(value = "ids") String[] ids) {
-        return success(webHookService.close(ids, getLoginUser()));
+        return success(webHookService.close(ids, requireWebhookAccess()));
     }
 
 
@@ -101,7 +114,7 @@ public class WebHookController extends BaseController {
     @PostMapping("re-open-one/{id}")
     @Audited(value = AuditAction.WEBHOOK_ENABLE, objectId = "#hookId")
     public ResponseMessage<WebHookInfoVo> reOpenOne(@PathVariable(value = "id") String hookId) {
-        List<WebHookInfoVo> closed = webHookService.reOpen(new String[]{hookId}, getLoginUser());
+        List<WebHookInfoVo> closed = webHookService.reOpen(new String[]{hookId}, requireWebhookAccess());
         if (closed.isEmpty()) {
             return failed("webhook.reOpen.failed");
         }
@@ -112,7 +125,7 @@ public class WebHookController extends BaseController {
     @PostMapping("re-open")
     @Audited(value = AuditAction.WEBHOOK_ENABLE, objectId = "#ids")
     public ResponseMessage<List<WebHookInfoVo>> reOpenAll(@RequestParam(value = "ids") String[] ids) {
-        return success(webHookService.reOpen(ids, getLoginUser()));
+        return success(webHookService.reOpen(ids, requireWebhookAccess()));
     }
 
 
@@ -120,7 +133,7 @@ public class WebHookController extends BaseController {
     @DeleteMapping("deleteOne/{id}")
     @Audited(value = AuditAction.WEBHOOK_DELETE, objectId = "#hookId")
     public ResponseMessage<Void> deleteOneWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        webHookService.delete(new String[]{hookId}, getLoginUser());
+        webHookService.delete(new String[]{hookId}, requireWebhookAccess());
         return success();
     }
 
@@ -128,7 +141,7 @@ public class WebHookController extends BaseController {
     @DeleteMapping("delete")
     @Audited(value = AuditAction.WEBHOOK_DELETE, objectId = "#ids")
     public ResponseMessage<Void> deleteWebHookByHookIds(@RequestParam(value = "ids") String[] ids) {
-        webHookService.delete(ids, getLoginUser());
+        webHookService.delete(ids, requireWebhookAccess());
         return success();
     }
 
@@ -136,7 +149,7 @@ public class WebHookController extends BaseController {
     @PostMapping("ping")
     @Audited(value = AuditAction.WEBHOOK_TEST, objectName = "#webHookEvent.hookName")
     public ResponseMessage<HookOneHistoryDto> ping(@RequestBody WebHookInfoDto webHookEvent) {
-        ResponseMessage<HookOneHistoryDto> success = success(webHookService.ping(webHookEvent, getLoginUser()));
+        ResponseMessage<HookOneHistoryDto> success = success(webHookService.ping(webHookEvent, requireWebhookAccess()));
         success.setMessage(MessageUtil.getMessage("webhook.ping.succeed"));
         return success;
     }

@@ -4,7 +4,9 @@ package com.tapdata.tm.webhook.controller;
 import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.utils.MessageUtil;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
@@ -36,6 +38,7 @@ class WebHookControllerTest {
     WebHookService<WebHookInfoVo> webHookService;
     WebHookAdapterService webHookAdapter;
     WebHookHttpUtilService webHookHttpUtil;
+    ModuleAccess moduleAccess;
     UserDetail user;
 
     @BeforeEach
@@ -45,9 +48,12 @@ class WebHookControllerTest {
         webHookService = mock(WebHookService.class);
         webHookHttpUtil = mock(WebHookHttpUtilService.class);
         webHookAdapter = mock(WebHookAdapterService.class);
+        moduleAccess = mock(ModuleAccess.class);
 
         doCallRealMethod().when(webHookController).setWebHookService(webHookService);
+        doCallRealMethod().when(webHookController).setModuleAccess(moduleAccess);
         webHookController.setWebHookService(webHookService);
+        webHookController.setModuleAccess(moduleAccess);
 
         when(webHookController.getLoginUser()).thenReturn(user);
     }
@@ -238,6 +244,16 @@ class WebHookControllerTest {
             verify(webHookService).ping(dto, user);
             verify(webHookController).ping(dto);
         }
+    }
+
+    @Test
+    void testReOpenOneRejectsWhenModuleAccessDenied() {
+        org.mockito.Mockito.doThrow(new BizException("NotAuthorized"))
+                .when(moduleAccess).require(user, WebHookController.WEBHOOK_PERMISSION);
+        when(webHookController.reOpenOne("id")).thenCallRealMethod();
+        BizException ex = Assertions.assertThrows(BizException.class, () -> webHookController.reOpenOne("id"));
+        Assertions.assertEquals("NotAuthorized", ex.getErrorCode());
+        org.mockito.Mockito.verifyNoInteractions(webHookService);
     }
 
 }
