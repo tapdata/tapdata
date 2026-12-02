@@ -1569,7 +1569,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 			}
 
 			@Override
-			public void onWindowObserved(String tableName, long currentSequence, long headSequence, long tailSequence, long eventTimestampMs, int ttlDays) {
+			public void onWindowObserved(String tableName, long currentSequence, long headSequence, long tailSequence, long logWriteTimestampMs, int ttlDays) {
 				TaskThrottleRuntime throttleRuntime = activeRuntime();
 				if (throttleRuntime == null) {
 					return;
@@ -1581,11 +1581,11 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 							"Share CDC sequence " + currentSequence + " fell behind ringbuffer head " + headSequence);
 					return;
 				}
-				if (eventTimestampMs > 0L) {
+				if (logWriteTimestampMs > 0L) {
 					long ttlSeconds = Math.max(1L, ttlDays > 0 ? ttlDays : 3L) * 86_400L;
-					long lagSec = Math.max(0L, (System.currentTimeMillis() - eventTimestampMs) / 1000L);
-					double usedRatio = Math.min(1.0d, (double) lagSec / ttlSeconds);
-					long remainSec = Math.max(0L, ttlSeconds - lagSec);
+					long retentionAgeSec = Math.max(0L, (System.currentTimeMillis() - logWriteTimestampMs) / 1000L);
+					double usedRatio = Math.min(1.0d, (double) retentionAgeSec / ttlSeconds);
+					long remainSec = Math.max(0L, ttlSeconds - retentionAgeSec);
 					throttleRuntime.getLogRetentionMonitor().assessKnownWindow(
 							partKey, String.valueOf(currentSequence), usedRatio, remainSec,
 							600L, 0.0d, 0.0d, Math.max(0L, tailSequence - currentSequence));

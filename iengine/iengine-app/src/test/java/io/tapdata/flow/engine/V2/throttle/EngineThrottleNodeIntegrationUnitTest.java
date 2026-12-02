@@ -1401,12 +1401,12 @@ class EngineThrottleNodeIntegrationUnitTest {
         registry.drainPendingReceipts();
         registry.drainPendingStopEvidences();
 
-        // R8-1: Running task first receives all-disabled policy (epoch=0 placeholder), then enables phase (epoch=1)
+        // R8-1: Running task first opens an unprotected epoch=0 placeholder runtime, then upgrades to protected epoch=1
         String taskId = "65f00000000000000000r801";
         registry.registerRunningTask(taskId, "tenant-r8", "migrate", Map.of("src-1", java.util.Set.of("tgt-1")));
         try {
-            EnumMap<ThrottlePhase, ThrottlePhaseLimit> disabledPhases = new EnumMap<>(ThrottlePhase.class);
-            disabledPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).eventsPerSec(50L).build());
+            EnumMap<ThrottlePhase, ThrottlePhaseLimit> initialEnabledPhases = new EnumMap<>(ThrottlePhase.class);
+            initialEnabledPhases.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build());
             AgentThrottleDeltaResponse deltaV1 = AgentThrottleDeltaResponse.builder()
                     .cursor(101L)
                     .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
@@ -1421,7 +1421,7 @@ class EngineThrottleNodeIntegrationUnitTest {
                                     .taskKind("migrate")
                                     .taskId(taskId)
                                     .desiredVersion(1L)
-                                    .phases(disabledPhases)
+                                    .phases(initialEnabledPhases)
                                     .build())
                             .build()))
                     .build();
@@ -1717,6 +1717,90 @@ class EngineThrottleNodeIntegrationUnitTest {
         } finally {
             reg.closeRuntime(taskId, true, "cleanup");
             reg.drainPendingStopEvidences();
+        }
+    }
+
+    @Test
+    void unprotectedDisabledPolicyDirectiveNeverReopensRuntimeAndRetentionUsesWriteTimestamp() {
+        TaskThrottleRuntimeRegistry reg = TaskThrottleRuntimeRegistry.getInstance();
+        reg.setAgentId("agent-disabled-check");
+        String taskId = "65f000000000000000000914";
+        reg.registerRunningTask(taskId, "t1", "migrate");
+        try {
+            // 1. After user disables all phases & restarts unprotected, delta carries protectedRun=false & all phases disabled -> MUST NOT open runtime
+            EnumMap<ThrottlePhase, ThrottlePhaseLimit> allDisabled = new EnumMap<>(ThrottlePhase.class);
+            allDisabled.put(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(false).build());
+            allDisabled.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).build());
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(20L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(2L).protectedRun(false).fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("t1").taskKind("migrate").taskId(taskId).desiredVersion(3L).phases(allDisabled).build())
+                            .build()))
+                    .build());
+            assertNull(reg.getActive(taskId),
+                    "Unprotected directive with all phases disabled must NOT open a throttle runtime on restarted unthrottled task");
+
+            // 2. Also must not open runtime for unprotected directive with empty phases
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(21L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(2L).protectedRun(false).fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("t1").taskKind("migrate").taskId(taskId).desiredVersion(4L).phases(Map.of()).build())
+                            .build()))
+                    .build());
+            assertNull(reg.getActive(taskId));
+
+            // 3. Re-enabling a phase opens runtime normally
+            EnumMap<ThrottlePhase, ThrottlePhaseLimit> reEnabled = new EnumMap<>(ThrottlePhase.class);
+            reEnabled.put(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(80L).build());
+            reg.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(22L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("migrate").taskId(taskId)
+                            .authorizedRunEpoch(2L).protectedRun(true).fenced(false)
+                            .policy(TaskThrottlePolicyDto.builder()
+                                    .tenantId("t1").taskKind("migrate").taskId(taskId).desiredVersion(5L).phases(reEnabled).build())
+                            .build()))
+                    .build());
+            TaskThrottleRuntime opened = reg.getActive(taskId);
+            assertNotNull(opened, "Enabled/protected directive must open throttle runtime");
+
+            // 4. ShareCdcRetentionListener: missing write timestamp (<=0) marks UNKNOWN rather than false CRITICAL_90; fresh write timestamp marks NORMAL
+            ObjectId oid = new ObjectId(taskId);
+            TaskDto taskDto = new TaskDto();
+            taskDto.setId(oid);
+            taskDto.setSyncType("migrate");
+            taskDto.setType("initial_sync+cdc");
+            com.tapdata.tm.commons.dag.nodes.DatabaseNode srcNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+            srcNode.setId("src-ret-1");
+            DataProcessorContext ctx = DataProcessorContext.newBuilder().withTaskDto(taskDto).withNode(srcNode).build();
+            io.tapdata.flow.engine.V2.sharecdc.ShareCdcRetentionListener listener =
+                    new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode(ctx) {
+                        io.tapdata.flow.engine.V2.sharecdc.ShareCdcRetentionListener expose() {
+                            return createLazyShareCdcRetentionListener();
+                        }
+                    }.expose();
+
+            listener.onWindowObserved("orders", 100L, 50L, 200L, 0L, 3);
+            assertEquals(com.tapdata.tm.commons.throttle.LogPositionStatus.UNKNOWN,
+                    opened.getLogRetentionMonitor().worstStatus(),
+                    "Missing ringbuffer write timestamp must report UNKNOWN instead of false CRITICAL_90");
+
+            long recentWriteMs = System.currentTimeMillis() - 60_000L;
+            listener.onWindowObserved("orders", 101L, 50L, 200L, recentWriteMs, 3);
+            assertEquals(com.tapdata.tm.commons.throttle.LogPositionStatus.NORMAL,
+                    opened.getLogRetentionMonitor().worstStatus(),
+                    "Recent ringbuffer write timestamp within TTL must report NORMAL");
+        } finally {
+            reg.closeRuntime(taskId, true, "cleanup");
+            reg.unregisterRunningTask(taskId);
+            reg.drainPendingStopEvidences();
+            reg.drainPendingReceipts();
         }
     }
 

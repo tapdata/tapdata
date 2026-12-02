@@ -6,7 +6,14 @@ package io.tapdata.flow.engine.V2.sharecdc;
  */
 public interface ShareCdcRetentionListener {
 
-    void onWindowObserved(String tableName, long currentSequence, long headSequence, long tailSequence, long eventTimestampMs, int ttlDays);
+    /**
+     * Reports an observed share-CDC ringbuffer retention window.
+     *
+     * @param logWriteTimestampMs ringbuffer write/ingest timestamp in epoch milliseconds
+     *                            (e.g. {@code _ts * 1000L}), NOT the source event's referenceTime;
+     *                            pass {@code <= 0} when the storage does not expose write time.
+     */
+    void onWindowObserved(String tableName, long currentSequence, long headSequence, long tailSequence, long logWriteTimestampMs, int ttlDays);
 
     void onPositionExpired(String tableName, long failedSequence, String reason);
 

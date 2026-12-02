@@ -9,6 +9,7 @@ import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.commons.throttle.ThrottleDimension;
+import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
 import io.tapdata.observable.metric.throttle.MonotonicClock;
 import io.tapdata.observable.metric.throttle.ThrottleAggregatorRegistry;
 import org.springframework.stereotype.Component;
@@ -323,14 +324,17 @@ public class TaskThrottleRuntimeRegistry {
     private void applySingleDirective(AgentThrottleDeltaResponse.TaskDirective directive) {
         TaskThrottleRuntime runtime = activeRuntimes.get(directive.getTaskId());
         if (runtime == null || runtime.isClosed()) {
-            if (!directive.isFenced() && directive.getPolicy() != null) {
+            TaskThrottlePolicyDto incomingPolicy = directive.getPolicy();
+            if (!directive.isFenced()
+                    && incomingPolicy != null
+                    && (directive.isProtectedRun() || hasEnabledPhase(incomingPolicy))) {
                 RunningTaskMeta meta = runningTasks.get(directive.getTaskId());
                 if (meta != null) {
                     String tenantId = directive.getTenantId() != null ? directive.getTenantId() : meta.tenantId();
                     String taskKind = directive.getTaskKind() != null ? directive.getTaskKind() : meta.taskKind();
                     TaskThrottleRuntime opened = openRuntime(
                             new TaskRunKey(tenantId, taskKind, directive.getTaskId(), Math.max(0L, directive.getAuthorizedRunEpoch())),
-                            directive.getPolicy(),
+                            incomingPolicy,
                             directive.isProtectedRun()
                     );
                     if (meta.sourceToTargets() != null && !meta.sourceToTargets().isEmpty()) {
@@ -378,6 +382,19 @@ public class TaskThrottleRuntimeRegistry {
             TaskThrottleApplyReceipt receipt = runtime.applyPolicy(directivePolicy, agentId, null);
             pendingReceipts.offer(receipt);
         }
+    }
+
+    private static boolean hasEnabledPhase(TaskThrottlePolicyDto policy) {
+        var phases = policy != null ? policy.getPhases() : null;
+        if (phases == null || phases.isEmpty()) {
+            return false;
+        }
+        for (ThrottlePhaseLimit limit : phases.values()) {
+            if (limit != null && limit.isEnabled()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public List<TaskThrottleApplyReceipt> drainPendingReceipts() {
