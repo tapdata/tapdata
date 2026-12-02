@@ -91,15 +91,15 @@ class PartitionMetadataFailureTest {
     }
 
     @Test
-    void missingConnectorOutsideRestartIsReported() {
+    void missingConnectorOutsideRestartIsLoggedWithoutMetadataRetry() {
         TableMonitor monitor = newMonitor();
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
             captureScan(monitor).run();
-            TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
-                    () -> monitor.consume(result -> fail("Must report failure first")));
-            assertInstanceOf(IllegalStateException.class, failure.getCause());
+            assertDoesNotThrow(() -> monitor.consume(result -> {}));
+            verify((ObsLogger) ReflectionTestUtils.getField(monitor, "logger"))
+                    .warn(eq("Table monitor scan failed"), any(IllegalStateException.class));
         }
     }
 
@@ -131,7 +131,7 @@ class PartitionMetadataFailureTest {
         when(service.getConnectorNode("source")).thenReturn(node);
         doAnswer(call -> {
             monitor.setAssociateId("new-source");
-            throw new java.net.SocketException("old connection closed");
+            throw new TapPdkRunnerUnknownException(new java.net.SocketException("old connection closed"));
         }).when(monitor).monitor(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
@@ -147,7 +147,7 @@ class PartitionMetadataFailureTest {
         ConnectorNode node = mock(ConnectorNode.class);
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         when(service.getConnectorNode(anyString())).thenReturn(node);
-        doThrow(new java.net.SocketException("old failure")).doNothing().when(monitor).monitor(node);
+        doThrow(new TapPdkRunnerUnknownException(new java.net.SocketException("old failure"))).doNothing().when(monitor).monitor(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
             Runnable scan = captureScan(monitor);
@@ -161,10 +161,14 @@ class PartitionMetadataFailureTest {
     }
 
     @Test
-    void failureIsLoggedEvenWhenConsumerIsDetached() {
+    void failureIsLoggedEvenWhenConsumerIsDetached() throws Exception {
         TableMonitor monitor = newMonitor();
         ObsLogger logger = (ObsLogger) ReflectionTestUtils.getField(monitor, "logger");
         ConnectorNodeService service = mock(ConnectorNodeService.class);
+        ConnectorNode node = mock(ConnectorNode.class);
+        when(service.getConnectorNode("source")).thenReturn(node);
+        doThrow(new TapPdkRunnerUnknownException(new java.net.SocketException("Connection reset")))
+                .when(monitor).monitor(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
             Runnable scan = captureScan(monitor);
@@ -175,19 +179,35 @@ class PartitionMetadataFailureTest {
     }
 
     @Test
-    void scanErrorIsReportedInsteadOfKillingTheMonitor() throws Exception {
+    void nonPdkScanErrorsAreLoggedWithoutMetadataRetry() throws Exception {
         TableMonitor monitor = newMonitor();
         ConnectorNode node = mock(ConnectorNode.class);
         ConnectorNodeService service = mock(ConnectorNodeService.class);
         when(service.getConnectorNode("source")).thenReturn(node);
-        doThrow(new NoClassDefFoundError("io/tapdata/connector/PartitionTables"))
+        doThrow(new NoClassDefFoundError("io/tapdata/connector/PartitionTables"),
+                new java.util.regex.PatternSyntaxException("Invalid filter", "[", 0), new NullPointerException("connections"))
                 .when(monitor).monitor(node);
         try (MockedStatic<ConnectorNodeService> nodes = mockStatic(ConnectorNodeService.class)) {
             nodes.when(ConnectorNodeService::getInstance).thenReturn(service);
-            captureScan(monitor).run();
-            TableMonitor.MetadataQueryException failure = assertThrows(TableMonitor.MetadataQueryException.class,
-                    () -> monitor.consume(result -> fail("Must report the error first")));
-            assertInstanceOf(NoClassDefFoundError.class, failure.getCause());
+            Runnable scan = captureScan(monitor);
+            for (int i = 0; i < 3; i++) {
+                scan.run();
+                assertDoesNotThrow(() -> monitor.consume(result -> {}));
+            }
+            verify(monitor, times(3)).monitor(node);
+            verify((ObsLogger) ReflectionTestUtils.getField(monitor, "logger"), times(3))
+                    .warn(eq("Table monitor scan failed"), any(Throwable.class));
+        }
+    }
+
+    @Test
+    void pdkFailureWithoutMessageHasFallbackAndPreservesCause() {
+        for (String message : new String[] {null, "", "  "}) {
+            io.tapdata.exception.TapCodeException cause = new io.tapdata.exception.TapCodeException("test", message);
+            TableMonitor.MetadataQueryException failure = new TableMonitor.MetadataQueryException(cause);
+            assertEquals("TapCodeException", failure.getMessage());
+            assertEquals(cause.getCode(), failure.getCode());
+            assertSame(cause, failure.getCause());
         }
     }
 

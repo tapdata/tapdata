@@ -243,6 +243,8 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			} catch (Throwable exception) {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
+				} else if (CommonUtils.matchThrowable(exception, TapCodeException.class) == null) {
+					logger.warn("Table monitor scan failed", exception);
 				} else {
 					// A stopped connector can fail an in-flight scan during a normal restart.
 					if (!isConnectorRestarting() && Objects.equals(scanAssociateId, associateId)) {
@@ -351,7 +353,8 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 			super(pdkFailure == null ? TaskProcessorExCode_11.UNKNOWN_ERROR : pdkFailure.getCode(),
 					pdkFailure == null ? "Source table metadata query failed: "
 							+ (cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage())
-							: pdkFailure.getMessage(), cause);
+							: (pdkFailure.getMessage() == null || pdkFailure.getMessage().trim().isEmpty()
+							? pdkFailure.getClass().getSimpleName() : pdkFailure.getMessage()), cause);
 			if (pdkFailure != null) {
 				dynamicDescriptionParameters((Object[]) pdkFailure.getDynamicDescriptionParameters());
 			}
