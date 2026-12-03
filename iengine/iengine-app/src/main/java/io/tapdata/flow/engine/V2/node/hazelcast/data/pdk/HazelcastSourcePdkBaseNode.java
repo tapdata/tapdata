@@ -99,6 +99,7 @@ import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadFunction
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadMultiConnectionOneByOneFunctionProxy;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamic.proxy.StreamReadOneByOneFunctionProxy;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.DynamicAdjustMemoryContext;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.DynamicAdjustMemoryService;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.impl.DynamicAdjustMemoryImpl;
@@ -567,6 +568,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
 
             if (needDynamicTable) {
                 tableMonitor.withSyncSourcePartitionTableEnable(syncSourcePartitionTableEnable);
+                tableMonitor.setConnectorRestarting(this::isSourceRunnerRestarting);
                 this.newTables = new CopyOnWriteArrayList<>();
                 this.removeTables = new CopyOnWriteArrayList<>();
                 this.monitorManager.startMonitor(tableMonitor);
@@ -1001,10 +1003,12 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     protected void handleTableMonitorResult() {
+        if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
         Thread.currentThread().setName("Handle-Table-Monitor-Result-" + this.associateId);
+        Object tableMonitor = null;
         try {
             // Handle dynamic table change
-            Object tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
+            tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
             if (null == tableMonitor) {
                 tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
             }
@@ -1063,7 +1067,27 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 });
             }
         } catch (Throwable throwable) {
-            errorHandle(throwable, throwable.getMessage());
+            if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
+            try {
+                if (throwable instanceof TableMonitor.MetadataQueryException) {
+                    Runnable startRetry = () -> {};
+                    try {
+                        startRetry = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext())::start;
+                    } catch (Exception retryLookupFailure) {
+                        // Report anyway: without a retry window the scheduler stops the task with RUN_ERROR.
+                        logger.warn("Unable to resolve the task retry window, reporting the metadata error without retry", retryLookupFailure);
+                    }
+                    // The scheduler retries metadata failures in either phase within the configured retry window.
+                    errorHandle(throwable, throwable.getMessage(), startRetry);
+                    ((TableMonitor) tableMonitor).acknowledgeMetadataFailure(throwable);
+                } else {
+                    errorHandle(throwable, throwable.getMessage());
+                }
+            } catch (Exception reportingFailure) {
+                // An escaping exception permanently cancels scheduleAtFixedRate consumption.
+                logger.warn("Failed to report table monitor error", reportingFailure);
+                logger.warn("Original table monitor error", throwable);
+            }
         }
     }
 

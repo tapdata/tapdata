@@ -709,6 +709,11 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 	}
 
 	public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage) {
+		return errorHandle(throwable, errorMessage, () -> {});
+	}
+
+	/** Runs before stopping the job, only when the error is not skipped. */
+	public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage, Runnable beforeStop) {
 		if (null == clientMongoOperator) {
 			clientMongoOperator = initClientMongoOperator();
 		}
@@ -746,7 +751,10 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 			return null;
 		}
 		try {
-			if (globalErrorIsNull()) {
+			// A retained metadata failure may retry an interrupted error-reporting attempt.
+			if (globalErrorIsNull() || (currentEx instanceof io.tapdata.flow.engine.V2.monitor.impl.TableMonitor.MetadataQueryException
+					&& this.error == currentEx)) {
+				beforeStop.run();
 				this.error = currentEx;
 				getErrorMessage(errorMessage, currentEx);
 				saveErrorEvent(taskDto.getErrorEvents(), errorEvent.get(),taskDto.getId(),skipError);

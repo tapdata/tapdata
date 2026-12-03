@@ -701,7 +701,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 							logger.warn("Task status to error: {}", terminalMode);
 							TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
 							if (null != taskRetryService) {
-								TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry();
+								TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry(taskClient.getError());
 								if (taskRetryResult.isCanRetry()) {
 									boolean stop = taskClient.stop();
 									if (stop) {

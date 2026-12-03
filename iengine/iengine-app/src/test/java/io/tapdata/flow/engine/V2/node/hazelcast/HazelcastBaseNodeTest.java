@@ -14,7 +14,12 @@ import com.tapdata.entity.TapdataEvent;
 import com.tapdata.entity.task.config.TaskConfig;
 import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.entity.task.context.ProcessorBaseContext;
+import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryService;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryContext;
+import org.springframework.data.mongodb.core.query.Query;
 import com.tapdata.mongo.ClientMongoOperator;
+import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.mongo.HttpClientMongoOperator;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.DAGDataServiceImpl;
@@ -1532,6 +1537,74 @@ class HazelcastBaseNodeTest extends BaseHazelcastNodeTest {
 			assertNotNull(errorHandleException.getOriginalException());
 			assertEquals(ex, errorHandleException.getOriginalException());
 		}
+		@Test
+		void metadataMarkerSurvivesRealErrorHandlingAndReportingRetry() {
+			TaskDto retryTask = new TaskDto();
+			retryTask.setId(taskDto.getId());
+			retryTask.setType(TaskDto.TYPE_INITIAL_SYNC);
+			TaskRetryContext retryContext = ReflectionTestUtils.invokeMethod(TaskRetryContext.class, "create", retryTask, 60000L);
+			TaskRetryService retry = ReflectionTestUtils.invokeMethod(TaskRetryService.class, "create", retryContext);
+			ClientMongoOperator previous = ConnectorConstant.clientMongoOperator;
+			ConnectorConstant.clientMongoOperator = clientMongoOperator;
+			when(clientMongoOperator.findOne(any(Query.class), eq(ConnectorConstant.TASK_COLLECTION), eq(TaskDto.class))).thenReturn(retryTask);
+			Throwable socket = new java.net.SocketException("Connection reset");
+			TapCodeException pdkFailure = new TapCodeException("pdk-error", socket);
+			TableMonitor.MetadataQueryException failure = new TableMonitor.MetadataQueryException(pdkFailure);
+			Job job = mock(Job.class);
+			when(job.getStatus()).thenReturn(JobStatus.RUNNING);
+			// Fail after this.error is assigned: the next attempt must still publish to TaskClient.
+			doThrow(new IllegalStateException("temporary reporting failure")).doReturn(job)
+					.when(hazelcastBaseNode).getJetJob(taskDto);
+			TaskClient client = mock(TaskClient.class);
+			TapdataTaskScheduler scheduler = mock(TapdataTaskScheduler.class);
+			Map clients = mock(Map.class);
+			when(clients.get(taskDto.getId().toHexString())).thenReturn(client);
+			when(scheduler.getTaskClientMap()).thenReturn(clients);
+			try (MockedStatic<BeanUtil> beans = mockStatic(BeanUtil.class)) {
+				beans.when(() -> BeanUtil.getBean(TapdataTaskScheduler.class)).thenReturn(scheduler);
+				assertThrows(ErrorHandleException.class, () -> hazelcastBaseNode.errorHandle(failure, failure.getMessage(), retry::start));
+				Long started = retry.getStartRetryTimeMs();
+				assertSame(failure, hazelcastBaseNode.errorHandle(failure, failure.getMessage(), retry::start));
+				org.mockito.ArgumentCaptor<Throwable> reported = org.mockito.ArgumentCaptor.forClass(Throwable.class);
+				verify(client).error(reported.capture());
+				assertSame(failure, reported.getValue());
+				assertEquals(pdkFailure.getCode(), ((TapCodeException) reported.getValue()).getCode());
+				assertEquals(pdkFailure.getMessage(), reported.getValue().getMessage());
+				assertSame(socket, reported.getValue().getCause().getCause());
+				assertTrue(retry.canTaskRetry(reported.getValue()).isCanRetry());
+				assertEquals(started, retry.getStartRetryTimeMs());
+				verify(client).terminalMode(TerminalMode.ERROR);
+			} finally {
+				ConnectorConstant.clientMongoOperator = previous;
+			}
+		}
+
+		@Test
+		void retryCallbackRunsBeforeJobStop() {
+			Job job = mock(Job.class);
+			Runnable beforeStop = mock(Runnable.class);
+			doReturn(job).when(hazelcastBaseNode).getJetJob(taskDto);
+			hazelcastBaseNode.errorHandle(new RuntimeException("metadata failure"), "metadata failure", beforeStop);
+			org.mockito.InOrder order = inOrder(beforeStop, hazelcastBaseNode);
+			order.verify(beforeStop).run();
+			order.verify(hazelcastBaseNode).getJetJob(taskDto);
+		}
+
+		@Test
+		void skippedErrorDoesNotRunRetryCallback() {
+			Runnable beforeStop = mock(Runnable.class);
+			Assertions.assertNull(hazelcastBaseNode.errorHandle(new TapCodeException("1001", "error1"), "error1", beforeStop));
+			verifyNoInteractions(beforeStop);
+		}
+
+		@Test
+		void existingErrorDoesNotRunRetryCallback() {
+			ReflectionTestUtils.setField(hazelcastBaseNode, "error", new TapCodeException("1"));
+			Runnable beforeStop = mock(Runnable.class);
+			hazelcastBaseNode.errorHandle(new RuntimeException("metadata failure"), "metadata failure", beforeStop);
+			verifyNoInteractions(beforeStop);
+		}
+
 		@Test
 		void testErrorHandleSkip() {
 			TapCodeException tapCodeException = new TapCodeException("1001","error1");
