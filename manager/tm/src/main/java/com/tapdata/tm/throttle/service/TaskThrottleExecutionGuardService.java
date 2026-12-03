@@ -402,7 +402,10 @@ public class TaskThrottleExecutionGuardService {
         String targetPublicKey = hasEnabled ? getAgentPublicKey(targetAgentId) : null;
         if (policy.isProtectedRunActive()) {
             TaskThrottleStopEvidenceEntity evidence = findUnconsumedVerifiedEvidence(taskId, oldAgent, oldEpoch);
-            if (evidence == null && !isUnmaterializedLazyActivation(policy)) {
+            boolean taskStillActivelyRunning = TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())
+                    || TaskDto.STATUS_WAIT_RUN.equals(taskDto.getStatus());
+            boolean allowUnmaterializedRestart = !taskStillActivelyRunning && isUnmaterializedLazyActivation(policy);
+            if (evidence == null && !allowUnmaterializedRestart) {
                 updateStopGate(policy.getId(), TaskThrottlePolicyEntity.STOP_GATE_WAITING_EVIDENCE,
                         "Pending verified stop evidence for oldAgent=" + oldAgent + ", oldRunEpoch=" + oldEpoch);
                 return AuthorizationDecision.block(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED, "等待确认旧执行已停止");

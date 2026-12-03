@@ -839,14 +839,32 @@ class TaskThrottleExecutionGuardServiceTest {
                 .build(), opUser);
         assertTrue(TaskThrottleExecutionGuardService.isUnmaterializedLazyActivation(guardService.findPolicyByTaskId(lazyTaskId)));
 
-        // Engine restarts / heartbeat times out before runtime ever materialized -> must NOT block reschedule or restart!
+        // While task is still actively RUNNING (neither stopped nor heartbeat-timed-out), authorizeStartOrTakeover must NOT prematurely bump epoch=1!
+        assertFalse(guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static").allowed());
+        assertEquals(1L, guardService.findPolicyByTaskId(lazyTaskId).getCurrentRunEpoch());
+
+        // Case A: Task stopped before runtime materialized and re-enters SCHEDULING -> allowed to advance to epoch=2 without stop evidence!
+        lazyTask.setStatus(TaskDto.STATUS_SCHEDULING);
+        TaskThrottleExecutionGuardService.AuthorizationDecision afterStop =
+                guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static");
+        assertTrue(afterStop.allowed());
+        assertEquals(2L, afterStop.runEpoch());
+
+        // Case B: Simulate another lazy activation while RUNNING, then engine restarts / heartbeat times out -> shouldBlockTimeoutReschedule releases cleanly
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("taskId").is(lazyTaskId)),
+                new org.springframework.data.mongodb.core.query.Update()
+                        .set("lazyActivatedAt", FIXED_NOW)
+                        .set("lazyActivatedTargetVersion", 1L),
+                TaskThrottlePolicyEntity.class);
+        lazyTask.setStatus(TaskDto.STATUS_RUNNING);
         assertFalse(guardService.shouldBlockTimeoutReschedule(lazyTask));
         TaskThrottleExecutionGuardService.AuthorizationDecision restarted =
                 guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static");
         assertTrue(restarted.allowed());
-        assertEquals(2L, restarted.runEpoch());
+        assertEquals(3L, restarted.runEpoch());
 
-        // Now simulate materialized runtime (lazyActivatedAt == 0 on authorized epoch=2) -> missing stop evidence MUST block!
+        // Now simulate materialized runtime (lazyActivatedAt == 0 on authorized epoch=3) -> missing stop evidence MUST block!
         assertFalse(TaskThrottleExecutionGuardService.isUnmaterializedLazyActivation(guardService.findPolicyByTaskId(lazyTaskId)));
         assertTrue(guardService.shouldBlockTimeoutReschedule(lazyTask));
         assertFalse(guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static").allowed());
