@@ -99,7 +99,7 @@ class PartitionMetadataFailureTest {
             captureScan(monitor).run();
             assertDoesNotThrow(() -> monitor.consume(result -> {}));
             verify((ObsLogger) ReflectionTestUtils.getField(monitor, "logger"))
-                    .warn(eq("Table monitor scan failed"), any(IllegalStateException.class));
+                    .warn(eq("Table monitor scan failed: {}"), contains("java.lang.IllegalStateException: Source connector node is unavailable: source"));
         }
     }
 
@@ -174,7 +174,8 @@ class PartitionMetadataFailureTest {
             Runnable scan = captureScan(monitor);
             scan.run();
             scan.run();
-            verify(logger).warn(eq("Source table metadata query failed; awaiting task error handling"), any(Exception.class));
+            verify(logger).warn(eq("Source table metadata query failed; awaiting task error handling: {}"),
+                    contains("java.net.SocketException: Connection reset"));
         }
     }
 
@@ -195,8 +196,12 @@ class PartitionMetadataFailureTest {
                 assertDoesNotThrow(() -> monitor.consume(result -> {}));
             }
             verify(monitor, times(3)).monitor(node);
+            ArgumentCaptor<String> stack = ArgumentCaptor.forClass(String.class);
             verify((ObsLogger) ReflectionTestUtils.getField(monitor, "logger"), times(3))
-                    .warn(eq("Table monitor scan failed"), any(Throwable.class));
+                    .warn(eq("Table monitor scan failed: {}"), stack.capture());
+            assertTrue(stack.getAllValues().get(0).contains("java.lang.NoClassDefFoundError: io/tapdata/connector/PartitionTables"));
+            assertTrue(stack.getAllValues().get(1).contains("java.util.regex.PatternSyntaxException: Invalid filter"));
+            assertTrue(stack.getAllValues().get(2).contains("java.lang.NullPointerException: connections"));
         }
     }
 
