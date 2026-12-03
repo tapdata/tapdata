@@ -306,7 +306,7 @@ public class AccessTokenServiceImplTest {
             when(result.getDeletedCount()).thenReturn(1L);
             accessTokenServiceImpl.removeAccessTokenByAuthType(userId, authType);
             verify(userService, new Times(1)).loadUserById(userId);
-            verify(userLogService, new Times(1)).addUserLog(any(Modular.class), any(Operation.class), eq(null), anyString());
+            verify(userLogService, new Times(1)).addUserLog(eq(Modular.SYSTEM), eq(Operation.LOGOUT), isNull(), isNull(), eq(""), eq("单会话登录挤占"), eq(false));
         }
         @Test
         void testRemoveAccessTokenByAuthTypeWithEx() {
@@ -317,10 +317,10 @@ public class AccessTokenServiceImplTest {
             DeleteResult result = mock(DeleteResult.class);
             when(template.remove(any(Query.class), any(Class.class))).thenReturn(result);
             when(result.getDeletedCount()).thenReturn(1L);
-            doThrow(RuntimeException.class).when(userLogService).addUserLog(any(Modular.class), any(Operation.class), eq(null), anyString());
+            doThrow(RuntimeException.class).when(userLogService).addUserLog(eq(Modular.SYSTEM), eq(Operation.LOGOUT), isNull(), isNull(), eq(""), eq("单会话登录挤占"), eq(false));
             accessTokenServiceImpl.removeAccessTokenByAuthType(userId, authType);
             verify(userService, new Times(1)).loadUserById(userId);
-            verify(userLogService, new Times(1)).addUserLog(any(Modular.class), any(Operation.class), eq(null), anyString());
+            verify(userLogService, new Times(1)).addUserLog(eq(Modular.SYSTEM), eq(Operation.LOGOUT), isNull(), isNull(), eq(""), eq("单会话登录挤占"), eq(false));
         }
     }
 }

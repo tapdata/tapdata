@@ -117,6 +117,7 @@ class AuditCatalogEventsIT {
 		assertAudited("com.tapdata.tm.previewData.controller.PreviewDataController", "preview", AuditAction.DATA_PREVIEW);
 		assertAudited("com.tapdata.tm.system.api.controller.ApiDebugController", "debug", AuditAction.API_DEBUG);
 		assertAudited("com.tapdata.tm.user.controller.UserController", "revealAccessCode", AuditAction.USER_VIEW_ACCESS_CODE);
+		assertAudited("com.tapdata.tm.user.controller.UserController", "logout", AuditAction.LOGOUT);
 		assertAudited("com.tapdata.tm.application.controller.ApplicationController", "revealSecret", AuditAction.API_CLIENT_VIEW_SECRET);
 		assertAudited("com.tapdata.tm.role.controller.RoleController", "delete", AuditAction.ROLE_DELETE);
 		assertAudited("com.tapdata.tm.modules.controller.ModulesController", "generate", AuditAction.API_UPDATE);

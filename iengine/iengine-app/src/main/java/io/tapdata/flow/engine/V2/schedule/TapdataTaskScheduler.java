@@ -1006,7 +1006,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 							} else {
 								TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
 								if (null != taskRetryService) {
-									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry();
+									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry(taskClient.getError());
 									if (taskRetryResult.isCanRetry()) {
 										TaskDto taskDto = safeQueryTaskById(taskId);
 										RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
