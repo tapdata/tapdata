@@ -1,6 +1,7 @@
 package io.tapdata.flow.engine.V2.monitor.impl;
 
 import com.tapdata.constant.ExecutorUtil;
+import com.tapdata.constant.Log4jUtil;
 import com.tapdata.entity.Connections;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.Runnable.LoadSchemaRunner;
@@ -246,15 +247,15 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 				if (exception instanceof InterruptedException) {
 					Thread.currentThread().interrupt();
 				} else if (CommonUtils.matchThrowable(exception, TapCodeException.class) == null) {
-					logger.warn("Table monitor scan failed", exception);
+					logger.warn("Table monitor scan failed: {}", Log4jUtil.getStackString(exception));
 				} else {
 					// A stopped connector can fail an in-flight scan during a normal restart.
 					if (!isConnectorRestarting() && Objects.equals(scanAssociateId, associateId)) {
 						metadataFailure = new MetadataQueryException(exception);
 						metadataFailureAssociateId = scanAssociateId;
-						logger.warn("Source table metadata query failed; awaiting task error handling", exception);
+						logger.warn("Source table metadata query failed; awaiting task error handling: {}", Log4jUtil.getStackString(exception));
 					} else {
-						logger.info("Ignoring metadata query failure from a restarting or replaced connector: " + scanAssociateId, exception);
+						logger.info("Ignoring metadata query failure from a restarting or replaced connector: {}, {}", scanAssociateId, Log4jUtil.getStackString(exception));
 					}
 				}
 			} finally {
@@ -319,7 +320,7 @@ public class TableMonitor extends TaskMonitor<TableMonitor.TableResult> {
 						throw failure;
 					}
 					metadataFailure = null;
-					logger.info("Discarding metadata failure from replaced connector: " + metadataFailureAssociateId, failure);
+					logger.info("Discarding metadata failure from replaced connector: {}, {}", metadataFailureAssociateId, Log4jUtil.getStackString(failure));
 				}
 				consumer.accept(tableResult);
 				tableResult.clear();
