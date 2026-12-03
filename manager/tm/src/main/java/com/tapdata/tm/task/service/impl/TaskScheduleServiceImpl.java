@@ -151,25 +151,14 @@ public class TaskScheduleServiceImpl implements TaskScheduleService {
                 waitRunUpdate.set("checkMemoryHeap", false);
             }
             if (throttleDecision != null && throttleDecision.protectedRun()) {
-                waitRunUpdate.set("attrs.throttleRunEpoch", throttleDecision.runEpoch())
-                        .set("attrs.throttleProtected", true)
-                        .set("attrs.throttlePolicy", throttleDecision.policy());
-                if (taskDto.getAttrs() == null) {
-                    taskDto.setAttrs(new HashMap<>());
-                }
-                taskDto.getAttrs().put("throttleRunEpoch", throttleDecision.runEpoch());
-                taskDto.getAttrs().put("throttleProtected", true);
-                taskDto.getAttrs().put("throttlePolicy", throttleDecision.policy());
+                TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                        waitRunUpdate, taskDto, true, throttleDecision.runEpoch(), throttleDecision.policy());
             } else if (throttleDecision != null && !throttleDecision.protectedRun() && taskDto.getAttrs() != null
                     && (taskDto.getAttrs().containsKey("throttleRunEpoch")
                     || taskDto.getAttrs().containsKey("throttleProtected")
                     || taskDto.getAttrs().containsKey("throttlePolicy"))) {
-                waitRunUpdate.unset("attrs.throttleRunEpoch")
-                        .unset("attrs.throttleProtected")
-                        .unset("attrs.throttlePolicy");
-                taskDto.getAttrs().remove("throttleRunEpoch");
-                taskDto.getAttrs().remove("throttleProtected");
-                taskDto.getAttrs().remove("throttlePolicy");
+                TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                        waitRunUpdate, taskDto, false, 0L, null);
             }
             com.mongodb.client.result.UpdateResult waitRunUpdateResult = taskService.update(agentIdQuery, waitRunUpdate, user);
             if (waitRunUpdateResult != null && waitRunUpdateResult.getMatchedCount() == 0L) {

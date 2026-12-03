@@ -150,6 +150,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	private static final long ENGINE_START_PENDING_REFRESH_INTERVAL_MILLIS = 10_000L;
 	private static final long STARTUP_RESUME_BASE_BACKOFF_MILLIS = 5_000L;
 	private static final long STARTUP_RESUME_MAX_BACKOFF_MILLIS = 30_000L;
+	static final int DEFAULT_MAX_STARTUP_RESUME_RETRY_ATTEMPTS = 60;
 	private final LinkedBlockingQueue<TaskDto> engineStartTaskQueue = new LinkedBlockingQueue<>();
 	private final Map<String, TaskDto> engineStartPendingTaskMap = new ConcurrentHashMap<>();
 	private final Map<String, Integer> startupResumeRetryAttempts = new ConcurrentHashMap<>();
@@ -336,10 +337,15 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 						}
 					} finally {
 						engineStartPendingTaskMap.remove(taskId);
+						startupResumeRetryAttempts.remove(taskId);
 					}
 				} else if (taskOperation instanceof StopTaskOperation stopTaskOperation) {
 					Thread.currentThread().setName(String.format("Stop-Task-Operation-Handler-%s", stopTaskOperation.getTaskId()));
 					taskId = stopTaskOperation.getTaskId();
+					if (startupResumeRetryAttempts.remove(taskId) != null
+							|| isProtectedStartupResumeTask(engineStartPendingTaskMap.get(taskId))) {
+						engineStartPendingTaskMap.remove(taskId);
+					}
 					if (!taskLock.tryRun(taskId, () -> stopTask(taskId), 1L, TimeUnit.SECONDS)) {
 						logger.warn("Stop task {} failed because of task lock, will retry later", taskId);
 						Optional.ofNullable(ObsLoggerFactory.getInstance().getObsLogger(taskId))
@@ -600,14 +606,36 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			logger.info("Successfully started task: {} ({})", task.getName(), taskId);
 			return true;
 		}
+		if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
+			startupResumeRetryAttempts.remove(taskId);
+			engineStartPendingTaskMap.remove(taskId);
+			logger.info("Skipping queued startup resume for protected task {} ({}): already handled or running",
+					task.getName(), taskId);
+			return false;
+		}
+		long expectedRunEpoch = extractProtectedStartupEpoch(task);
+		if (expectedRunEpoch <= 0L) {
+			startupResumeRetryAttempts.remove(taskId);
+			engineStartPendingTaskMap.remove(taskId);
+			logger.warn("Skipped local startup resume for protected task {} ({}): invalid snapshot throttleRunEpoch={}",
+					task.getName(), taskId, expectedRunEpoch);
+			return false;
+		}
 		if (agentThrottleSyncClient == null) {
 			scheduleStartupResumeRetry(task, "agentThrottleSyncClient unavailable");
 			return false;
 		}
 		com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse resp =
-				agentThrottleSyncClient.authorizeStartupResume(taskId, resolveCurrentWorkerSingletonLock());
+				agentThrottleSyncClient.authorizeStartupResume(
+						taskId, expectedRunEpoch, resolveCurrentWorkerSingletonLock());
 		if (resp != null && resp.isAllowed()) {
 			startupResumeRetryAttempts.remove(taskId);
+			if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
+				engineStartPendingTaskMap.remove(taskId);
+				logger.info("Skipping re-authorized startup resume for protected task {} ({}): concurrently handled while awaiting TM",
+						task.getName(), taskId);
+				return false;
+			}
 			Map<String, Object> attrs = task.getAttrs() != null ? new HashMap<>(task.getAttrs()) : new HashMap<>();
 			if (resp.isProtectedRun()) {
 				attrs.put("throttleRunEpoch", resp.getRunEpoch());
@@ -643,6 +671,25 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		return attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
 	}
 
+	private static long extractProtectedStartupEpoch(TaskDto task) {
+		Map<String, Object> attrs = task != null ? task.getAttrs() : null;
+		if (attrs == null) {
+			return 0L;
+		}
+		Object raw = attrs.get("throttleRunEpoch");
+		if (raw instanceof Number num) {
+			return num.longValue();
+		}
+		if (raw != null) {
+			try {
+				return Long.parseLong(String.valueOf(raw).trim());
+			} catch (NumberFormatException ignored) {
+				return 0L;
+			}
+		}
+		return 0L;
+	}
+
 	protected String resolveCurrentWorkerSingletonLock() {
 		try {
 			String tag = com.tapdata.tm.worker.WorkerSingletonLock.getCurrentTag();
@@ -661,19 +708,35 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		return Math.min(STARTUP_RESUME_MAX_BACKOFF_MILLIS, STARTUP_RESUME_BASE_BACKOFF_MILLIS * (1L << shift));
 	}
 
+	protected int maxStartupResumeRetryAttempts() {
+		return DEFAULT_MAX_STARTUP_RESUME_RETRY_ATTEMPTS;
+	}
+
 	private void scheduleStartupResumeRetry(TaskDto task, String reason) {
 		if (destroying || task == null || task.getId() == null) {
 			return;
 		}
 		String taskId = task.getId().toHexString();
-		engineStartPendingTaskMap.putIfAbsent(taskId, task);
+		if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
+			startupResumeRetryAttempts.remove(taskId);
+			engineStartPendingTaskMap.remove(taskId);
+			return;
+		}
 		int attempt = startupResumeRetryAttempts.merge(taskId, 1, Integer::sum);
+		int maxAttempts = maxStartupResumeRetryAttempts();
+		if (attempt > maxAttempts) {
+			startupResumeRetryAttempts.remove(taskId);
+			engineStartPendingTaskMap.remove(taskId);
+			logger.error("Giving up local startup resume for protected task {} ({}) after {} transient failures (lastReason={}); releasing startup ping refresh so TM timeout guard can surface status",
+					task.getName(), taskId, maxAttempts, reason);
+			return;
+		}
 		long delayMs = computeStartupResumeBackoffMillis(attempt);
-		logger.warn("Deferring local startup resume for protected task {} ({}) on transient control-plane failure (attempt={}, retryInMs={}, reason={})",
-				task.getName(), taskId, attempt, delayMs, reason);
+		logger.warn("Deferring local startup resume for protected task {} ({}) on transient control-plane failure (attempt={}/{}, retryInMs={}, reason={})",
+				task.getName(), taskId, attempt, maxAttempts, delayMs, reason);
 		if (!engineStartTaskScheduler.isShutdown()) {
 			engineStartTaskScheduler.schedule(() -> {
-				if (!destroying && engineStartPendingTaskMap.containsKey(taskId)) {
+				if (!destroying && engineStartPendingTaskMap.containsKey(taskId) && getTaskClient(taskId) == null) {
 					engineStartTaskQueue.offer(task);
 				}
 			}, delayMs, TimeUnit.MILLISECONDS);

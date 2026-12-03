@@ -82,12 +82,14 @@ public final class AgentThrottleSignature {
     public static String resumeAuthorizePayload(
             String agentId,
             String taskId,
+            long expectedRunEpoch,
             String singletonLock,
             String processSessionId,
             long requestedAt) {
         return "RESUME|"
                 + normalize(agentId) + "|"
                 + normalize(taskId) + "|"
+                + expectedRunEpoch + "|"
                 + normalize(singletonLock) + "|"
                 + normalize(processSessionId) + "|"
                 + requestedAt;

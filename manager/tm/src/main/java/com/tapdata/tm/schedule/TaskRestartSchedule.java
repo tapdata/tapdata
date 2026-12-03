@@ -569,18 +569,8 @@ public class TaskRestartSchedule {
                             return true;
                         }
                         if (decision.protectedRun()) {
-                            Update attrUpdate = new Update()
-                                    .set("attrs.throttleRunEpoch", decision.runEpoch())
-                                    .set("attrs.throttleProtected", true)
-                                    .set("attrs.throttlePolicy", decision.policy());
-                            Map<String, Object> taskAttrs = taskDto.getAttrs();
-                            if (taskAttrs == null) {
-                                taskAttrs = new HashMap<>();
-                                taskDto.setAttrs(taskAttrs);
-                            }
-                            taskAttrs.put("throttleRunEpoch", decision.runEpoch());
-                            taskAttrs.put("throttleProtected", true);
-                            taskAttrs.put("throttlePolicy", decision.policy());
+                            Update attrUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                                    new Update(), taskDto, true, decision.runEpoch(), decision.policy());
                             com.mongodb.client.result.UpdateResult attrUpdateResult =
                                     taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
                             if (attrUpdateResult != null && attrUpdateResult.getMatchedCount() == 0L) {
@@ -596,13 +586,8 @@ public class TaskRestartSchedule {
                                     && (existingAttrs.containsKey("throttleRunEpoch")
                                     || existingAttrs.containsKey("throttleProtected")
                                     || existingAttrs.containsKey("throttlePolicy"))) {
-                                Update unsetUpdate = new Update()
-                                        .unset("attrs.throttleRunEpoch")
-                                        .unset("attrs.throttleProtected")
-                                        .unset("attrs.throttlePolicy");
-                                existingAttrs.remove("throttleRunEpoch");
-                                existingAttrs.remove("throttleProtected");
-                                existingAttrs.remove("throttlePolicy");
+                                Update unsetUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                                        new Update(), taskDto, false, 0L, null);
                                 taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
                             }
                         }

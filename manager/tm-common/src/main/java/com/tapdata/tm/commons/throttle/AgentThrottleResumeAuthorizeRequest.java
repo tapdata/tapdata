@@ -21,6 +21,7 @@ public class AgentThrottleResumeAuthorizeRequest implements Serializable {
 
     private String agentId;
     private String taskId;
+    private long expectedRunEpoch;
     private String singletonLock;
     private String processSessionId;
     private long requestedAt;

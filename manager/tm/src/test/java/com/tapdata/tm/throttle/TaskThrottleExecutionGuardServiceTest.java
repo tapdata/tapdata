@@ -1007,28 +1007,49 @@ class TaskThrottleExecutionGuardServiceTest {
         var staleP1Req = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
                 .agentId("agent-resume-a")
                 .taskId(resumeTaskId)
+                .expectedRunEpoch(1L)
                 .singletonLock("lock-p1")
                 .processSessionId("session-p1")
                 .requestedAt(FIXED_NOW + 1_500L)
                 .signature(AgentThrottleSignature.sign(
                         kpShared.getPrivate(),
-                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p1", "session-p1", FIXED_NOW + 1_500L)))
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 1L, "lock-p1", "session-p1", FIXED_NOW + 1_500L)))
                 .build();
         var staleP1Resp = agentController.resumeAuthorize(staleP1Req).getData();
         assertFalse(staleP1Resp.isAllowed(), "Superseded process P1 must be rejected even with shared persisted private key");
         assertFalse(staleP1Resp.isRetryable());
         assertEquals(1L, guardService.findPolicyByTaskId(resumeTaskId).getCurrentRunEpoch());
 
+        // [R3] Clock skew > 5m returns retryable=true so crash-restarted Agent recovers once NTP syncs
+        var skewedReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .expectedRunEpoch(1L)
+                .singletonLock("lock-p2")
+                .processSessionId("session-p2")
+                .requestedAt(FIXED_NOW + 600_000L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 1L, "lock-p2", "session-p2", FIXED_NOW + 600_000L)))
+                .build();
+        var skewedResp = agentController.resumeAuthorize(skewedReq).getData();
+        assertFalse(skewedResp.isAllowed());
+        assertTrue(skewedResp.isRetryable(), "Clock skew outside 5m window must be retryable rather than permanent");
+
         // Genuine process P2 calls resume-authorize -> advances epoch 1 -> 2 AND consumes savedEv1!
         var p2Req1 = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
                 .agentId("agent-resume-a")
                 .taskId(resumeTaskId)
+                .expectedRunEpoch(1L)
                 .singletonLock("lock-p2")
                 .processSessionId("session-p2")
                 .requestedAt(FIXED_NOW + 2_000L)
                 .signature(AgentThrottleSignature.sign(
                         kpShared.getPrivate(),
-                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p2", "session-p2", FIXED_NOW + 2_000L)))
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 1L, "lock-p2", "session-p2", FIXED_NOW + 2_000L)))
                 .build();
         var p2Resp1 = agentController.resumeAuthorize(p2Req1).getData();
         assertTrue(p2Resp1.isAllowed());
@@ -1043,7 +1064,51 @@ class TaskThrottleExecutionGuardServiceTest {
                 "After local resume consumes old stop evidence, heartbeat timeout MUST block takeover to agent-b");
         assertFalse(guardService.authorizeStartOrTakeover(runningTask, "agent-b").allowed());
 
-        // [Case 2] Crash restart (NO stop evidence exists for epoch=2): new process P3 registers & resumes -> advances epoch 2 -> 3 cleanly!
+        // [R1] While queued on engine startup with snapshot expectedRunEpoch=2, user restarts the task normally to epoch=3;
+        //      the stale queued resume entry (expectedRunEpoch=2) arrives afterwards -> MUST be rejected non-retryably,
+        //      epoch stays 3, and the running epoch=3 instance is NEVER fenced!
+        TaskThrottleStopEvidenceDto userStopEv2 = TaskThrottleStopEvidenceDto.builder()
+                .taskId(resumeTaskId)
+                .oldAgentId("agent-resume-a")
+                .oldRunEpoch(2L)
+                .evidenceRef("user-restart-stop-ev2")
+                .observedAt(FIXED_NOW + 2_200L)
+                .writeSettled(true)
+                .build();
+        userStopEv2.setAgentSignature(AgentThrottleSignature.sign(
+                kpShared.getPrivate(), AgentThrottleSignature.stopEvidencePayload(userStopEv2)));
+        guardService.submitStopEvidence(userStopEv2, false, callerA);
+        runningTask.setStatus(TaskDto.STATUS_SCHEDULING);
+        var normalRestartDecision = guardService.authorizeStartOrTakeover(runningTask, "agent-resume-a");
+        assertTrue(normalRestartDecision.allowed());
+        assertEquals(3L, normalRestartDecision.runEpoch());
+        runningTask.setStatus(TaskDto.STATUS_RUNNING);
+
+        var staleQueuedReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .expectedRunEpoch(2L)
+                .singletonLock("lock-p2")
+                .processSessionId("session-p2")
+                .requestedAt(FIXED_NOW + 2_500L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 2L, "lock-p2", "session-p2", FIXED_NOW + 2_500L)))
+                .build();
+        var staleQueuedResp = agentController.resumeAuthorize(staleQueuedReq).getData();
+        assertFalse(staleQueuedResp.isAllowed(), "Stale queued startup resume with expectedRunEpoch=2 must be rejected when task already runs at epoch=3");
+        assertFalse(staleQueuedResp.isRetryable());
+        assertEquals(3L, guardService.findPolicyByTaskId(resumeTaskId).getCurrentRunEpoch(),
+                "Rejected stale resume request must NOT advance currentRunEpoch underneath running epoch=3");
+        var deltaForP2 = agentController.pullDelta("agent-resume-a", 0L).getData();
+        var dirForTask = deltaForP2.getDirectives().stream()
+                .filter(d -> resumeTaskId.equals(d.getTaskId()))
+                .findFirst().orElseThrow();
+        assertEquals(3L, dirForTask.getAuthorizedRunEpoch());
+        assertFalse(dirForTask.isFenced(), "Running epoch=3 instance on agent-resume-a must NOT be fenced");
+
+        // [Case 2] Crash restart (NO stop evidence exists for epoch=3): new process P3 registers & resumes -> advances epoch 3 -> 4 cleanly!
         mongo.ops().updateFirst(
                 Query.query(Criteria.where("_id").is(workerA.getId())),
                 new org.springframework.data.mongodb.core.query.Update()
@@ -1061,35 +1126,109 @@ class TaskThrottleExecutionGuardServiceTest {
                         kpShared.getPrivate(),
                         AgentThrottleSignature.capabilityPayload("agent-resume-a", FIXED_NOW + 3_000L, pubShared, "session-p3")))
                 .build(), callerA);
+
+        // [R4] Missing active Worker document when workerSessionLock is registered must NOT silently skip fingerprint check
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(workerA.getId())),
+                new org.springframework.data.mongodb.core.query.Update().set("deleted", true),
+                Worker.class);
         var p3CrashReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
                 .agentId("agent-resume-a")
                 .taskId(resumeTaskId)
+                .expectedRunEpoch(3L)
                 .singletonLock("lock-p3")
                 .processSessionId("session-p3")
                 .requestedAt(FIXED_NOW + 3_500L)
                 .signature(AgentThrottleSignature.sign(
                         kpShared.getPrivate(),
-                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p3", "session-p3", FIXED_NOW + 3_500L)))
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 3L, "lock-p3", "session-p3", FIXED_NOW + 3_500L)))
                 .build();
+        var missingWorkerResp = agentController.resumeAuthorize(p3CrashReq).getData();
+        assertFalse(missingWorkerResp.isAllowed());
+        assertTrue(missingWorkerResp.isRetryable(), "Missing Worker record must block with retryable=true instead of bypassing fingerprint check");
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(workerA.getId())),
+                new org.springframework.data.mongodb.core.query.Update().set("deleted", false),
+                Worker.class);
+
         var p3CrashResp = agentController.resumeAuthorize(p3CrashReq).getData();
         assertTrue(p3CrashResp.isAllowed(), "Crash restart without prior stop evidence must advance epoch cleanly on owning Agent");
-        assertEquals(3L, p3CrashResp.getRunEpoch());
+        assertEquals(4L, p3CrashResp.getRunEpoch());
+
+        // Replaying the exact same p3CrashReq (expectedRunEpoch=3) within the 5m window is idempotently rejected!
+        var replayResp = agentController.resumeAuthorize(p3CrashReq).getData();
+        assertFalse(replayResp.isAllowed());
+        assertFalse(replayResp.isRetryable());
+        assertEquals(4L, guardService.findPolicyByTaskId(resumeTaskId).getCurrentRunEpoch());
 
         // Also verify matchedCount == 0 on Task.attrs update rolls back advanced epoch and rejects cleanly
         when(mockTaskSvc.update(org.mockito.ArgumentMatchers.any(Query.class),
                 org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class)))
                 .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
-        var raceRejected = agentController.resumeAuthorize(p3CrashReq).getData();
+        var p3AttrRaceReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .expectedRunEpoch(4L)
+                .singletonLock("lock-p3")
+                .processSessionId("session-p3")
+                .requestedAt(FIXED_NOW + 3_800L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 4L, "lock-p3", "session-p3", FIXED_NOW + 3_800L)))
+                .build();
+        var raceRejected = agentController.resumeAuthorize(p3AttrRaceReq).getData();
         assertFalse(raceRejected.isAllowed());
         assertFalse(raceRejected.isRetryable());
         assertFalse(guardService.findPolicyByTaskId(resumeTaskId).isProtectedRunActive(),
                 "matchedCount == 0 during Task.attrs write must release the newly advanced epoch");
 
+        // [R6] When policy is disabled & unprotected, allowing unprotected resume must unset stale Task.attrs.throttle* in DB
+        when(mockTaskSvc.update(org.mockito.ArgumentMatchers.any(Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(1L, 1L, null));
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("taskId").is(resumeTaskId)),
+                new org.springframework.data.mongodb.core.query.Update()
+                        .set("phases", Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).build())),
+                TaskThrottlePolicyEntity.class);
+        var unprotectedResumeReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .expectedRunEpoch(5L)
+                .singletonLock("lock-p3")
+                .processSessionId("session-p3")
+                .requestedAt(FIXED_NOW + 3_900L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload(
+                                "agent-resume-a", resumeTaskId, 5L, "lock-p3", "session-p3", FIXED_NOW + 3_900L)))
+                .build();
+        var unprotectedResp = agentController.resumeAuthorize(unprotectedResumeReq).getData();
+        assertTrue(unprotectedResp.isAllowed());
+        assertFalse(unprotectedResp.isProtectedRun());
+        org.mockito.ArgumentCaptor<org.springframework.data.mongodb.core.query.Update> updateCaptor =
+                org.mockito.ArgumentCaptor.forClass(org.springframework.data.mongodb.core.query.Update.class);
+        org.mockito.Mockito.verify(mockTaskSvc, org.mockito.Mockito.atLeastOnce())
+                .update(org.mockito.ArgumentMatchers.any(Query.class), updateCaptor.capture());
+        org.bson.Document lastUpdateDoc = updateCaptor.getValue().getUpdateObject();
+        org.bson.Document unsetDoc = (org.bson.Document) lastUpdateDoc.get("$unset");
+        assertNotNull(unsetDoc, "Unprotected resume must $unset stale throttle attrs in DB");
+        assertTrue(unsetDoc.containsKey("attrs.throttleProtected"));
+        assertTrue(unsetDoc.containsKey("attrs.throttleRunEpoch"));
+
         // [Case 3] Task reassigned to agent-b -> resume-authorize definitively rejects (allowed=false, retryable=false)
         runningTask.setAgentId("agent-b");
-        var reassignedResp = agentController.resumeAuthorize(p3CrashReq).getData();
+        var reassignedResp = agentController.resumeAuthorize(unprotectedResumeReq).getData();
         assertFalse(reassignedResp.isAllowed());
         assertFalse(reassignedResp.isRetryable());
+
+        // [R5] Task.NotFound thrown by taskService is converted into non-retryable rejection instead of 500 exception
+        when(mockTaskSvc.findById(eq(resumeOid))).thenThrow(new BizException("Task.NotFound", "Task deleted"));
+        var notFoundResp = agentController.resumeAuthorize(unprotectedResumeReq).getData();
+        assertFalse(notFoundResp.isAllowed());
+        assertFalse(notFoundResp.isRetryable());
     }
 
     private void registerCompatibleAgent(String agentId) {

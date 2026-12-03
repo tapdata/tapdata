@@ -850,15 +850,19 @@ public class TaskThrottleRuntimeRegistry {
                 .build();
     }
 
-    public AgentThrottleResumeAuthorizeRequest buildResumeAuthorizeRequest(String taskId, String singletonLock) {
+    public AgentThrottleResumeAuthorizeRequest buildResumeAuthorizeRequest(
+            String taskId,
+            long expectedRunEpoch,
+            String singletonLock) {
         long requestedAt = Math.max(1L, clock.currentTimeMillis());
         KeyIdentityState keyState = identityState.get();
         String payload = AgentThrottleSignature.resumeAuthorizePayload(
-                agentId, taskId, singletonLock, processSessionId, requestedAt);
+                agentId, taskId, expectedRunEpoch, singletonLock, processSessionId, requestedAt);
         String sig = AgentThrottleSignature.sign(keyState.keyPair().getPrivate(), payload);
         return AgentThrottleResumeAuthorizeRequest.builder()
                 .agentId(agentId)
                 .taskId(taskId)
+                .expectedRunEpoch(expectedRunEpoch)
                 .singletonLock(singletonLock)
                 .processSessionId(processSessionId)
                 .requestedAt(requestedAt)

@@ -1692,7 +1692,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 					return true;
 				}
 			} catch (Exception ignored) {
-				return true;
+				return false;
 			}
 		}
 		return false;

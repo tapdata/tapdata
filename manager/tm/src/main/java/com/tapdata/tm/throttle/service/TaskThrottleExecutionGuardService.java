@@ -35,6 +35,7 @@ import org.springframework.stereotype.Service;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -248,6 +249,10 @@ public class TaskThrottleExecutionGuardService {
         AgentThrottleCapabilityEntity cap = mongo.findOne(
                 Query.query(Criteria.where("_id").is(agentId.trim())),
                 AgentThrottleCapabilityEntity.class);
+        return isCapabilityCompatible(cap, taskKind);
+    }
+
+    private static boolean isCapabilityCompatible(AgentThrottleCapabilityEntity cap, String taskKind) {
         if (cap == null || !cap.isThrottleSupported()) {
             return false;
         }
@@ -482,9 +487,9 @@ public class TaskThrottleExecutionGuardService {
     /**
      * Re-authorizes a {@code RUNNING} throttle-protected task when its owning Agent restarts locally
      * ({@code runTaskIfNeedWhenEngineStart}): verifies active Worker session fingerprint + registered
-     * Ed25519 signature + unique JVM {@code processSessionId}, atomically advances {@code currentRunEpoch}
-     * via CAS, consumes any prior unconsumed stop evidences ({@code <= oldEpoch}), and updates {@code Task.attrs}
-     * guarded by {@code matchedCount}.
+     * Ed25519 signature + unique JVM {@code processSessionId} + {@code expectedRunEpoch}, atomically advances
+     * {@code currentRunEpoch} via CAS, consumes any prior unconsumed stop evidences ({@code <= oldEpoch}),
+     * and updates {@code Task.attrs} guarded by {@code matchedCount}.
      */
     public AgentThrottleResumeAuthorizeResponse authorizeEngineStartupResume(
             AgentThrottleResumeAuthorizeRequest req,
@@ -492,9 +497,12 @@ public class TaskThrottleExecutionGuardService {
         if (req == null || isBlank(req.getAgentId()) || isBlank(req.getTaskId())) {
             return rejectedResumeNonRetryable("agentId and taskId must not be blank");
         }
+        if (caller != null && isWebUserSession(caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED,
+                    "Web login sessions cannot access agent throttle control-plane endpoints");
+        }
         String agentId = req.getAgentId().trim();
         String taskId = req.getTaskId().trim();
-        verifyAgentControlPlaneCaller(agentId, caller);
         if (!ObjectId.isValid(taskId)) {
             return rejectedResumeNonRetryable("Invalid taskId: " + taskId);
         }
@@ -503,20 +511,46 @@ public class TaskThrottleExecutionGuardService {
             return rejectedResumeNonRetryable("Control-plane storage unavailable");
         }
 
-        AgentThrottleCapabilityEntity capEntity = mongo.findOne(
-                Query.query(Criteria.where("_id").is(agentId)),
-                AgentThrottleCapabilityEntity.class);
+        AgentThrottleCapabilityEntity capEntity;
+        try {
+            capEntity = mongo.findOne(
+                    Query.query(Criteria.where("_id").is(agentId)),
+                    AgentThrottleCapabilityEntity.class);
+        } catch (RuntimeException ex) {
+            log.warn("Lookup capability for agent {} failed during startup resume: {}", agentId, ex.getMessage());
+            return rejectedResumeRetryable("Capability lookup temporarily failed");
+        }
+        WorkerLookupResult workerLookup = lookupActiveWorker(agentId);
+        if (caller != null && !caller.isRoot()) {
+            if (capEntity == null && workerLookup.worker() == null && workerLookup.queryFailed()) {
+                return rejectedResumeRetryable("Active Worker lookup temporarily failed");
+            }
+            verifyAgentControlPlaneCallerWithLoaded(agentId, caller, capEntity, workerLookup.worker());
+        }
+
         if (capEntity == null || !capEntity.isThrottleSupported() || isBlank(capEntity.getPublicKey())) {
             return rejectedResumeNonRetryable("Agent capability/publicKey must be registered before startup resume");
         }
+        if (req.getExpectedRunEpoch() <= 0L) {
+            return rejectedResumeNonRetryable("Startup resume expectedRunEpoch must be positive");
+        }
+        if (req.getRequestedAt() <= 0L) {
+            return rejectedResumeNonRetryable("Startup resume requestedAt must be positive");
+        }
 
         long now = clock.millis();
-        if (req.getRequestedAt() <= 0L || Math.abs(now - req.getRequestedAt()) > RESUME_AUTH_MAX_SKEW_MILLIS) {
-            return rejectedResumeNonRetryable("Startup resume request timestamp outside allowed skew window");
+        if (Math.abs(now - req.getRequestedAt()) > RESUME_AUTH_MAX_SKEW_MILLIS) {
+            return rejectedResumeRetryable(
+                    "Startup resume request timestamp outside allowed skew window (serverNow=" + now + ")");
         }
 
         String signedPayload = AgentThrottleSignature.resumeAuthorizePayload(
-                agentId, taskId, req.getSingletonLock(), req.getProcessSessionId(), req.getRequestedAt());
+                agentId,
+                taskId,
+                req.getExpectedRunEpoch(),
+                req.getSingletonLock(),
+                req.getProcessSessionId(),
+                req.getRequestedAt());
         if (!AgentThrottleSignature.verify(capEntity.getPublicKey().trim(), signedPayload, req.getSignature())) {
             return rejectedResumeNonRetryable("Startup resume signature verification failed against registered publicKey");
         }
@@ -528,7 +562,10 @@ public class TaskThrottleExecutionGuardService {
             }
         }
 
-        Worker activeWorker = findActiveWorker(agentId);
+        if (workerLookup.queryFailed()) {
+            return rejectedResumeRetryable("Active Worker lookup temporarily failed");
+        }
+        Worker activeWorker = workerLookup.worker();
         if (activeWorker != null) {
             String activeFp = resolveWorkerSessionFingerprint(activeWorker);
             if (!isBlank(activeFp) && !activeFp.equals(capEntity.getWorkerSessionLock())) {
@@ -540,9 +577,18 @@ public class TaskThrottleExecutionGuardService {
                     return rejectedResumeNonRetryable("Caller singletonLock does not match active Worker");
                 }
             }
+        } else if (!isBlank(capEntity.getWorkerSessionLock()) || !isBlank(req.getSingletonLock())) {
+            return rejectedResumeRetryable("Active Worker record not found for agent " + agentId);
         }
 
-        TaskDto taskDto = resolveTaskForResumeAuthorize(taskOid, caller);
+        TaskLoadResult taskLoad = loadTaskForResumeAuthorize(taskOid, caller);
+        if (taskLoad.notAuthorized()) {
+            throw new BizException(ERR_NOT_AUTHORIZED, taskLoad.reason());
+        }
+        if (taskLoad.transientFailure()) {
+            return rejectedResumeRetryable("Task lookup temporarily failed: " + taskLoad.reason());
+        }
+        TaskDto taskDto = taskLoad.task();
         if (taskDto == null) {
             return rejectedResumeNonRetryable("Task not found or caller lacks access: " + taskId);
         }
@@ -551,8 +597,17 @@ public class TaskThrottleExecutionGuardService {
             return rejectedResumeNonRetryable("Task is no longer RUNNING on agent " + agentId);
         }
 
+        Query taskCasQuery = Query.query(Criteria.where("_id").is(taskOid)
+                .and("status").is(TaskDto.STATUS_RUNNING)
+                .and("agentId").is(agentId));
+
         TaskThrottlePolicyEntity policy = findPolicyByTaskId(taskId);
         if (policy == null || (!policy.isProtectedRunActive() && !hasEnabledPhase(policy))) {
+            Update clearAttrs = applyTaskThrottleAttrs(new Update(), null, false, 0L, null);
+            UpdateResult clearRes = updateTaskAttrsForResume(taskCasQuery, clearAttrs);
+            if (clearRes != null && clearRes.getMatchedCount() == 0L) {
+                return rejectedResumeNonRetryable("Task left RUNNING or reassigned before startup resume attrs committed");
+            }
             return AgentThrottleResumeAuthorizeResponse.builder()
                     .allowed(true)
                     .retryable(false)
@@ -567,14 +622,18 @@ public class TaskThrottleExecutionGuardService {
                 && (!agentId.equals(trimToNull(policy.getCurrentAgentId())) || policy.getCurrentRunEpoch() <= 0L)) {
             return rejectedResumeNonRetryable("Policy currentAgentId/runEpoch is no longer owned by agent " + agentId);
         }
+        if (policy.getCurrentRunEpoch() != req.getExpectedRunEpoch()) {
+            return rejectedResumeNonRetryable("Stale or mismatched expectedRunEpoch " + req.getExpectedRunEpoch()
+                    + " (currentRunEpoch=" + policy.getCurrentRunEpoch() + ")");
+        }
 
         boolean hasEnabled = hasEnabledPhase(policy);
         String kind = policy.getTaskKind() != null ? policy.getTaskKind() : taskDto.getSyncType();
-        if (hasEnabled && !isAgentCompatible(agentId, kind)) {
+        if (hasEnabled && !isCapabilityCompatible(capEntity, kind)) {
             return rejectedResumeNonRetryable("Agent " + agentId + " is not compatible with task throttling");
         }
 
-        long oldEpoch = policy.getCurrentRunEpoch();
+        long oldEpoch = req.getExpectedRunEpoch();
         long nextEpoch = oldEpoch + 1L;
         String boundPublicKey = hasEnabled ? capEntity.getPublicKey().trim() : null;
         Criteria resumeCasCriteria = Criteria.where("_id").is(policy.getId())
@@ -593,18 +652,7 @@ public class TaskThrottleExecutionGuardService {
         consumePriorStopEvidencesBestEffort(taskId, oldEpoch, nextEpoch, now);
 
         TaskThrottlePolicyDto policyDto = hasEnabled ? toPolicyDto(updated) : null;
-        Query taskCasQuery = Query.query(Criteria.where("_id").is(taskOid)
-                .and("status").is(TaskDto.STATUS_RUNNING)
-                .and("agentId").is(agentId));
-        Update taskAttrUpdate = hasEnabled
-                ? new Update()
-                .set("attrs.throttleRunEpoch", nextEpoch)
-                .set("attrs.throttleProtected", true)
-                .set("attrs.throttlePolicy", policyDto)
-                : new Update()
-                .unset("attrs.throttleRunEpoch")
-                .unset("attrs.throttleProtected")
-                .unset("attrs.throttlePolicy");
+        Update taskAttrUpdate = applyTaskThrottleAttrs(new Update(), null, hasEnabled, nextEpoch, policyDto);
         UpdateResult attrRes = updateTaskAttrsForResume(taskCasQuery, taskAttrUpdate);
         if (attrRes != null && attrRes.getMatchedCount() == 0L) {
             if (hasEnabled) {
@@ -623,6 +671,38 @@ public class TaskThrottleExecutionGuardService {
                 .build();
     }
 
+    public static Update applyTaskThrottleAttrs(
+            Update target,
+            TaskDto inMemoryTask,
+            boolean protectedRun,
+            long runEpoch,
+            TaskThrottlePolicyDto policyDto) {
+        Update effective = target != null ? target : new Update();
+        if (protectedRun) {
+            effective.set("attrs.throttleRunEpoch", runEpoch)
+                    .set("attrs.throttleProtected", true)
+                    .set("attrs.throttlePolicy", policyDto);
+            if (inMemoryTask != null) {
+                if (inMemoryTask.getAttrs() == null) {
+                    inMemoryTask.setAttrs(new HashMap<>());
+                }
+                inMemoryTask.getAttrs().put("throttleRunEpoch", runEpoch);
+                inMemoryTask.getAttrs().put("throttleProtected", true);
+                inMemoryTask.getAttrs().put("throttlePolicy", policyDto);
+            }
+        } else {
+            effective.unset("attrs.throttleRunEpoch")
+                    .unset("attrs.throttleProtected")
+                    .unset("attrs.throttlePolicy");
+            if (inMemoryTask != null && inMemoryTask.getAttrs() != null) {
+                inMemoryTask.getAttrs().remove("throttleRunEpoch");
+                inMemoryTask.getAttrs().remove("throttleProtected");
+                inMemoryTask.getAttrs().remove("throttlePolicy");
+            }
+        }
+        return effective;
+    }
+
     private static AgentThrottleResumeAuthorizeResponse rejectedResumeNonRetryable(String reason) {
         return AgentThrottleResumeAuthorizeResponse.builder()
                 .allowed(false)
@@ -633,11 +713,54 @@ public class TaskThrottleExecutionGuardService {
                 .build();
     }
 
-    private TaskDto resolveTaskForResumeAuthorize(ObjectId taskOid, UserDetail caller) {
-        if (taskService != null) {
-            return caller != null ? taskService.checkExistById(taskOid, caller) : taskService.findById(taskOid);
+    private static AgentThrottleResumeAuthorizeResponse rejectedResumeRetryable(String reason) {
+        return AgentThrottleResumeAuthorizeResponse.builder()
+                .allowed(false)
+                .retryable(true)
+                .protectedRun(false)
+                .runEpoch(0L)
+                .reason(reason)
+                .build();
+    }
+
+    private record TaskLoadResult(TaskDto task, boolean transientFailure, boolean notAuthorized, String reason) {
+        static TaskLoadResult found(TaskDto dto) {
+            return new TaskLoadResult(dto, false, false, null);
         }
-        return mongo == null ? null : mongo.findOne(Query.query(Criteria.where("_id").is(taskOid)), TaskDto.class);
+
+        static TaskLoadResult missing() {
+            return new TaskLoadResult(null, false, false, null);
+        }
+
+        static TaskLoadResult unauthorized(String reason) {
+            return new TaskLoadResult(null, false, true, reason);
+        }
+
+        static TaskLoadResult transientError(String reason) {
+            return new TaskLoadResult(null, true, false, reason);
+        }
+    }
+
+    private TaskLoadResult loadTaskForResumeAuthorize(ObjectId taskOid, UserDetail caller) {
+        try {
+            TaskDto dto;
+            if (taskService != null) {
+                dto = caller != null ? taskService.checkExistById(taskOid, caller) : taskService.findById(taskOid);
+            } else {
+                dto = mongo == null ? null : mongo.findOne(Query.query(Criteria.where("_id").is(taskOid)), TaskDto.class);
+            }
+            return dto != null ? TaskLoadResult.found(dto) : TaskLoadResult.missing();
+        } catch (BizException biz) {
+            String code = biz.getErrorCode();
+            if (ERR_NOT_AUTHORIZED.equals(code)) {
+                return TaskLoadResult.unauthorized(biz.getMessage());
+            }
+            // Business-level absence / permission denial (e.g., Task.NotFound) is permanent, never retryable
+            return TaskLoadResult.missing();
+        } catch (RuntimeException ex) {
+            log.warn("Lookup task {} failed during startup resume: {}", taskOid, ex.getMessage());
+            return TaskLoadResult.transientError(ex.getMessage());
+        }
     }
 
     private UpdateResult updateTaskAttrsForResume(Query taskCasQuery, Update attrUpdate) {
@@ -942,9 +1065,16 @@ public class TaskThrottleExecutionGuardService {
         }
     }
 
+    private record WorkerLookupResult(Worker worker, boolean queryFailed) {
+    }
+
     private Worker findActiveWorker(String agentId) {
+        return lookupActiveWorker(agentId).worker();
+    }
+
+    private WorkerLookupResult lookupActiveWorker(String agentId) {
         if (mongo == null || isBlank(agentId)) {
-            return null;
+            return new WorkerLookupResult(null, false);
         }
         try {
             Query q = Query.query(Criteria.where("process_id").is(agentId.trim())
@@ -956,10 +1086,10 @@ public class TaskThrottleExecutionGuardService {
                         .and("deleted").ne(true)
                         .and("isDeleted").ne(true)), Worker.class);
             }
-            return worker;
+            return new WorkerLookupResult(worker, false);
         } catch (RuntimeException ex) {
-            log.debug("Lookup active worker {} failed: {}", agentId, ex.getMessage());
-            return null;
+            log.warn("Lookup active worker {} failed: {}", agentId, ex.getMessage());
+            return new WorkerLookupResult(null, true);
         }
     }
 
@@ -992,6 +1122,17 @@ public class TaskThrottleExecutionGuardService {
                 Query.query(Criteria.where("_id").is(normalizedAgentId)),
                 AgentThrottleCapabilityEntity.class);
         Worker activeWorker = findActiveWorker(normalizedAgentId);
+        verifyAgentControlPlaneCallerWithLoaded(normalizedAgentId, caller, existing, activeWorker);
+    }
+
+    private static void verifyAgentControlPlaneCallerWithLoaded(
+            String normalizedAgentId,
+            UserDetail caller,
+            AgentThrottleCapabilityEntity existing,
+            Worker activeWorker) {
+        if (caller == null || caller.isRoot()) {
+            return;
+        }
         if (existing == null && activeWorker == null) {
             throw new BizException(ERR_NOT_AUTHORIZED,
                     "Caller is not authorized for unknown agent " + normalizedAgentId);

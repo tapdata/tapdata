@@ -161,6 +161,7 @@ com.tapdata.tm.taskrebalance.controller.TaskRebalanceController#preview  # 只�
 com.tapdata.tm.servingindex.ServingIndexController#loadIndexes  # 只读加载索引规划，不修改 API 或索引
 com.tapdata.tm.servingindex.ServingIndexController#queryIndexes  # 通过引擎读取目标表索引，结果异步返回，不修改索引
 com.tapdata.tm.throttle.controller.AgentThrottleController#registerCapabilities  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用
+com.tapdata.tm.throttle.controller.AgentThrottleController#resumeAuthorize  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用
 com.tapdata.tm.throttle.controller.AgentThrottleController#uploadReceipts  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用
 com.tapdata.tm.throttle.controller.AgentThrottleController#uploadStopEvidence  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用
 com.tapdata.tm.throttle.controller.AgentThrottleController#uploadTelemetry  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用

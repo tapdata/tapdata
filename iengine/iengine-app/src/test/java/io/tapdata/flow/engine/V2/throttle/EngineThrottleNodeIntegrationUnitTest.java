@@ -2525,6 +2525,11 @@ class EngineThrottleNodeIntegrationUnitTest {
                     callOrder.add("resume-authorize");
                     Map<String, Object> body = inv.getArgument(0);
                     String taskIdArg = String.valueOf(body.get("taskId"));
+                    if ("65f000000000000000000999".equals(taskIdArg)) {
+                        throw new RuntimeException("Persistent TM 503 for retry-cap test");
+                    }
+                    assertEquals(1L, ((Number) body.get("expectedRunEpoch")).longValue(),
+                            "Agent startup resume request must carry snapshot expectedRunEpoch");
                     if ("65f000000000000000000997".equals(taskIdArg)) {
                         // Case 3: Definitively rejected (reassigned to agent-b) -> must NOT start locally!
                         return com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse.builder()
@@ -2553,6 +2558,11 @@ class EngineThrottleNodeIntegrationUnitTest {
             }
 
             @Override
+            protected int maxStartupResumeRetryAttempts() {
+                return 2;
+            }
+
+            @Override
             protected String resolveCurrentWorkerSingletonLock() {
                 return "unit-lock-a";
             }
@@ -2560,11 +2570,21 @@ class EngineThrottleNodeIntegrationUnitTest {
         ReflectionTestUtils.setField(startupSched, "agentThrottleSyncClient", syncClient);
 
         try {
+            @SuppressWarnings("unchecked")
+            Map<String, TaskDto> pendingMap =
+                    (Map<String, TaskDto>) ReflectionTestUtils.getField(startupSched, "engineStartPendingTaskMap");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> activeClients =
+                    (Map<String, Object>) ReflectionTestUtils.getField(startupSched, "taskClientMap");
+
             // Protected task 996: 1st call fails on capability registration (retry queued) -> 2nd fails on resume-authorize (retry queued) -> 3rd succeeds!
             TaskDto protectedTask = new TaskDto();
             protectedTask.setId(new ObjectId("65f000000000000000000996"));
             protectedTask.setName("protected-resume-task");
+            protectedTask.setType("initial_sync+cdc");
+            protectedTask.setSyncType("sync");
             protectedTask.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+            pendingMap.put("65f000000000000000000996", protectedTask);
 
             assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", protectedTask));
             assertEquals(0, startedTasks.size());
@@ -2591,17 +2611,92 @@ class EngineThrottleNodeIntegrationUnitTest {
             assertTrue(firstCapSuccessIdx >= 0 && firstCapSuccessIdx < firstResumeIdx);
             assertTrue(stopEvIdx > firstCapSuccessIdx && stopEvIdx < firstResumeIdx);
 
+            // [R1 Engine Guard] Task queued at startup, then started normally at epoch=2 BEFORE queued entry is polled
+            // (either removed from engineStartPendingTaskMap or present in taskClientMap) -> stale entry MUST be skipped without calling TM!
+            int resumeCallsBeforeStaleQueue = resumeCalls.get();
+            TaskDto staleQueuedByPendingRemoval = new TaskDto();
+            staleQueuedByPendingRemoval.setId(new ObjectId("65f00000000000000000099a"));
+            staleQueuedByPendingRemoval.setName("already-handled-by-normal-start");
+            staleQueuedByPendingRemoval.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+            // Not in pendingMap (simulating StartTaskOperation finally removal)
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", staleQueuedByPendingRemoval));
+            assertEquals(resumeCallsBeforeStaleQueue, resumeCalls.get(),
+                    "Queued entry removed from engineStartPendingTaskMap must be skipped before calling resume-authorize");
+
+            TaskDto staleQueuedAlreadyRunning = new TaskDto();
+            staleQueuedAlreadyRunning.setId(new ObjectId("65f00000000000000000099b"));
+            staleQueuedAlreadyRunning.setName("already-running-in-taskClientMap");
+            staleQueuedAlreadyRunning.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+            pendingMap.put("65f00000000000000000099b", staleQueuedAlreadyRunning);
+            activeClients.put("65f00000000000000000099b", mock(io.tapdata.flow.engine.V2.task.TaskClient.class));
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", staleQueuedAlreadyRunning));
+            assertEquals(resumeCallsBeforeStaleQueue, resumeCalls.get(),
+                    "Queued entry whose task is already in taskClientMap must be skipped before calling resume-authorize");
+            assertFalse(pendingMap.containsKey("65f00000000000000000099b"));
+            activeClients.remove("65f00000000000000000099b");
+
             // Case 3: Rejected task (reassigned to agent-b) must NOT invoke sendStartTask and must NOT schedule further retries!
             TaskDto rejectedTask = new TaskDto();
             rejectedTask.setId(new ObjectId("65f000000000000000000997"));
             rejectedTask.setName("reassigned-task");
             rejectedTask.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+            pendingMap.put("65f000000000000000000997", rejectedTask);
             assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", rejectedTask));
             assertEquals(1, startedTasks.size(), "Rejected task must never be started locally");
-            @SuppressWarnings("unchecked")
-            Map<String, TaskDto> pendingMap =
-                    (Map<String, TaskDto>) ReflectionTestUtils.getField(startupSched, "engineStartPendingTaskMap");
             assertFalse(pendingMap.containsKey("65f000000000000000000997"));
+
+            // [R5 Retry Cap] Persistent transient failures stop retrying & release pending ping once maxStartupResumeRetryAttempts (2) is exceeded
+            TaskDto cappedTask = new TaskDto();
+            cappedTask.setId(new ObjectId("65f000000000000000000999"));
+            cappedTask.setName("capped-retry-task");
+            cappedTask.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 5L)));
+            pendingMap.put("65f000000000000000000999", cappedTask);
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", cappedTask));
+            TaskDto capRetry1 = startupQueue.poll(2, TimeUnit.SECONDS);
+            assertNotNull(capRetry1);
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", capRetry1));
+            TaskDto capRetry2 = startupQueue.poll(2, TimeUnit.SECONDS);
+            assertNotNull(capRetry2);
+            // 3rd failure exceeds maxStartupResumeRetryAttempts=2 -> removed from pendingMap and no longer queued!
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", capRetry2));
+            assertFalse(pendingMap.containsKey("65f000000000000000000999"),
+                    "Exceeding maxStartupResumeRetryAttempts must remove task from engineStartPendingTaskMap");
+            assertNull(startupQueue.poll(60, TimeUnit.MILLISECONDS));
+
+            // [R2] HazelcastTargetPdkBaseNode.isTargetStoppingForThrottleCancel returns true when Jet job left RUNNING,
+            //      and conservatively returns false when Jet job lookup throws
+            com.tapdata.tm.commons.dag.nodes.DatabaseNode r2DbNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+            r2DbNode.setId("tgt-r2");
+            r2DbNode.setName("tgt-r2");
+            DataProcessorContext r2Ctx = DataProcessorContext.newBuilder().withTaskDto(protectedTask).withNode(r2DbNode).build();
+            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode targetNode =
+                    new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode(r2Ctx) {
+                        @Override
+                        public boolean isRunning() {
+                            return true;
+                        }
+                    };
+            com.hazelcast.jet.core.Processor.Context jetCtx = mock(com.hazelcast.jet.core.Processor.Context.class);
+            com.hazelcast.core.HazelcastInstance hzInst = mock(com.hazelcast.core.HazelcastInstance.class);
+            com.hazelcast.jet.JetService jetSvc = mock(com.hazelcast.jet.JetService.class);
+            com.hazelcast.jet.Job suspendedJob = mock(com.hazelcast.jet.Job.class);
+            when(suspendedJob.getStatus()).thenReturn(com.hazelcast.jet.core.JobStatus.SUSPENDED);
+            when(jetCtx.hazelcastInstance()).thenReturn(hzInst);
+            when(jetCtx.jobId()).thenReturn(77L);
+            when(hzInst.getJet()).thenReturn(jetSvc);
+            when(jetSvc.getJob(77L)).thenReturn(suspendedJob);
+            ReflectionTestUtils.setField(targetNode, "jetContext", jetCtx);
+            Thread.currentThread().interrupt();
+            try {
+                assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(targetNode, "isTargetStoppingForThrottleCancel"));
+
+                when(hzInst.getJet()).thenThrow(new RuntimeException("Jet service lookup failed"));
+                Boolean stoppingOnJetError = ReflectionTestUtils.invokeMethod(targetNode, "isTargetStoppingForThrottleCancel");
+                assertEquals(Boolean.FALSE, stoppingOnJetError,
+                        "Jet job lookup failure while node isRunning()=true must conservatively return false");
+            } finally {
+                Thread.interrupted();
+            }
 
             // Unprotected task still starts directly with zero control-plane roundtrip
             TaskDto plainTask = new TaskDto();

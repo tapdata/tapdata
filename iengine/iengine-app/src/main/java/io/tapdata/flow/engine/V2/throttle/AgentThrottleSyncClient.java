@@ -88,8 +88,12 @@ public class AgentThrottleSyncClient {
     }
 
     public boolean registerCapabilities() {
+        return tryRegisterCapabilities() == null;
+    }
+
+    private Throwable tryRegisterCapabilities() {
         if (!hasValidAgentId()) {
-            return false;
+            return new IllegalStateException("Agent control-plane client not yet initialized");
         }
         try {
             AgentThrottleCapabilities capabilities = registry.buildCapabilities();
@@ -97,10 +101,10 @@ public class AgentThrottleSyncClient {
             clientMongoOperator.postOne(payload, RESOURCE_CAPABILITIES, Object.class);
             registry.acknowledgeCapabilitiesRegistered(capabilities.getPublicKey());
             lastCapabilityRegisteredAtMs = System.currentTimeMillis();
-            return true;
+            return null;
         } catch (Exception e) {
             logger.warn("Register agent throttle capabilities failed: {}", e.getMessage());
-            return false;
+            return e;
         }
     }
 
@@ -278,25 +282,40 @@ public class AgentThrottleSyncClient {
      * Re-authorizes a {@code RUNNING} throttle-protected task on engine startup:
      * 1) ensures this JVM's capability & {@code processSessionId} are registered on TM,
      * 2) flushes any pending prior-epoch stop evidences first,
-     * 3) requests TM to atomically advance {@code runEpoch} via signed {@code resume-authorize}.
+     * 3) requests TM to atomically advance {@code runEpoch} from {@code expectedRunEpoch} via signed {@code resume-authorize}.
      * Transient network/control-plane failures return {@code retryable=true} so the scheduler retries.
      */
-    public AgentThrottleResumeAuthorizeResponse authorizeStartupResume(String taskId, String singletonLock) {
+    public AgentThrottleResumeAuthorizeResponse authorizeStartupResume(
+            String taskId,
+            long expectedRunEpoch,
+            String singletonLock) {
         if (taskId == null || taskId.isBlank()) {
             return AgentThrottleResumeAuthorizeResponse.builder()
                     .allowed(false).retryable(false).reason("taskId must not be blank").build();
+        }
+        if (expectedRunEpoch <= 0L) {
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(false).retryable(false).reason("expectedRunEpoch must be positive for protected startup resume").build();
         }
         if (!hasValidAgentId()) {
             return AgentThrottleResumeAuthorizeResponse.builder()
                     .allowed(false).retryable(true).reason("Agent control-plane client not yet initialized").build();
         }
-        if (lastCapabilityRegisteredAtMs <= 0L && !registerCapabilities()) {
-            return AgentThrottleResumeAuthorizeResponse.builder()
-                    .allowed(false).retryable(true).reason("Capability registration temporarily unreachable").build();
+        if (lastCapabilityRegisteredAtMs <= 0L) {
+            Throwable capErr = tryRegisterCapabilities();
+            if (capErr != null) {
+                boolean nonRetryableCap = isNonRetryableResumeError(capErr);
+                return AgentThrottleResumeAuthorizeResponse.builder()
+                        .allowed(false)
+                        .retryable(!nonRetryableCap)
+                        .reason("Capability registration failed: " + capErr.getMessage())
+                        .build();
+            }
         }
         flushPendingStopEvidences();
         try {
-            AgentThrottleResumeAuthorizeRequest req = registry.buildResumeAuthorizeRequest(taskId.trim(), singletonLock);
+            AgentThrottleResumeAuthorizeRequest req = registry.buildResumeAuthorizeRequest(
+                    taskId.trim(), expectedRunEpoch, singletonLock);
             Map<String, Object> payload = OBJECT_MAPPER.convertValue(req, MAP_TYPE);
             AgentThrottleResumeAuthorizeResponse resp = clientMongoOperator.postOne(
                     payload, RESOURCE_RESUME_AUTHORIZE, AgentThrottleResumeAuthorizeResponse.class);
@@ -306,7 +325,7 @@ public class AgentThrottleSyncClient {
             }
             return resp;
         } catch (Exception e) {
-            if (isNonRetryableStopEvidenceError(e)) {
+            if (isNonRetryableResumeError(e)) {
                 logger.warn("Startup resume permanently rejected for task {}: {}", taskId, e.getMessage());
                 return AgentThrottleResumeAuthorizeResponse.builder()
                         .allowed(false).retryable(false).reason(e.getMessage()).build();
@@ -316,6 +335,23 @@ public class AgentThrottleSyncClient {
             return AgentThrottleResumeAuthorizeResponse.builder()
                     .allowed(false).retryable(true).reason(e.getMessage()).build();
         }
+    }
+
+    private static boolean isNonRetryableResumeError(Throwable error) {
+        if (isNonRetryableStopEvidenceError(error)) {
+            return true;
+        }
+        Throwable cur = error;
+        for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("Task.NotFound")
+                    || msg.contains(ThrottleConstants.ERR_UNSUPPORTED_PATH)
+                    || msg.contains("Worker session lock changed")
+                    || msg.contains("signature verification failed"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @PreDestroy
