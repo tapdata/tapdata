@@ -135,7 +135,8 @@ public class LogCollectorController extends BaseController {
                         if (dataSourceService != null) {
                             org.springframework.data.mongodb.core.query.Query nameQuery =
                                     new org.springframework.data.mongodb.core.query.Query(
-                                            org.springframework.data.mongodb.core.query.Criteria.where("name").regex(connectionName));
+                                            org.springframework.data.mongodb.core.query.Criteria.where("name")
+                                                    .regex(java.util.regex.Pattern.quote(connectionName)));
                             nameQuery.fields().include("_id");
                             List<com.tapdata.tm.commons.schema.DataSourceConnectionDto> connectionDtos = dataSourceService.findAll(nameQuery);
                             List<String> connectionIds = connectionDtos == null ? List.of() : connectionDtos.stream()
@@ -149,7 +150,7 @@ public class LogCollectorController extends BaseController {
                             if (StringUtils.isNotBlank(taskName)) {
                                 taskWhere.remove("taskName");
                                 if (!taskWhere.containsKey("name")) {
-                                    taskWhere.put("name", new Document("$regex", taskName));
+                                    taskWhere.put("name", new Document("$regex", java.util.regex.Pattern.quote(taskName)));
                                 }
                             }
                             Document dagNodeMatch = new Document("type", "logCollector")

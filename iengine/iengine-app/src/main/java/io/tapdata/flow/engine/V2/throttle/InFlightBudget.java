@@ -169,6 +169,7 @@ public class InFlightBudget {
                 return null;
             }
             if (!canFitTaskLocked(estimatedBytes, records, batches)) {
+                agentPool.cancelWaiter(waiterKey);
                 return null;
             }
             if (!agentPool.tryReserve(waiterKey, estimatedBytes, records, batches, false, registerAgentWaiterOnFail)) {
@@ -198,6 +199,7 @@ public class InFlightBudget {
                 return null;
             }
             if (!canFitTaskLocked(estimatedBytes, estimatedRecords, estimatedBatches)) {
+                agentPool.cancelWaiter(waiterKey);
                 return null;
             }
             if (!agentPool.tryReserve(waiterKey, estimatedBytes, estimatedRecords, estimatedBatches, true, registerWaiter)) {

@@ -868,6 +868,45 @@ class TaskThrottleExecutionGuardServiceTest {
         assertFalse(TaskThrottleExecutionGuardService.isUnmaterializedLazyActivation(guardService.findPolicyByTaskId(lazyTaskId)));
         assertTrue(guardService.shouldBlockTimeoutReschedule(lazyTask));
         assertFalse(guardService.authorizeStartOrTakeover(lazyTask, "agent-cloud-static").allowed());
+
+        // 3. B1(a) & B1(b): Verified key rotation refreshes bound currentAgentPublicKey on active protected runs so subsequent
+        //    stop evidence signed with the rotated key succeeds, AND another Agent can immediately start the task!
+        registerCompatibleAgent("agent-handover-target");
+        KeyPair kp3 = AgentThrottleSignature.generateKeyPair();
+        String pub3 = AgentThrottleSignature.encodePublicKey(kp3.getPublic());
+        String rotSig2To3 = AgentThrottleSignature.sign(
+                kp2.getPrivate(), AgentThrottleSignature.keyRotationPayload("agent-cloud-static", pub2, pub3));
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-cloud-static")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW + 2_000L)
+                .publicKey(pub3)
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kp3.getPrivate(), AgentThrottleSignature.capabilityPayload("agent-cloud-static", FIXED_NOW + 2_000L, pub3)))
+                .previousKeyRotationSignature(rotSig2To3)
+                .build(), tenantCaller);
+        assertEquals(pub3, guardService.findPolicyByTaskId(lazyTaskId).getCurrentAgentPublicKey(),
+                "Verified key rotation must update currentAgentPublicKey on active protected policies owned by that Agent");
+
+        when(mockTaskSvc.checkExistById(eq(lazyTaskOid), eq(tenantCaller))).thenReturn(lazyTask);
+        TaskThrottleStopEvidenceDto gracefulStopEv = TaskThrottleStopEvidenceDto.builder()
+                .taskId(lazyTaskId)
+                .oldAgentId("agent-cloud-static")
+                .oldRunEpoch(3L)
+                .evidenceRef("graceful-after-rotate")
+                .observedAt(FIXED_NOW + 3_000L)
+                .writeSettled(true)
+                .build();
+        gracefulStopEv.setAgentSignature(AgentThrottleSignature.sign(
+                kp3.getPrivate(), AgentThrottleSignature.stopEvidencePayload(gracefulStopEv)));
+        assertNotNull(guardService.submitStopEvidence(gracefulStopEv, false, tenantCaller));
+        lazyTask.setStatus(TaskDto.STATUS_SCHEDULING);
+        TaskThrottleExecutionGuardService.AuthorizationDecision handover =
+                guardService.authorizeStartOrTakeover(lazyTask, "agent-handover-target");
+        assertTrue(handover.allowed(), "Graceful stop evidence must unlock task startup on another Agent");
+        assertEquals(4L, handover.runEpoch());
     }
 
     private void registerCompatibleAgent(String agentId) {

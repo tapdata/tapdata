@@ -101,6 +101,9 @@ public class MeasurementEntity {
         Long maxThrottleRunEpoch = null;
         Long maxThrottleAppliedVersion = null;
         Long maxThrottleSampleSeq = null;
+        Long maxSampleConfigVersion = null;
+        Long maxCancelledAfterDebitEvents = null;
+        Long maxCancelledEstimatedBytes = null;
         boolean sawMissingEstimatedRate = false;
 
         for (Sample sample : samples) {
@@ -186,6 +189,33 @@ public class MeasurementEntity {
                     }
                     continue;
                 }
+                if (MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxSampleConfigVersion == null || v > maxSampleConfigVersion) {
+                            maxSampleConfigVersion = v;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxCancelledAfterDebitEvents == null || v > maxCancelledAfterDebitEvents) {
+                            maxCancelledAfterDebitEvents = v;
+                        }
+                    }
+                    continue;
+                }
+                if (MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES.equals(key)) {
+                    if (value != null) {
+                        long v = value.longValue();
+                        if (maxCancelledEstimatedBytes == null || v > maxCancelledEstimatedBytes) {
+                            maxCancelledEstimatedBytes = v;
+                        }
+                    }
+                    continue;
+                }
 
                 // 处理特殊指标（最大值和分位数）
                 tracker.processMetric(key, value, isMinuteGranularity, keyDigestMap);
@@ -231,6 +261,15 @@ public class MeasurementEntity {
         }
         if (maxThrottleSampleSeq != null) {
             finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ, maxThrottleSampleSeq);
+        }
+        if (maxSampleConfigVersion != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION, maxSampleConfigVersion);
+        }
+        if (maxCancelledAfterDebitEvents != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS, maxCancelledAfterDebitEvents);
+        }
+        if (maxCancelledEstimatedBytes != null) {
+            finalKeyValueMap.put(MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES, maxCancelledEstimatedBytes);
         }
 
         // 添加最大值

@@ -311,6 +311,15 @@ public class TaskThrottlePolicyService {
 
         TaskThrottlePolicyEntity existing = mongo.findOne(
                 Query.query(Criteria.where("_id").is(taskKey)), TaskThrottlePolicyEntity.class);
+        if (existing == null) {
+            existing = mongo.findOne(Query.query(Criteria.where("taskId").is(taskId)), TaskThrottlePolicyEntity.class);
+            if (existing != null && existing.getId() != null && !existing.getId().isBlank()) {
+                taskKey = existing.getId();
+                if (existing.getTenantId() != null) {
+                    tenantId = existing.getTenantId();
+                }
+            }
+        }
         if (existing != null) {
             flushOutboxForTask(existing);
             existing = mongo.findOne(Query.query(Criteria.where("_id").is(taskKey)), TaskThrottlePolicyEntity.class);
@@ -518,6 +527,9 @@ public class TaskThrottlePolicyService {
         }
         TaskThrottlePolicyEntity entity = mongo.findOne(
                 Query.query(Criteria.where("_id").is(taskKey)), TaskThrottlePolicyEntity.class);
+        if (entity == null) {
+            entity = mongo.findOne(Query.query(Criteria.where("taskId").is(taskId)), TaskThrottlePolicyEntity.class);
+        }
         if (entity != null) {
             flushOutboxForTask(entity);
         }
@@ -824,11 +836,11 @@ public class TaskThrottlePolicyService {
         if (taskDto != null && taskDto.getCustomId() != null && !taskDto.getCustomId().isBlank()) {
             return taskDto.getCustomId().trim();
         }
-        if (user != null && user.getCustomerId() != null && !user.getCustomerId().isBlank()) {
-            return user.getCustomerId().trim();
-        }
         if (taskDto != null && taskDto.getUserId() != null && !taskDto.getUserId().isBlank()) {
             return taskDto.getUserId().trim();
+        }
+        if (user != null && user.getCustomerId() != null && !user.getCustomerId().isBlank()) {
+            return user.getCustomerId().trim();
         }
         if (user != null && user.getUserId() != null && !user.getUserId().isBlank()) {
             return user.getUserId().trim();

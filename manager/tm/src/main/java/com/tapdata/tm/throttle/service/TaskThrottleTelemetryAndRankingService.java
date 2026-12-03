@@ -987,7 +987,13 @@ public class TaskThrottleTelemetryAndRankingService {
                     long clippedEnd = Math.min(windowEndUtc, s.getWindowEndUtc());
                     if (clippedEnd > clippedStart) {
                         validIntervals.add(new long[]{clippedStart, clippedEnd});
-                        totalValidBytes += Math.max(0L, s.getEstimatedAdmittedBytes());
+                        long rawBytes = Math.max(0L, s.getEstimatedAdmittedBytes());
+                        long sampleSpanMs = s.getWindowEndUtc() - s.getWindowStartUtc();
+                        long clippedSpanMs = clippedEnd - clippedStart;
+                        long effectiveBytes = (sampleSpanMs > 0L && clippedSpanMs < sampleSpanMs)
+                                ? Math.round((double) rawBytes * clippedSpanMs / sampleSpanMs)
+                                : rawBytes;
+                        totalValidBytes += Math.max(0L, effectiveBytes);
                     }
                 }
 

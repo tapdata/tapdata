@@ -291,6 +291,16 @@ public class TaskThrottleRuntime {
         this.agentId = agentId;
     }
 
+    public long currentBatchSeq() {
+        return batchSeqGenerator.get();
+    }
+
+    public void advanceBatchSeqAtLeast(long minSeq) {
+        if (minSeq > 1L) {
+            batchSeqGenerator.accumulateAndGet(minSeq, Math::max);
+        }
+    }
+
     public TaskThrottleController getController() {
         return controller;
     }
@@ -1110,11 +1120,13 @@ public class TaskThrottleRuntime {
                     }
                 }
                 if (allTargetsObserved && minAcrossAllTargets > 1L) {
-                    inFlightBudget.flushOlderLeasesForSource(src, minAcrossAllTargets);
+                    if (!hasWaitingTargetForSource(src)) {
+                        inFlightBudget.flushOlderLeasesForSource(src, minAcrossAllTargets);
+                    }
                 } else if (!allTargetsObserved && maxAcrossObservedTargets > 0L) {
                     sweepSilentBranchesIfNeeded(src, maxAcrossObservedTargets, true);
                 }
-            } else if (seq > 1L) {
+            } else if (seq > 1L && !hasWaitingTargetForSource(src)) {
                 inFlightBudget.flushOlderLeasesForSource(src, seq);
             }
         }

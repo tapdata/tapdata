@@ -96,7 +96,8 @@ public class TaskThrottleExecutionGuardService {
         AgentThrottleCapabilityEntity existing = mongo.findOne(q, AgentThrottleCapabilityEntity.class);
         Worker activeWorker = findActiveWorker(agentId);
 
-        verifyCapabilityOwnershipAndRotation(agentId, cap, caller, existing, activeWorker, newPublicKey);
+        boolean verifiedRotation = verifyCapabilityOwnershipAndRotation(
+                agentId, cap, caller, existing, activeWorker, newPublicKey);
 
         String ownerUserId = firstNonBlank(
                 caller == null ? null : caller.getUserId(),
@@ -128,6 +129,27 @@ public class TaskThrottleExecutionGuardService {
                 .set("ownerTenantId", ownerTenantId)
                 .set("workerSessionLock", sessionLock);
         mongo.upsert(q, u, AgentThrottleCapabilityEntity.class);
+        if (verifiedRotation && existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)) {
+            // Cryptographically verified rotation signed by the previous private key safely refreshes
+            // bound public keys on active protected runs owned by this same Agent.
+            List<TaskThrottlePolicyEntity> boundPolicies = mongo.find(
+                    Query.query(Criteria.where("currentAgentId").is(agentId)
+                            .and("currentAgentPublicKey").is(existing.getPublicKey())),
+                    TaskThrottlePolicyEntity.class);
+            if (boundPolicies != null) {
+                for (TaskThrottlePolicyEntity bound : boundPolicies) {
+                    if (bound == null || isBlank(bound.getId())) {
+                        continue;
+                    }
+                    mongo.updateFirst(
+                            Query.query(Criteria.where("_id").is(bound.getId())
+                                    .and("currentAgentId").is(agentId)
+                                    .and("currentAgentPublicKey").is(existing.getPublicKey())),
+                            new Update().set("currentAgentPublicKey", newPublicKey),
+                            TaskThrottlePolicyEntity.class);
+                }
+            }
+        }
         return mongo.findOne(q, AgentThrottleCapabilityEntity.class);
     }
 
@@ -148,7 +170,7 @@ public class TaskThrottleExecutionGuardService {
         }
     }
 
-    private static void verifyCapabilityOwnershipAndRotation(
+    private static boolean verifyCapabilityOwnershipAndRotation(
             String agentId,
             AgentThrottleCapabilities cap,
             UserDetail caller,
@@ -165,15 +187,17 @@ public class TaskThrottleExecutionGuardService {
         }
         if (existing != null && !isBlank(existing.getPublicKey()) && !isBlank(newPublicKey)
                 && !existing.getPublicKey().equals(newPublicKey)) {
+            String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
+            boolean hasValidRotationSig = AgentThrottleSignature.verify(
+                    existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature());
             String activeLock = resolveWorkerSessionFingerprint(activeWorker);
-            if (!isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock())) {
-                String rotatePayload = AgentThrottleSignature.keyRotationPayload(agentId, existing.getPublicKey(), newPublicKey);
-                if (!AgentThrottleSignature.verify(existing.getPublicKey(), rotatePayload, cap.getPreviousKeyRotationSignature())) {
-                    throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
-                            "Cannot replace active agent public key without rotation signature or process restart");
-                }
+            if (!isBlank(activeLock) && activeLock.equals(existing.getWorkerSessionLock()) && !hasValidRotationSig) {
+                throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
+                        "Cannot replace active agent public key without rotation signature or process restart");
             }
+            return hasValidRotationSig;
         }
+        return false;
     }
 
     private static String resolveWorkerSessionFingerprint(Worker worker) {

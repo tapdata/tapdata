@@ -1662,8 +1662,44 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		return !isRunning() && ExactlyOnceWriteCancelledException.isCleanCancellation(error);
 	}
 
+	protected boolean isTargetStoppingForThrottleCancel() {
+		if (!isRunning()) {
+			return true;
+		}
+		if (!Thread.currentThread().isInterrupted()) {
+			return false;
+		}
+		TaskThrottleRuntime rt = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+		if (rt != null && (rt.isClosed() || rt.isFenced())) {
+			return true;
+		}
+		TaskDto currentTaskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto()
+				: (processorBaseContext != null ? processorBaseContext.getTaskDto() : null);
+		if (currentTaskDto != null) {
+			String status = currentTaskDto.getStatus();
+			if (TaskDto.STATUS_STOPPING.equals(status) || TaskDto.STATUS_STOP.equals(status)) {
+				return true;
+			}
+			if (currentTaskDto.getId() != null
+					&& TaskThrottleRuntimeRegistry.getInstance().isTaskStopping(currentTaskDto.getId().toHexString())) {
+				return true;
+			}
+		}
+		if (jetContext != null && jetContext.hazelcastInstance() != null) {
+			try {
+				var job = jetContext.hazelcastInstance().getJet().getJob(jetContext.jobId());
+				if (job != null && job.getStatus() != com.hazelcast.jet.core.JobStatus.RUNNING) {
+					return true;
+				}
+			} catch (Exception ignored) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	protected boolean isStoppedThrottleWrite(Throwable error) {
-		return (!isRunning() || Thread.currentThread().isInterrupted())
+		return isTargetStoppingForThrottleCancel()
 				&& TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error);
 	}
 

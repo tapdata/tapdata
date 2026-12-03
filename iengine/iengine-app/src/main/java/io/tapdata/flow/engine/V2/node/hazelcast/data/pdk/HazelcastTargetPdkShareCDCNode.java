@@ -80,7 +80,7 @@ public class HazelcastTargetPdkShareCDCNode extends HazelcastTargetPdkBaseNode {
 	}
 
 	private boolean isShareLogWriteStopped() {
-		return !isRunning() || Thread.currentThread().isInterrupted();
+		return isTargetStoppingForThrottleCancel();
 	}
 
 	private void invokeProcessorShareLog(List<TapdataShareLogEvent> batch) {

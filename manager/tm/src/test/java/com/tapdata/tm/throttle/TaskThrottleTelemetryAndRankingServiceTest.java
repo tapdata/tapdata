@@ -916,6 +916,81 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 avg.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK).intValue(),
                 "Bitmask must combine via bitwise OR (1 | 2 = 3), never averaged");
 
+        // S5-3: sampleConfigVersion & cumulative cancelled counters take window max instead of arithmetic mean
+        io.tapdata.common.sample.request.Sample ms1 = new io.tapdata.common.sample.request.Sample();
+        ms1.setDate(new Date(now - 5000L));
+        ms1.setVs(Map.of(
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION, 2L,
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS, 4L,
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES, 4_096L));
+        io.tapdata.common.sample.request.Sample ms2 = new io.tapdata.common.sample.request.Sample();
+        ms2.setDate(new Date(now));
+        ms2.setVs(Map.of(
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION, 5L,
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS, 9L,
+                com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES, 9_216L));
+        com.tapdata.tm.monitor.entity.MeasurementEntity measMax = new com.tapdata.tm.monitor.entity.MeasurementEntity();
+        measMax.setSamples(List.of(ms1, ms2));
+        Map<String, Number> avgMax = measMax.averageValues();
+        assertEquals(5L, avgMax.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION).longValue());
+        assertEquals(9L, avgMax.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS).longValue());
+        assertEquals(9_216L, avgMax.get(com.tapdata.tm.commons.metrics.MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES).longValue());
+
+        // S5-5: Ranking boundary-straddling sample pro-rates admitted bytes by clipped interval overlap
+        ObjectId clipOid = MongoUtils.toObjectId("65f000000000000000000979");
+        String clipTaskId = clipOid.toHexString();
+        TaskDto clipTask = buildTask(clipOid, "sync", "clip-ranking-task");
+        when(chartViewService.getViewTaskDtoByUser(user)).thenReturn(List.of(clipTask));
+        // Window [now - 300_000, now]: first sample straddles [now - 303_000, now - 298_000] (2s of 5s inside -> 40% of 100MB = 40MB)
+        // plus [now - 298_000, now] (298s inside -> 260MB) => total 300MB over 300s = 1.0 MB/s (not 360MB / 300s = 1.2 MB/s)
+        telemetryService.ingestTelemetry("agent-1", Map.of(clipTaskId, List.of(
+                sample(clipTaskId, 1L, 1L, ThrottlePhase.CDC, ThrottleDirection.INPUT,
+                        now - 303_000L, now - 298_000L, WaitReason.NONE, Set.of(), 100_000_000L, SampleQuality.VALID, TimeQuality.ALIGNED),
+                sample(clipTaskId, 1L, 2L, ThrottlePhase.CDC, ThrottleDirection.INPUT,
+                        now - 298_000L, now, WaitReason.NONE, Set.of(), 260_000_000L, SampleQuality.VALID, TimeQuality.ALIGNED)
+        )));
+        var clipRanking = telemetryService.queryEstimatedDataRateRanking(user, ThrottleDirection.INPUT, 300L, 5);
+        var clipRankedItem = clipRanking.getItems().stream()
+                .filter(it -> clipTaskId.equals(it.getTaskId()))
+                .findFirst().orElse(null);
+        assertNotNull(clipRankedItem);
+        assertEquals(1.0d, clipRankedItem.getEstimatedMbPerSec(), 1e-4,
+                "Boundary-straddling sample must pro-rate bytes proportionally to clipped overlap");
+
+        // S5-6: LogCollectorController#find escapes regex metacharacters in connectionName & taskName filters
+        telemetryService.ingestTelemetry("agent-1", Map.of(clipTaskId, List.of(
+                sample(clipTaskId, 1L, 3L, ThrottlePhase.CDC, ThrottleDirection.INPUT,
+                        now - 5_000L, now, WaitReason.RATE_WAIT, Set.of(ThrottleDimension.QPS), 1_000L, SampleQuality.VALID, TimeQuality.ALIGNED)
+        )));
+        com.tapdata.tm.task.service.LogCollectorService mockLcSvc = mock(com.tapdata.tm.task.service.LogCollectorService.class);
+        when(mockLcSvc.find(any(), any())).thenReturn(new com.tapdata.tm.base.dto.Page<>(0L, List.of()));
+        com.tapdata.tm.task.controller.LogCollectorController lcCtrl = new com.tapdata.tm.task.controller.LogCollectorController() {
+            @Override
+            public UserDetail getLoginUser() {
+                return user;
+            }
+        };
+        lcCtrl.setLogCollectorService(mockLcSvc);
+        lcCtrl.setLogCollectorExtendService(mock(com.tapdata.tm.task.service.LogCollectorExtendService.class));
+        lcCtrl.setTaskService(mock(com.tapdata.tm.task.service.TaskService.class));
+        com.tapdata.tm.ds.service.impl.DataSourceService mockDsSvc = mock(com.tapdata.tm.ds.service.impl.DataSourceService.class);
+        com.tapdata.tm.commons.schema.DataSourceConnectionDto dsDto = new com.tapdata.tm.commons.schema.DataSourceConnectionDto();
+        dsDto.setId(new ObjectId("65f000000000000000000980"));
+        org.mockito.ArgumentCaptor<Query> dsQueryCap = org.mockito.ArgumentCaptor.forClass(Query.class);
+        when(mockDsSvc.findAll(dsQueryCap.capture())).thenReturn(List.of(dsDto));
+        lcCtrl.setTaskThrottleTelemetryAndRankingService(telemetryService);
+        lcCtrl.setDataSourceService(mockDsSvc);
+        String rawFilterJson = "{\"where\":{\"connectionName\":\"conn[prod](a*b+)\",\"taskName\":\"task[1](\",\"throttleStatus\":\"throttling\"},\"limit\":20,\"skip\":0}";
+        try (var dpMock = org.mockito.Mockito.mockStatic(com.tapdata.tm.permissions.DataPermissionHelper.class)) {
+            dpMock.when(() -> com.tapdata.tm.permissions.DataPermissionHelper.check(
+                    any(), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+            assertDoesNotThrow(() -> lcCtrl.find(rawFilterJson));
+        }
+        assertNotNull(dsQueryCap.getValue());
+        String queryStr = String.valueOf(dsQueryCap.getValue().getQueryObject());
+        assertTrue(queryStr.contains("\\Qconn[prod](a*b+)\\E"), "connectionName regex must be escaped via Pattern.quote");
+
         // Poison receipt isolation: an unauthorized receipt in the same batch must be skipped without blocking valid receipts
         registerAgent("agent-good-rcpt");
         registerAgent("agent-other-rcpt");

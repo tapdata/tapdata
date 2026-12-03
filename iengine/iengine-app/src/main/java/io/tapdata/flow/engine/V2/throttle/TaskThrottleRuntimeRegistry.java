@@ -72,6 +72,7 @@ public class TaskThrottleRuntimeRegistry {
     private final Object persistenceLock = new Object();
     private final ConcurrentHashMap<String, TaskThrottleRuntime> activeRuntimes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RunningTaskMeta> runningTasks = new ConcurrentHashMap<>();
+    private final Set<String> stoppingTaskIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> maxSampleSeqByTaskEpoch = new ConcurrentHashMap<>();
     private final ConcurrentLinkedQueue<TaskThrottleApplyReceipt> pendingReceipts = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<TaskThrottleStopEvidenceDto> pendingStopEvidences = new ConcurrentLinkedQueue<>();
@@ -85,6 +86,7 @@ public class TaskThrottleRuntimeRegistry {
     public static final int MAX_PENDING_STOP_EVIDENCES = 500;
     public static final int MAX_PENDING_TELEMETRY_SAMPLES_PER_TASK = 60;
     public static final int MAX_PENDING_TELEMETRY_TASKS = 500;
+    public static final int MAX_TRACKED_TASK_EPOCH_SEQS = 4_096;
 
     private volatile String agentId = "unknown-agent";
     private volatile long cdcSampleConfigVersion = 0L;
@@ -117,6 +119,7 @@ public class TaskThrottleRuntimeRegistry {
         }
         activeRuntimes.clear();
         runningTasks.clear();
+        stoppingTaskIds.clear();
         maxSampleSeqByTaskEpoch.clear();
         pendingReceipts.clear();
         pendingStopEvidences.clear();
@@ -139,6 +142,7 @@ public class TaskThrottleRuntimeRegistry {
             return;
         }
         String normalizedTaskId = taskId.trim();
+        stoppingTaskIds.remove(normalizedTaskId);
         Map<String, Set<String>> topologyCopy = null;
         if (sourceToTargets != null && !sourceToTargets.isEmpty()) {
             topologyCopy = new java.util.HashMap<>(sourceToTargets.size());
@@ -161,6 +165,22 @@ public class TaskThrottleRuntimeRegistry {
         if (taskId != null && !taskId.isBlank()) {
             runningTasks.remove(taskId.trim());
         }
+    }
+
+    public void markTaskStopping(String taskId) {
+        if (taskId != null && !taskId.isBlank()) {
+            stoppingTaskIds.add(taskId.trim());
+        }
+    }
+
+    public void clearTaskStopping(String taskId) {
+        if (taskId != null && !taskId.isBlank()) {
+            stoppingTaskIds.remove(taskId.trim());
+        }
+    }
+
+    public boolean isTaskStopping(String taskId) {
+        return taskId != null && !taskId.isBlank() && stoppingTaskIds.contains(taskId.trim());
     }
 
     public AgentMemoryBudgetPool getAgentMemoryPool() {
@@ -195,6 +215,7 @@ public class TaskThrottleRuntimeRegistry {
      */
     public TaskThrottleRuntime openRuntime(TaskRunKey runKey, TaskThrottlePolicyDto initialPolicy, boolean protectedRun) {
         String taskId = runKey.getTaskId();
+        stoppingTaskIds.remove(taskId);
         long runEpoch = runKey.getRunEpoch();
         TaskThrottleRuntime current = activeRuntimes.get(taskId);
         if (current != null) {
@@ -242,6 +263,7 @@ public class TaskThrottleRuntimeRegistry {
         long recorded = maxSampleSeqByTaskEpoch.getOrDefault(key, 0L);
         long chosen = Math.max(recorded, timeBase);
         maxSampleSeqByTaskEpoch.merge(key, chosen, Math::max);
+        evictInactiveSampleSeqEntriesIfOverCap();
         return chosen;
     }
 
@@ -250,6 +272,29 @@ public class TaskThrottleRuntimeRegistry {
             return;
         }
         maxSampleSeqByTaskEpoch.merge(taskEpochSeqKey(taskId, runEpoch), seq, Math::max);
+        evictInactiveSampleSeqEntriesIfOverCap();
+    }
+
+    public void clearSampleSeqEntriesForTask(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return;
+        }
+        String prefix = taskId.trim() + ":";
+        maxSampleSeqByTaskEpoch.keySet().removeIf(k -> k.startsWith(prefix));
+    }
+
+    private void evictInactiveSampleSeqEntriesIfOverCap() {
+        if (maxSampleSeqByTaskEpoch.size() <= MAX_TRACKED_TASK_EPOCH_SEQS) {
+            return;
+        }
+        maxSampleSeqByTaskEpoch.keySet().removeIf(k -> {
+            int sep = k.lastIndexOf(':');
+            if (sep <= 0) {
+                return true;
+            }
+            String tid = k.substring(0, sep);
+            return !activeRuntimes.containsKey(tid) && !runningTasks.containsKey(tid);
+        });
     }
 
     private void pruneOlderSampleSeqEntries(String taskId, long activeEpoch) {
@@ -317,6 +362,7 @@ public class TaskThrottleRuntimeRegistry {
             boolean protectedRun) {
         long initialSeq = allocateInitialSampleSeq(newRunKey.getTaskId(), newRunKey.getRunEpoch());
         TaskThrottleRuntime migrated = new TaskThrottleRuntime(newRunKey, agentMemoryPool, clock, protectedRun, initialSeq);
+        migrated.advanceBatchSeqAtLeast(placeholder.currentBatchSeq());
         migrated.setAgentId(agentId);
         migrated.updateCdcSampleInterval(cdcSampleRefreshIntervalSeconds, cdcSampleConfigVersion);
         Map<String, Set<String>> prevTopology = placeholder.getSourceToTargetsSnapshot();
@@ -511,6 +557,10 @@ public class TaskThrottleRuntimeRegistry {
     private void applySingleDirective(AgentThrottleDeltaResponse.TaskDirective directive) {
         TaskThrottleRuntime runtime = activeRuntimes.get(directive.getTaskId());
         if (runtime == null || runtime.isClosed()) {
+            if (directive.isFenced()) {
+                clearSampleSeqEntriesForTask(directive.getTaskId());
+                return;
+            }
             TaskThrottlePolicyDto incomingPolicy = directive.getPolicy();
             if (!directive.isFenced()
                     && incomingPolicy != null
@@ -555,6 +605,9 @@ public class TaskThrottleRuntimeRegistry {
                 || (directiveEpoch > 0L && directiveEpoch != localEpoch)) {
             runtime.markFenced("TM directive fenced local runEpoch " + localEpoch
                     + " (authorizedRunEpoch=" + directiveEpoch + ")");
+            if (directive.isFenced()) {
+                clearSampleSeqEntriesForTask(directive.getTaskId());
+            }
             return;
         }
         if (directive.isProtectedRun()) {

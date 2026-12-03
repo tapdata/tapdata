@@ -763,6 +763,30 @@ class TaskThrottlePolicyServiceAndControllerTest {
         assertEquals(2L, stored.getCurrentRunEpoch());
         assertEquals("agent-new", stored.getCurrentAgentId());
         assertEquals(pubNew, stored.getCurrentAgentPublicKey());
+
+        // S5-4: When TaskDto.customId is blank, different operators with distinct customerIds MUST resolve & update the SAME single policy document
+        ObjectId noCustomOid = new ObjectId("65f00000000000000000089a");
+        TaskDto noCustomTask = new TaskDto();
+        noCustomTask.setId(noCustomOid);
+        noCustomTask.setSyncType("sync");
+        noCustomTask.setType("initial_sync+cdc");
+        noCustomTask.setCustomId("");
+        noCustomTask.setUserId("owner-user-1");
+        UserDetail opA = new UserDetail("op-a", "cust-alpha", "alice", "pwd", List.of());
+        UserDetail opB = new UserDetail("op-b", "cust-beta", "bob", "pwd", List.of());
+        when(taskService.checkExistById(eq(noCustomOid), eq(opA))).thenReturn(noCustomTask);
+        when(taskService.checkExistById(eq(noCustomOid), eq(opB))).thenReturn(noCustomTask);
+
+        TaskThrottlePolicyView firstSave = policyService.updatePolicy("sync", noCustomOid.toHexString(),
+                updateReq(0L, Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build())),
+                opA);
+        TaskThrottlePolicyView secondSave = policyService.updatePolicy("sync", noCustomOid.toHexString(),
+                updateReq(1L, Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(200L).build())),
+                opB);
+        assertEquals(firstSave.getTaskKey(), secondSave.getTaskKey(), "Same task must never fork into two policy documents across operators");
+        assertEquals(2L, secondSave.getDesiredVersion());
+        assertEquals(1, realOps.find(Query.query(org.springframework.data.mongodb.core.query.Criteria.where("taskId").is(noCustomOid.toHexString())),
+                TaskThrottlePolicyEntity.class).size());
     }
 
     private static TaskDto buildTask(ObjectId id, String syncType, String type, Map<String, Object> attrs) {

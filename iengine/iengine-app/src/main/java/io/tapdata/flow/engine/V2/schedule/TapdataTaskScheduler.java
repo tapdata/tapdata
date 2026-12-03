@@ -178,6 +178,9 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	// 控制并发启动任务数量；acquire/release 严格成对（见 applyBatchStartTaskRateLimit / releaseStartTaskPermit）
 	private final Semaphore startTaskSemaphore = new Semaphore(maxConcurrentStartTask);
 
+	@org.springframework.beans.factory.annotation.Value("${tapdata.work.dir:}")
+	private String tapdataWorkDir;
+
 	@Bean(name = "taskControlScheduler")
 	public TaskScheduler taskControlScheduler() {
 		return new ThreadPoolTaskScheduler();
@@ -186,10 +189,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	@PostConstruct
 	public void init() {
 		instanceNo = (String) configCenter.getConfig(ConfigurationCenter.AGENT_ID);
-		Object rawWorkDir = configCenter.getConfig(ConfigurationCenter.WORK_DIR);
-		String configuredWorkDir = rawWorkDir instanceof String dirStr && StringUtils.isNotBlank(dirStr)
-				? dirStr.trim()
-				: System.getProperty("user.dir", ".");
+		String configuredWorkDir = resolvePersistenceWorkDir();
 		TaskThrottleRuntimeRegistry.getInstance().configurePersistence(
 				instanceNo, java.nio.file.Paths.get(configuredWorkDir));
 		if (agentThrottleSyncClient != null) {
@@ -276,12 +276,27 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		logger.info("Stop schedule task: " + name);
 	}
 
+	protected String resolvePersistenceWorkDir() {
+		if (StringUtils.isNotBlank(tapdataWorkDir)) {
+			return tapdataWorkDir.trim();
+		}
+		Object rawWorkDir = configCenter != null ? configCenter.getConfig(ConfigurationCenter.WORK_DIR) : null;
+		if (rawWorkDir instanceof String dirStr && StringUtils.isNotBlank(dirStr)) {
+			return dirStr.trim();
+		}
+		return System.getProperty("user.dir", ".");
+	}
+
 	protected TaskDto safeQueryTaskById(String taskId) {
 		Query query = Query.query(where("_id").is(taskId));
 		query.fields().include("status").include("_id").include("name")
 				.include("syncType").include("shareCdcEnable").include("preview")
+				.include("agentId")
 				.include("attrs." + HeartbeatWatchdog.CONFIG)
-				.include("attrs." + TaskDto.ATTRS_USED_SHARE_CACHE);
+				.include("attrs." + TaskDto.ATTRS_USED_SHARE_CACHE)
+				.include("attrs.throttleRunEpoch")
+				.include("attrs.throttleProtected")
+				.include("attrs.throttlePolicy");
 		AtomicReference<TaskDto> taskDtoAtomicReference = new AtomicReference<>();
 		CompletableFuture.runAsync(() -> {
 			taskDtoAtomicReference.set(clientMongoOperator.findOne(query, ConnectorConstant.TASK_COLLECTION, TaskDto.class));
@@ -818,6 +833,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 								ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
 										.warn("Task [{}] local auto-retry skipped because throttle runtime is fenced: {}",
 												taskClient.getTask().getName(), activeThrottle.getFenceReason());
+								TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
 								if (taskClient.stop()) {
 									clearTaskCacheAfterStopped(taskClient);
 									clearTaskRetryCache(taskId);
@@ -834,23 +850,38 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 								if (null != taskRetryService) {
 									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry();
 									if (taskRetryResult.isCanRetry()) {
-										boolean stop = taskClient.stop();
-										if (stop) {
-											TaskDto taskDto = safeQueryTaskById(taskId);
-											if (canProceedLocalAutoRetryWithThrottleGuard(taskDto, activeThrottle)) {
+										TaskDto taskDto = safeQueryTaskById(taskId);
+										RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
+										if (guardDecision == RetryGuardDecision.PROCEED) {
+											TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
+											boolean stop = taskClient.stop();
+											if (stop) {
 												ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
 												clearTaskCacheAfterStopped(taskClient);
 												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
 												long retryStartTime = System.currentTimeMillis();
 												sendStartTask(taskDto);
 												taskRetryTimeMap.put(taskId, retryStartTime);
-											} else {
+											}
+										} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_STOPPED) {
+											stopTaskResource = StopTaskResource.STOPPED;
+											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+													.info("Task [{}] local auto-retry skipped because task is stopping",
+															taskClient.getTask().getName());
+										} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_RUN_ERROR) {
+											stopTaskResource = StopTaskResource.RUN_ERROR;
+											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+													.warn("Task [{}] local auto-retry aborted with error by throttle guard",
+															taskClient.getTask().getName());
+										} else {
+											TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
+											if (taskClient.stop()) {
 												clearTaskCacheAfterStopped(taskClient);
 												clearTaskRetryCache(taskId);
 												closeThrottleRuntimeOnStop(taskClient.getTask(), true,
 														"Local auto-retry aborted: throttle authorization or task ownership changed");
 												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-														.warn("Task [{}] local auto-retry aborted because throttle authorization or task ownership changed",
+														.warn("Task [{}] local auto-retry aborted locally because throttle authorization or task ownership changed",
 																taskClient.getTask().getName());
 											}
 										}
@@ -920,6 +951,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 				Map.Entry<String, TaskClient<TaskDto>> entry = iterator.next();
 				TaskClient<TaskDto> taskClient = entry.getValue();
 				final String taskId = taskClient.getTask().getId().toHexString();
+				TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
 				final boolean stop = taskClient.stop();
 				if (stop) {
 					// 清理必须异步、且必须在 taskLock 内登记，两点缺一不可：
@@ -1037,6 +1069,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		if (taskClient == null || taskClient.getTask() == null || StringUtils.isBlank(taskClient.getTask().getId().toHexString())) {
 			return true;
 		}
+		TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskClient.getTask().getId().toHexString());
 		final boolean stop = taskClient.stop();
 		if (stop) {
 			if (stopTaskResource.equals(StopTaskResource.RUN_ERROR)) {
@@ -1239,36 +1272,53 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		return "";
 	}
 
+	protected enum RetryGuardDecision {
+		PROCEED,
+		ABORT_LOCAL_ONLY,
+		ABORT_REPORT_STOPPED,
+		ABORT_REPORT_RUN_ERROR
+	}
+
 	protected boolean canProceedLocalAutoRetryWithThrottleGuard(TaskDto freshTaskDto, TaskThrottleRuntime activeThrottle) {
-		if (freshTaskDto == null) {
-			return false;
+		return evaluateLocalAutoRetryGuard(freshTaskDto, activeThrottle) == RetryGuardDecision.PROCEED;
+	}
+
+	protected RetryGuardDecision evaluateLocalAutoRetryGuard(TaskDto freshTaskDto, TaskThrottleRuntime activeThrottle) {
+		if (activeThrottle != null && activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry()) {
+			return RetryGuardDecision.ABORT_REPORT_RUN_ERROR;
 		}
-		String status = freshTaskDto.getStatus();
-		if (TaskDto.STATUS_STOPPING.equals(status) || TaskDto.STATUS_STOP.equals(status)) {
-			return false;
+		if (activeThrottle != null && activeThrottle.isFenced()) {
+			return RetryGuardDecision.ABORT_LOCAL_ONLY;
 		}
-		if (activeThrottle != null
-				&& (activeThrottle.isFenced() || activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry())) {
-			return false;
-		}
-		Map<String, Object> attrs = freshTaskDto.getAttrs();
+		Map<String, Object> attrs = freshTaskDto != null ? freshTaskDto.getAttrs() : null;
 		boolean freshProtected = attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
 		boolean runtimeProtected = activeThrottle != null && activeThrottle.isProtectedRun();
 		if (!freshProtected && !runtimeProtected) {
-			return true;
+			// Unthrottled / unprotected tasks follow baseline local retry behavior untouched.
+			return RetryGuardDecision.PROCEED;
+		}
+		if (freshTaskDto == null) {
+			return RetryGuardDecision.ABORT_LOCAL_ONLY;
+		}
+		String status = freshTaskDto.getStatus();
+		if (TaskDto.STATUS_STOPPING.equals(status)) {
+			return RetryGuardDecision.ABORT_REPORT_STOPPED;
+		}
+		if (TaskDto.STATUS_STOP.equals(status)) {
+			return RetryGuardDecision.ABORT_LOCAL_ONLY;
 		}
 		String assignedAgent = freshTaskDto.getAgentId();
 		if (assignedAgent != null && !assignedAgent.isBlank()
 				&& instanceNo != null && !instanceNo.isBlank()
 				&& !instanceNo.equals(assignedAgent)) {
-			return false;
+			return RetryGuardDecision.ABORT_LOCAL_ONLY;
 		}
 		if (activeThrottle != null) {
 			long localEpoch = activeThrottle.getRunKey().getRunEpoch();
 			Object freshEpochObj = attrs != null ? attrs.get("throttleRunEpoch") : null;
 			long freshEpoch = (freshEpochObj instanceof Number num) ? num.longValue() : -1L;
 			if (freshEpoch > 0L && localEpoch > 0L && freshEpoch != localEpoch) {
-				return false;
+				return RetryGuardDecision.ABORT_LOCAL_ONLY;
 			}
 			// Preserve active runEpoch & latest applied policy across local auto-retry (e.g. after runtime lazy activation or hot update).
 			Map<String, Object> mutableAttrs = attrs != null ? new HashMap<>(attrs) : new HashMap<>();
@@ -1282,7 +1332,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			}
 			freshTaskDto.setAttrs(mutableAttrs);
 		}
-		return true;
+		return RetryGuardDecision.PROCEED;
 	}
 
 	private void openThrottleRuntimeIfConfigured(TaskDto taskDto) {
@@ -1631,6 +1681,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 				TaskClient<TaskDto> client = taskClientMap == null ? null : taskClientMap.get(taskId);
 				if (client != null && client.isRunning()) {
 					try {
+						registry.markTaskStopping(taskId);
 						client.stop();
 					} catch (Exception stopEx) {
 						logger.warn("Stop running task {} during scheduler shutdown failed: {}", taskId, stopEx.getMessage());

@@ -2181,16 +2181,34 @@ class EngineThrottleNodeIntegrationUnitTest {
                 () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
         assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", stoppedEx));
 
-        // (b) Running=true but thread interrupted: must still convert and be recognized by isStoppedThrottleWrite
+        // (b1) B5: Running=true and task is NOT stopping: stray thread interrupt must NOT be treated as normal stop!
         shareNodeRunning.set(true);
         Thread.currentThread().interrupt();
         try {
-            TaskThrottleRuntime.ThrottleWriteCancelledException interruptedEx = assertThrows(
-                    TaskThrottleRuntime.ThrottleWriteCancelledException.class,
+            RuntimeException strayInterruptedEx = assertThrows(
+                    RuntimeException.class,
                     () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
-            assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", interruptedEx));
+            assertFalse(strayInterruptedEx instanceof TaskThrottleRuntime.ThrottleWriteCancelledException,
+                    "Stray interrupt while node & task are still running must report error instead of silent cancellation");
+            TaskThrottleRuntime.ThrottleWriteCancelledException syntheticCancel =
+                    new TaskThrottleRuntime.ThrottleWriteCancelledException("interrupted while running");
+            assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", syntheticCancel),
+                    "isStoppedThrottleWrite must return false on stray interrupt while task is still running");
         } finally {
             Thread.interrupted();
+        }
+
+        // (b2) Running=true (cached) while task is genuinely stopping (marked stopping in registry): interrupt converts & exits cleanly
+        TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(shareTaskDto.getId().toHexString());
+        Thread.currentThread().interrupt();
+        try {
+            TaskThrottleRuntime.ThrottleWriteCancelledException stoppingInterruptedEx = assertThrows(
+                    TaskThrottleRuntime.ThrottleWriteCancelledException.class,
+                    () -> ReflectionTestUtils.invokeMethod(shareNode, "processShareLog", sampleShareLogs));
+            assertEquals(Boolean.TRUE, ReflectionTestUtils.invokeMethod(shareNode, "isStoppedThrottleWrite", stoppingInterruptedEx));
+        } finally {
+            Thread.interrupted();
+            TaskThrottleRuntimeRegistry.getInstance().clearTaskStopping(shareTaskDto.getId().toHexString());
         }
 
         // (c) Running=true and NOT interrupted: must propagate original RuntimeException instead of swallowing as stopped cancellation
@@ -2299,6 +2317,159 @@ class EngineThrottleNodeIntegrationUnitTest {
             assertEquals("task-sched-destroy", destroyUploaded.get(0).get("taskId"));
         } finally {
             try (var walk = java.nio.file.Files.walk(tempWorkDir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        java.nio.file.Files.deleteIfExists(p);
+                    } catch (java.io.IOException ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    @Test
+    void engineChecklistRegressionCoversWorkDirTimingRetryProjectionSlowWriterProtectionQueueYieldAndPlaceholderSeq() throws Exception {
+        // 1. B1(b): TapdataTaskScheduler#resolvePersistenceWorkDir prioritizes @Value("${tapdata.work.dir:}") before configCenter WORK_DIR is populated
+        java.nio.file.Path injectedWorkDir = java.nio.file.Files.createTempDirectory("tapdata-injected-workdir-");
+        try {
+            TapdataTaskScheduler dirSched = new TapdataTaskScheduler();
+            ReflectionTestUtils.setField(dirSched, "tapdataWorkDir", injectedWorkDir.toString());
+            assertEquals(injectedWorkDir.toString(), ReflectionTestUtils.invokeMethod(dirSched, "resolvePersistenceWorkDir"));
+
+            // 2. B4 & S3: safeQueryTaskById projection includes agentId & throttle attrs; guard leaves unprotected tasks untouched
+            //    while blocking agent/epoch handoff under actual projected fields and reporting STOPPED when STOPPING
+            ClientMongoOperator projMongo = mock(ClientMongoOperator.class);
+            ArgumentCaptor<org.springframework.data.mongodb.core.query.Query> queryCap =
+                    ArgumentCaptor.forClass(org.springframework.data.mongodb.core.query.Query.class);
+            when(projMongo.findOne(queryCap.capture(), anyString(), eq(TaskDto.class))).thenAnswer(inv -> {
+                org.bson.Document fieldsObj = queryCap.getValue().getFieldsObject();
+                TaskDto projected = new TaskDto();
+                projected.setId(new ObjectId("65f000000000000000000777"));
+                projected.setStatus(TaskDto.STATUS_RUNNING);
+                if (fieldsObj.containsKey("agentId")) {
+                    projected.setAgentId("agent-new-owner");
+                }
+                Map<String, Object> projectedAttrs = new java.util.HashMap<>();
+                if (fieldsObj.containsKey("attrs.throttleProtected")) {
+                    projectedAttrs.put("throttleProtected", true);
+                }
+                if (fieldsObj.containsKey("attrs.throttleRunEpoch")) {
+                    projectedAttrs.put("throttleRunEpoch", 2L);
+                }
+                projected.setAttrs(projectedAttrs);
+                return projected;
+            });
+            TapdataTaskScheduler retrySched = new TapdataTaskScheduler();
+            ReflectionTestUtils.setField(retrySched, "clientMongoOperator", projMongo);
+            ReflectionTestUtils.setField(retrySched, "instanceNo", "agent-old-owner");
+
+            TaskDto projectedTask = ReflectionTestUtils.invokeMethod(retrySched, "safeQueryTaskById", "65f000000000000000000777");
+            assertNotNull(projectedTask);
+            assertEquals("agent-new-owner", projectedTask.getAgentId(), "safeQueryTaskById projection must include agentId");
+            assertEquals(Boolean.TRUE, projectedTask.getAttrs().get("throttleProtected"), "projection must include attrs.throttleProtected");
+            assertEquals(2L, projectedTask.getAttrs().get("throttleRunEpoch"), "projection must include attrs.throttleRunEpoch");
+
+            TaskThrottlePolicyDto cdcPol = TaskThrottlePolicyDto.builder()
+                    .tenantId("t1").taskKind("sync").taskId("65f000000000000000000777").desiredVersion(1L)
+                    .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                    .build();
+            TaskThrottleRuntime localRt = this.registry.openRuntime(
+                    new TaskRunKey("t1", "sync", "65f000000000000000000777", 1L), cdcPol, true);
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(
+                    retrySched, "canProceedLocalAutoRetryWithThrottleGuard", projectedTask, localRt),
+                    "Projected TaskDto showing reassigned agent/epoch MUST block local auto-retry");
+
+            // Unprotected task (no runtime, no throttleProtected attr) MUST proceed even if status is STOPPING or null
+            TaskDto unprotectedStopping = new TaskDto();
+            unprotectedStopping.setStatus(TaskDto.STATUS_STOPPING);
+            assertTrue((Boolean) ReflectionTestUtils.invokeMethod(
+                    retrySched, "canProceedLocalAutoRetryWithThrottleGuard", unprotectedStopping, null),
+                    "Unthrottled tasks must not be intercepted by throttle retry guard");
+            assertTrue((Boolean) ReflectionTestUtils.invokeMethod(
+                    retrySched, "canProceedLocalAutoRetryWithThrottleGuard", null, null));
+
+            // Protected task in STOPPING returns ABORT_REPORT_STOPPED so scheduler reports STOPPED terminal status
+            projectedTask.setAgentId("agent-old-owner");
+            projectedTask.setStatus(TaskDto.STATUS_STOPPING);
+            Object stoppingDecision = ReflectionTestUtils.invokeMethod(
+                    retrySched, "evaluateLocalAutoRetryGuard", projectedTask, localRt);
+            assertEquals("ABORT_REPORT_STOPPED", String.valueOf(stoppingDecision));
+
+            // 3. S2: Head task blocked on its own task-level budget cancels its Agent-pool waiter so sibling tasks do not stall
+            AgentMemoryBudgetPool sharedPool = new AgentMemoryBudgetPool(10_000L, 1_000L, 100L, 0L, MonotonicClock.SYSTEM);
+            InFlightBudget bFiller = new InFlightBudget(new TaskRunKey("t1", "sync", "filler", 1L), sharedPool, 10_000L, 1_000L, 100L, 0L);
+            InFlightBudget bHead = new InFlightBudget(new TaskRunKey("t1", "sync", "head-task", 1L), sharedPool, 4_000L, 1_000L, 100L, 0L);
+            InFlightBudget bSibling = new InFlightBudget(new TaskRunKey("t1", "sync", "sibling-task", 1L), sharedPool, 10_000L, 1_000L, 100L, 0L);
+            CapacityLease headOwnFill = bHead.tryAcquireLease(3_000L, 1L, 1L, "src", false);
+            assertNotNull(headOwnFill);
+            CapacityLease tempTight = bFiller.tryAcquireLease(6_500L, 1L, 1L, "src", false);
+            assertNotNull(tempTight); // sharedPool occupied = 9_500 / 10_000
+            assertNull(bHead.tryAcquireLease(1_000L, 1L, 1L, "src", true)); // fits task (3000+1000<=4000), fails agent pool -> head of waitingTasks!
+            assertNull(bSibling.tryAcquireLease(2_000L, 1L, 1L, "src", true)); // queued behind head-task
+            tempTight.release(tempTight.getHolderVersion()); // free agent pool
+            // Now head-task requests 2000B -> fails its OWN task cap (3000+2000 > 4000) -> MUST yield queue head so sibling-task succeeds!
+            assertNull(bHead.tryAcquireLease(2_000L, 1L, 1L, "src", true));
+            CapacityLease siblingAcquired = bSibling.tryAcquireLease(2_000L, 1L, 1L, "src", true);
+            assertNotNull(siblingAcquired, "Sibling task must not be blocked when prior head task is stuck on its own task-level budget");
+
+            // 4. S1: Active slow target writer protects older concurrent partition lease past 30s grace in onTargetEventsCompleted
+            java.util.concurrent.atomic.AtomicLong nanoClock = new java.util.concurrent.atomic.AtomicLong(1_000_000_000L);
+            MonotonicClock mockClock = new MonotonicClock() {
+                @Override public long nanoTime() { return nanoClock.get(); }
+                @Override public long currentTimeMillis() { return nanoClock.get() / 1_000_000L; }
+            };
+            TaskThrottleRuntime slowWriteRt = new TaskThrottleRuntime(
+                    new TaskRunKey("t1", "sync", "slow-part-task", 1L),
+                    new AgentMemoryBudgetPool(64L * 1024 * 1024, 100_000L, 10_000L, 0L, mockClock),
+                    mockClock, true);
+            slowWriteRt.registerTopology(Map.of("src-1", java.util.Set.of("tgt-1")));
+            CapacityLease partALease = slowWriteRt.getInFlightBudget().tryAcquireLease(
+                    4_096L, 10L, 1L, "src-1", "src-1", 1L, java.util.Set.of("tgt-1"), false);
+            assertNotNull(partALease);
+            @SuppressWarnings("unchecked")
+            Map<String, AtomicInteger> activeWriters =
+                    (Map<String, AtomicInteger>) ReflectionTestUtils.getField(slowWriteRt, "activeTargetWriters");
+            activeWriters.put("tgt-1", new AtomicInteger(1)); // Partition A still actively writing on tgt-1!
+            TapdataEvent fastDoneEv = new TapdataEvent();
+            TaskThrottleRuntime.attachLeaseInfo(fastDoneEv, "done-lease", "src-1", 5L);
+            slowWriteRt.onTargetEventsCompleted("tgt-1", List.of(fastDoneEv)); // marks observedBehind
+            nanoClock.addAndGet(TimeUnit.SECONDS.toNanos(45L));
+            slowWriteRt.onTargetEventsCompleted("tgt-1", List.of(fastDoneEv));
+            assertNotNull(slowWriteRt.getInFlightBudget().getLease(partALease.getLeaseId()),
+                    "Older partition lease must NOT be reclaimed while target still has an active slow writer");
+            activeWriters.get("tgt-1").set(0);
+            slowWriteRt.onTargetEventsCompleted("tgt-1", List.of(fastDoneEv));
+            nanoClock.addAndGet(TimeUnit.SECONDS.toNanos(35L));
+            slowWriteRt.onTargetEventsCompleted("tgt-1", List.of(fastDoneEv));
+            assertNull(slowWriteRt.getInFlightBudget().getLease(partALease.getLeaseId()),
+                    "Once active target writers finish, stale older lease reclaims normally after grace");
+
+            // 5. S5-2 & S5-7: Placeholder migration preserves batchSeq monotonicity, and fenced directive clears sampleSeq tracking
+            this.registry.registerRunningTask("task-ph-seq", "t1", "sync");
+            TaskThrottleRuntime ph = this.registry.openRuntime(new TaskRunKey("t1", "sync", "task-ph-seq", 0L), null, false);
+            ph.advanceBatchSeqAtLeast(42L);
+            this.registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(10L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("sync").taskId("task-ph-seq")
+                            .authorizedRunEpoch(1L).protectedRun(true).policy(cdcPol).build()))
+                    .build());
+            TaskThrottleRuntime migratedRt = this.registry.getActive("task-ph-seq");
+            assertNotNull(migratedRt);
+            assertTrue(migratedRt.currentBatchSeq() >= 42L,
+                    "Migrated runtime must inherit batchSeq watermark from placeholder instead of resetting to 1");
+            this.registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                    .cursor(11L)
+                    .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                            .tenantId("t1").taskKind("sync").taskId("task-ph-seq")
+                            .authorizedRunEpoch(2L).fenced(true).build()))
+                    .build());
+            @SuppressWarnings("unchecked")
+            Map<String, Long> seqMap = (Map<String, Long>) ReflectionTestUtils.getField(this.registry, "maxSampleSeqByTaskEpoch");
+            assertFalse(seqMap.keySet().stream().anyMatch(k -> k.startsWith("task-ph-seq:")),
+                    "Fenced directive must clean up sampleSeq high-water entries for displaced task");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(injectedWorkDir)) {
                 walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
                     try {
                         java.nio.file.Files.deleteIfExists(p);
