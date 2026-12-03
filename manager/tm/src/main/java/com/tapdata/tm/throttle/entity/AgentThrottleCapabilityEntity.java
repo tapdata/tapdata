@@ -35,6 +35,7 @@ public class AgentThrottleCapabilityEntity {
     private long reportedAt;
     private long updatedAt;
     private String publicKey;
+    private String processSessionId;
     private String ownerUserId;
     private String ownerTenantId;
     private String workerSessionLock;

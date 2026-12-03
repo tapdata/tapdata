@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest;
 import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto;
@@ -67,6 +68,7 @@ public class TaskThrottleRuntimeRegistry {
 
     private final MonotonicClock clock;
     private final AgentMemoryBudgetPool agentMemoryPool;
+    private final String processSessionId = java.util.UUID.randomUUID().toString();
     private final AtomicReference<KeyIdentityState> identityState = new AtomicReference<>(KeyIdentityState.fresh());
     private final AtomicReference<Path> persistenceDir = new AtomicReference<>();
     private final Object persistenceLock = new Object();
@@ -387,6 +389,10 @@ public class TaskThrottleRuntimeRegistry {
 
     public String getAgentPublicKeyBase64() {
         return identityState.get().publicKeyBase64();
+    }
+
+    public String getProcessSessionId() {
+        return processSessionId;
     }
 
     public List<String> getActiveTaskIds() {
@@ -824,7 +830,8 @@ public class TaskThrottleRuntimeRegistry {
         KeyIdentityState keyState = identityState.get();
         String regSig = AgentThrottleSignature.sign(
                 keyState.keyPair().getPrivate(),
-                AgentThrottleSignature.capabilityPayload(agentId, reportedAt, keyState.publicKeyBase64()));
+                AgentThrottleSignature.capabilityPayload(
+                        agentId, reportedAt, keyState.publicKeyBase64(), processSessionId));
         return AgentThrottleCapabilities.builder()
                 .schemaVersion(1)
                 .agentId(agentId)
@@ -837,8 +844,25 @@ public class TaskThrottleRuntimeRegistry {
                 .cdcSampleRefreshIntervalSeconds(cdcSampleRefreshIntervalSeconds)
                 .reportedAt(reportedAt)
                 .publicKey(keyState.publicKeyBase64())
+                .processSessionId(processSessionId)
                 .registrationSignature(regSig)
                 .previousKeyRotationSignature(keyState.pendingRotationSignature())
+                .build();
+    }
+
+    public AgentThrottleResumeAuthorizeRequest buildResumeAuthorizeRequest(String taskId, String singletonLock) {
+        long requestedAt = Math.max(1L, clock.currentTimeMillis());
+        KeyIdentityState keyState = identityState.get();
+        String payload = AgentThrottleSignature.resumeAuthorizePayload(
+                agentId, taskId, singletonLock, processSessionId, requestedAt);
+        String sig = AgentThrottleSignature.sign(keyState.keyPair().getPrivate(), payload);
+        return AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId(agentId)
+                .taskId(taskId)
+                .singletonLock(singletonLock)
+                .processSessionId(processSessionId)
+                .requestedAt(requestedAt)
+                .signature(sig)
                 .build();
     }
 

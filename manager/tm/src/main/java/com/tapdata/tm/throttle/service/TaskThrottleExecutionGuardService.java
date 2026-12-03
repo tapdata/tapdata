@@ -5,6 +5,8 @@ import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse;
 import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
@@ -50,6 +52,7 @@ public class TaskThrottleExecutionGuardService {
 
     private static final String ERR_NOT_AUTHORIZED = "NotAuthorized";
     public static final long LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS = 15_000L;
+    public static final long RESUME_AUTH_MAX_SKEW_MILLIS = 300_000L;
     private static final AtomicLong LOCAL_FALLBACK_DELTA_SEQ = new AtomicLong(0L);
     private static final Set<MongoOperations> SEEDED_MONGO_INSTANCES =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
@@ -125,6 +128,7 @@ public class TaskThrottleExecutionGuardService {
                 .set("reportedAt", reportedAt)
                 .set("updatedAt", now)
                 .set("publicKey", newPublicKey)
+                .set("processSessionId", trimToNull(cap.getProcessSessionId()))
                 .set("ownerUserId", ownerUserId)
                 .set("ownerTenantId", ownerTenantId)
                 .set("workerSessionLock", sessionLock);
@@ -162,7 +166,8 @@ public class TaskThrottleExecutionGuardService {
         if (isBlank(newPublicKey)) {
             return;
         }
-        String capPayload = AgentThrottleSignature.capabilityPayload(agentId, reportedAt, newPublicKey);
+        String capPayload = AgentThrottleSignature.capabilityPayload(
+                agentId, reportedAt, newPublicKey, cap.getProcessSessionId());
         if (!AgentThrottleSignature.isValidPublicKey(newPublicKey)
                 || !AgentThrottleSignature.verify(newPublicKey, capPayload, cap.getRegistrationSignature())) {
             throw new BizException(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED,
@@ -475,6 +480,205 @@ public class TaskThrottleExecutionGuardService {
     }
 
     /**
+     * Re-authorizes a {@code RUNNING} throttle-protected task when its owning Agent restarts locally
+     * ({@code runTaskIfNeedWhenEngineStart}): verifies active Worker session fingerprint + registered
+     * Ed25519 signature + unique JVM {@code processSessionId}, atomically advances {@code currentRunEpoch}
+     * via CAS, consumes any prior unconsumed stop evidences ({@code <= oldEpoch}), and updates {@code Task.attrs}
+     * guarded by {@code matchedCount}.
+     */
+    public AgentThrottleResumeAuthorizeResponse authorizeEngineStartupResume(
+            AgentThrottleResumeAuthorizeRequest req,
+            UserDetail caller) {
+        if (req == null || isBlank(req.getAgentId()) || isBlank(req.getTaskId())) {
+            return rejectedResumeNonRetryable("agentId and taskId must not be blank");
+        }
+        String agentId = req.getAgentId().trim();
+        String taskId = req.getTaskId().trim();
+        verifyAgentControlPlaneCaller(agentId, caller);
+        if (!ObjectId.isValid(taskId)) {
+            return rejectedResumeNonRetryable("Invalid taskId: " + taskId);
+        }
+        ObjectId taskOid = new ObjectId(taskId);
+        if (mongo == null) {
+            return rejectedResumeNonRetryable("Control-plane storage unavailable");
+        }
+
+        AgentThrottleCapabilityEntity capEntity = mongo.findOne(
+                Query.query(Criteria.where("_id").is(agentId)),
+                AgentThrottleCapabilityEntity.class);
+        if (capEntity == null || !capEntity.isThrottleSupported() || isBlank(capEntity.getPublicKey())) {
+            return rejectedResumeNonRetryable("Agent capability/publicKey must be registered before startup resume");
+        }
+
+        long now = clock.millis();
+        if (req.getRequestedAt() <= 0L || Math.abs(now - req.getRequestedAt()) > RESUME_AUTH_MAX_SKEW_MILLIS) {
+            return rejectedResumeNonRetryable("Startup resume request timestamp outside allowed skew window");
+        }
+
+        String signedPayload = AgentThrottleSignature.resumeAuthorizePayload(
+                agentId, taskId, req.getSingletonLock(), req.getProcessSessionId(), req.getRequestedAt());
+        if (!AgentThrottleSignature.verify(capEntity.getPublicKey().trim(), signedPayload, req.getSignature())) {
+            return rejectedResumeNonRetryable("Startup resume signature verification failed against registered publicKey");
+        }
+
+        if (!isBlank(capEntity.getProcessSessionId()) || !isBlank(req.getProcessSessionId())) {
+            String reqSession = trimToNull(req.getProcessSessionId());
+            if (reqSession == null || !reqSession.equals(capEntity.getProcessSessionId())) {
+                return rejectedResumeNonRetryable("Stale Agent processSessionId superseded by a newer process");
+            }
+        }
+
+        Worker activeWorker = findActiveWorker(agentId);
+        if (activeWorker != null) {
+            String activeFp = resolveWorkerSessionFingerprint(activeWorker);
+            if (!isBlank(activeFp) && !activeFp.equals(capEntity.getWorkerSessionLock())) {
+                return rejectedResumeNonRetryable("Capability workerSessionLock superseded by newer active Worker session");
+            }
+            if (!isBlank(activeWorker.getSingletonLock())) {
+                String callerLock = trimToNull(req.getSingletonLock());
+                if (callerLock == null || !activeWorker.getSingletonLock().trim().equals(callerLock)) {
+                    return rejectedResumeNonRetryable("Caller singletonLock does not match active Worker");
+                }
+            }
+        }
+
+        TaskDto taskDto = resolveTaskForResumeAuthorize(taskOid, caller);
+        if (taskDto == null) {
+            return rejectedResumeNonRetryable("Task not found or caller lacks access: " + taskId);
+        }
+        if (!TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())
+                || !agentId.equals(trimToNull(taskDto.getAgentId()))) {
+            return rejectedResumeNonRetryable("Task is no longer RUNNING on agent " + agentId);
+        }
+
+        TaskThrottlePolicyEntity policy = findPolicyByTaskId(taskId);
+        if (policy == null || (!policy.isProtectedRunActive() && !hasEnabledPhase(policy))) {
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(true)
+                    .retryable(false)
+                    .protectedRun(false)
+                    .runEpoch(0L)
+                    .build();
+        }
+        if (caller != null && !caller.isRoot() && !isBlank(policy.getTenantId()) && !matchesTenant(policy.getTenantId(), caller)) {
+            throw new BizException(ERR_NOT_AUTHORIZED, "Caller tenant does not match task throttle policy tenant");
+        }
+        if (policy.isProtectedRunActive()
+                && (!agentId.equals(trimToNull(policy.getCurrentAgentId())) || policy.getCurrentRunEpoch() <= 0L)) {
+            return rejectedResumeNonRetryable("Policy currentAgentId/runEpoch is no longer owned by agent " + agentId);
+        }
+
+        boolean hasEnabled = hasEnabledPhase(policy);
+        String kind = policy.getTaskKind() != null ? policy.getTaskKind() : taskDto.getSyncType();
+        if (hasEnabled && !isAgentCompatible(agentId, kind)) {
+            return rejectedResumeNonRetryable("Agent " + agentId + " is not compatible with task throttling");
+        }
+
+        long oldEpoch = policy.getCurrentRunEpoch();
+        long nextEpoch = oldEpoch + 1L;
+        String boundPublicKey = hasEnabled ? capEntity.getPublicKey().trim() : null;
+        Criteria resumeCasCriteria = Criteria.where("_id").is(policy.getId())
+                .and("currentRunEpoch").is(oldEpoch)
+                .and("protectedRunActive").is(policy.isProtectedRunActive());
+        if (policy.isProtectedRunActive()) {
+            resumeCasCriteria = resumeCasCriteria.and("currentAgentId").is(agentId);
+        }
+        TaskThrottlePolicyEntity updated = casAdvanceEpochWithCriteria(
+                policy.getId(), resumeCasCriteria, nextEpoch, agentId, agentId, boundPublicKey, hasEnabled);
+        if (updated == null) {
+            return rejectedResumeNonRetryable("Concurrent policy epoch or agent handoff detected during startup resume");
+        }
+
+        // Consume all prior unconsumed stop evidences (<= oldEpoch) for this task so none linger valid while running nextEpoch.
+        consumePriorStopEvidencesBestEffort(taskId, oldEpoch, nextEpoch, now);
+
+        TaskThrottlePolicyDto policyDto = hasEnabled ? toPolicyDto(updated) : null;
+        Query taskCasQuery = Query.query(Criteria.where("_id").is(taskOid)
+                .and("status").is(TaskDto.STATUS_RUNNING)
+                .and("agentId").is(agentId));
+        Update taskAttrUpdate = hasEnabled
+                ? new Update()
+                .set("attrs.throttleRunEpoch", nextEpoch)
+                .set("attrs.throttleProtected", true)
+                .set("attrs.throttlePolicy", policyDto)
+                : new Update()
+                .unset("attrs.throttleRunEpoch")
+                .unset("attrs.throttleProtected")
+                .unset("attrs.throttlePolicy");
+        UpdateResult attrRes = updateTaskAttrsForResume(taskCasQuery, taskAttrUpdate);
+        if (attrRes != null && attrRes.getMatchedCount() == 0L) {
+            if (hasEnabled) {
+                releaseUnstartedEpoch(taskId, nextEpoch, agentId,
+                        "Task left RUNNING/" + agentId + " during startup resume attrs update");
+            }
+            return rejectedResumeNonRetryable("Task left RUNNING or reassigned before startup resume attrs committed");
+        }
+
+        return AgentThrottleResumeAuthorizeResponse.builder()
+                .allowed(true)
+                .retryable(false)
+                .protectedRun(hasEnabled)
+                .runEpoch(hasEnabled ? nextEpoch : 0L)
+                .policy(policyDto)
+                .build();
+    }
+
+    private static AgentThrottleResumeAuthorizeResponse rejectedResumeNonRetryable(String reason) {
+        return AgentThrottleResumeAuthorizeResponse.builder()
+                .allowed(false)
+                .retryable(false)
+                .protectedRun(false)
+                .runEpoch(0L)
+                .reason(reason)
+                .build();
+    }
+
+    private TaskDto resolveTaskForResumeAuthorize(ObjectId taskOid, UserDetail caller) {
+        if (taskService != null) {
+            return caller != null ? taskService.checkExistById(taskOid, caller) : taskService.findById(taskOid);
+        }
+        return mongo == null ? null : mongo.findOne(Query.query(Criteria.where("_id").is(taskOid)), TaskDto.class);
+    }
+
+    private UpdateResult updateTaskAttrsForResume(Query taskCasQuery, Update attrUpdate) {
+        if (taskService != null) {
+            return taskService.update(taskCasQuery, attrUpdate);
+        }
+        return mongo == null ? null : mongo.updateFirst(taskCasQuery, attrUpdate, TaskDto.class);
+    }
+
+    private void consumePriorStopEvidencesBestEffort(String taskId, long maxOldEpochInclusive, long consumedByEpoch, long now) {
+        if (mongo == null || maxOldEpochInclusive <= 0L) {
+            return;
+        }
+        try {
+            List<TaskThrottleStopEvidenceEntity> unconsumed = mongo.find(
+                    Query.query(Criteria.where("taskId").is(taskId)
+                            .and("consumed").is(false)
+                            .and("oldRunEpoch").lte(maxOldEpochInclusive)),
+                    TaskThrottleStopEvidenceEntity.class);
+            if (unconsumed == null) {
+                return;
+            }
+            for (TaskThrottleStopEvidenceEntity ev : unconsumed) {
+                if (ev == null || isBlank(ev.getId())) {
+                    continue;
+                }
+                mongo.updateFirst(
+                        Query.query(Criteria.where("_id").is(ev.getId()).and("consumed").is(false)),
+                        new Update()
+                                .set("consumed", true)
+                                .set("consumedAt", now)
+                                .set("consumedByRunEpoch", consumedByEpoch),
+                        TaskThrottleStopEvidenceEntity.class);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("Startup resume advanced task {} to epoch {}, but marking prior stop evidences (<= {}) consumed failed: {}",
+                    taskId, consumedByEpoch, maxOldEpochInclusive, ex.getMessage());
+        }
+    }
+
+    /**
      * Releases an epoch reservation that was authorized by TM scheduling before the task
      * actually transitioned to {@code WAIT_RUN} / launched on Agent, preventing permanent lockouts.
      */
@@ -687,7 +891,20 @@ public class TaskThrottleExecutionGuardService {
             String targetAgentId,
             String targetAgentPublicKey,
             boolean nextProtected) {
-        Query q = Query.query(Criteria.where("_id").is(policy.getId()).and("currentRunEpoch").is(expectedOldEpoch));
+        Criteria criteria = Criteria.where("_id").is(policy.getId()).and("currentRunEpoch").is(expectedOldEpoch);
+        return casAdvanceEpochWithCriteria(
+                policy.getId(), criteria, nextEpoch, oldAgentId, targetAgentId, targetAgentPublicKey, nextProtected);
+    }
+
+    private TaskThrottlePolicyEntity casAdvanceEpochWithCriteria(
+            String policyId,
+            Criteria criteria,
+            long nextEpoch,
+            String oldAgentId,
+            String targetAgentId,
+            String targetAgentPublicKey,
+            boolean nextProtected) {
+        Query q = Query.query(criteria);
         long preSeq = nextDeltaSeq();
         Update u = new Update()
                 .set("currentRunEpoch", nextEpoch)
@@ -702,7 +919,7 @@ public class TaskThrottleExecutionGuardService {
                 .set("deltaSeq", preSeq);
         TaskThrottlePolicyEntity updated = mongo.findAndModify(q, u, FindAndModifyOptions.options().returnNew(true), TaskThrottlePolicyEntity.class);
         if (updated != null) {
-            restampDeltaSeqIfOvertaken(mongo, policy.getId(), preSeq);
+            restampDeltaSeqIfOvertaken(mongo, policyId, preSeq);
         }
         return updated;
     }

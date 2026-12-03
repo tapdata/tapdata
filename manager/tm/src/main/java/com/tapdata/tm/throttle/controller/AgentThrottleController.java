@@ -8,6 +8,8 @@ import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
@@ -133,6 +135,13 @@ public class AgentThrottleController extends BaseController {
             }
             throw ex;
         }
+    }
+
+    @PostMapping("/resume-authorize")
+    public ResponseMessage<AgentThrottleResumeAuthorizeResponse> resumeAuthorize(
+            @RequestBody AgentThrottleResumeAuthorizeRequest request) {
+        UserDetail caller = requireAuthenticatedAgentCaller();
+        return success(guardService.authorizeEngineStartupResume(request, caller));
     }
 
     private void clearTaskLiveStatus(TaskThrottleStopEvidenceDto dto) {

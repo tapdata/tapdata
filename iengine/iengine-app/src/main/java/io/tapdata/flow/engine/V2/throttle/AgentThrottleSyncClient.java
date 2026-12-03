@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
 import com.tapdata.tm.commons.throttle.AgentThrottleDeltaResponse;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest;
+import com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse;
 import com.tapdata.tm.commons.throttle.TaskThrottleApplyReceipt;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.TaskThrottleTelemetrySample;
@@ -39,6 +41,7 @@ public class AgentThrottleSyncClient {
     public static final String RESOURCE_RECEIPTS = "agent-throttle/receipts";
     public static final String RESOURCE_TELEMETRY = "agent-throttle/telemetry";
     public static final String RESOURCE_STOP_EVIDENCE = "agent-throttle/stop-evidence";
+    public static final String RESOURCE_RESUME_AUTHORIZE = "agent-throttle/resume-authorize";
     public static final long CAPABILITY_REFRESH_INTERVAL_MS = 60_000L;
     public static final int MAX_STOP_EVIDENCE_RETRIES = 5;
     private static final String UNKNOWN_AGENT_ID = "unknown-agent";
@@ -268,6 +271,50 @@ public class AgentThrottleSyncClient {
         List<TaskThrottleStopEvidenceDto> list = registry.snapshotPendingStopEvidences();
         for (TaskThrottleStopEvidenceDto evidence : list) {
             reportStopEvidence(evidence);
+        }
+    }
+
+    /**
+     * Re-authorizes a {@code RUNNING} throttle-protected task on engine startup:
+     * 1) ensures this JVM's capability & {@code processSessionId} are registered on TM,
+     * 2) flushes any pending prior-epoch stop evidences first,
+     * 3) requests TM to atomically advance {@code runEpoch} via signed {@code resume-authorize}.
+     * Transient network/control-plane failures return {@code retryable=true} so the scheduler retries.
+     */
+    public AgentThrottleResumeAuthorizeResponse authorizeStartupResume(String taskId, String singletonLock) {
+        if (taskId == null || taskId.isBlank()) {
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(false).retryable(false).reason("taskId must not be blank").build();
+        }
+        if (!hasValidAgentId()) {
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(false).retryable(true).reason("Agent control-plane client not yet initialized").build();
+        }
+        if (lastCapabilityRegisteredAtMs <= 0L && !registerCapabilities()) {
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(false).retryable(true).reason("Capability registration temporarily unreachable").build();
+        }
+        flushPendingStopEvidences();
+        try {
+            AgentThrottleResumeAuthorizeRequest req = registry.buildResumeAuthorizeRequest(taskId.trim(), singletonLock);
+            Map<String, Object> payload = OBJECT_MAPPER.convertValue(req, MAP_TYPE);
+            AgentThrottleResumeAuthorizeResponse resp = clientMongoOperator.postOne(
+                    payload, RESOURCE_RESUME_AUTHORIZE, AgentThrottleResumeAuthorizeResponse.class);
+            if (resp == null) {
+                return AgentThrottleResumeAuthorizeResponse.builder()
+                        .allowed(false).retryable(true).reason("Empty response from TM resume-authorize").build();
+            }
+            return resp;
+        } catch (Exception e) {
+            if (isNonRetryableStopEvidenceError(e)) {
+                logger.warn("Startup resume permanently rejected for task {}: {}", taskId, e.getMessage());
+                return AgentThrottleResumeAuthorizeResponse.builder()
+                        .allowed(false).retryable(false).reason(e.getMessage()).build();
+            }
+            logger.warn("Startup resume authorization temporarily unreachable for task {} (will retry): {}",
+                    taskId, e.getMessage());
+            return AgentThrottleResumeAuthorizeResponse.builder()
+                    .allowed(false).retryable(true).reason(e.getMessage()).build();
         }
     }
 

@@ -909,6 +909,189 @@ class TaskThrottleExecutionGuardServiceTest {
         assertEquals(4L, handover.runEpoch());
     }
 
+    @Test
+    void startupResumeAdvancesEpochConsumesGracefulEvidenceSupportsCrashRestartAndBlocksSupersededProcessOrReassignedTask() {
+        UserDetail callerA = new UserDetail("u-resume", "tenant-resume", "agent-a", "pwd", List.of());
+        callerA.setAuthType(AuthType.ACCESS_CODE.getValue());
+        registerCompatibleAgent("agent-b");
+
+        Worker workerA = new Worker();
+        workerA.setId(new ObjectId());
+        workerA.setProcessId("agent-resume-a");
+        workerA.setCustomId("tenant-resume");
+        workerA.setUserId("u-resume");
+        workerA.setSingletonLock("lock-p1");
+        workerA.setStartTime(10_000L);
+        mongo.ops().insert(workerA);
+
+        // Process P1 starts with persisted keyPair kpShared and session-p1
+        KeyPair kpShared = AgentThrottleSignature.generateKeyPair();
+        String pubShared = AgentThrottleSignature.encodePublicKey(kpShared.getPublic());
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-resume-a")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW)
+                .publicKey(pubShared)
+                .processSessionId("session-p1")
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-resume-a", FIXED_NOW, pubShared, "session-p1")))
+                .build(), callerA);
+
+        ObjectId resumeOid = MongoUtils.toObjectId("65f000000000000000000995");
+        String resumeTaskId = resumeOid.toHexString();
+        TaskDto runningTask = new TaskDto();
+        runningTask.setId(resumeOid);
+        runningTask.setSyncType("sync");
+        runningTask.setType("initial_sync+cdc");
+        runningTask.setStatus(TaskDto.STATUS_SCHEDULING);
+        runningTask.setAgentId("agent-resume-a");
+        runningTask.setCustomId("tenant-resume");
+        runningTask.setUserId("u-resume");
+        TaskServiceImpl mockTaskSvc = mock(TaskServiceImpl.class);
+        when(mockTaskSvc.checkExistById(eq(resumeOid), eq(callerA))).thenReturn(runningTask);
+        when(mockTaskSvc.findById(eq(resumeOid))).thenReturn(runningTask);
+        when(mockTaskSvc.update(org.mockito.ArgumentMatchers.any(Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(1L, 1L, null));
+        guardService.setTaskService(mockTaskSvc);
+        policyService.setTaskService(mockTaskSvc);
+
+        UserDetail rootOp = mock(UserDetail.class);
+        when(rootOp.isRoot()).thenReturn(true);
+        when(mockTaskSvc.checkExistById(eq(resumeOid), eq(rootOp))).thenReturn(runningTask);
+        policyService.updatePolicy("sync", resumeTaskId, TaskThrottlePolicyUpdateRequest.builder()
+                .expectedVersion(0L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build(), rootOp);
+        assertEquals(1L, guardService.authorizeStartOrTakeover(runningTask, "agent-resume-a").runEpoch());
+        runningTask.setStatus(TaskDto.STATUS_RUNNING);
+
+        // [Case 1] Graceful restart: P1 emits stop evidence for (agent-resume-a, epoch=1), leaving task RUNNING on TM;
+        //          restarted process P2 registers new session-p2, calls resume-authorize -> advances to epoch=2 & consumes epoch=1 evidence!
+        TaskThrottleStopEvidenceDto p1StopEv = TaskThrottleStopEvidenceDto.builder()
+                .taskId(resumeTaskId)
+                .oldAgentId("agent-resume-a")
+                .oldRunEpoch(1L)
+                .evidenceRef("p1-graceful-stop")
+                .observedAt(FIXED_NOW)
+                .writeSettled(true)
+                .build();
+        p1StopEv.setAgentSignature(AgentThrottleSignature.sign(
+                kpShared.getPrivate(), AgentThrottleSignature.stopEvidencePayload(p1StopEv)));
+        TaskThrottleStopEvidenceEntity savedEv1 = guardService.submitStopEvidence(p1StopEv, false, callerA);
+        assertFalse(savedEv1.isConsumed());
+
+        // P2 restarts on same host (reusing kpShared, advancing Worker lock-p2@20_000L and registering session-p2)
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(workerA.getId())),
+                new org.springframework.data.mongodb.core.query.Update()
+                        .set("singletonLock", "lock-p2").set("startTime", 20_000L),
+                Worker.class);
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-resume-a")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW + 1_000L)
+                .publicKey(pubShared)
+                .processSessionId("session-p2")
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-resume-a", FIXED_NOW + 1_000L, pubShared, "session-p2")))
+                .build(), callerA);
+
+        // [Case 5] Superseded process P1 (even holding the SAME persisted private key!) calling resume-authorize with stale session-p1 / lock-p1 MUST be rejected!
+        var staleP1Req = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .singletonLock("lock-p1")
+                .processSessionId("session-p1")
+                .requestedAt(FIXED_NOW + 1_500L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p1", "session-p1", FIXED_NOW + 1_500L)))
+                .build();
+        var staleP1Resp = agentController.resumeAuthorize(staleP1Req).getData();
+        assertFalse(staleP1Resp.isAllowed(), "Superseded process P1 must be rejected even with shared persisted private key");
+        assertFalse(staleP1Resp.isRetryable());
+        assertEquals(1L, guardService.findPolicyByTaskId(resumeTaskId).getCurrentRunEpoch());
+
+        // Genuine process P2 calls resume-authorize -> advances epoch 1 -> 2 AND consumes savedEv1!
+        var p2Req1 = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .singletonLock("lock-p2")
+                .processSessionId("session-p2")
+                .requestedAt(FIXED_NOW + 2_000L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p2", "session-p2", FIXED_NOW + 2_000L)))
+                .build();
+        var p2Resp1 = agentController.resumeAuthorize(p2Req1).getData();
+        assertTrue(p2Resp1.isAllowed());
+        assertTrue(p2Resp1.isProtectedRun());
+        assertEquals(2L, p2Resp1.getRunEpoch());
+        TaskThrottleStopEvidenceEntity reloadedEv1 = mongo.ops().findOne(
+                Query.query(Criteria.where("_id").is(savedEv1.getId())), TaskThrottleStopEvidenceEntity.class);
+        assertTrue(reloadedEv1.isConsumed(), "Prior epoch=1 stop evidence MUST be marked consumed upon local resume");
+        assertEquals(2L, reloadedEv1.getConsumedByRunEpoch());
+        // Simulate subsequent heartbeat timeout while P2 is running epoch=2 -> reschedule MUST be blocked!
+        assertTrue(guardService.shouldBlockTimeoutReschedule(runningTask),
+                "After local resume consumes old stop evidence, heartbeat timeout MUST block takeover to agent-b");
+        assertFalse(guardService.authorizeStartOrTakeover(runningTask, "agent-b").allowed());
+
+        // [Case 2] Crash restart (NO stop evidence exists for epoch=2): new process P3 registers & resumes -> advances epoch 2 -> 3 cleanly!
+        mongo.ops().updateFirst(
+                Query.query(Criteria.where("_id").is(workerA.getId())),
+                new org.springframework.data.mongodb.core.query.Update()
+                        .set("singletonLock", "lock-p3").set("startTime", 30_000L),
+                Worker.class);
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId("agent-resume-a")
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("sync", "migrate"))
+                .reportedAt(FIXED_NOW + 3_000L)
+                .publicKey(pubShared)
+                .processSessionId("session-p3")
+                .registrationSignature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.capabilityPayload("agent-resume-a", FIXED_NOW + 3_000L, pubShared, "session-p3")))
+                .build(), callerA);
+        var p3CrashReq = com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeRequest.builder()
+                .agentId("agent-resume-a")
+                .taskId(resumeTaskId)
+                .singletonLock("lock-p3")
+                .processSessionId("session-p3")
+                .requestedAt(FIXED_NOW + 3_500L)
+                .signature(AgentThrottleSignature.sign(
+                        kpShared.getPrivate(),
+                        AgentThrottleSignature.resumeAuthorizePayload("agent-resume-a", resumeTaskId, "lock-p3", "session-p3", FIXED_NOW + 3_500L)))
+                .build();
+        var p3CrashResp = agentController.resumeAuthorize(p3CrashReq).getData();
+        assertTrue(p3CrashResp.isAllowed(), "Crash restart without prior stop evidence must advance epoch cleanly on owning Agent");
+        assertEquals(3L, p3CrashResp.getRunEpoch());
+
+        // Also verify matchedCount == 0 on Task.attrs update rolls back advanced epoch and rejects cleanly
+        when(mockTaskSvc.update(org.mockito.ArgumentMatchers.any(Query.class),
+                org.mockito.ArgumentMatchers.any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+        var raceRejected = agentController.resumeAuthorize(p3CrashReq).getData();
+        assertFalse(raceRejected.isAllowed());
+        assertFalse(raceRejected.isRetryable());
+        assertFalse(guardService.findPolicyByTaskId(resumeTaskId).isProtectedRunActive(),
+                "matchedCount == 0 during Task.attrs write must release the newly advanced epoch");
+
+        // [Case 3] Task reassigned to agent-b -> resume-authorize definitively rejects (allowed=false, retryable=false)
+        runningTask.setAgentId("agent-b");
+        var reassignedResp = agentController.resumeAuthorize(p3CrashReq).getData();
+        assertFalse(reassignedResp.isAllowed());
+        assertFalse(reassignedResp.isRetryable());
+    }
+
     private void registerCompatibleAgent(String agentId) {
         KeyPair kp = agentKeys.computeIfAbsent(agentId, k -> AgentThrottleSignature.generateKeyPair());
         String pubKey = AgentThrottleSignature.encodePublicKey(kp.getPublic());

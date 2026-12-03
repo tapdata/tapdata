@@ -64,7 +64,33 @@ public final class AgentThrottleSignature {
     }
 
     public static String capabilityPayload(String agentId, long reportedAt, String publicKeyBase64) {
-        return "CAP|" + normalize(agentId) + "|" + reportedAt + "|" + normalize(publicKeyBase64);
+        return capabilityPayload(agentId, reportedAt, publicKeyBase64, null);
+    }
+
+    public static String capabilityPayload(
+            String agentId,
+            long reportedAt,
+            String publicKeyBase64,
+            String processSessionId) {
+        String base = "CAP|" + normalize(agentId) + "|" + reportedAt + "|" + normalize(publicKeyBase64);
+        if (processSessionId == null || processSessionId.isBlank()) {
+            return base;
+        }
+        return base + "|" + normalize(processSessionId);
+    }
+
+    public static String resumeAuthorizePayload(
+            String agentId,
+            String taskId,
+            String singletonLock,
+            String processSessionId,
+            long requestedAt) {
+        return "RESUME|"
+                + normalize(agentId) + "|"
+                + normalize(taskId) + "|"
+                + normalize(singletonLock) + "|"
+                + normalize(processSessionId) + "|"
+                + requestedAt;
     }
 
     public static String keyRotationPayload(String agentId, String previousPublicKeyBase64, String newPublicKeyBase64) {

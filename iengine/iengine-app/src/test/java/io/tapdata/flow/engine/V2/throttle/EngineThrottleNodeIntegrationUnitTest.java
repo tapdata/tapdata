@@ -238,13 +238,15 @@ class EngineThrottleNodeIntegrationUnitTest {
         verify(mockOp).postOne(capPayloadCaptor.capture(), eq(AgentThrottleSyncClient.RESOURCE_CAPABILITIES), eq(Object.class));
         Map<String, Object> capPayload = capPayloadCaptor.getValue();
         assertNotNull(capPayload.get("publicKey"));
+        assertNotNull(capPayload.get("processSessionId"));
         assertNotNull(capPayload.get("registrationSignature"));
         assertTrue(com.tapdata.tm.commons.throttle.AgentThrottleSignature.verify(
                 String.valueOf(capPayload.get("publicKey")),
                 com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload(
                         "agent-it-1",
                         ((Number) capPayload.get("reportedAt")).longValue(),
-                        String.valueOf(capPayload.get("publicKey"))),
+                        String.valueOf(capPayload.get("publicKey")),
+                        String.valueOf(capPayload.get("processSessionId"))),
                 String.valueOf(capPayload.get("registrationSignature"))));
 
         assertTrue(client.flushPendingReceipts());
@@ -2477,6 +2479,138 @@ class EngineThrottleNodeIntegrationUnitTest {
                     }
                 });
             }
+        }
+    }
+
+    @Test
+    void engineStartupResumeRegistersCapabilityFirstRetriesTransientFailureRecoversEpochAndSkipsRejectedTask() throws Exception {
+        TaskThrottleRuntimeRegistry resumeReg = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
+        resumeReg.setAgentId("agent-startup-a");
+        // Seed a pending prior-epoch stop evidence to verify flush-before-resume ordering
+        TaskThrottleStopEvidenceDto priorEv = resumeReg.signStopEvidence(TaskThrottleStopEvidenceDto.builder()
+                .taskId("65f000000000000000000996")
+                .oldAgentId("agent-startup-a")
+                .oldRunEpoch(1L)
+                .evidenceRef("prior-ev-1")
+                .observedAt(1_700_000_000_000L)
+                .writeSettled(true)
+                .build());
+        resumeReg.requeueStopEvidence(priorEv);
+
+        List<String> callOrder = java.util.Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger resumeCalls = new AtomicInteger(0);
+        ClientMongoOperator startupMongo = mock(ClientMongoOperator.class);
+        // 1st attempt: capability registration fails transiently -> must retry
+        AtomicBoolean capFailedOnce = new AtomicBoolean(false);
+        when(startupMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_CAPABILITIES), eq(Object.class)))
+                .thenAnswer(inv -> {
+                    callOrder.add("capabilities");
+                    if (capFailedOnce.compareAndSet(false, true)) {
+                        throw new RuntimeException("TM temporarily down on boot");
+                    }
+                    return Map.of("ok", 1);
+                });
+        when(startupMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE), eq(Object.class)))
+                .thenAnswer(inv -> {
+                    callOrder.add("stop-evidence");
+                    return Map.of("ok", 1);
+                });
+        TaskThrottlePolicyDto resumedPolicy = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("sync").taskId("65f000000000000000000996").desiredVersion(2L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(150L).build()))
+                .build();
+        when(startupMongo.postOne(any(), eq(AgentThrottleSyncClient.RESOURCE_RESUME_AUTHORIZE),
+                eq(com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse.class)))
+                .thenAnswer(inv -> {
+                    callOrder.add("resume-authorize");
+                    Map<String, Object> body = inv.getArgument(0);
+                    String taskIdArg = String.valueOf(body.get("taskId"));
+                    if ("65f000000000000000000997".equals(taskIdArg)) {
+                        // Case 3: Definitively rejected (reassigned to agent-b) -> must NOT start locally!
+                        return com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse.builder()
+                                .allowed(false).retryable(false).reason("Reassigned to agent-b").build();
+                    }
+                    int n = resumeCalls.incrementAndGet();
+                    if (n == 1) {
+                        // Case 4: Transient network failure on 1st resume-authorize call -> must retry!
+                        throw new RuntimeException("Transient 503 during TM rolling upgrade");
+                    }
+                    return com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse.builder()
+                            .allowed(true).retryable(false).protectedRun(true).runEpoch(2L).policy(resumedPolicy).build();
+                });
+
+        AgentThrottleSyncClient syncClient = new AgentThrottleSyncClient(startupMongo, resumeReg);
+        List<TaskDto> startedTasks = java.util.Collections.synchronizedList(new ArrayList<>());
+        TapdataTaskScheduler startupSched = new TapdataTaskScheduler() {
+            @Override
+            public void sendStartTask(TaskDto taskDto) {
+                startedTasks.add(taskDto);
+            }
+
+            @Override
+            protected long computeStartupResumeBackoffMillis(int attempt) {
+                return 20L; // Fast backoff for deterministic unit test
+            }
+
+            @Override
+            protected String resolveCurrentWorkerSingletonLock() {
+                return "unit-lock-a";
+            }
+        };
+        ReflectionTestUtils.setField(startupSched, "agentThrottleSyncClient", syncClient);
+
+        try {
+            // Protected task 996: 1st call fails on capability registration (retry queued) -> 2nd fails on resume-authorize (retry queued) -> 3rd succeeds!
+            TaskDto protectedTask = new TaskDto();
+            protectedTask.setId(new ObjectId("65f000000000000000000996"));
+            protectedTask.setName("protected-resume-task");
+            protectedTask.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", protectedTask));
+            assertEquals(0, startedTasks.size());
+
+            @SuppressWarnings("unchecked")
+            java.util.concurrent.LinkedBlockingQueue<TaskDto> startupQueue =
+                    (java.util.concurrent.LinkedBlockingQueue<TaskDto>) ReflectionTestUtils.getField(startupSched, "engineStartTaskQueue");
+            TaskDto retry1 = startupQueue.poll(2, TimeUnit.SECONDS);
+            assertNotNull(retry1, "Transient capability failure must schedule retry back into engineStartTaskQueue");
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", retry1));
+            assertEquals(0, startedTasks.size());
+
+            TaskDto retry2 = startupQueue.poll(2, TimeUnit.SECONDS);
+            assertNotNull(retry2, "Transient resume-authorize failure must schedule retry back into engineStartTaskQueue");
+            assertTrue((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", retry2));
+            assertEquals(1, startedTasks.size());
+            assertEquals(2L, startedTasks.get(0).getAttrs().get("throttleRunEpoch"),
+                    "Resumed task must launch with newly advanced runEpoch=2 from TM");
+            assertEquals(resumedPolicy, startedTasks.get(0).getAttrs().get("throttlePolicy"));
+            // Verify strict ordering: capabilities registered & prior stop evidence flushed BEFORE resume-authorize
+            int firstCapSuccessIdx = callOrder.lastIndexOf("capabilities");
+            int stopEvIdx = callOrder.indexOf("stop-evidence");
+            int firstResumeIdx = callOrder.indexOf("resume-authorize");
+            assertTrue(firstCapSuccessIdx >= 0 && firstCapSuccessIdx < firstResumeIdx);
+            assertTrue(stopEvIdx > firstCapSuccessIdx && stopEvIdx < firstResumeIdx);
+
+            // Case 3: Rejected task (reassigned to agent-b) must NOT invoke sendStartTask and must NOT schedule further retries!
+            TaskDto rejectedTask = new TaskDto();
+            rejectedTask.setId(new ObjectId("65f000000000000000000997"));
+            rejectedTask.setName("reassigned-task");
+            rejectedTask.setAttrs(new java.util.HashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 1L)));
+            assertFalse((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", rejectedTask));
+            assertEquals(1, startedTasks.size(), "Rejected task must never be started locally");
+            @SuppressWarnings("unchecked")
+            Map<String, TaskDto> pendingMap =
+                    (Map<String, TaskDto>) ReflectionTestUtils.getField(startupSched, "engineStartPendingTaskMap");
+            assertFalse(pendingMap.containsKey("65f000000000000000000997"));
+
+            // Unprotected task still starts directly with zero control-plane roundtrip
+            TaskDto plainTask = new TaskDto();
+            plainTask.setId(new ObjectId("65f000000000000000000998"));
+            plainTask.setName("plain-unthrottled-task");
+            assertTrue((Boolean) ReflectionTestUtils.invokeMethod(startupSched, "processSingleEngineStartupTask", plainTask));
+            assertEquals(2, startedTasks.size());
+        } finally {
+            startupSched.destroy();
         }
     }
 

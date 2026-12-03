@@ -148,8 +148,11 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	// Frequency control of task takeover during engine startup (value range [1s ~ 60s], default is 10s)
 	private static final long ENGINE_START_TASK_INTERVAL_MILLIS = Math.min(Math.max(CommonUtils.getPropertyLong("ENGINE_START_TASK_INTERVAL_MILLIS", 10_000L), 1_000L), 60_000L);
 	private static final long ENGINE_START_PENDING_REFRESH_INTERVAL_MILLIS = 10_000L;
+	private static final long STARTUP_RESUME_BASE_BACKOFF_MILLIS = 5_000L;
+	private static final long STARTUP_RESUME_MAX_BACKOFF_MILLIS = 30_000L;
 	private final LinkedBlockingQueue<TaskDto> engineStartTaskQueue = new LinkedBlockingQueue<>();
 	private final Map<String, TaskDto> engineStartPendingTaskMap = new ConcurrentHashMap<>();
+	private final Map<String, Integer> startupResumeRetryAttempts = new ConcurrentHashMap<>();
 	private final ScheduledExecutorService engineStartTaskScheduler = new ScheduledThreadPoolExecutor(2, r -> new Thread(r, "Engine-Start-Task-Scheduler"));
 	private volatile boolean engineStartTaskSchedulerStarted = false;
 
@@ -574,9 +577,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		try {
 			TaskDto task = engineStartTaskQueue.poll();
 			if (task != null) {
-				logger.info("Processing rate-limited task startup: {} ({})", task.getName(), task.getId().toHexString());
-				sendStartTask(task);
-				logger.info("Successfully started task: {} ({})", task.getName(), task.getId().toHexString());
+				processSingleEngineStartupTask(task);
 			} else {
 				// 队列为空时，可以考虑停止调度器以节省资源
 				if (engineStartTaskQueue.isEmpty()) {
@@ -585,6 +586,97 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			}
 		} catch (Exception e) {
 			logger.error("Error processing engine start task queue: {}", e.getMessage(), e);
+		}
+	}
+
+	protected boolean processSingleEngineStartupTask(TaskDto task) {
+		if (task == null || task.getId() == null) {
+			return false;
+		}
+		String taskId = task.getId().toHexString();
+		if (!isProtectedStartupResumeTask(task)) {
+			logger.info("Processing rate-limited task startup: {} ({})", task.getName(), taskId);
+			sendStartTask(task);
+			logger.info("Successfully started task: {} ({})", task.getName(), taskId);
+			return true;
+		}
+		if (agentThrottleSyncClient == null) {
+			scheduleStartupResumeRetry(task, "agentThrottleSyncClient unavailable");
+			return false;
+		}
+		com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse resp =
+				agentThrottleSyncClient.authorizeStartupResume(taskId, resolveCurrentWorkerSingletonLock());
+		if (resp != null && resp.isAllowed()) {
+			startupResumeRetryAttempts.remove(taskId);
+			Map<String, Object> attrs = task.getAttrs() != null ? new HashMap<>(task.getAttrs()) : new HashMap<>();
+			if (resp.isProtectedRun()) {
+				attrs.put("throttleRunEpoch", resp.getRunEpoch());
+				attrs.put("throttleProtected", true);
+				if (resp.getPolicy() != null) {
+					attrs.put("throttlePolicy", resp.getPolicy());
+				}
+			} else {
+				attrs.remove("throttleRunEpoch");
+				attrs.remove("throttleProtected");
+				attrs.remove("throttlePolicy");
+			}
+			task.setAttrs(attrs);
+			logger.info("Processing re-authorized protected task startup: {} ({}, runEpoch={})",
+					task.getName(), taskId, resp.getRunEpoch());
+			sendStartTask(task);
+			logger.info("Successfully started protected task: {} ({})", task.getName(), taskId);
+			return true;
+		}
+		if (resp != null && resp.isRetryable()) {
+			scheduleStartupResumeRetry(task, resp.getReason());
+			return false;
+		}
+		startupResumeRetryAttempts.remove(taskId);
+		engineStartPendingTaskMap.remove(taskId);
+		logger.warn("Skipped local startup resume for protected task {} ({}): rejected by TM ({})",
+				task.getName(), taskId, resp == null ? "null" : resp.getReason());
+		return false;
+	}
+
+	private static boolean isProtectedStartupResumeTask(TaskDto task) {
+		Map<String, Object> attrs = task != null ? task.getAttrs() : null;
+		return attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
+	}
+
+	protected String resolveCurrentWorkerSingletonLock() {
+		try {
+			String tag = com.tapdata.tm.worker.WorkerSingletonLock.getCurrentTag();
+			if (StringUtils.isNotBlank(tag)) {
+				return tag.trim();
+			}
+		} catch (Exception ignored) {
+			// WorkerSingletonLock not initialized in standalone unit tests
+		}
+		String envLock = System.getenv("singletonLock");
+		return StringUtils.isNotBlank(envLock) ? envLock.trim() : null;
+	}
+
+	protected long computeStartupResumeBackoffMillis(int attempt) {
+		int shift = Math.max(0, Math.min(attempt - 1, 3));
+		return Math.min(STARTUP_RESUME_MAX_BACKOFF_MILLIS, STARTUP_RESUME_BASE_BACKOFF_MILLIS * (1L << shift));
+	}
+
+	private void scheduleStartupResumeRetry(TaskDto task, String reason) {
+		if (destroying || task == null || task.getId() == null) {
+			return;
+		}
+		String taskId = task.getId().toHexString();
+		engineStartPendingTaskMap.putIfAbsent(taskId, task);
+		int attempt = startupResumeRetryAttempts.merge(taskId, 1, Integer::sum);
+		long delayMs = computeStartupResumeBackoffMillis(attempt);
+		logger.warn("Deferring local startup resume for protected task {} ({}) on transient control-plane failure (attempt={}, retryInMs={}, reason={})",
+				task.getName(), taskId, attempt, delayMs, reason);
+		if (!engineStartTaskScheduler.isShutdown()) {
+			engineStartTaskScheduler.schedule(() -> {
+				if (!destroying && engineStartPendingTaskMap.containsKey(taskId)) {
+					engineStartTaskQueue.offer(task);
+				}
+			}, delayMs, TimeUnit.MILLISECONDS);
 		}
 	}
 
@@ -1666,6 +1758,8 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		}
 
 		// 清空队列
+		startupResumeRetryAttempts.clear();
+		engineStartPendingTaskMap.clear();
 		if (!engineStartTaskQueue.isEmpty()) {
 			logger.info("Clearing {} remaining tasks from engine start task queue", engineStartTaskQueue.size());
 			engineStartTaskQueue.clear();
