@@ -737,7 +737,10 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		if (!engineStartTaskScheduler.isShutdown()) {
 			engineStartTaskScheduler.schedule(() -> {
 				if (!destroying && engineStartPendingTaskMap.containsKey(taskId) && getTaskClient(taskId) == null) {
-					engineStartTaskQueue.offer(task);
+					if (!engineStartTaskQueue.offer(task)) {
+						logger.warn("Failed to re-enqueue protected startup resume task {} ({}): startup queue rejected entry",
+								task.getName(), taskId);
+					}
 				}
 			}, delayMs, TimeUnit.MILLISECONDS);
 		}
