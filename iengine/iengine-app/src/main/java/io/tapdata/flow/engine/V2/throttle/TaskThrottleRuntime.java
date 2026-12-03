@@ -1559,11 +1559,15 @@ public class TaskThrottleRuntime {
         }
         boolean bytesLimitActive = maxBytes > 0L && maxBytes < Long.MAX_VALUE;
         Long effectiveProbeBytes = effectiveEstimatedBytesForSlicing(probe, bytesLimitActive);
-        if (bytesLimitActive && effectiveProbeBytes != null && probe != null && probe.getDmlCount() > 0L) {
-            double avgBytesPerEvent = Math.max(1.0d, (double) effectiveProbeBytes / probe.getDmlCount());
-            int byteCapCount = (int) Math.max(1L, (long) Math.floor(maxBytes / avgBytesPerEvent));
-            if (byteCapCount < limit) {
-                limit = byteCapCount;
+        long dmlCount = probe != null ? probe.getDmlCount() : 0L;
+        if (bytesLimitActive && effectiveProbeBytes != null && dmlCount > 0L) {
+            double rawAvg = (double) effectiveProbeBytes / dmlCount;
+            double avgBytesPerEvent = rawAvg >= 1.0d ? rawAvg : 1.0d;
+            if (avgBytesPerEvent > 0.0d) {
+                int byteCapCount = (int) Math.max(1L, (long) Math.floor(maxBytes / avgBytesPerEvent));
+                if (byteCapCount < limit) {
+                    limit = byteCapCount;
+                }
             }
         }
         return Math.max(1, limit);
