@@ -1008,32 +1008,29 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 								if (null != taskRetryService) {
 									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry(taskClient.getError());
 									if (taskRetryResult.isCanRetry()) {
-										TaskDto taskDto = safeQueryTaskById(taskId);
-										RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
-										if (guardDecision == RetryGuardDecision.PROCEED) {
-											TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
-											boolean stop = taskClient.stop();
-											if (stop) {
+										TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
+										boolean stop = taskClient.stop();
+										if (stop) {
+											TaskDto taskDto = safeQueryTaskById(taskId);
+											RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
+											if (guardDecision == RetryGuardDecision.PROCEED) {
 												ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
 												clearTaskCacheAfterStopped(taskClient);
 												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
 												long retryStartTime = System.currentTimeMillis();
 												sendStartTask(taskDto);
 												taskRetryTimeMap.put(taskId, retryStartTime);
-											}
-										} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_STOPPED) {
-											stopTaskResource = StopTaskResource.STOPPED;
-											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-													.info("Task [{}] local auto-retry skipped because task is stopping",
-															taskClient.getTask().getName());
-										} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_RUN_ERROR) {
-											stopTaskResource = StopTaskResource.RUN_ERROR;
-											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-													.warn("Task [{}] local auto-retry aborted with error by throttle guard",
-															taskClient.getTask().getName());
-										} else {
-											TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
-											if (taskClient.stop()) {
+											} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_STOPPED) {
+												stopTaskResource = StopTaskResource.STOPPED;
+												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+														.info("Task [{}] local auto-retry skipped because task is stopping",
+																taskClient.getTask().getName());
+											} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_RUN_ERROR) {
+												stopTaskResource = StopTaskResource.RUN_ERROR;
+												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+														.warn("Task [{}] local auto-retry aborted with error by throttle guard",
+																taskClient.getTask().getName());
+											} else {
 												clearTaskCacheAfterStopped(taskClient);
 												clearTaskRetryCache(taskId);
 												closeThrottleRuntimeOnStop(taskClient.getTask(), true,
