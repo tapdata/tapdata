@@ -2709,6 +2709,336 @@ class EngineThrottleNodeIntegrationUnitTest {
         }
     }
 
+    @Test
+    void fullSyncReconcileFencesMultiHopOrphanedRuntimeProtectsNewRuntimeOnOutOfOrderPullAndSkipsIncompleteDelta() {
+        AtomicLong monoNanos = new AtomicLong(10_000_000_000L);
+        MonotonicClock mockClock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return monoNanos.get();
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return monoNanos.get() / 1_000_000L;
+            }
+        };
+        TaskThrottleRuntimeRegistry reg = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), mockClock);
+        reg.setAgentId("agent-a");
+
+        TaskThrottlePolicyDto cdcPol = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("sync").taskId("task-abc")
+                .desiredVersion(1L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build();
+
+        // 1) A opens protected runtime at t=10s (epoch=1), plus an unprotected epoch=0 placeholder for an unthrottled task
+        TaskThrottleRuntime orphanA = reg.openRuntime(new TaskRunKey("t1", "sync", "task-abc", 1L), cdcPol, true);
+        TaskThrottleRuntime unprotected = reg.openRuntime(new TaskRunKey("t1", "sync", "task-unthrottled", 0L), null, false);
+        TaskThrottleRuntime stillOwnedByA = reg.openRuntime(
+                new TaskRunKey("t1", "sync", "task-still-a", 2L),
+                TaskThrottlePolicyDto.builder().tenantId("t1").taskKind("sync").taskId("task-still-a").desiredVersion(1L)
+                        .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build())).build(),
+                true);
+
+        // 2) Failed pull or null/incomplete response MUST NOT fence anything
+        ClientMongoOperator flakyMongo = mock(ClientMongoOperator.class);
+        AgentThrottleSyncClient syncClient = new AgentThrottleSyncClient(flakyMongo, reg);
+        when(flakyMongo.findOne(org.mockito.ArgumentMatchers.<Map<String, Object>>any(), eq(AgentThrottleSyncClient.RESOURCE_DELTA), eq(AgentThrottleDeltaResponse.class)))
+                .thenThrow(new RuntimeException("TM network timeout"))
+                .thenReturn(null);
+        assertFalse(syncClient.pullDeltaAndApply());
+        assertFalse(orphanA.isFenced(), "Failed pullDelta must skip fullSync reconciliation");
+        assertTrue(syncClient.pullDeltaAndApply());
+        assertFalse(orphanA.isFenced(), "Null delta response must skip fullSync reconciliation");
+        reg.applyDelta(AgentThrottleDeltaResponse.builder().cursor(5L).fullSync(true).directives(null).build(),
+                monoNanos.addAndGet(1_000_000_000L));
+        assertFalse(orphanA.isFenced(), "Incomplete delta with null directives must skip fullSync reconciliation");
+
+        // 3) Out-of-order HTTP race: pull starts at t=20s BEFORE task-new-after-pull opens at t=21s!
+        long pullStartNanos = monoNanos.addAndGet(10_000_000_000L); // 20s
+        monoNanos.addAndGet(1_000_000_000L); // 21s -> newly authorized task opens locally AFTER pull started
+        TaskThrottleRuntime newlyStarted = reg.openRuntime(
+                new TaskRunKey("t1", "sync", "task-new-after-pull", 1L),
+                TaskThrottlePolicyDto.builder().tenantId("t1").taskKind("sync").taskId("task-new-after-pull").desiredVersion(1L)
+                        .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build())).build(),
+                true);
+
+        // Simulate A->B->C handoff: fullSync delta from TM only lists task-still-a (task-abc moved A->B->C so neither active nor previousAgentId=A)
+        AgentThrottleDeltaResponse fullSyncDelta = AgentThrottleDeltaResponse.builder()
+                .schemaVersion(1)
+                .cursor(8L)
+                .fullSync(true)
+                .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                        .tenantId("t1").taskKind("sync").taskId("task-still-a")
+                        .authorizedRunEpoch(2L).protectedRun(true).fenced(false)
+                        .policy(stillOwnedByA.getLatestPolicyDto())
+                        .build()))
+                .build();
+        reg.applyDelta(fullSyncDelta, pullStartNanos);
+
+        assertTrue(orphanA.isFenced(), "A->B->C orphaned protected runtime on reconnected Agent A MUST be fenced on fullSync");
+        assertFalse(stillOwnedByA.isFenced(), "Active runtime still owned by Agent A must remain unfenced");
+        assertFalse(newlyStarted.isFenced(), "Runtime created AFTER pullStartedMonoNanos must NOT be fenced by out-of-order fullSync response");
+        assertFalse(unprotected.isFenced(), "Unprotected epoch=0 runtime must NEVER be fenced by fullSync reconciliation");
+        @SuppressWarnings("unchecked")
+        Map<String, Long> seqMap = (Map<String, Long>) ReflectionTestUtils.getField(reg, "maxSampleSeqByTaskEpoch");
+        assertFalse(seqMap.keySet().stream().anyMatch(k -> k.startsWith("task-abc:")));
+    }
+
+    @Test
+    void unknownBytesFallbackSlicesWithinBurstAndReslicesSplittableChunksOnBothDimensionsAndEndpointsUntilSingleRecordOverdraft() throws Exception {
+        AtomicLong fakeNanos = new AtomicLong(1_000_000_000L);
+        MonotonicClock fastClock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                // Auto-advance slightly on each poll so token bucket waits never block real wall time in unit test
+                return fakeNanos.addAndGet(TimeUnit.MILLISECONDS.toNanos(250L));
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return fakeNanos.get() / 1_000_000L;
+            }
+        };
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(64L * 1024 * 1024, 200_000L, 8_192L, 0L, fastClock);
+        TaskThrottleRuntime rt = new TaskThrottleRuntime(new TaskRunKey("t1", "sync", "task-slice-fallback", 1L), pool, fastClock, true);
+
+        // Configure FULL BYTES = 4096 B/s ONLY (QPS disabled): 1s burst = 4096B (4 unknown records @ 1024B), 5s atomic limit = 20480B (20 records)
+        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-slice-fallback").desiredVersion(1L)
+                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).bytesPerSec(4_096L).build()))
+                .build(), "agent-1", null);
+
+        // Build 25 deeply-nested records (> 64 depth) so meterFullBatch hits MeterBudgetExceededException -> estimatedBytes == null!
+        List<TapRecordEvent> deepEvents = new ArrayList<>();
+        for (int i = 0; i < 25; i++) {
+            Map<String, Object> nested = Map.of("leaf", i);
+            for (int d = 0; d < 70; d++) {
+                nested = Map.of("d" + d, nested);
+            }
+            deepEvents.add(TapInsertRecordEvent.create().init().table("deep_t").after(nested));
+        }
+
+        // 1) Source admitSourceBatch with unknown bytes MUST slice into <= 4 records per slice (never 25-record mega-overdraft!)
+        List<Integer> sourceSliceSizes = new ArrayList<>();
+        TaskThrottleRuntime.AdmitOutcome srcOut = rt.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, deepEvents,
+                e -> ((TapRecordEvent) e).getTableId(), () -> false,
+                slice -> {
+                    sourceSliceSizes.add(slice.events().size());
+                    if (slice.lease() != null) {
+                        slice.lease().release(slice.lease().getHolderVersion());
+                    }
+                });
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, srcOut);
+        assertEquals(25, sourceSliceSizes.stream().mapToInt(Integer::intValue).sum());
+        assertTrue(sourceSliceSizes.stream().allMatch(sz -> sz <= 4),
+                "Unknown-bytes FULL source batch must slice by 1024B/record <= 4096B burst, got: " + sourceSliceSizes);
+
+        // 2) Target executeTargetWriteChunked (splittable=true) with unknown bytes MUST also slice into <= 4 records!
+        List<Integer> targetSliceSizes = new ArrayList<>();
+        rt.executeTargetWriteChunked(
+                "tgt-1", "ep-1", ThrottlePhase.FULL, deepEvents,
+                e -> ((TapRecordEvent) e).getTableId(), true, () -> false,
+                chunk -> targetSliceSizes.add(chunk.size()));
+        assertEquals(25, targetSliceSizes.stream().mapToInt(Integer::intValue).sum());
+        assertTrue(targetSliceSizes.stream().allMatch(sz -> sz <= 4),
+                "Unknown-bytes FULL target batch must slice by 1024B/record <= 4096B burst, got: " + targetSliceSizes);
+
+        // 3) Finite termination & mid-flight QPS/BYTES tightening reslice:
+        //    Configure FULL BYTES = 1000 B/s (5s atomic limit = 5000 B) & QPS = 1 /s (5s atomic limit = 5 events).
+        //    Feed 6 splittable records where each single record is ~8000 B (> 5000 B 5s atomic limit!):
+        //    slicing / reslicing halves down to 1 record (splittable=false), admitting each single record via overdraft without infinite loop!
+        List<TapRecordEvent>indivisibleOversizeRecords = new ArrayList<>();
+        String bigPayload = "X".repeat(8_000);
+        for (int i = 0; i < 6; i++) {
+            indivisibleOversizeRecords.add(TapInsertRecordEvent.create().init().table("big_t").after(Map.of("id", i, "p", bigPayload)));
+        }
+        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-slice-fallback").desiredVersion(2L)
+                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).bytesPerSec(1_000L).eventsPerSec(1L).build()))
+                .build(), "agent-1", null);
+
+        List<Integer> haltedToOneSrc = new ArrayList<>();
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED, rt.admitSourceBatch(
+                "src-1", "ep-1", ThrottlePhase.FULL, indivisibleOversizeRecords,
+                e -> ((TapRecordEvent) e).getTableId(), () -> false,
+                slice -> {
+                    haltedToOneSrc.add(slice.events().size());
+                    if (slice.lease() != null) {
+                        slice.lease().release(slice.lease().getHolderVersion());
+                    }
+                }));
+        assertEquals(List.of(1, 1, 1, 1, 1, 1), haltedToOneSrc,
+                "Source reslicing must terminate at single-record overdraft when every record > 5s atomic limit");
+        assertEquals(0L, rt.getInFlightBudget().snapshot().usedBytes(), "Resliced attempts must never leak InFlightBudget leases");
+
+        List<Integer> haltedToOneTgt = new ArrayList<>();
+        rt.executeTargetWriteChunked(
+                "tgt-1", "ep-1", ThrottlePhase.FULL, indivisibleOversizeRecords,
+                e -> ((TapRecordEvent) e).getTableId(), true, () -> false,
+                chunk -> haltedToOneTgt.add(chunk.size()));
+        assertEquals(List.of(1, 1, 1, 1, 1, 1), haltedToOneTgt,
+                "Target reslicing must terminate at single-record overdraft when every record > 5s atomic limit");
+
+        // Also force mid-flight QPS hot-tightening right after initial probe (probe saw QPS=1000 -> slice=12, then hot-updated to QPS=1 -> 5s max=5)
+        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-slice-fallback").desiredVersion(3L)
+                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build()))
+                .build(), "agent-1", null);
+        List<TapRecordEvent> twelveSmall = insertEvents(12);
+        AtomicBoolean tightenedOnce = new AtomicBoolean(false);
+        List<Integer> qpsResliced = new ArrayList<>();
+        rt.executeTargetWriteChunked(
+                "tgt-1", "ep-1", ThrottlePhase.FULL, twelveSmall,
+                e -> {
+                    if (tightenedOnce.compareAndSet(false, true)) {
+                        // Hot-lower QPS to 1/s (5s atomic limit = 5) right after probe so first 12-event chunk hits QPS EXCEEDS_ATOMIC_LIMIT!
+                        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                                .taskId("task-slice-fallback").desiredVersion(4L)
+                                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1L).build()))
+                                .build(), "agent-1", null);
+                    }
+                    return ((TapRecordEvent) e).getTableId();
+                },
+                true, () -> false,
+                chunk -> qpsResliced.add(chunk.size()));
+        assertEquals(12, qpsResliced.stream().mapToInt(Integer::intValue).sum());
+        assertTrue(qpsResliced.stream().allMatch(sz -> sz <= 5),
+                "Mid-flight QPS tightening must reslice splittable chunk below 5s QPS atomic limit (5), got: " + qpsResliced);
+
+        // 4) Non-splittable transactional write (exactly-once admitTargetAtomicWriteBeforeTransaction) preserves whole-batch overdraft!
+        assertDoesNotThrow(() -> rt.admitTargetAtomicWriteBeforeTransaction(
+                "tgt-1", "ep-1", ThrottlePhase.FULL, twelveSmall,
+                e -> ((TapRecordEvent) e).getTableId(), () -> false));
+    }
+
+    @Test
+    void partitionParallelReadKeepsFullTelemetryDuringInitialSyncAndStopsFullZeroEmissionOnlyAfterSnapshotCompletion() throws Exception {
+        AtomicLong fakeNanos = new AtomicLong(5_000_000_000L);
+        MonotonicClock clock = new MonotonicClock() {
+            @Override
+            public long nanoTime() {
+                return fakeNanos.get();
+            }
+
+            @Override
+            public long currentTimeMillis() {
+                return fakeNanos.get() / 1_000_000L;
+            }
+        };
+        AgentMemoryBudgetPool pool = new AgentMemoryBudgetPool(64L * 1024 * 1024, 200_000L, 8_192L, 0L, clock);
+        TaskThrottleRuntime rt = new TaskThrottleRuntime(new TaskRunKey("t1", "sync", "task-part-full-end", 1L), pool, clock, true);
+        rt.registerTopology(Map.of("src-1", java.util.Set.of("tgt-1")));
+        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-part-full-end").desiredVersion(1L)
+                .phases(Map.of(
+                        ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build(),
+                        ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(1_000L).build()))
+                .build(), "agent-1", null);
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(1L));
+
+        // 1) Partition parallel read starts CDC stream FIRST, then FULL partitions run concurrently
+        rt.admitSourceBatch("src-1", "ep-1", ThrottlePhase.CDC, insertEvents(2),
+                e -> ((TapRecordEvent) e).getTableId(), () -> false,
+                s -> { if (s.lease() != null) s.lease().release(s.lease().getHolderVersion()); });
+        rt.executeTargetWriteChunked("tgt-1", "ep-1", ThrottlePhase.CDC, insertEvents(2),
+                e -> ((TapRecordEvent) e).getTableId(), true, () -> false, chunk -> {});
+
+        rt.admitSourceBatch("src-1", "ep-1", ThrottlePhase.FULL, insertEvents(3),
+                e -> ((TapRecordEvent) e).getTableId(), () -> false,
+                s -> { if (s.lease() != null) s.lease().release(s.lease().getHolderVersion()); });
+        rt.executeTargetWriteChunked("tgt-1", "ep-1", ThrottlePhase.FULL, insertEvents(3),
+                e -> ((TapRecordEvent) e).getTableId(), true, () -> false, chunk -> {});
+
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(5L));
+        List<TaskThrottleTelemetrySample> activeWindow = rt.snapshotAndRollTelemetry();
+        assertEquals(2L, activeWindow.stream().filter(s -> s.getPhase() == ThrottlePhase.FULL).count());
+
+        // 2) Idle window DURING initial sync (snapshot NOT completed yet, even though CDC already ran!):
+        //    FULL INPUT & OUTPUT slots MUST still emit valid 0-rate telemetry (no coverage gap!)
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(5L));
+        List<TaskThrottleTelemetrySample> midFullIdleWindow = rt.snapshotAndRollTelemetry();
+        assertEquals(2L, midFullIdleWindow.stream()
+                .filter(s -> s.getPhase() == ThrottlePhase.FULL && s.getAdmittedEvents() == 0L
+                        && Long.valueOf(0L).equals(s.getEstimatedAdmittedBytes()))
+                .count(),
+                "While snapshot is still in progress, idle FULL slots must continue reporting valid 0 rate without gaps");
+
+        // 3) Source finishes snapshot first -> FULL INPUT stops zero-idle emission, while FULL OUTPUT stays active until target finishes!
+        rt.onSourceInitialSyncCompleted("src-1");
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(5L));
+        List<TaskThrottleTelemetrySample> sourceDoneOnlyWindow = rt.snapshotAndRollTelemetry();
+        assertFalse(sourceDoneOnlyWindow.stream()
+                .anyMatch(s -> s.getPhase() == ThrottlePhase.FULL && s.getDirection() == ThrottleDirection.INPUT),
+                "After source snapshot completion, idle FULL INPUT must stop emitting zero-value samples");
+        assertTrue(sourceDoneOnlyWindow.stream()
+                .anyMatch(s -> s.getPhase() == ThrottlePhase.FULL && s.getDirection() == ThrottleDirection.OUTPUT),
+                "FULL OUTPUT must stay active until target processes TapdataCompleteSnapshotEvent");
+
+        // 4) Target processes TapdataCompleteSnapshotEvent (also verify multi-source counter in HazelcastTargetPdkBaseNode!)
+        ObjectId nodeTaskOid = new ObjectId("65f00000000000000000099c");
+        String nodeTaskId = nodeTaskOid.toHexString();
+        TaskDto nodeTask = new TaskDto();
+        nodeTask.setId(nodeTaskOid);
+        nodeTask.setName("snap-end-task");
+        nodeTask.setType("initial_sync+cdc");
+        nodeTask.setSyncType("migrate");
+        nodeTask.setDag(mock(com.tapdata.tm.commons.dag.DAG.class));
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode dbNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        dbNode.setId("tgt-1");
+        dbNode.setName("tgt-1");
+        DataProcessorContext dpCtx = DataProcessorContext.newBuilder().withTaskDto(nodeTask).withNode(dbNode).build();
+        TaskThrottleRuntime nodeRt = this.registry.openRuntime(new TaskRunKey("t1", "migrate", nodeTaskId, 1L), null, false);
+        nodeRt.registerTopology(Map.of("src-a", java.util.Set.of("tgt-1"), "src-b", java.util.Set.of("tgt-1")));
+        nodeRt.getAggregator().activateSlot(ThrottlePhase.FULL, ThrottleDirection.OUTPUT, 0L);
+
+        Map<String, Object> gVars = com.tapdata.entity.task.config.TaskGlobalVariable.INSTANCE.getTaskGlobalVariable(nodeTaskId);
+        gVars.put(String.join("_", com.tapdata.entity.task.config.TaskGlobalVariable.SOURCE_INITIAL_COUNTER_KEY, "tgt-1"),
+                new AtomicInteger(2));
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode targetNode =
+                new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode(dpCtx) {
+                    @Override
+                    protected void processConnectorAfterSnapshot() {
+                    }
+
+                    @Override
+                    protected void allInitialCompleteNotify() {
+                    }
+                };
+        ReflectionTestUtils.setField(targetNode, "skipErrorTable", mock(io.tapdata.task.skiperrortable.ISkipErrorTable.class));
+        ReflectionTestUtils.setField(targetNode, "syncMetricCollector", mock(io.tapdata.metric.collector.ISyncMetricCollector.class));
+
+        // 1st source completes snapshot (remaining=1) -> FULL OUTPUT still active
+        ReflectionTestUtils.invokeMethod(targetNode, "handleTapdataCompleteSnapshotEvent");
+        assertEquals(1L, nodeRt.snapshotAndRollTelemetry().stream().filter(s -> s.getPhase() == ThrottlePhase.FULL).count());
+        assertEquals(1L, nodeRt.snapshotAndRollTelemetry().stream().filter(s -> s.getPhase() == ThrottlePhase.FULL).count());
+        // 2nd source completes snapshot (remaining=0) -> FULL OUTPUT deactivated!
+        ReflectionTestUtils.invokeMethod(targetNode, "handleTapdataCompleteSnapshotEvent");
+        assertEquals(0L, nodeRt.snapshotAndRollTelemetry().stream().filter(s -> s.getPhase() == ThrottlePhase.FULL).count(),
+                "Once final TapdataCompleteSnapshotEvent arrives at target, FULL OUTPUT must stop emitting zero-value samples");
+        com.tapdata.entity.task.config.TaskGlobalVariable.INSTANCE.removeTask(nodeTaskId);
+
+        // Complete target on rt as well, and disable CDC throttling mid-run:
+        // FULL emits 0 samples, while running CDC keeps emitting valid 0-rate samples for AC-16/AC-32 coverage!
+        rt.onTargetInitialSyncCompleted("tgt-1");
+        rt.applyPolicy(TaskThrottlePolicyDto.builder()
+                .taskId("task-part-full-end").desiredVersion(2L)
+                .phases(Map.of(
+                        ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(false).build(),
+                        ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).build()))
+                .build(), "agent-1", null);
+        fakeNanos.addAndGet(TimeUnit.SECONDS.toNanos(5L));
+        List<TaskThrottleTelemetrySample> postSnapshotWindow = rt.snapshotAndRollTelemetry();
+        assertEquals(0L, postSnapshotWindow.stream().filter(s -> s.getPhase() == ThrottlePhase.FULL).count(),
+                "Completed FULL phase must emit zero telemetry samples in subsequent windows");
+        assertEquals(2L, postSnapshotWindow.stream()
+                .filter(s -> s.getPhase() == ThrottlePhase.CDC && Long.valueOf(0L).equals(s.getEstimatedAdmittedBytes()))
+                .count(),
+                "Running CDC stage must continue reporting valid 0 rate even when throttling is disabled (PRD AC-16/AC-32)");
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

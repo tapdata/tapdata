@@ -83,9 +83,13 @@ public class TaskThrottleRuntime {
 
     private final AtomicLong batchSeqGenerator = new AtomicLong(1L);
     private final ConcurrentHashMap<String, Set<String>> sourceToTargets = new ConcurrentHashMap<>();
+    private final Set<String> registeredTargets = ConcurrentHashMap.newKeySet();
+    private final Set<String> completedFullSources = ConcurrentHashMap.newKeySet();
+    private final Set<String> completedFullTargets = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, Long>> maxCompletedSeqBySourceAndTarget = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, AtomicInteger> activeTargetWriters = new ConcurrentHashMap<>();
 
+    private final long createdMonoNanos;
     private volatile boolean protectedRun;
     private volatile boolean fenced;
     private volatile String fenceReason;
@@ -186,6 +190,7 @@ public class TaskThrottleRuntime {
         }
         this.runKey = runKey;
         this.clock = clock == null ? MonotonicClock.SYSTEM : clock;
+        this.createdMonoNanos = this.clock.nanoTime();
         this.protectedRun = protectedRun;
 
         this.costMeter = new EventCostMeter();
@@ -426,7 +431,15 @@ public class TaskThrottleRuntime {
             inFlightBudget.cancelWaiting();
             backpressureSignal.signalDrainProgress();
         }
+        // Intentionally do NOT call aggregator.deactivatePhase(...) when disabling a phase mid-run:
+        // active running stages must keep reporting valid zero-rate windows to satisfy PRD AC-16/AC-32
+        // ("distinguish valid 0 rate from missing telemetry" for >=90% ranking coverage).
+        // Completed FULL stages are deactivated explicitly via snapshot completion signals instead.
         return receipt;
+    }
+
+    public long getCreatedMonoNanos() {
+        return createdMonoNanos;
     }
 
     /**
@@ -447,9 +460,59 @@ public class TaskThrottleRuntime {
             this.sourceToTargets.put(sourceNodeId, copy);
             for (String targetNodeId : copy) {
                 if (targetNodeId != null && !targetNodeId.isBlank()) {
+                    registeredTargets.add(targetNodeId);
                     backpressureSignal.registerDependency(sourceNodeId, targetNodeId);
                 }
             }
+        }
+    }
+
+    /**
+     * Invoked when a source node finishes its initial snapshot read (emits {@code TapdataCompleteSnapshotEvent}).
+     * Once all registered source nodes have finished initial sync, deactivates the {@code FULL INPUT} telemetry slot
+     * so long-running CDC tasks stop emitting redundant zero-value FULL INPUT samples every 5 seconds.
+     */
+    public void onSourceInitialSyncCompleted(String sourceNodeId) {
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
+        if (handoff != null) {
+            handoff.onSourceInitialSyncCompleted(sourceNodeId);
+            return;
+        }
+        String key = (sourceNodeId == null || sourceNodeId.isBlank()) ? "__default_src__" : sourceNodeId;
+        completedFullSources.add(key);
+        Set<String> knownSources = sourceToTargets.keySet();
+        if (knownSources.isEmpty() || completedFullSources.containsAll(knownSources)) {
+            aggregator.deactivateSlot(ThrottlePhase.FULL, ThrottleDirection.INPUT);
+        }
+    }
+
+    /**
+     * Invoked when a target node finishes writing all upstream initial snapshots (processes final {@code TapdataCompleteSnapshotEvent}).
+     * Once all registered target nodes have finished initial sync, deactivates the {@code FULL OUTPUT} telemetry slot
+     * so long-running CDC tasks stop emitting redundant zero-value FULL OUTPUT samples every 5 seconds.
+     */
+    public void onTargetInitialSyncCompleted(String targetNodeId) {
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
+        if (handoff != null) {
+            handoff.onTargetInitialSyncCompleted(targetNodeId);
+            return;
+        }
+        String key = (targetNodeId == null || targetNodeId.isBlank()) ? "__default_tgt__" : targetNodeId;
+        completedFullTargets.add(key);
+        if (registeredTargets.isEmpty() || completedFullTargets.containsAll(registeredTargets)) {
+            aggregator.deactivateSlot(ThrottlePhase.FULL, ThrottleDirection.OUTPUT);
+        }
+    }
+
+    void copyCompletedFullStageStateTo(TaskThrottleRuntime target) {
+        if (target == null) {
+            return;
+        }
+        for (String src : completedFullSources) {
+            target.onSourceInitialSyncCompleted(src);
+        }
+        for (String tgt : completedFullTargets) {
+            target.onTargetInitialSyncCompleted(tgt);
         }
     }
 
@@ -514,6 +577,10 @@ public class TaskThrottleRuntime {
         }
 
         ThrottlePhase resolvedPhase = phase == null ? ThrottlePhase.FULL : phase;
+        if (resolvedPhase == ThrottlePhase.FULL) {
+            String srcKey = (sourceNodeId == null || sourceNodeId.isBlank()) ? "__default_src__" : sourceNodeId;
+            completedFullSources.remove(srcKey);
+        }
         boolean phaseEnabled = controller.isPhaseEnabled(resolvedPhase);
         aggregator.activateSlot(resolvedPhase, ThrottleDirection.INPUT, controller.getAppliedVersion());
 
@@ -527,11 +594,11 @@ public class TaskThrottleRuntime {
                 Math.max(1L, maxLeaseBytes / MIN_FALLBACK_RECORD_MEM_BYTES));
 
         // Throttling enabled: slice large splittable batches so each piece stays within QPS/BYTES burst limits and hard capacity bounds.
-        long chunkMaxEvents = Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords);
-        long chunkMaxBytes = Math.min(controller.maxSplittableBytes(resolvedPhase), budgetMaxBytes);
+        long initMaxEvents = Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords);
+        long initMaxBytes = Math.min(controller.maxSplittableBytes(resolvedPhase), budgetMaxBytes);
 
         BatchMeteringResult probe = meterBatch(inputMeter, resolvedPhase, endpointId, events, tableNormalizer, true, true);
-        int estimatedSliceSize = computeSliceRecordCount(events.size(), probe, chunkMaxEvents, chunkMaxBytes);
+        int currentSliceCap = computeSliceRecordCount(events.size(), probe, initMaxEvents, initMaxBytes);
 
         int offset = 0;
         while (offset < events.size()) {
@@ -551,23 +618,39 @@ public class TaskThrottleRuntime {
                 List<T> remaining = (offset == 0) ? events : new ArrayList<>(events.subList(offset, events.size()));
                 return bypassDisabledSourceBatch(sourceNodeId, endpointId, resolvedPhase, remaining, tableNormalizer, cancelled, sliceDispatcher);
             }
+            long chunkMaxEvents = Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords);
+            long chunkMaxBytes = Math.min(controller.maxSplittableBytes(resolvedPhase), budgetMaxBytes);
             SubSlice<T> next = nextBoundedSlice(
-                    events, offset, estimatedSliceSize, inputMeter, resolvedPhase, endpointId,
+                    events, offset, currentSliceCap, inputMeter, resolvedPhase, endpointId,
                     tableNormalizer, chunkMaxEvents, chunkMaxBytes, probe, true, true);
             boolean splittable = next.events().size() > 1;
             boolean finalSlice = next.nextOffset() >= events.size();
-            AdmitOutcome outcome = admitSingleSlice(
+            SliceAttemptOutcome attempt = admitSingleSlice(
                     sourceNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer, next.meter(), splittable, finalSlice, cancelled, sliceDispatcher);
-            if (outcome != AdmitOutcome.ADMITTED) {
+            if (attempt == SliceAttemptOutcome.RESLICE_SMALLER) {
+                // Strictly halve slice size down to 1 (where splittable=false admits via overdraft) to guarantee finite termination.
+                currentSliceCap = Math.max(1, next.events().size() / 2);
+                continue;
+            }
+            if (attempt != SliceAttemptOutcome.ADMITTED) {
                 TaskThrottleRuntime migratedAfter = this.migratedTarget.get();
                 if (migratedAfter != null) {
                     return migratedAfter.admitSourceBatch(
                             sourceNodeId, endpointId, resolvedPhase, new ArrayList<>(events.subList(offset, events.size())),
                             tableNormalizer, cancelled, sliceDispatcher);
                 }
-                return outcome;
+                return attempt == SliceAttemptOutcome.FENCED_OR_STOPPED
+                        ? AdmitOutcome.FENCED_OR_STOPPED
+                        : AdmitOutcome.CANCELLED;
             }
             offset = next.nextOffset();
+            if (offset < events.size()) {
+                currentSliceCap = computeSliceRecordCount(
+                        events.size() - offset,
+                        probe,
+                        Math.min(controller.maxSplittableEvents(resolvedPhase), budgetMaxRecords),
+                        Math.min(controller.maxSplittableBytes(resolvedPhase), budgetMaxBytes));
+            }
         }
         return AdmitOutcome.ADMITTED;
     }
@@ -607,7 +690,14 @@ public class TaskThrottleRuntime {
         return AdmitOutcome.ADMITTED;
     }
 
-    private <T extends TapEvent> AdmitOutcome admitSingleSlice(
+    private enum SliceAttemptOutcome {
+        ADMITTED,
+        CANCELLED,
+        FENCED_OR_STOPPED,
+        RESLICE_SMALLER
+    }
+
+    private <T extends TapEvent> SliceAttemptOutcome admitSingleSlice(
             String sourceNodeId,
             String endpointId,
             ThrottlePhase phase,
@@ -634,7 +724,7 @@ public class TaskThrottleRuntime {
         CapacityLease lease = acquireCapacityWithBackpressure(sourceNodeId, seq, phase, effectiveMemBytes, effectiveRecordCount, cancelled);
         if (lease == null) {
             if (fenced || closed) {
-                return AdmitOutcome.FENCED_OR_STOPPED;
+                return SliceAttemptOutcome.FENCED_OR_STOPPED;
             }
             if (migratedTarget.get() == null
                     && !controller.isPhaseEnabled(phase)
@@ -644,7 +734,7 @@ public class TaskThrottleRuntime {
                     try {
                         sliceDispatcher.accept(new AdmittedSourceSlice<>(sliceEvents, null, sourceNodeId, seq, finalSlice));
                     } catch (SliceDispatchCancelledException cancelledEx) {
-                        return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+                        return (fenced || closed) ? SliceAttemptOutcome.FENCED_OR_STOPPED : SliceAttemptOutcome.CANCELLED;
                     }
                 }
                 aggregator.updateWaitState(
@@ -656,9 +746,9 @@ public class TaskThrottleRuntime {
                         logRetentionMonitor.worstStatus()
                 );
                 aggregator.recordAdmitted(meterResult, controller.getAppliedVersion());
-                return AdmitOutcome.ADMITTED;
+                return SliceAttemptOutcome.ADMITTED;
             }
-            return AdmitOutcome.CANCELLED;
+            return SliceAttemptOutcome.CANCELLED;
         }
 
         boolean leaseTransferredToDispatcher = false;
@@ -704,12 +794,15 @@ public class TaskThrottleRuntime {
 
                 appliedVersion = acq.appliedVersion();
                 if (acq.outcome() == TaskThrottleController.Outcome.CANCELLED) {
-                    return AdmitOutcome.CANCELLED;
+                    return SliceAttemptOutcome.CANCELLED;
                 }
                 if (acq.outcome() == TaskThrottleController.Outcome.STOPPED) {
-                    return AdmitOutcome.FENCED_OR_STOPPED;
+                    return SliceAttemptOutcome.FENCED_OR_STOPPED;
                 }
                 if (acq.outcome() == TaskThrottleController.Outcome.EXCEEDS_ATOMIC_LIMIT) {
+                    if (splittable && sliceEvents.size() > 1) {
+                        return SliceAttemptOutcome.RESLICE_SMALLER;
+                    }
                     throw new IllegalStateException(
                             "Atomic batch exceeds 5s throttle limit on " + acq.exceededDimension()
                                     + ": cost=" + acq.requestedCost() + ", limit=" + acq.limitCost());
@@ -722,7 +815,7 @@ public class TaskThrottleRuntime {
                     aggregator.recordCancelledAfterDebit(
                             phase, ThrottleDirection.INPUT, effectiveMeter.getDmlCount(), effectiveMeter.getEstimatedBytes());
                 }
-                return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+                return (fenced || closed) ? SliceAttemptOutcome.FENCED_OR_STOPPED : SliceAttemptOutcome.CANCELLED;
             }
 
             if (sliceDispatcher != null) {
@@ -734,12 +827,12 @@ public class TaskThrottleRuntime {
                         aggregator.recordCancelledAfterDebit(
                                 phase, ThrottleDirection.INPUT, effectiveMeter.getDmlCount(), effectiveMeter.getEstimatedBytes());
                     }
-                    return (fenced || closed) ? AdmitOutcome.FENCED_OR_STOPPED : AdmitOutcome.CANCELLED;
+                    return (fenced || closed) ? SliceAttemptOutcome.FENCED_OR_STOPPED : SliceAttemptOutcome.CANCELLED;
                 }
                 leaseTransferredToDispatcher = true;
             }
             aggregator.recordAdmitted(effectiveMeter, appliedVersion);
-            return AdmitOutcome.ADMITTED;
+            return SliceAttemptOutcome.ADMITTED;
         } catch (RuntimeException ex) {
             if (tokenDebited && !leaseTransferredToDispatcher) {
                 aggregator.recordCancelledAfterDebit(
@@ -884,19 +977,29 @@ public class TaskThrottleRuntime {
             throw new ThrottleWriteCancelledException("Target throttled write cancelled before start");
         }
         ThrottlePhase resolvedPhase = phase == null ? ThrottlePhase.FULL : phase;
+        if (resolvedPhase == ThrottlePhase.FULL) {
+            String tgtKey = (targetNodeId == null || targetNodeId.isBlank()) ? "__default_tgt__" : targetNodeId;
+            completedFullTargets.remove(tgtKey);
+        }
         aggregator.activateSlot(resolvedPhase, ThrottleDirection.OUTPUT, controller.getAppliedVersion());
 
         boolean phaseEnabled = controller.isPhaseEnabled(resolvedPhase);
-        if (!phaseEnabled || !splittable || records.size() <= 1) {
+        if (!splittable || records.size() <= 1) {
             executeSingleTargetWriteChunk(
-                    targetNodeId, endpointId, resolvedPhase, records, tableNormalizer, splittable && records.size() > 1, cancelled, writer);
+                    targetNodeId, endpointId, resolvedPhase, records, tableNormalizer, false, cancelled, writer);
             return;
         }
+        if (!phaseEnabled) {
+            if (executeSingleTargetWriteChunk(
+                    targetNodeId, endpointId, resolvedPhase, records, tableNormalizer, true, cancelled, writer)) {
+                return;
+            }
+        }
 
-        long chunkMaxEvents = controller.maxSplittableEvents(resolvedPhase);
-        long chunkMaxBytes = controller.maxSplittableBytes(resolvedPhase);
+        long initMaxEvents = controller.maxSplittableEvents(resolvedPhase);
+        long initMaxBytes = controller.maxSplittableBytes(resolvedPhase);
         BatchMeteringResult probe = meterBatch(outputMeter, resolvedPhase, endpointId, records, tableNormalizer, true, true);
-        int sliceCount = computeSliceRecordCount(records.size(), probe, chunkMaxEvents, chunkMaxBytes);
+        int currentSliceCap = computeSliceRecordCount(records.size(), probe, initMaxEvents, initMaxBytes);
 
         int offset = 0;
         while (offset < records.size()) {
@@ -915,17 +1018,30 @@ public class TaskThrottleRuntime {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
                 throw new ThrottleWriteCancelledException("Target throttled write cancelled between chunks");
             }
+            long chunkMaxEvents = controller.maxSplittableEvents(resolvedPhase);
+            long chunkMaxBytes = controller.maxSplittableBytes(resolvedPhase);
             SubSlice<E> next = nextBoundedSlice(
-                    records, offset, sliceCount, outputMeter, resolvedPhase, endpointId,
+                    records, offset, currentSliceCap, outputMeter, resolvedPhase, endpointId,
                     tableNormalizer, chunkMaxEvents, chunkMaxBytes, probe, true, false);
-            executeSingleTargetWriteChunk(
+            boolean written = executeSingleTargetWriteChunk(
                     targetNodeId, endpointId, resolvedPhase, next.events(), tableNormalizer,
                     next.events().size() > 1, cancelled, writer, next.meter());
+            if (!written) {
+                currentSliceCap = Math.max(1, next.events().size() / 2);
+                continue;
+            }
             offset = next.nextOffset();
+            if (offset < records.size()) {
+                currentSliceCap = computeSliceRecordCount(
+                        records.size() - offset,
+                        probe,
+                        controller.maxSplittableEvents(resolvedPhase),
+                        controller.maxSplittableBytes(resolvedPhase));
+            }
         }
     }
 
-    private <E extends TapEvent> void executeSingleTargetWriteChunk(
+    private <E extends TapEvent> boolean executeSingleTargetWriteChunk(
             String targetNodeId,
             String endpointId,
             ThrottlePhase phase,
@@ -934,10 +1050,10 @@ public class TaskThrottleRuntime {
             boolean splittable,
             BooleanSupplier cancelled,
             ChunkWriter<E> writer) throws Exception {
-        executeSingleTargetWriteChunk(targetNodeId, endpointId, phase, chunk, tableNormalizer, splittable, cancelled, writer, null);
+        return executeSingleTargetWriteChunk(targetNodeId, endpointId, phase, chunk, tableNormalizer, splittable, cancelled, writer, null);
     }
 
-    private <E extends TapEvent> void executeSingleTargetWriteChunk(
+    private <E extends TapEvent> boolean executeSingleTargetWriteChunk(
             String targetNodeId,
             String endpointId,
             ThrottlePhase phase,
@@ -1010,6 +1126,9 @@ public class TaskThrottleRuntime {
             }
             if (acq.outcome() == TaskThrottleController.Outcome.EXCEEDS_ATOMIC_LIMIT) {
                 backpressureSignal.clearTargetWaiting(targetNodeId);
+                if (splittable && chunk.size() > 1) {
+                    return false;
+                }
                 throw new IllegalStateException("Output batch exceeds 5s atomic limit on " + acq.exceededDimension());
             }
             tokenDebited = true;
@@ -1058,6 +1177,7 @@ public class TaskThrottleRuntime {
                 activeTargetWriters.remove(writerKey, activeCounter);
             }
         }
+        return true;
     }
 
     /**
@@ -1363,12 +1483,12 @@ public class TaskThrottleRuntime {
                 stopSignal,
                 observer
         );
-        if (acq.outcome() == TaskThrottleController.Outcome.EXCEEDS_ATOMIC_LIMIT) {
+        if (acq.outcome() == TaskThrottleController.Outcome.EXCEEDS_ATOMIC_LIMIT && !splittable) {
             logger.warn("Indivisible unit exceeds 5s atomic limit on {} (task={}, phase={}, dir={}, cost={}, limit={}); admitting via bounded-wait overdraft debt",
                     acq.exceededDimension(), runKey, phase, direction, acq.requestedCost(), acq.limitCost());
             acq = controller.acquireBlocking(
                     Collections.singletonList(new TaskThrottleController.SlotDemand(
-                            phase, direction, bytesCost, eventsCost, splittable, true, true)),
+                            phase, direction, bytesCost, eventsCost, false, true, true)),
                     stopSignal,
                     observer
             );
@@ -1401,15 +1521,17 @@ public class TaskThrottleRuntime {
             boolean rateWaiting,
             boolean enforceBudgetFit) {
         int curCount = Math.max(1, Math.min(targetCount, events.size() - offset));
+        boolean bytesLimitActive = chunkMaxBytes > 0L && chunkMaxBytes < Long.MAX_VALUE;
         while (true) {
             int end = Math.min(events.size(), offset + curCount);
             List<T> subEvents = (offset == 0 && end == events.size()) ? events : new ArrayList<>(events.subList(offset, end));
             BatchMeteringResult sliceMeter = (offset == 0 && end == events.size())
                     ? fullBatchProbe
                     : meterBatch(meter, phase, endpointId, subEvents, tableNormalizer, rateWaiting, false);
-            boolean overBytes = chunkMaxBytes > 0L && chunkMaxBytes < Long.MAX_VALUE
-                    && sliceMeter.getEstimatedBytes() != null
-                    && sliceMeter.getEstimatedBytes() > chunkMaxBytes;
+            Long effectiveSliceBytes = effectiveEstimatedBytesForSlicing(sliceMeter, bytesLimitActive);
+            boolean overBytes = bytesLimitActive
+                    && effectiveSliceBytes != null
+                    && effectiveSliceBytes > chunkMaxBytes;
             boolean overEvents = chunkMaxEvents > 0L && chunkMaxEvents < Long.MAX_VALUE
                     && sliceMeter.getDmlCount() > chunkMaxEvents;
             boolean overBudget = enforceBudgetFit
@@ -1435,14 +1557,29 @@ public class TaskThrottleRuntime {
         if (maxEvents > 0L && maxEvents < limit) {
             limit = (int) Math.max(1L, maxEvents);
         }
-        if (maxBytes > 0L && maxBytes < Long.MAX_VALUE && probe.getEstimatedBytes() != null && probe.getDmlCount() > 0L) {
-            double avgBytesPerEvent = Math.max(1.0d, (double) probe.getEstimatedBytes() / probe.getDmlCount());
+        boolean bytesLimitActive = maxBytes > 0L && maxBytes < Long.MAX_VALUE;
+        Long effectiveProbeBytes = effectiveEstimatedBytesForSlicing(probe, bytesLimitActive);
+        if (bytesLimitActive && effectiveProbeBytes != null && probe != null && probe.getDmlCount() > 0L) {
+            double avgBytesPerEvent = Math.max(1.0d, (double) effectiveProbeBytes / probe.getDmlCount());
             int byteCapCount = (int) Math.max(1L, (long) Math.floor(maxBytes / avgBytesPerEvent));
             if (byteCapCount < limit) {
                 limit = byteCapCount;
             }
         }
         return Math.max(1, limit);
+    }
+
+    private static Long effectiveEstimatedBytesForSlicing(BatchMeteringResult meter, boolean bytesLimitActive) {
+        if (meter == null) {
+            return null;
+        }
+        if (meter.getEstimatedBytes() != null) {
+            return Math.max(0L, meter.getEstimatedBytes());
+        }
+        if (bytesLimitActive && meter.getDmlCount() > 0L) {
+            return safeMultiply(meter.getDmlCount(), FALLBACK_UNKNOWN_RECORD_BYTES);
+        }
+        return null;
     }
 
     private long estimateConservativeMemoryBytes(BatchMeteringResult meter, int recordCount) {

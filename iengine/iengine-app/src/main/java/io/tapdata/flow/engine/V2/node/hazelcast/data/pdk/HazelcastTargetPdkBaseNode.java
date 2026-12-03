@@ -1900,9 +1900,23 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		String key = String.join("_", TaskGlobalVariable.SOURCE_INITIAL_COUNTER_KEY, getNode().getId());
         Object obj = taskGlobalVariable.get(key);
 		processConnectorAfterSnapshot();
-        if (obj instanceof AtomicInteger&& ((AtomicInteger) obj).decrementAndGet() == 0) {
-			allInitialCompleteNotify();
-		}
+        boolean allSourcesCompletedForTarget = true;
+        if (obj instanceof AtomicInteger counter) {
+            int remaining = counter.decrementAndGet();
+            if (remaining == 0) {
+                allInitialCompleteNotify();
+            } else if (remaining > 0) {
+                allSourcesCompletedForTarget = false;
+            }
+        }
+        if (allSourcesCompletedForTarget) {
+            TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+            if (throttleRuntime != null) {
+                Node<?> currentNode = getNode();
+                String targetNodeId = currentNode != null && currentNode.getId() != null ? currentNode.getId() : "";
+                throttleRuntime.onTargetInitialSyncCompleted(targetNodeId);
+            }
+        }
         executeAspect(new SnapshotWriteEndAspect().dataProcessorContext(dataProcessorContext));
         syncMetricCollector.snapshotCompleted();
 		if(dataProcessorContext.getTaskDto().getDag().isMergeTableDag()){

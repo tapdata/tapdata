@@ -348,8 +348,10 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 							enqueue(new TapdataMergeTableCacheRebuildCompleteEvent(tableNode.getMergeTablePropertiesId(), tableNode.getMergeNodeId()));
 						}
 						enqueue(new TapdataCompleteSnapshotEvent());
+						notifyThrottleSourceInitialSyncCompleted();
 					}else if(need2InitialSync(syncProgress)){
 						enqueue(new TapdataCompleteSnapshotEvent());
+						notifyThrottleSourceInitialSyncCompleted();
 					}
 				}
 				Optional.ofNullable(snapshotProgressManager).ifPresent(SnapshotProgressManager::close);
@@ -2176,6 +2178,15 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 
     private TaskThrottleRuntime resolveThrottleRuntime() {
         return TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+    }
+
+    protected void notifyThrottleSourceInitialSyncCompleted() {
+        TaskThrottleRuntime rt = resolveThrottleRuntime();
+        if (rt != null) {
+            Node<?> currentNode = getNode();
+            String sourceNodeId = currentNode != null && currentNode.getId() != null ? currentNode.getId() : "";
+            rt.onSourceInitialSyncCompleted(sourceNodeId);
+        }
     }
 
     private String resolveThrottleEndpointId() {

@@ -130,10 +130,11 @@ public class AgentThrottleSyncClient {
             Map<String, Object> params = new HashMap<>(4);
             params.put("agentId", registry.getAgentId());
             params.put("cursor", fullReconcile ? 0L : registry.getLastDeltaCursor());
+            long pullStartedMonoNanos = registry.getClock().nanoTime();
             long beforeSampleVer = registry.getCdcSampleConfigVersion();
             AgentThrottleDeltaResponse delta = clientMongoOperator.findOne(params, RESOURCE_DELTA, AgentThrottleDeltaResponse.class);
             if (delta != null) {
-                registry.applyDelta(delta);
+                registry.applyDelta(delta, pullStartedMonoNanos);
                 if (fullReconcile) {
                     lastFullSyncAtMs = nowMs;
                 }

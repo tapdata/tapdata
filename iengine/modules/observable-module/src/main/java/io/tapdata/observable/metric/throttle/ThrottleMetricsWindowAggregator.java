@@ -104,15 +104,29 @@ public final class ThrottleMetricsWindowAggregator {
         acc.appliedVersion = appliedVersion;
     }
 
+    /**
+     * Marks both INPUT and OUTPUT slots of {@code phase} as finished so subsequent idle windows no longer
+     * emit zero-value telemetry for a completed lifecycle stage (e.g. {@code FULL} after snapshot finishes).
+     * Active running stages intentionally keep {@code persistZeroIdle=true} even when throttling is disabled,
+     * preserving continuous metering to distinguish valid zero rate from missing telemetry (PRD AC-16 / AC-32).
+     */
     public synchronized void deactivatePhase(ThrottlePhase phase) {
         if (phase == null) {
             return;
         }
-        for (SlotAccumulator acc : slots.get(phase).values()) {
-            acc.persistZeroIdle = false;
-            if (acc.admittedEvents == 0L && !acc.missingBytes && acc.waitReason == WaitReason.NONE) {
-                acc.active = false;
-            }
+        for (ThrottleDirection dir : ThrottleDirection.values()) {
+            deactivateSlot(phase, dir);
+        }
+    }
+
+    public synchronized void deactivateSlot(ThrottlePhase phase, ThrottleDirection direction) {
+        if (phase == null || direction == null) {
+            return;
+        }
+        SlotAccumulator acc = slots.get(phase).get(direction);
+        acc.persistZeroIdle = false;
+        if (acc.admittedEvents == 0L && !acc.missingBytes && acc.waitReason == WaitReason.NONE) {
+            acc.active = false;
         }
     }
 

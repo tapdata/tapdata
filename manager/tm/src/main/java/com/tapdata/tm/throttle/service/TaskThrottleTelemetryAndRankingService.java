@@ -171,10 +171,11 @@ public class TaskThrottleTelemetryAndRankingService {
             }
         }
 
+        boolean queriedAllActive = mongo != null && normalizedAgentId != null;
         return AgentThrottleDeltaResponse.builder()
                 .schemaVersion(1)
                 .cursor(maxSeq)
-                .fullSync(cursor <= 0L)
+                .fullSync(queriedAllActive && cursor <= 0L)
                 .serverTimeUtc(now)
                 .sampleConfigVersion(sampleCfg.configVersion())
                 .cdcSampleRefreshIntervalSeconds(sampleCfg.intervalSeconds())

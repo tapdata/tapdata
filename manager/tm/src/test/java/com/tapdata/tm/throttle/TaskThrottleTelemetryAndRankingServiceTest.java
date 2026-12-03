@@ -1080,6 +1080,22 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 .build();
     }
 
+    @Test
+    void pullDeltaMarksFullSyncOnlyWhenActiveQueryActuallyExecuted() {
+        registerAgent("agent-a");
+        var validFull = telemetryService.pullDelta("agent-a", 0L);
+        assertTrue(validFull.isFullSync());
+        assertNotNull(validFull.getDirectives());
+
+        var blankAgentResp = telemetryService.pullDelta("   ", 0L);
+        assertFalse(blankAgentResp.isFullSync(), "Blank agentId skipped DB query so fullSync must be false");
+
+        TaskThrottleTelemetryAndRankingService nullMongoSvc =
+                new TaskThrottleTelemetryAndRankingService(null, sampleConfigService, clock);
+        assertFalse(nullMongoSvc.pullDelta("agent-a", 0L).isFullSync(),
+                "Unavailable mongo storage must never mark empty response as fullSync=true");
+    }
+
     private static final class MutableClock extends Clock {
         private final AtomicLong millis;
 

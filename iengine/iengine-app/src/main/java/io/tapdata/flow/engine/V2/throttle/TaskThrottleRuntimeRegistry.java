@@ -29,6 +29,7 @@ import java.security.KeyPair;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -380,11 +381,16 @@ public class TaskThrottleRuntimeRegistry {
             TaskThrottleApplyReceipt receipt = migrated.applyPolicy(policy, agentId, null);
             pendingReceipts.offer(receipt);
         }
+        placeholder.copyCompletedFullStageStateTo(migrated);
         placeholder.retirePlaceholderTo(migrated);
         activeRuntimes.put(newRunKey.getTaskId(), migrated);
         ThrottleAggregatorRegistry.register(newRunKey.getTaskId(), migrated.getAggregator());
         ThrottleAggregatorRegistry.unregister(newRunKey.getTaskId(), placeholder.getAggregator());
         return migrated;
+    }
+
+    public MonotonicClock getClock() {
+        return clock;
     }
 
     public String getAgentPublicKeyBase64() {
@@ -522,12 +528,19 @@ public class TaskThrottleRuntimeRegistry {
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(TaskThrottleRuntimeRegistry.class);
 
     /**
-     * Applies an incremental delta from TM:
+     * Applies an incremental or full-reconcile delta from TM:
      * 1. Updates agent-wide CDC sample interval when config version advances.
      * 2. Fences stale local runEpochs or applies policy hot-updates cleanly with receipts.
+     * 3. On a clean {@code fullSync} response, fences any protected local runtime ({@code runEpoch > 0})
+     *    created strictly before {@code pullStartedMonoNanos} that is absent from TM's active directives
+     *    (covering multi-hop handoffs A->B->C where {@code previousAgentId} was overwritten).
      * Advances {@code lastDeltaCursor} only after all directives apply without error.
      */
     public void applyDelta(AgentThrottleDeltaResponse delta) {
+        applyDelta(delta, Long.MAX_VALUE);
+    }
+
+    public void applyDelta(AgentThrottleDeltaResponse delta, long pullStartedMonoNanos) {
         if (delta == null) {
             return;
         }
@@ -541,10 +554,15 @@ public class TaskThrottleRuntimeRegistry {
             }
         }
         boolean allApplied = true;
-        if (delta.getDirectives() != null && !delta.getDirectives().isEmpty()) {
-            for (AgentThrottleDeltaResponse.TaskDirective directive : delta.getDirectives()) {
+        List<AgentThrottleDeltaResponse.TaskDirective> directives = delta.getDirectives();
+        Set<String> activeTaskIdsInFullSync = delta.isFullSync() && directives != null ? new HashSet<>() : null;
+        if (directives != null && !directives.isEmpty()) {
+            for (AgentThrottleDeltaResponse.TaskDirective directive : directives) {
                 if (directive == null || directive.getTaskId() == null) {
                     continue;
+                }
+                if (activeTaskIdsInFullSync != null && !directive.isFenced()) {
+                    activeTaskIdsInFullSync.add(directive.getTaskId());
                 }
                 try {
                     applySingleDirective(directive);
@@ -555,8 +573,33 @@ public class TaskThrottleRuntimeRegistry {
                 }
             }
         }
+        if (allApplied && activeTaskIdsInFullSync != null) {
+            reconcileMissingProtectedRuntimesOnFullSync(activeTaskIdsInFullSync, pullStartedMonoNanos);
+        }
         if (allApplied && delta.getCursor() > this.lastDeltaCursor) {
             this.lastDeltaCursor = delta.getCursor();
+        }
+    }
+
+    private void reconcileMissingProtectedRuntimesOnFullSync(Set<String> activeTaskIds, long pullStartedMonoNanos) {
+        for (Map.Entry<String, TaskThrottleRuntime> entry : activeRuntimes.entrySet()) {
+            String taskId = entry.getKey();
+            TaskThrottleRuntime runtime = entry.getValue();
+            if (runtime == null || runtime.isClosed() || runtime.isFenced()) {
+                continue;
+            }
+            long localEpoch = runtime.getRunKey().getRunEpoch();
+            if (!runtime.isProtectedRun() || localEpoch <= 0L) {
+                continue;
+            }
+            if (runtime.getCreatedMonoNanos() >= pullStartedMonoNanos) {
+                continue;
+            }
+            if (!activeTaskIds.contains(taskId)) {
+                runtime.markFenced("Full-sync reconciliation fenced orphaned local runEpoch "
+                        + localEpoch + " (no longer assigned to agent " + agentId + ")");
+                clearSampleSeqEntriesForTask(taskId);
+            }
         }
     }
 
