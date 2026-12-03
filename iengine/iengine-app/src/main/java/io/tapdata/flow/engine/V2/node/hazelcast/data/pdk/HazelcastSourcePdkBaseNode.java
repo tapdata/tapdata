@@ -85,6 +85,7 @@ import io.tapdata.flow.engine.V2.monitor.Monitor;
 import io.tapdata.flow.engine.V2.monitor.MonitorManager;
 import io.tapdata.flow.engine.V2.monitor.impl.PartitionTableMonitor;
 import io.tapdata.flow.engine.V2.monitor.impl.TableMonitor;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.DynamicAdjustMemoryContext;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.DynamicAdjustMemoryService;
 import io.tapdata.flow.engine.V2.node.hazelcast.dynamicadjustmemory.impl.DynamicAdjustMemoryImpl;
@@ -187,6 +188,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     protected CopyOnWriteArrayList<String> removeTables;
     protected AtomicBoolean sourceRunnerFirstTime;
     protected Future<?> sourceRunnerFuture;
+    private volatile boolean sourceRunnerRestarting;
     // on cdc step if TableMap not exists heartbeat table, add heartbeat table to cdc whitelist and filter heartbeat records
     protected ICdcDelay cdcDelayCalculation;
     private final Object waitObj = new Object();
@@ -527,6 +529,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
 
             if (needDynamicTable) {
                 tableMonitor.withSyncSourcePartitionTableEnable(syncSourcePartitionTableEnable);
+                tableMonitor.setConnectorRestarting(() -> sourceRunnerRestarting);
                 this.newTables = new CopyOnWriteArrayList<>();
                 this.removeTables = new CopyOnWriteArrayList<>();
                 this.monitorManager.startMonitor(tableMonitor);
@@ -960,10 +963,12 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     protected void handleTableMonitorResult() {
+        if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
         Thread.currentThread().setName("Handle-Table-Monitor-Result-" + this.associateId);
+        Object tableMonitor = null;
         try {
             // Handle dynamic table change
-            Object tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
+            tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
             if (null == tableMonitor) {
                 tableMonitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
             }
@@ -1022,7 +1027,27 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 });
             }
         } catch (Throwable throwable) {
-            errorHandle(throwable, throwable.getMessage());
+            if (tableMonitorResultHandler != null && tableMonitorResultHandler.isShutdown()) return;
+            try {
+                if (throwable instanceof TableMonitor.MetadataQueryException) {
+                    Runnable startRetry = () -> {};
+                    try {
+                        startRetry = TaskRetryFactory.getInstance().getTaskRetryService(getProcessorBaseContext())::start;
+                    } catch (Exception retryLookupFailure) {
+                        // Report anyway: without a retry window the scheduler stops the task with RUN_ERROR.
+                        logger.warn("Unable to resolve the task retry window, reporting the metadata error without retry", retryLookupFailure);
+                    }
+                    // The scheduler retries metadata failures in either phase within the configured retry window.
+                    errorHandle(throwable, throwable.getMessage(), startRetry);
+                    ((TableMonitor) tableMonitor).acknowledgeMetadataFailure(throwable);
+                } else {
+                    errorHandle(throwable, throwable.getMessage());
+                }
+            } catch (Exception reportingFailure) {
+                // An escaping exception permanently cancels scheduleAtFixedRate consumption.
+                logger.warn("Failed to report table monitor error", reportingFailure);
+                logger.warn("Original table monitor error", throwable);
+            }
         }
     }
 
@@ -1248,32 +1273,37 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     abstract void startSourceRunner();
 
     synchronized void restartPdkConnector() {
-        logger.warn(this.associateId);
-        if (null != getConnectorNode()) {
-            //Release webhook waiting thread before stop connectorNode.
-            if (streamReadFuncAspect != null) {
-                streamReadFuncAspect.noMoreWaitRawData();
-                streamReadFuncAspect = null;
+        sourceRunnerRestarting = true;
+        try {
+            logger.warn(this.associateId);
+            if (null != getConnectorNode()) {
+                //Release webhook waiting thread before stop connectorNode.
+                if (streamReadFuncAspect != null) {
+                    streamReadFuncAspect.noMoreWaitRawData();
+                    streamReadFuncAspect = null;
+                }
+                Optional.ofNullable(this.sourceRunner).ifPresent(ExecutorService::shutdownNow);
+                PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.STOP, () -> getConnectorNode().connectorStop(), TAG);
+                PDKIntegration.releaseAssociateId(this.associateId);
+                ConnectorNodeService.getInstance().removeConnectorNode(this.associateId);
+                createPdkConnectorNode(dataProcessorContext, jetContext.hazelcastInstance());
+                connectorNodeInit(dataProcessorContext);
+                Monitor<?> monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
+                if (monitor == null) {
+                    monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
+                }
+                if (monitor instanceof TableMonitor) {
+                    ((TableMonitor) monitor).setAssociateId(this.associateId);
+                }
+                this.sourceRunner = AsyncUtils.createThreadPoolExecutor(String.format("Source-Runner-table-changed-%s[%s]", getNode().getName(), getNode().getId()), 2, connectorOnTaskThreadGroup, TAG);
+                CpuMemoryCollector.registerTask(getNode().getId(), (ThreadFactory) sourceRunner.getThreadFactory());
+                initAndStartSourceRunner();
+            } else {
+                String error = "Connector node is null";
+                errorHandle(new RuntimeException(error), error);
             }
-            Optional.ofNullable(this.sourceRunner).ifPresent(ExecutorService::shutdownNow);
-            PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.STOP, () -> getConnectorNode().connectorStop(), TAG);
-            PDKIntegration.releaseAssociateId(this.associateId);
-            ConnectorNodeService.getInstance().removeConnectorNode(this.associateId);
-            createPdkConnectorNode(dataProcessorContext, jetContext.hazelcastInstance());
-            connectorNodeInit(dataProcessorContext);
-            Monitor<?> monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.TABLE_MONITOR);
-            if (monitor == null) {
-                monitor = monitorManager.getMonitorByType(MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
-            }
-            if (monitor instanceof TableMonitor) {
-                ((TableMonitor) monitor).setAssociateId(this.associateId);
-            }
-            this.sourceRunner = AsyncUtils.createThreadPoolExecutor(String.format("Source-Runner-table-changed-%s[%s]", getNode().getName(), getNode().getId()), 2, connectorOnTaskThreadGroup, TAG);
-            CpuMemoryCollector.registerTask(getNode().getId(), (ThreadFactory) sourceRunner.getThreadFactory());
-            initAndStartSourceRunner();
-        } else {
-            String error = "Connector node is null";
-            errorHandle(new RuntimeException(error), error);
+        } finally {
+            sourceRunnerRestarting = false;
         }
     }
 
