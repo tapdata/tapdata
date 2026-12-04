@@ -623,4 +623,78 @@ public class TaskRestartScheduleTest {
                     "active-ping window must be tight (<=60s) to detect a just-stopped task; was " + windowMs + "ms");
         }
     }
+
+    @Test
+    void cloudRestartAuthorizesAndAdvancesEpochBeforeSendingStartMsg() {
+        TaskRestartSchedule schedule = new TaskRestartSchedule();
+        TaskService taskService = mock(TaskService.class);
+        TaskScheduleService taskScheduleService = mock(TaskScheduleService.class);
+        WorkerService workerService = mock(WorkerService.class);
+        com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService guard =
+                mock(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskService", taskService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskScheduleService", taskScheduleService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "workerService", workerService);
+        org.springframework.test.util.ReflectionTestUtils.setField(schedule, "taskThrottleExecutionGuardService", guard);
+
+        ObjectId oid = new ObjectId();
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(oid);
+        taskDto.setAgentId("agent-cloud-1");
+        UserDetail user = mock(UserDetail.class);
+        com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto policyDto =
+                com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+                        .tenantId("t1").taskKind("sync").taskId(oid.toHexString()).desiredVersion(3L).build();
+        when(taskScheduleService.rejectUnknownNodes(taskDto, user)).thenReturn(false);
+        when(workerService.checkUsedAgent("agent-cloud-1", user)).thenReturn("online");
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(2L, policyDto));
+
+        ArgumentCaptor<org.springframework.data.mongodb.core.query.Update> updateCap =
+                ArgumentCaptor.forClass(org.springframework.data.mongodb.core.query.Update.class);
+        Boolean handled = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handled);
+        verify(guard, times(1)).authorizeStartOrTakeover(taskDto, "agent-cloud-1");
+        verify(taskService, times(1)).update(any(Query.class), updateCap.capture());
+        Document setDoc = updateCap.getValue().getUpdateObject().get("$set", Document.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(setDoc);
+        org.junit.jupiter.api.Assertions.assertEquals(2L, setDoc.get("attrs.throttleRunEpoch"));
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, setDoc.get("attrs.throttleProtected"));
+        org.junit.jupiter.api.Assertions.assertEquals(policyDto, setDoc.get("attrs.throttlePolicy"));
+        org.junit.jupiter.api.Assertions.assertFalse(setDoc.containsKey("attrs.throttleProtectedRun"),
+                "Must write canonical attrs.throttleProtected key rather than dead attrs.throttleProtectedRun");
+        verify(taskScheduleService, times(1)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+
+        // Unprotected restart clears stale throttle attrs from previous protected runs
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowUnprotected());
+        Boolean handledUnprotected = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledUnprotected);
+        verify(taskService, times(2)).update(any(Query.class), updateCap.capture());
+        Document unsetDoc = updateCap.getValue().getUpdateObject().get("$unset", Document.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(unsetDoc);
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleRunEpoch"));
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleProtected"));
+        org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttlePolicy"));
+
+        // MatchedCount == 0 on attrs update (e.g. task concurrently deleted) releases advanced epoch without sending start msg
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(3L, policyDto));
+        when(taskService.update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+        Boolean handledMissing = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledMissing);
+        verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(3L), eq("agent-cloud-1"), anyString());
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+
+        // Exception during attrs update also releases advanced epoch
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(4L, policyDto));
+        when(taskService.update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class)))
+                .thenThrow(new RuntimeException("mongo write failure"));
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user));
+        verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(4L), eq("agent-cloud-1"), anyString());
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+    }
 }

@@ -18,6 +18,7 @@ import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.service.TaskScheduleService;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.TransformSchemaService;
+import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.utils.FunctionUtils;
 import com.tapdata.tm.utils.MongoUtils;
@@ -65,6 +66,13 @@ public class TaskRestartSchedule {
     private StateMachineService stateMachineService;
     private TransformSchemaService transformSchema;
     private MetadataDefinitionService metadataDefinitionService;
+    @lombok.Setter(lombok.AccessLevel.NONE)
+    @Autowired(required = false)
+    private TaskThrottleExecutionGuardService taskThrottleExecutionGuardService;
+
+    public void setTaskThrottleExecutionGuardService(TaskThrottleExecutionGuardService taskThrottleExecutionGuardService) {
+        this.taskThrottleExecutionGuardService = taskThrottleExecutionGuardService;
+    }
 
     /**
      * 定时重启任务，只要找到有重启标记，并且是停止状态的任务，就重启，每分钟启动一次
@@ -133,19 +141,20 @@ public class TaskRestartSchedule {
                 logSkipReschedule("engineRestartNeedStartTask", taskDto, "heartbeat_recovery_requires_stop_confirmation");
                 continue;
             }
-            UserDetail user = userDetailMap.get(taskDto.getUserId());
-            if (null == user || restartInCloud(isCloud, taskDto, user)) continue;
-
             // The criteria already selected this RUNNING task because its task.pingTime is stale.
-            // Re-confirm with a fresh read before demoting it: the engine refreshes task.pingTime
-            // only for tasks it is actually executing, so a fresh pingTime here means the engine
-            // is genuinely running it (the batch list was momentarily behind) and it must be left
-            // alone. A bare "worker process alive" signal is NOT proof the task is running, and is
-            // also unreliable on single-node DAAS (user-scoped worker lookup / blank agentId).
+            // Re-confirm with a fresh read before demoting or marking stop-gate: the engine refreshes
+            // task.pingTime only for tasks it is actually executing, so a fresh pingTime here means the
+            // engine is genuinely running it (the batch list was momentarily behind) and it must be left alone.
             if (isTaskActiveOnAgent(taskDto, heartExpire)) {
                 logSkipReschedule("engineRestartNeedStartTask", taskDto, "running_and_agent_pinging");
                 continue;
             }
+            if (taskThrottleExecutionGuardService != null && taskThrottleExecutionGuardService.shouldBlockTimeoutReschedule(taskDto)) {
+                logSkipReschedule("engineRestartNeedStartTask", taskDto, "throttle_protected_requires_stop_evidence");
+                continue;
+            }
+            UserDetail user = userDetailMap.get(taskDto.getUserId());
+            if (null == user || restartInCloud(isCloud, taskDto, user)) continue;
 
             List<Worker> workerList = getUserWorkList(isCloud, userWorkerMap, user.getUserId());
             if (CollectionUtils.isNotEmpty(workerList)) {
@@ -491,6 +500,10 @@ public class TaskRestartSchedule {
             );
             StateMachineResult stateMachineResult = stateMachineService.executeAboutTask(taskDto, DataFlowEvent.OVERTIME, user);
             if (stateMachineResult.isOk()) {
+                if (taskThrottleExecutionGuardService != null) {
+                    taskThrottleExecutionGuardService.releaseUnstartedEpochIfPresent(
+                            taskDto, "WAIT_RUN timeout before engine start");
+                }
                 try {
                     asyncTaskWarnLog(taskDto, user, "In the process of rescheduling tasks, the scheduling engine is {0}."
                         , agentId
@@ -541,11 +554,74 @@ public class TaskRestartSchedule {
                 log.debug("The cloud version does not need this rescheduling");
                 return true;
             } else if ("online".equals(status)) {
-                taskScheduleService.sendStartMsg(taskDto.getId().toHexString(), taskDto.getAgentId(), user);
+                var taskId = taskDto.getId();
+                if (taskId == null) {
+                    return true;
+                }
+                TaskThrottleExecutionGuardService.AuthorizationDecision decision = null;
+                boolean startMsgSent = false;
+                boolean epochReleased = false;
+                try {
+                    if (taskThrottleExecutionGuardService != null) {
+                        decision = taskThrottleExecutionGuardService.authorizeStartOrTakeover(taskDto, taskDto.getAgentId());
+                        if (!decision.allowed()) {
+                            logSkipReschedule("restartInCloud", taskDto, "throttle_guard_blocked:" + decision.errorCode());
+                            return true;
+                        }
+                        if (decision.protectedRun()) {
+                            Update attrUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                                    new Update(), taskDto, true, decision.runEpoch(), decision.policy());
+                            com.mongodb.client.result.UpdateResult attrUpdateResult =
+                                    taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
+                            if (attrUpdateResult != null && attrUpdateResult.getMatchedCount() == 0L) {
+                                releaseCloudRestartEpochIfNeeded(
+                                        decision, taskId.toHexString(), taskDto.getAgentId(),
+                                        "Cloud restart task no longer matched during throttle attrs update");
+                                epochReleased = true;
+                                return true;
+                            }
+                        } else {
+                            Map<String, Object> existingAttrs = taskDto.getAttrs();
+                            if (existingAttrs != null
+                                    && (existingAttrs.containsKey("throttleRunEpoch")
+                                    || existingAttrs.containsKey("throttleProtected")
+                                    || existingAttrs.containsKey("throttlePolicy"))) {
+                                Update unsetUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
+                                        new Update(), taskDto, false, 0L, null);
+                                taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
+                            }
+                        }
+                    }
+                    taskScheduleService.sendStartMsg(taskId.toHexString(), taskDto.getAgentId(), user);
+                    startMsgSent = true;
+                } catch (RuntimeException ex) {
+                    if (!startMsgSent && !epochReleased) {
+                        releaseCloudRestartEpochIfNeeded(
+                                decision, taskId.toHexString(), taskDto.getAgentId(),
+                                "Cloud restart failed before start message sent: " + ex.getMessage());
+                    }
+                    throw ex;
+                }
                 return true;
             }
         }
         return false;
+    }
+
+    private void releaseCloudRestartEpochIfNeeded(
+            TaskThrottleExecutionGuardService.AuthorizationDecision decision,
+            String taskId,
+            String agentId,
+            String reason) {
+        if (taskThrottleExecutionGuardService == null || decision == null || !decision.protectedRun()) {
+            return;
+        }
+        try {
+            taskThrottleExecutionGuardService.releaseUnstartedEpoch(taskId, decision.runEpoch(), agentId, reason);
+        } catch (RuntimeException releaseEx) {
+            log.warn("Failed to release unstarted cloud restart epoch {} for task {} ({}): {}",
+                    decision.runEpoch(), taskId, reason, releaseEx.getMessage());
+        }
     }
 
     private List<Worker> getUserWorkList(boolean isCloud, Map<String, List<Worker>> userWorkerMap, String userId) {
