@@ -3039,6 +3039,90 @@ class EngineThrottleNodeIntegrationUnitTest {
                 "Running CDC stage must continue reporting valid 0 rate even when throttling is disabled (PRD AC-16/AC-32)");
     }
 
+    @Test
+    void localAutoRetryWithProjectedTaskWithoutDagPreservesFanOutTopologyAndLeaseAccounting() {
+        ObjectId taskOid = new ObjectId("65f00000000000000000099d");
+        String taskId = taskOid.toHexString();
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode srcNode = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        srcNode.setId("src-fanout");
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode tgtA = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        tgtA.setId("tgt-a");
+        com.tapdata.tm.commons.dag.nodes.DatabaseNode tgtB = new com.tapdata.tm.commons.dag.nodes.DatabaseNode();
+        tgtB.setId("tgt-b");
+        com.tapdata.tm.commons.dag.DAG fanOutDag = mock(com.tapdata.tm.commons.dag.DAG.class);
+        when(fanOutDag.getSourceNodes()).thenReturn(List.of(srcNode));
+        when(fanOutDag.getTargetNodes()).thenReturn(List.of(tgtA, tgtB));
+        when(fanOutDag.getEdges()).thenReturn(new java.util.LinkedList<>(List.of(
+                new com.tapdata.tm.commons.dag.Edge("src-fanout", "tgt-a"),
+                new com.tapdata.tm.commons.dag.Edge("src-fanout", "tgt-b"))));
+
+        TaskThrottlePolicyDto policyDto = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("sync").taskId(taskId).desiredVersion(1L)
+                .phases(Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build();
+
+        TaskDto initialTask = new TaskDto();
+        initialTask.setId(taskOid);
+        initialTask.setName("fanout-retry-task");
+        initialTask.setSyncType("sync");
+        initialTask.setCustomId("t1");
+        initialTask.setDag(fanOutDag);
+        Map<String, Object> attrs = new java.util.HashMap<>();
+        attrs.put("throttleRunEpoch", 1L);
+        attrs.put("throttleProtected", true);
+        attrs.put("throttlePolicy", policyDto);
+        initialTask.setAttrs(attrs);
+
+        TapdataTaskScheduler scheduler = new TapdataTaskScheduler();
+        ReflectionTestUtils.invokeMethod(scheduler, "openThrottleRuntimeIfConfigured", initialTask);
+        assertEquals(java.util.Set.of("tgt-a", "tgt-b"),
+                this.registry.getRunningTaskTopology(taskId).get("src-fanout"),
+                "Initial startup must register fan-out source->targets topology");
+
+        // Simulate local auto-retry receiving a projected TaskDto (dag == null) from safeQueryTaskById
+        TaskDto projectedRetryTask = new TaskDto();
+        projectedRetryTask.setId(taskOid);
+        projectedRetryTask.setName("fanout-retry-task");
+        projectedRetryTask.setSyncType("sync");
+        projectedRetryTask.setCustomId("t1");
+        projectedRetryTask.setDag(null);
+        projectedRetryTask.setAttrs(new java.util.HashMap<>(attrs));
+
+        ReflectionTestUtils.invokeMethod(scheduler, "openThrottleRuntimeIfConfigured", projectedRetryTask);
+        assertEquals(java.util.Set.of("tgt-a", "tgt-b"),
+                this.registry.getRunningTaskTopology(taskId).get("src-fanout"),
+                "Retry with dag=null projection MUST preserve previously registered fan-out topology");
+
+        TaskThrottleRuntime retriedRt = this.registry.getActive(taskId);
+        assertNotNull(retriedRt);
+
+        // Admit a source batch and stamp lease onto events; acking ONLY tgt-a must NOT release the lease until tgt-b also acks!
+        List<TapdataEvent> emitted = new ArrayList<>();
+        retriedRt.admitSourceBatch("src-fanout", "ep-1", ThrottlePhase.FULL, insertEvents(4),
+                e -> ((TapRecordEvent) e).getTableId(), () -> false, slice -> {
+                    for (io.tapdata.entity.event.TapEvent ev : slice.events()) {
+                        TapdataEvent wrapped = new TapdataEvent();
+                        wrapped.setTapEvent(ev);
+                        if (slice.lease() != null) {
+                            wrapped.addInfo(TaskThrottleRuntime.INFO_KEY_LEASE_ID, slice.lease().getLeaseId());
+                        }
+                        wrapped.addInfo(TaskThrottleRuntime.INFO_KEY_SOURCE_NODE_ID, "src-fanout");
+                        wrapped.addInfo(TaskThrottleRuntime.INFO_KEY_BATCH_SEQ, slice.batchSeq());
+                        emitted.add(wrapped);
+                    }
+                });
+        assertEquals(4, emitted.size());
+        assertTrue(retriedRt.getInFlightBudget().snapshot().usedRecords() > 0L);
+
+        retriedRt.onTargetEventsCompleted("tgt-a", emitted);
+        assertTrue(retriedRt.getInFlightBudget().snapshot().usedRecords() > 0L,
+                "Ack from only one fan-out target (tgt-a) MUST keep source lease occupied while tgt-b is still pending");
+
+        retriedRt.onTargetEventsCompleted("tgt-b", emitted);
+        assertEquals(0L, retriedRt.getInFlightBudget().snapshot().usedRecords(),
+                "Once all fan-out targets (tgt-a & tgt-b) ack, source lease must be fully released");
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);

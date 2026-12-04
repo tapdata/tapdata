@@ -391,7 +391,7 @@ public class TaskThrottlePolicyService {
             }
             TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(mongo, taskKey, preSeq);
             if (initialCtx.activateRunningProtection()) {
-                syncRunningTaskThrottleAttrs(taskId, initialRunEpoch, true);
+                syncRunningTaskThrottleAttrs(taskId, initialCtx.targetAgentId(), initialRunEpoch, true);
             }
             flushOutboxForTask(created);
             TaskThrottlePolicyEntity refreshed = mongo.findOne(
@@ -405,6 +405,7 @@ public class TaskThrottlePolicyService {
         TaskThrottlePolicyEntity updated = null;
         boolean syncedRunningProtection = false;
         long syncedEffectiveEpoch = 0L;
+        String syncedTargetAgentId = null;
 
         for (int attempt = 0; attempt < 2; attempt++) {
             if (currentExisting.getDesiredVersion() != expectedVer) {
@@ -474,6 +475,7 @@ public class TaskThrottlePolicyService {
                 TaskThrottleExecutionGuardService.restampDeltaSeqIfOvertaken(mongo, taskKey, preSeq);
                 syncedRunningProtection = needRunningProtectionSync;
                 syncedEffectiveEpoch = effectiveEpoch;
+                syncedTargetAgentId = ctx.targetAgentId();
                 break;
             }
             TaskThrottlePolicyEntity latest = mongo.findOne(
@@ -496,7 +498,7 @@ public class TaskThrottlePolicyService {
                     toView(latest, tenantId, kind, taskId, taskKey));
         }
         if (syncedRunningProtection) {
-            syncRunningTaskThrottleAttrs(taskId, syncedEffectiveEpoch, true);
+            syncRunningTaskThrottleAttrs(taskId, syncedTargetAgentId, syncedEffectiveEpoch, true);
         }
         flushOutboxForTask(updated);
         TaskThrottlePolicyEntity refreshed = mongo.findOne(
@@ -721,12 +723,25 @@ public class TaskThrottlePolicyService {
                 nextGateReason);
     }
 
-    private void syncRunningTaskThrottleAttrs(String taskId, long runEpoch, boolean protectedRun) {
+    private void syncRunningTaskThrottleAttrs(String taskId, String expectedAgentId, long runEpoch, boolean protectedRun) {
         if (taskService == null || taskId == null || !ObjectId.isValid(taskId)) {
             return;
         }
+        // Guard against stale writes rolling back attrs.throttleRunEpoch when authorizeStartOrTakeover
+        // concurrently advances the task to a higher epoch or reassigns/stops it.
+        List<Criteria> filters = new ArrayList<>();
+        filters.add(Criteria.where("_id").is(new ObjectId(taskId)));
+        filters.add(Criteria.where("status").in(TaskDto.STATUS_RUNNING, TaskDto.STATUS_WAIT_RUN));
+        if (expectedAgentId != null && !expectedAgentId.isBlank()) {
+            filters.add(Criteria.where("agentId").is(expectedAgentId));
+        }
+        filters.add(new Criteria().orOperator(
+                Criteria.where("attrs.throttleRunEpoch").exists(false),
+                Criteria.where("attrs.throttleRunEpoch").is(null),
+                Criteria.where("attrs.throttleRunEpoch").lte(runEpoch)
+        ));
         taskService.update(
-                Query.query(Criteria.where("_id").is(new ObjectId(taskId))),
+                Query.query(new Criteria().andOperator(filters.toArray(new Criteria[0]))),
                 new Update().set("attrs.throttleRunEpoch", runEpoch).set("attrs.throttleProtected", protectedRun));
     }
 

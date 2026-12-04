@@ -170,6 +170,17 @@ public class TaskThrottleRuntimeRegistry {
         }
     }
 
+    public Map<String, Set<String>> getRunningTaskTopology(String taskId) {
+        if (taskId == null || taskId.isBlank()) {
+            return java.util.Collections.emptyMap();
+        }
+        RunningTaskMeta meta = runningTasks.get(taskId.trim());
+        if (meta == null || meta.sourceToTargets() == null || meta.sourceToTargets().isEmpty()) {
+            return java.util.Collections.emptyMap();
+        }
+        return meta.sourceToTargets();
+    }
+
     public void markTaskStopping(String taskId) {
         if (taskId != null && !taskId.isBlank()) {
             stoppingTaskIds.add(taskId.trim());

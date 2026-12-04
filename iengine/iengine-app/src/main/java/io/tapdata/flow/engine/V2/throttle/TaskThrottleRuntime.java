@@ -1150,10 +1150,7 @@ public class TaskThrottleRuntime {
         }
 
         aggregator.recordAdmitted(meter, appliedVersion);
-        String writerKey = (targetNodeId == null || targetNodeId.isBlank()) ? "__default__" : targetNodeId;
-        AtomicInteger activeCounter = activeTargetWriters.computeIfAbsent(writerKey, k -> new AtomicInteger(0));
-        activeCounter.incrementAndGet();
-        try {
+        try (ActiveWriterHandle writerHandle = trackActiveTargetWriter(targetNodeId)) {
             writer.write(chunk);
             backpressureSignal.clearTargetWaiting(targetNodeId);
         } catch (Exception ex) {
@@ -1172,12 +1169,41 @@ public class TaskThrottleRuntime {
                 );
             }
             throw ex;
-        } finally {
-            if (activeCounter.decrementAndGet() <= 0) {
-                activeTargetWriters.remove(writerKey, activeCounter);
-            }
         }
         return true;
+    }
+
+    /**
+     * Scoped handle tracking an in-flight target write (including external transactional writes such as
+     * exactly-once) so {@link #awaitActiveWritersSettled(long)} never reports settled while a transaction
+     * is still writing, committing, or rolling back.
+     */
+    @FunctionalInterface
+    public interface ActiveWriterHandle extends AutoCloseable {
+        @Override
+        void close();
+    }
+
+    public ActiveWriterHandle trackActiveTargetWriter(String targetNodeId) {
+        TaskThrottleRuntime handoff = this.migratedTarget.get();
+        if (handoff != null) {
+            return handoff.trackActiveTargetWriter(targetNodeId);
+        }
+        String writerKey = (targetNodeId == null || targetNodeId.isBlank()) ? "__default__" : targetNodeId;
+        activeTargetWriters.compute(writerKey, (k, existing) -> {
+            if (existing == null) {
+                return new AtomicInteger(1);
+            }
+            existing.incrementAndGet();
+            return existing;
+        });
+        java.util.concurrent.atomic.AtomicBoolean released = new java.util.concurrent.atomic.AtomicBoolean(false);
+        return () -> {
+            if (released.compareAndSet(false, true)) {
+                activeTargetWriters.computeIfPresent(writerKey, (k, existing) ->
+                        existing.decrementAndGet() <= 0 ? null : existing);
+            }
+        };
     }
 
     /**

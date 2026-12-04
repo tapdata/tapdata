@@ -286,6 +286,108 @@ class HazelcastTargetPdkDataNodeTest extends BaseTaskTest {
 		}
 
 		@Test
+		void exactlyOnceTransactionTracksActiveTargetWriterUntilCommitOrRollbackCompletes() throws Throwable {
+			org.bson.types.ObjectId taskOid = new org.bson.types.ObjectId("65f000000000000000000906");
+			TaskDto eoTask = new TaskDto();
+			eoTask.setId(taskOid);
+			eoTask.setSyncType("migrate");
+			eoTask.setType("initial_sync+cdc");
+			DataProcessorContext ctx = (DataProcessorContext) ReflectionTestUtils.getField(hazelcastTargetPdkDataNode, "dataProcessorContext");
+			when(ctx.getTaskDto()).thenReturn(eoTask);
+			doCallRealMethod().when(hazelcastTargetPdkDataNode).resolveTargetThrottlePhase(any());
+
+			io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry reg =
+					io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry.getInstance();
+			java.util.EnumMap<com.tapdata.tm.commons.throttle.ThrottlePhase, com.tapdata.tm.commons.throttle.ThrottlePhaseLimit> phases =
+					new java.util.EnumMap<>(com.tapdata.tm.commons.throttle.ThrottlePhase.class);
+			phases.put(com.tapdata.tm.commons.throttle.ThrottlePhase.CDC,
+					com.tapdata.tm.commons.throttle.ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build());
+			final io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime rt = reg.openRuntime(
+					new io.tapdata.flow.engine.V2.throttle.TaskRunKey("t1", "migrate", taskOid.toHexString(), 1L),
+					com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+							.taskId(taskOid.toHexString()).desiredVersion(1L).phases(phases).build(),
+					true);
+			try {
+				TapInsertRecordEvent rec = TapInsertRecordEvent.create().init().table("t1").after(Map.of("id", 1));
+				rec.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
+				List<TapEvent> records = List.of(rec);
+
+				// 1. Commit in progress: activeTargetWriters MUST stay > 0 until transactionCommit returns
+				java.util.concurrent.CountDownLatch enteredCommit = new java.util.concurrent.CountDownLatch(1);
+				java.util.concurrent.CountDownLatch releaseCommit = new java.util.concurrent.CountDownLatch(1);
+				java.util.concurrent.atomic.AtomicBoolean observedActiveDuringProcessEvents = new java.util.concurrent.atomic.AtomicBoolean(false);
+				doAnswer(inv -> {
+					observedActiveDuringProcessEvents.set(rt.hasActiveTargetWriters());
+					return null;
+				}).when(hazelcastTargetPdkDataNode).processEvents(anyList(), eq(false));
+				doAnswer(inv -> {
+					enteredCommit.countDown();
+					assertTrue(releaseCommit.await(5, java.util.concurrent.TimeUnit.SECONDS));
+					return null;
+				}).when(hazelcastTargetPdkDataNode).transactionCommit();
+
+				java.util.concurrent.ExecutorService exec = java.util.concurrent.Executors.newSingleThreadExecutor();
+				try {
+					java.util.concurrent.Future<?> commitFuture = exec.submit(() -> {
+						try (MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
+							monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {
+								PDKMethodInvoker invoker = invocation.getArgument(2);
+								invoker.getRunnable().run();
+								return null;
+							});
+							hazelcastTargetPdkDataNode.processExactlyOnceWriteCache(events, records, true);
+						} catch (Throwable t) {
+							throw new RuntimeException(t);
+						}
+					});
+					assertTrue(enteredCommit.await(5, java.util.concurrent.TimeUnit.SECONDS));
+					assertTrue(observedActiveDuringProcessEvents.get(),
+							"Active target writer must already be tracked during processEvents inside exactly-once tx");
+					assertTrue(rt.hasActiveTargetWriters(),
+							"Active target writer must remain tracked while transactionCommit is in flight");
+					assertFalse(rt.awaitActiveWritersSettled(50L),
+							"Graceful shutdown MUST NOT report writeSettled=true while exactly-once commit is still running");
+					releaseCommit.countDown();
+					commitFuture.get(5, java.util.concurrent.TimeUnit.SECONDS);
+					assertFalse(rt.hasActiveTargetWriters(), "Active target writer must release after commit finishes");
+					assertTrue(rt.awaitActiveWritersSettled(100L));
+				} finally {
+					exec.shutdownNow();
+				}
+
+				// 2. Rollback in progress: activeTargetWriters MUST stay > 0 until transactionRollback finishes
+				final io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime rtRollback = reg.openRuntime(
+						new io.tapdata.flow.engine.V2.throttle.TaskRunKey("t1", "migrate", taskOid.toHexString(), 2L),
+						com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder()
+								.taskId(taskOid.toHexString()).desiredVersion(1L).phases(phases).build(),
+						true);
+				java.util.concurrent.atomic.AtomicBoolean observedActiveDuringRollback = new java.util.concurrent.atomic.AtomicBoolean(false);
+				doThrow(new RuntimeException("tx write failed")).when(hazelcastTargetPdkDataNode).processEvents(anyList(), eq(false));
+				doAnswer(inv -> {
+					observedActiveDuringRollback.set(rtRollback.hasActiveTargetWriters());
+					return null;
+				}).when(hazelcastTargetPdkDataNode).transactionRollback();
+
+				try (MockedStatic<PDKInvocationMonitor> monitor = mockStatic(PDKInvocationMonitor.class)) {
+					monitor.when(() -> PDKInvocationMonitor.invoke(any(), any(), any())).thenAnswer(invocation -> {
+						PDKMethodInvoker invoker = invocation.getArgument(2);
+						invoker.getRunnable().run();
+						return null;
+					});
+					assertThrows(TapCodeException.class,
+							() -> hazelcastTargetPdkDataNode.processExactlyOnceWriteCache(events, records, true));
+				}
+				assertTrue(observedActiveDuringRollback.get(),
+						"Active target writer must stay tracked while transactionRollback is executing");
+				assertFalse(rtRollback.hasActiveTargetWriters(),
+						"Active target writer must release after transactionRollback finishes");
+			} finally {
+				reg.closeRuntime(taskOid.toHexString(), true, "test cleanup");
+				reg.drainPendingStopEvidences();
+			}
+		}
+
+		@Test
 		void chunkedWriteRecordRetrySkipsAlreadyCommittedChunksWithoutReplay() throws Throwable {
 			ObjectId taskOid = new ObjectId();
 			TaskDto taskDto = new TaskDto();

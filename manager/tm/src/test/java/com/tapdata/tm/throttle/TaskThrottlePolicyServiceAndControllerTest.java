@@ -789,6 +789,101 @@ class TaskThrottlePolicyServiceAndControllerTest {
                 TaskThrottlePolicyEntity.class).size());
     }
 
+    @Test
+    void syncRunningTaskThrottleAttrsGuardsEpochAgentAndStatusAgainstConcurrentAdvance() {
+        ObjectId guardedOid = new ObjectId("65f00000000000000000089b");
+        String taskId = guardedOid.toHexString();
+        String agentId = "agent-guard-1";
+        java.security.KeyPair kp = com.tapdata.tm.commons.throttle.AgentThrottleSignature.generateKeyPair();
+        String pub = com.tapdata.tm.commons.throttle.AgentThrottleSignature.encodePublicKey(kp.getPublic());
+        long now = 1_700_000_000_000L;
+        guardService.registerCapabilities(AgentThrottleCapabilities.builder()
+                .agentId(agentId)
+                .throttleSupported(true)
+                .meterVersion(ThrottleConstants.METER_VERSION)
+                .supportedTaskKinds(Set.of("migrate", "sync"))
+                .supportedDimensions(Set.of(
+                        com.tapdata.tm.commons.throttle.ThrottleDimension.BYTES,
+                        com.tapdata.tm.commons.throttle.ThrottleDimension.QPS))
+                .reportedAt(now)
+                .publicKey(pub)
+                .registrationSignature(com.tapdata.tm.commons.throttle.AgentThrottleSignature.sign(
+                        kp.getPrivate(),
+                        com.tapdata.tm.commons.throttle.AgentThrottleSignature.capabilityPayload(agentId, now, pub)))
+                .build());
+
+        TaskDto runningTask = buildTask(guardedOid, "migrate", "initial_sync+cdc", null);
+        runningTask.setStatus(TaskDto.STATUS_RUNNING);
+        runningTask.setAgentId(agentId);
+        when(taskService.checkExistById(eq(guardedOid), eq(user))).thenReturn(runningTask);
+
+        // 1. Initial creation while task is RUNNING -> syncRunningTaskThrottleAttrs writes guarded Query for epoch=1
+        policyService.updatePolicy("migrate", taskId,
+                updateReq(0L, Map.of(ThrottlePhase.FULL, ThrottlePhaseLimit.builder().enabled(true).bytesPerSec(1_000_000L).build())),
+                user);
+
+        // 2. Disable policy, simulate prior epoch=3 with protectedRunActive=false, then re-enable while RUNNING -> guarded Query for epoch=3
+        TaskThrottlePolicyEntity policyDoc = mongo.ops().findOne(
+                Query.query(org.springframework.data.mongodb.core.query.Criteria.where("taskId").is(taskId)),
+                TaskThrottlePolicyEntity.class);
+        assertNotNull(policyDoc);
+        mongo.ops().updateFirst(
+                Query.query(org.springframework.data.mongodb.core.query.Criteria.where("_id").is(policyDoc.getId())),
+                new Update().set("currentRunEpoch", 3L).set("protectedRunActive", false).set("currentAgentId", agentId),
+                TaskThrottlePolicyEntity.class);
+        policyService.updatePolicy("migrate", taskId,
+                updateReq(1L, Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(500L).build())),
+                user);
+
+        org.mockito.ArgumentCaptor<Query> queryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+        org.mockito.ArgumentCaptor<Update> updateCaptor = org.mockito.ArgumentCaptor.forClass(Update.class);
+        verify(taskService, times(2)).update(queryCaptor.capture(), updateCaptor.capture());
+
+        List<Query> queries = queryCaptor.getAllValues();
+        List<Update> updates = updateCaptor.getAllValues();
+        long[] expectedEpochs = {1L, 3L};
+        for (int i = 0; i < 2; i++) {
+            org.bson.Document qDoc = queries.get(i).getQueryObject();
+            Object andObj = qDoc.get("$and");
+            assertInstanceOf(List.class, andObj, "syncRunningTaskThrottleAttrs must build explicit $and guarded query");
+            @SuppressWarnings("unchecked")
+            List<org.bson.Document> clauses = (List<org.bson.Document>) andObj;
+
+            assertTrue(clauses.stream().anyMatch(c -> guardedOid.equals(c.get("_id"))),
+                    "Query must filter by task _id");
+            assertTrue(clauses.stream().anyMatch(c -> {
+                Object st = c.get("status");
+                if (st instanceof org.bson.Document stDoc && stDoc.get("$in") instanceof List<?> inList) {
+                    return inList.contains(TaskDto.STATUS_RUNNING) && inList.contains(TaskDto.STATUS_WAIT_RUN);
+                }
+                return false;
+            }), "Query must restrict status to RUNNING / WAIT_RUN");
+            assertTrue(clauses.stream().anyMatch(c -> agentId.equals(c.get("agentId"))),
+                    "Query must bind expected running agentId");
+            long expectedEpoch = expectedEpochs[i];
+            assertTrue(clauses.stream().anyMatch(c -> {
+                Object orObj = c.get("$or");
+                if (!(orObj instanceof List<?> orList)) {
+                    return false;
+                }
+                boolean hasNotExists = orList.stream().anyMatch(item -> item instanceof org.bson.Document d
+                        && d.get("attrs.throttleRunEpoch") instanceof org.bson.Document inner
+                        && Boolean.FALSE.equals(inner.get("$exists")));
+                boolean hasNull = orList.stream().anyMatch(item -> item instanceof org.bson.Document d
+                        && d.containsKey("attrs.throttleRunEpoch") && d.get("attrs.throttleRunEpoch") == null);
+                boolean hasLte = orList.stream().anyMatch(item -> item instanceof org.bson.Document d
+                        && d.get("attrs.throttleRunEpoch") instanceof org.bson.Document inner
+                        && Long.valueOf(expectedEpoch).equals(inner.get("$lte")));
+                return hasNotExists && hasNull && hasLte;
+            }), "Query must guard attrs.throttleRunEpoch with {$exists:false} / null / {$lte:" + expectedEpoch
+                    + "} so a concurrent authorizeStartOrTakeover advancing to N+1 can never be rolled back");
+
+            org.bson.Document setDoc = (org.bson.Document) updates.get(i).getUpdateObject().get("$set");
+            assertEquals(expectedEpoch, setDoc.get("attrs.throttleRunEpoch"));
+            assertEquals(Boolean.TRUE, setDoc.get("attrs.throttleProtected"));
+        }
+    }
+
     private static TaskDto buildTask(ObjectId id, String syncType, String type, Map<String, Object> attrs) {
         TaskDto dto = new TaskDto();
         dto.setId(id);

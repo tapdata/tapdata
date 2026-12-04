@@ -1014,6 +1014,10 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 											TaskDto taskDto = safeQueryTaskById(taskId);
 											RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
 											if (guardDecision == RetryGuardDecision.PROCEED) {
+												if (taskDto != null && taskDto.getDag() == null
+														&& taskClient.getTask() != null && taskClient.getTask().getDag() != null) {
+													taskDto.setDag(taskClient.getTask().getDag());
+												}
 												ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
 												clearTaskCacheAfterStopped(taskClient);
 												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
@@ -1513,8 +1517,12 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			}
 		}
 		String tenantId = resolveThrottleTenantId(taskDto, policyDto);
+		TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
 		Map<String, Set<String>> topology = extractSourceToTargetTopology(taskDto);
-		TaskThrottleRuntimeRegistry.getInstance().registerRunningTask(taskId, tenantId, taskKind, topology);
+		if (topology.isEmpty() && taskDto.getDag() == null) {
+			topology = registry.getRunningTaskTopology(taskId);
+		}
+		registry.registerRunningTask(taskId, tenantId, taskKind, topology);
 		if (attrs == null || (!attrs.containsKey("throttlePolicy") && !attrs.containsKey("throttleRunEpoch") && !attrs.containsKey("throttleProtected"))) {
 			return;
 		}
@@ -1525,7 +1533,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		}
 		boolean protectedRun = Boolean.TRUE.equals(attrs.get("throttleProtected"));
 		TaskRunKey runKey = new TaskRunKey(tenantId, taskKind, taskId, runEpoch);
-		TaskThrottleRuntime runtime = TaskThrottleRuntimeRegistry.getInstance().openRuntime(runKey, policyDto, protectedRun || policyDto != null);
+		TaskThrottleRuntime runtime = registry.openRuntime(runKey, policyDto, protectedRun || policyDto != null);
 		if (runtime != null && !topology.isEmpty()) {
 			runtime.registerTopology(topology);
 		}
