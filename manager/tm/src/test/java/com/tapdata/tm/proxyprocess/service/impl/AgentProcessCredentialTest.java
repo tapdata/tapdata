@@ -6,7 +6,7 @@ import com.tapdata.tm.proxyprocess.entity.AgentProcessEntity;
 import com.tapdata.tm.proxyprocess.repository.AgentProcessRepository;
 import com.tapdata.tm.proxyprocess.service.auth.AgentAccessTokenIssuer;
 import com.tapdata.tm.proxyprocess.service.auth.AgentCredentialService;
-import com.tapdata.tm.proxyprocess.service.auth.AgentOAuth2ClientRegistrar;
+import com.tapdata.tm.proxyprocess.service.auth.AgentLegacyOAuthClientCleanup;
 import com.tapdata.tm.proxyprocess.service.auth.AgentSecretCipher;
 import com.tapdata.tm.proxyprocess.service.auth.AgentTokenValidator;
 import org.bson.types.ObjectId;
@@ -14,23 +14,20 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import com.tapdata.tm.config.security.UserDetail;
 import org.mockito.ArgumentCaptor;
-import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.util.Date;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.*;
 
 /**
  * Covers the agent-owns-its-credential contract:
- * an agent generates its own OAuth2 client and reports it at register time, TM records it, and
- * the legacy one-token-proves-both-directions model stops applying to that agent.
+ * an agent generates its own OAuth2 client and reports it at register time, TM records it but
+ * does not publish it as a TM OAuth client, and the legacy one-token-proves-both-directions
+ * model stops applying to that agent.
  */
 class AgentProcessCredentialTest {
 
@@ -44,7 +41,7 @@ class AgentProcessCredentialTest {
     private AgentCredentialService credentials;
     /* The real chain over mocked collaborators: routing is exercised, crypto is not. */
     private AgentTokenValidator tokenValidator;
-    private AgentOAuth2ClientRegistrar registrar;
+    private AgentLegacyOAuthClientCleanup legacyClientCleanup;
     private AgentSecretCipher cipher;
     private AgentProcessServiceImpl service;
 
@@ -52,14 +49,14 @@ class AgentProcessCredentialTest {
     void setUp() {
         repository = mock(AgentProcessRepository.class);
         tokenValidator = mock(AgentTokenValidator.class);
-        registrar = mock(AgentOAuth2ClientRegistrar.class);
+        legacyClientCleanup = mock(AgentLegacyOAuthClientCleanup.class);
         cipher = mock(AgentSecretCipher.class);
         when(cipher.hash(anyString())).thenAnswer(i -> "hash:" + i.getArgument(0));
         when(cipher.encrypt(anyString())).thenAnswer(i -> "enc:" + i.getArgument(0));
         when(cipher.matches(anyString(), anyString())).thenAnswer(i ->
                 ("hash:" + i.getArgument(0)).equals(i.getArgument(1)));
         credentials = new AgentCredentialService(
-                tokenValidator, registrar, cipher, mock(AgentAccessTokenIssuer.class));
+                tokenValidator, legacyClientCleanup, cipher, mock(AgentAccessTokenIssuer.class));
         when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         service = new AgentProcessServiceImpl(repository, credentials);
@@ -79,7 +76,7 @@ class AgentProcessCredentialTest {
     }
 
     @Test
-    void registerStoresReportedCredentialsAndPublishesOAuth2Client() {
+    void registerStoresReportedCredentialsAndCleansLegacyTMClient() {
         when(repository.findByAgentId("agent-1")).thenReturn(Optional.empty());
         
         
@@ -96,7 +93,7 @@ class AgentProcessCredentialTest {
          */
         assertEquals("hash:" + SECRET, entity.getClientSecretHash());
         assertEquals("enc:" + SECRET, entity.getClientSecretCipher());
-        verify(registrar).register(eq(CLIENT_ID), eq(SECRET), anyList());
+        verify(legacyClientCleanup).remove(CLIENT_ID);
     }
 
     @Test
@@ -142,11 +139,10 @@ class AgentProcessCredentialTest {
         service.register(request("agent-1", CLIENT_ID, SECRET), caller(OWNER_ID));
 
         assertEquals(CLIENT_ID, existing.getClientId());
-        verify(registrar, never()).register(anyString(), anyString(), anyList());
     }
 
     @Test
-    void reRegisterWithUnchangedSecretDoesNotRepublishTheClient() {
+    void reRegisterWithUnchangedSecretKeepsMetadata() {
         AgentProcessEntity existing = new AgentProcessEntity();
         existing.setAgentId("agent-1");
         existing.setClientId(CLIENT_ID);
@@ -157,7 +153,6 @@ class AgentProcessCredentialTest {
 
         service.register(request("agent-1", CLIENT_ID, SECRET), caller(OWNER_ID));
 
-        verify(registrar, never()).register(anyString(), anyString(), anyList());
     }
 
     @Test
@@ -194,7 +189,7 @@ class AgentProcessCredentialTest {
 
         service.delete(id.toHexString());
 
-        verify(registrar).unregister(CLIENT_ID);
+        verify(legacyClientCleanup).remove(CLIENT_ID);
     }
 
     private static UserDetail caller(String userId) {

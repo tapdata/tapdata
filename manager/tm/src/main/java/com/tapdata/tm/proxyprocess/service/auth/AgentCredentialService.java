@@ -6,10 +6,6 @@ import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
-
 /**
  * The standard credential chain for a proxied agent (an "AgentProcess").
  *
@@ -23,10 +19,11 @@ import java.util.Optional;
  *       code it was deployed with and presents the resulting bearer token on
  *       every call to TM. {@link #authenticateAgent} resolves it.</li>
  *   <li><b>The agent's own client.</b> The agent generates a client id/secret,
- *       reports them, and TM records and publishes them so external callers can
- *       exchange them for an access token at the agent's token URL.
- *       {@link #acceptAgentCredentials} records them; {@link #revokeAgent}
- *       removes the client with the registration.</li>
+ *       reports them, and TM records an encrypted copy for its authorized
+ *       reveal API. The Reader validates the credentials and issues its own
+ *       access token; TM does not register this client with its authorization
+ *       server. {@link #acceptAgentCredentials} records them; legacy TM OAuth
+ *       client rows from the former issuer flow are removed.</li>
  *   <li><b>Inbound from a caller.</b> Callers (TM's own command forwarding, and
  *       any connector) obtain an access token from the token URL.
  *       {@link #tokenForAgent} supplies the one TM itself presents.</li>
@@ -35,28 +32,25 @@ import java.util.Optional;
  *       configuring a caller. {@link #revealSecret} reads it back.</li>
  * </ol>
  *
- * <p>The credential belongs to the agent, not to TM. See
- * {@link AgentOAuth2ClientRegistrar} for why that direction matters.
+ * <p>The credential belongs to the agent, not to TM. TM stores it only as
+ * Reader metadata and does not use it to issue OAuth tokens.
  */
 @Service
 @Slf4j
 public class AgentCredentialService {
 
-    /** Role an agent's access token needs for the read-only endpoints. */
-    public static final String DEFAULT_SCOPE_ROLE = "viewer";
-
     private final AgentTokenValidator tokenValidator;
-    private final AgentOAuth2ClientRegistrar clientRegistrar;
+    private final AgentLegacyOAuthClientCleanup legacyClientCleanup;
     private final AgentSecretCipher secretCipher;
     private final AgentAccessTokenIssuer tokenIssuer;
 
     @Autowired
     public AgentCredentialService(AgentTokenValidator tokenValidator,
-                                  AgentOAuth2ClientRegistrar clientRegistrar,
+                                  AgentLegacyOAuthClientCleanup legacyClientCleanup,
                                   AgentSecretCipher secretCipher,
                                   AgentAccessTokenIssuer tokenIssuer) {
         this.tokenValidator = tokenValidator;
-        this.clientRegistrar = clientRegistrar;
+        this.legacyClientCleanup = legacyClientCleanup;
         this.secretCipher = secretCipher;
         this.tokenIssuer = tokenIssuer;
     }
@@ -74,18 +68,18 @@ public class AgentCredentialService {
      * Record the client credentials an agent reported about itself.
      *
      * <p>Validates the three values as a group, keeps a hash for change detection
-     * and an encrypted copy for the reveal endpoint, and publishes the client to
-     * the authorization server when the secret is new.
+     * and an encrypted copy for the reveal endpoint. The Reader is the token
+     * issuer, so these credentials are deliberately not published as a TM
+     * OAuth2 client.
      *
      * @param agent       the registration being updated
      * @param clientId    24-hex client id the agent generated
      * @param secret      plaintext secret the agent generated
-     * @param scopeRole   role whose id becomes the client scope, or {@code null} for the default
-     * @return true when the stored secret changed and the client was re-published
+     * @return true when the stored secret changed
      * @throws IllegalArgumentException when the credentials are incomplete or malformed
      */
     public boolean acceptAgentCredentials(AgentProcessEntity agent, String clientId,
-                                          String secret, String scopeRole) {
+                                          String secret) {
         if (!AgentCredentialPolicy.isValidSecret(secret)) {
             throw new IllegalArgumentException("Agent client secret is invalid");
         }
@@ -95,44 +89,37 @@ public class AgentCredentialService {
         }
         boolean changed = agent.getClientSecretHash() == null
                 || !secretCipher.matches(secret, agent.getClientSecretHash());
+        String previousClientId = agent.getClientId();
         agent.setClientId(clientId);
         if (changed) {
             agent.setClientSecretHash(secretCipher.hash(secret));
             agent.setClientSecretCipher(secretCipher.encrypt(secret));
-            publishClient(clientId, secret, scopeRole);
         }
+        /* Remove any TM-issued Reader clients left by the previous flow. */
+        removeLegacyClient(previousClientId);
+        removeLegacyClient(clientId);
         return changed;
     }
 
-    /**
-     * Publish the agent's client so {@code /oauth/token} accepts it.
-     *
-     * <p>Failure must not fail the registration: an agent that cannot be
-     * published can still heartbeat, and the next register retries.
-     */
-    public void publishClient(String clientId, String secret, String scopeRole) {
-        String role = scopeRole == null ? DEFAULT_SCOPE_ROLE : scopeRole;
-        List<ObjectId> scopes = new ArrayList<>();
-        clientRegistrar.findRoleId(role).ifPresent(scopes::add);
-        if (scopes.isEmpty()) {
-            log.warn("Role '{}' not found; agent client {} will only carry $everyone", role, clientId);
-        }
-        try {
-            clientRegistrar.register(clientId, secret, scopes);
-        } catch (RuntimeException e) {
-            log.warn("Unable to publish agent OAuth2 client {}: {}", clientId, e.getMessage());
-        }
+    /** Remove a legacy TM-issued client when its Reader registration is deleted. */
+    public void revokeAgent(String clientId) {
+        removeLegacyOAuthClient(clientId);
     }
 
-    /** Remove the OAuth2 client along with the registration. */
-    public void revokeAgent(String clientId) {
+    /** Remove a legacy TM-issued client without changing the stored Reader metadata. */
+    public void removeLegacyOAuthClient(String clientId) {
+        removeLegacyClient(clientId);
+    }
+
+    private void removeLegacyClient(String clientId) {
         if (clientId == null || clientId.isEmpty()) {
             return;
         }
         try {
-            clientRegistrar.unregister(clientId);
+            legacyClientCleanup.remove(clientId);
         } catch (RuntimeException e) {
-            log.warn("Unable to revoke agent OAuth2 client {}: {}", clientId, e.getMessage());
+            log.warn("Unable to remove legacy TM OAuth client {}: {}", clientId,
+                    e.getMessage());
         }
     }
 
@@ -162,13 +149,4 @@ public class AgentCredentialService {
         return secret;
     }
 
-    /** Whether this client id is already owned by an agent. */
-    public boolean isClientIdInUse(String clientId) {
-        return clientRegistrar.exists(clientId);
-    }
-
-    /** Resolve a role name to its id, for callers that need a different scope. */
-    public Optional<ObjectId> roleId(String roleName) {
-        return clientRegistrar.findRoleId(roleName);
-    }
 }

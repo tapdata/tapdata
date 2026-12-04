@@ -17,9 +17,9 @@ public final class AgentCredentialPolicy {
     }
 
     /**
-     * {@code RegisteredClient} ids are stored as {@code ObjectId}, so only the
-     * 24 character hex form is accepted. An agent is free to derive its client
-     * id however it likes (the Db2 Reader drops the dashes from its agent id and
+     * Reader client ids are stored as registration metadata using the 24
+     * character ObjectId hex form. An agent is free to derive its client id
+     * however it likes (the Db2 Reader drops the dashes from its agent id and
      * keeps 24 characters) as long as the result is unique and this shape.
      */
     public static boolean isObjectIdHex(String value) {

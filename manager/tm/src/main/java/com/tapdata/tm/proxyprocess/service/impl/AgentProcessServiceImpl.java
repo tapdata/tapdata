@@ -135,6 +135,9 @@ public class AgentProcessServiceImpl implements AgentProcessService {
         boolean reportsCredentials = StringUtils.isNotBlank(clientId)
                 || StringUtils.isNotBlank(clientSecret);
         if (!reportsCredentials) {
+            if (agentCredentialService != null) {
+                agentCredentialService.removeLegacyOAuthClient(entity.getClientId());
+            }
             return;
         }
         if (StringUtils.isBlank(clientId) || StringUtils.isBlank(clientSecret)) {
@@ -156,15 +159,15 @@ public class AgentProcessServiceImpl implements AgentProcessService {
         }
         /*
          * Recorded through the shared credential chain, which keeps a hash for
-         * change detection, an encrypted copy for the reveal endpoint, and
-         * publishes the client when the secret is new.  Skipped in the
+         * change detection and an encrypted copy for the reveal endpoint.
+         * It does not register the Reader as a TM OAuth client. Skipped in the
          * repository-only form used by tests that never exercise credentials.
          */
         if (agentCredentialService == null) {
             entity.setClientId(clientId);
             return;
         }
-        agentCredentialService.acceptAgentCredentials(entity, clientId, clientSecret, null);
+        agentCredentialService.acceptAgentCredentials(entity, clientId, clientSecret);
     }
 
 
@@ -334,11 +337,8 @@ public class AgentProcessServiceImpl implements AgentProcessService {
         if (StringUtils.isBlank(proxyProcessId) || !ObjectId.isValid(proxyProcessId)) {
             throw new IllegalArgumentException("Invalid proxyProcessId");
         }
-        /*
-         * Read the client id before deleting so the OAuth2 client goes with the registration;
-         * otherwise a removed Reader could keep minting access tokens with a credential TM no
-         * longer has a record of.
-         */
+        /* Read the client id before deleting so a legacy TM-issued Reader OAuth client is
+         * removed with the registration. */
         String clientId = repository.findById(new ObjectId(proxyProcessId))
                 .map(AgentProcessEntity::getClientId).orElse(null);
         if (!repository.deleteById(new ObjectId(proxyProcessId))) {
