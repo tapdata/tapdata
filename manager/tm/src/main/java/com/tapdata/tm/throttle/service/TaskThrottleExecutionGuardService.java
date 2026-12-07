@@ -703,6 +703,34 @@ public class TaskThrottleExecutionGuardService {
         return effective;
     }
 
+    /**
+     * Builds a guarded Mongo query for updating/unsetting {@code attrs.throttle*} on a running task so
+     * a stale write cannot roll back or clear a newer {@code throttleRunEpoch}, another agent's run,
+     * or a task that has already left {@code RUNNING}/{@code WAIT_RUN}.
+     *
+     * @param maxEpochInclusive upper bound allowed for existing {@code attrs.throttleRunEpoch}; when
+     *                          {@code null}, only missing or {@code null} epochs match.
+     */
+    public static Query buildGuardedRunningTaskThrottleAttrsQuery(
+            ObjectId taskId,
+            String expectedAgentId,
+            Long maxEpochInclusive) {
+        List<Criteria> filters = new ArrayList<>();
+        filters.add(Criteria.where("_id").is(taskId));
+        filters.add(Criteria.where("status").in(TaskDto.STATUS_RUNNING, TaskDto.STATUS_WAIT_RUN));
+        if (expectedAgentId != null && !expectedAgentId.isBlank()) {
+            filters.add(Criteria.where("agentId").is(expectedAgentId));
+        }
+        List<Criteria> epochBranches = new ArrayList<>();
+        epochBranches.add(Criteria.where("attrs.throttleRunEpoch").exists(false));
+        epochBranches.add(Criteria.where("attrs.throttleRunEpoch").is(null));
+        if (maxEpochInclusive != null) {
+            epochBranches.add(Criteria.where("attrs.throttleRunEpoch").lte(maxEpochInclusive));
+        }
+        filters.add(new Criteria().orOperator(epochBranches.toArray(new Criteria[0])));
+        return Query.query(new Criteria().andOperator(filters.toArray(new Criteria[0])));
+    }
+
     private static AgentThrottleResumeAuthorizeResponse rejectedResumeNonRetryable(String reason) {
         return AgentThrottleResumeAuthorizeResponse.builder()
                 .allowed(false)

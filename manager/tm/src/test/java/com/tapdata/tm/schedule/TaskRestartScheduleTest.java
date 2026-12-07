@@ -650,12 +650,14 @@ public class TaskRestartScheduleTest {
         when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
                 .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(2L, policyDto));
 
+        ArgumentCaptor<Query> queryCap = ArgumentCaptor.forClass(Query.class);
         ArgumentCaptor<org.springframework.data.mongodb.core.query.Update> updateCap =
                 ArgumentCaptor.forClass(org.springframework.data.mongodb.core.query.Update.class);
         Boolean handled = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
         org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handled);
         verify(guard, times(1)).authorizeStartOrTakeover(taskDto, "agent-cloud-1");
-        verify(taskService, times(1)).update(any(Query.class), updateCap.capture());
+        verify(taskService, times(1)).update(queryCap.capture(), updateCap.capture());
+        assertGuardedRunningThrottleAttrsQuery(queryCap.getValue(), oid, "agent-cloud-1", 2L);
         Document setDoc = updateCap.getValue().getUpdateObject().get("$set", Document.class);
         org.junit.jupiter.api.Assertions.assertNotNull(setDoc);
         org.junit.jupiter.api.Assertions.assertEquals(2L, setDoc.get("attrs.throttleRunEpoch"));
@@ -665,23 +667,35 @@ public class TaskRestartScheduleTest {
                 "Must write canonical attrs.throttleProtected key rather than dead attrs.throttleProtectedRun");
         verify(taskScheduleService, times(1)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
 
-        // Unprotected restart clears stale throttle attrs from previous protected runs
+        // Unprotected restart clears stale throttle attrs from previous protected runs with symmetric epoch guard
         when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
                 .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowUnprotected());
         Boolean handledUnprotected = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
         org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledUnprotected);
-        verify(taskService, times(2)).update(any(Query.class), updateCap.capture());
+        verify(taskService, times(2)).update(queryCap.capture(), updateCap.capture());
+        assertGuardedRunningThrottleAttrsQuery(queryCap.getValue(), oid, "agent-cloud-1", 2L);
         Document unsetDoc = updateCap.getValue().getUpdateObject().get("$unset", Document.class);
         org.junit.jupiter.api.Assertions.assertNotNull(unsetDoc);
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleRunEpoch"));
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttleProtected"));
         org.junit.jupiter.api.Assertions.assertTrue(unsetDoc.containsKey("attrs.throttlePolicy"));
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
 
-        // MatchedCount == 0 on attrs update (e.g. task concurrently deleted) releases advanced epoch without sending start msg
-        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
-                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(3L, policyDto));
+        // Unprotected restart without prior throttleRunEpoch only matches missing/null epoch and skips sendStartMsg on mismatch
+        Map<String, Object> staleFlagOnlyAttrs = new java.util.HashMap<>();
+        staleFlagOnlyAttrs.put("throttleProtected", true);
+        taskDto.setAttrs(staleFlagOnlyAttrs);
         when(taskService.update(any(Query.class), any(org.springframework.data.mongodb.core.query.Update.class)))
                 .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+        Boolean handledUnsetMismatch = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledUnsetMismatch);
+        verify(taskService, times(3)).update(queryCap.capture(), updateCap.capture());
+        assertGuardedRunningThrottleAttrsQuery(queryCap.getValue(), oid, "agent-cloud-1", null);
+        verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+
+        // MatchedCount == 0 on attrs update (e.g. concurrent higher epoch or task deleted) releases advanced epoch without sending start msg
+        when(guard.authorizeStartOrTakeover(taskDto, "agent-cloud-1"))
+                .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowProtected(3L, policyDto));
         Boolean handledMissing = org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user);
         org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, handledMissing);
         verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(3L), eq("agent-cloud-1"), anyString());
@@ -696,5 +710,43 @@ public class TaskRestartScheduleTest {
                 () -> org.springframework.test.util.ReflectionTestUtils.invokeMethod(schedule, "restartInCloud", true, taskDto, user));
         verify(guard, times(1)).releaseUnstartedEpoch(eq(oid.toHexString()), eq(4L), eq("agent-cloud-1"), anyString());
         verify(taskScheduleService, times(2)).sendStartMsg(oid.toHexString(), "agent-cloud-1", user);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertGuardedRunningThrottleAttrsQuery(
+            Query query, ObjectId expectedId, String expectedAgentId, Long expectedMaxEpoch) {
+        Document qDoc = query.getQueryObject();
+        List<Document> clauses = qDoc.get("$and", List.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(clauses, "Query must use explicit $and guard");
+        org.junit.jupiter.api.Assertions.assertTrue(
+                clauses.stream().anyMatch(c -> expectedId.equals(c.get("_id"))));
+        org.junit.jupiter.api.Assertions.assertTrue(
+                clauses.stream().anyMatch(c -> expectedAgentId.equals(c.get("agentId"))));
+        org.junit.jupiter.api.Assertions.assertTrue(clauses.stream().anyMatch(c -> {
+            Document st = c.get("status", Document.class);
+            List<?> inList = st != null ? st.get("$in", List.class) : null;
+            return inList != null && inList.contains(TaskDto.STATUS_RUNNING) && inList.contains(TaskDto.STATUS_WAIT_RUN);
+        }));
+        org.junit.jupiter.api.Assertions.assertTrue(clauses.stream().anyMatch(c -> {
+            List<Document> orList = c.get("$or", List.class);
+            if (orList == null) {
+                return false;
+            }
+            boolean hasNotExists = orList.stream().anyMatch(d -> {
+                Object val = d.get("attrs.throttleRunEpoch");
+                return val instanceof Document inner && Boolean.FALSE.equals(inner.get("$exists"));
+            });
+            boolean hasNull = orList.stream().anyMatch(d ->
+                    d.containsKey("attrs.throttleRunEpoch") && d.get("attrs.throttleRunEpoch") == null);
+            boolean hasLte = orList.stream().anyMatch(d -> {
+                Object val = d.get("attrs.throttleRunEpoch");
+                return val instanceof Document inner && expectedMaxEpoch != null
+                        && expectedMaxEpoch.equals(inner.get("$lte"));
+            });
+            if (expectedMaxEpoch == null) {
+                return hasNotExists && hasNull && orList.size() == 2;
+            }
+            return hasNotExists && hasNull && hasLte && orList.size() == 3;
+        }));
     }
 }

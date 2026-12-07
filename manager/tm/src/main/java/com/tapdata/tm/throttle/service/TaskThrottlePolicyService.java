@@ -729,19 +729,10 @@ public class TaskThrottlePolicyService {
         }
         // Guard against stale writes rolling back attrs.throttleRunEpoch when authorizeStartOrTakeover
         // concurrently advances the task to a higher epoch or reassigns/stops it.
-        List<Criteria> filters = new ArrayList<>();
-        filters.add(Criteria.where("_id").is(new ObjectId(taskId)));
-        filters.add(Criteria.where("status").in(TaskDto.STATUS_RUNNING, TaskDto.STATUS_WAIT_RUN));
-        if (expectedAgentId != null && !expectedAgentId.isBlank()) {
-            filters.add(Criteria.where("agentId").is(expectedAgentId));
-        }
-        filters.add(new Criteria().orOperator(
-                Criteria.where("attrs.throttleRunEpoch").exists(false),
-                Criteria.where("attrs.throttleRunEpoch").is(null),
-                Criteria.where("attrs.throttleRunEpoch").lte(runEpoch)
-        ));
+        Query guardedQuery = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(
+                new ObjectId(taskId), expectedAgentId, runEpoch);
         taskService.update(
-                Query.query(new Criteria().andOperator(filters.toArray(new Criteria[0]))),
+                guardedQuery,
                 new Update().set("attrs.throttleRunEpoch", runEpoch).set("attrs.throttleProtected", protectedRun));
     }
 

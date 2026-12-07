@@ -569,10 +569,12 @@ public class TaskRestartSchedule {
                             return true;
                         }
                         if (decision.protectedRun()) {
+                            Query guardedQuery = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(
+                                    taskId, taskDto.getAgentId(), decision.runEpoch());
                             Update attrUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
                                     new Update(), taskDto, true, decision.runEpoch(), decision.policy());
                             com.mongodb.client.result.UpdateResult attrUpdateResult =
-                                    taskService.update(Query.query(Criteria.where("_id").is(taskId)), attrUpdate);
+                                    taskService.update(guardedQuery, attrUpdate);
                             if (attrUpdateResult != null && attrUpdateResult.getMatchedCount() == 0L) {
                                 releaseCloudRestartEpochIfNeeded(
                                         decision, taskId.toHexString(), taskDto.getAgentId(),
@@ -586,9 +588,18 @@ public class TaskRestartSchedule {
                                     && (existingAttrs.containsKey("throttleRunEpoch")
                                     || existingAttrs.containsKey("throttleProtected")
                                     || existingAttrs.containsKey("throttlePolicy"))) {
+                                Object observedEpochObj = existingAttrs.get("throttleRunEpoch");
+                                Long observedEpoch = observedEpochObj instanceof Number num ? num.longValue() : null;
+                                Query guardedUnsetQuery = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(
+                                        taskId, taskDto.getAgentId(), observedEpoch);
                                 Update unsetUpdate = TaskThrottleExecutionGuardService.applyTaskThrottleAttrs(
                                         new Update(), taskDto, false, 0L, null);
-                                taskService.update(Query.query(Criteria.where("_id").is(taskId)), unsetUpdate);
+                                com.mongodb.client.result.UpdateResult unsetResult =
+                                        taskService.update(guardedUnsetQuery, unsetUpdate);
+                                if (unsetResult != null && unsetResult.getMatchedCount() == 0L) {
+                                    logSkipReschedule("restartInCloud", taskDto, "throttle_attrs_unset_guard_mismatch");
+                                    return true;
+                                }
                             }
                         }
                     }
