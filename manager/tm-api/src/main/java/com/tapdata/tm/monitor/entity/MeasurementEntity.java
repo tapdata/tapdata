@@ -93,137 +93,17 @@ public class MeasurementEntity {
         Map<String, Integer> keyCounterMap = new HashMap<>();
         Map<Date, Map<String, TDigest>> digestMap = getDigestMap();
         boolean isMinuteGranularity = Granularity.GRANULARITY_MINUTE.equals(granularity);
-        Number worstSampleQualityCode = null;
-        boolean sawSampleQualityCode = false;
-        Integer worstLogPositionStatusCode = null;
-        Integer worstWaitReasonCode = null;
-        Integer combinedWaitingDimMask = null;
-        Long maxThrottleRunEpoch = null;
-        Long maxThrottleAppliedVersion = null;
-        Long maxThrottleSampleSeq = null;
-        Long maxSampleConfigVersion = null;
-        Long maxCancelledAfterDebitEvents = null;
-        Long maxCancelledEstimatedBytes = null;
-        boolean sawMissingEstimatedRate = false;
 
         for (Sample sample : samples) {
             Map<String, Number> sampleValues = sample.getVs();
-            if (sampleValues == null) {
-                continue;
-            }
             Map<String, TDigest> keyDigestMap = digestMap.get(sample.getDate());
-            Number sampleEstimatedIn = sampleValues.get(MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE);
-            Number sampleEstimatedOut = sampleValues.get(MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE);
-            Number sampleMaxEstimatedIn = sampleValues.get(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE);
-            Number sampleMaxEstimatedOut = sampleValues.get(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE);
-            if (sampleEstimatedIn == null && sampleEstimatedOut == null
-                    && sampleMaxEstimatedIn == null && sampleMaxEstimatedOut == null) {
-                sawMissingEstimatedRate = true;
-            }
 
             for (Map.Entry<String, Number> entry : sampleValues.entrySet()) {
                 String key = entry.getKey();
                 Number value = normalizeAggregateNumber(entry.getValue());
 
-                if (MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE.equals(key)) {
-                    if (value != null) {
-                        sawSampleQualityCode = true;
-                        int codeVal = value.intValue();
-                        if (worstSampleQualityCode == null || codeVal > worstSampleQualityCode.intValue()) {
-                            worstSampleQualityCode = codeVal;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE.equals(key)) {
-                    if (value != null) {
-                        int codeVal = value.intValue();
-                        if (worstLogPositionStatusCode == null
-                                || logPositionSeverity(codeVal) > logPositionSeverity(worstLogPositionStatusCode)) {
-                            worstLogPositionStatusCode = codeVal;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE.equals(key)) {
-                    if (value != null) {
-                        int codeVal = value.intValue();
-                        if (worstWaitReasonCode == null
-                                || waitReasonSeverity(codeVal) > waitReasonSeverity(worstWaitReasonCode)) {
-                            worstWaitReasonCode = codeVal;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK.equals(key)) {
-                    if (value != null) {
-                        int maskVal = value.intValue();
-                        combinedWaitingDimMask = (combinedWaitingDimMask == null) ? maskVal : (combinedWaitingDimMask | maskVal);
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxThrottleRunEpoch == null || v > maxThrottleRunEpoch) {
-                            maxThrottleRunEpoch = v;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxThrottleAppliedVersion == null || v > maxThrottleAppliedVersion) {
-                            maxThrottleAppliedVersion = v;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxThrottleSampleSeq == null || v > maxThrottleSampleSeq) {
-                            maxThrottleSampleSeq = v;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxSampleConfigVersion == null || v > maxSampleConfigVersion) {
-                            maxSampleConfigVersion = v;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxCancelledAfterDebitEvents == null || v > maxCancelledAfterDebitEvents) {
-                            maxCancelledAfterDebitEvents = v;
-                        }
-                    }
-                    continue;
-                }
-                if (MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES.equals(key)) {
-                    if (value != null) {
-                        long v = value.longValue();
-                        if (maxCancelledEstimatedBytes == null || v > maxCancelledEstimatedBytes) {
-                            maxCancelledEstimatedBytes = v;
-                        }
-                    }
-                    continue;
-                }
-
                 // 处理特殊指标（最大值和分位数）
                 tracker.processMetric(key, value, isMinuteGranularity, keyDigestMap);
-
-                if (MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE.equals(key)
-                        || MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE.equals(key)) {
-                    continue;
-                }
 
                 // 累计值用于平均值计算
                 if (value != null) {
@@ -236,42 +116,6 @@ public class MeasurementEntity {
         // 计算平均值
         calculateAverageValues(keyValueMap, keyCounterMap, finalKeyValueMap);
 
-        // 采样质量码保留窗口最差（最大）等级，不做算术平均；若窗口存在缺测样本则至少标为 MISSING(4)
-        if (sawSampleQualityCode && worstSampleQualityCode != null) {
-            int resolvedQuality = worstSampleQualityCode.intValue();
-            if (sawMissingEstimatedRate && resolvedQuality < 4) {
-                resolvedQuality = 4;
-            }
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE, resolvedQuality);
-        }
-        if (worstLogPositionStatusCode != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_LOG_POSITION_STATUS_CODE, worstLogPositionStatusCode);
-        }
-        if (worstWaitReasonCode != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, worstWaitReasonCode);
-        }
-        if (combinedWaitingDimMask != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_WAITING_DIM_MASK, combinedWaitingDimMask);
-        }
-        if (maxThrottleRunEpoch != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH, maxThrottleRunEpoch);
-        }
-        if (maxThrottleAppliedVersion != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION, maxThrottleAppliedVersion);
-        }
-        if (maxThrottleSampleSeq != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ, maxThrottleSampleSeq);
-        }
-        if (maxSampleConfigVersion != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_SAMPLE_CONFIG_VERSION, maxSampleConfigVersion);
-        }
-        if (maxCancelledAfterDebitEvents != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_CANCELLED_AFTER_DEBIT_EVENTS, maxCancelledAfterDebitEvents);
-        }
-        if (maxCancelledEstimatedBytes != null) {
-            finalKeyValueMap.put(MetricCons.SS.VS.F_CANCELLED_ESTIMATED_BYTES, maxCancelledEstimatedBytes);
-        }
-
         // 添加最大值
         tracker.addMaxValues(finalKeyValueMap);
 
@@ -279,37 +123,6 @@ public class MeasurementEntity {
         tracker.saveDigestBytes(digestBytes);
 
         return finalKeyValueMap;
-    }
-
-    /**
-     * Severity rank matching LogRetentionMonitor & LogCollectorThrottleOverviewService:
-     * NORMAL(0) < UNKNOWN(3) < WARN_70(1) < CRITICAL_90(2) < EXPIRED(4).
-     */
-    private static int logPositionSeverity(int code) {
-        return switch (code) {
-            case 0 -> 0; // NORMAL
-            case 3 -> 1; // UNKNOWN
-            case 1 -> 2; // WARN_70
-            case 2 -> 3; // CRITICAL_90
-            case 4 -> 4; // EXPIRED
-            default -> -1;
-        };
-    }
-
-    /**
-     * Severity rank for categorical WaitReason codes so minute/hour rollups never average enum codes.
-     */
-    private static int waitReasonSeverity(int code) {
-        return switch (code) {
-            case 0 -> 0; // NONE
-            case 1 -> 1; // RATE_WAIT
-            case 2 -> 2; // SAMPLE_WAIT
-            case 3 -> 3; // BUFFER_WAIT
-            case 6 -> 4; // BACKPRESSURE_WAIT
-            case 4 -> 5; // WRITE_IO_WAIT
-            case 5 -> 6; // LOG_RISK_WAIT
-            default -> -1;
-        };
     }
 
     /**
@@ -386,12 +199,6 @@ public class MeasurementEntity {
             metricConfigs.put(MetricCons.SS.VS.F_OUTPUT_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_OUTPUT_QPS));
             metricConfigs.put(MetricCons.SS.VS.F_INPUT_SIZE_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_INPUT_SIZE_QPS));
             metricConfigs.put(MetricCons.SS.VS.F_OUTPUT_SIZE_QPS, new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_OUTPUT_SIZE_QPS));
-            MetricConfig estimatedInConfig = new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE, true);
-            MetricConfig estimatedOutConfig = new MetricConfig(null, null, MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE, true);
-            metricConfigs.put(MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE, estimatedInConfig);
-            metricConfigs.put(MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE, estimatedOutConfig);
-            metricConfigs.put(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE, estimatedInConfig);
-            metricConfigs.put(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE, estimatedOutConfig);
             metricConfigs.put(MetricCons.SS.VS.REPLICATE_LAG, new MetricConfig(MetricCons.SS.VS.F_95TH_REPLICATE_LAG,MetricCons.SS.VS.F_99TH_REPLICATE_LAG, null));
         }
 
@@ -403,9 +210,8 @@ public class MeasurementEntity {
             }
 
             // 更新最大值
-            if (config.maxKey != null && (!config.hasValue || compareNumbers(value, config.maxValue) > 0)) {
+            if (config.maxKey != null && compareNumbers(value, config.maxValue) > 0) {
                 config.maxValue = value;
-                config.hasValue = true;
             }
 
             if(StringUtils.isBlank(config.digest95thKey) && StringUtils.isBlank(config.digest99thKey)) {
@@ -429,11 +235,8 @@ public class MeasurementEntity {
         }
 
         public void addMaxValues(Map<String, Number> resultMap) {
-            for (MetricConfig config : new LinkedHashSet<>(metricConfigs.values())) {
+            for (MetricConfig config : metricConfigs.values()) {
                 if (config.maxKey != null) {
-                    if (config.omitWhenAbsent && !config.hasValue) {
-                        continue;
-                    }
                     resultMap.put(config.maxKey, config.maxValue);
                 }
             }
@@ -454,25 +257,17 @@ public class MeasurementEntity {
         final String digest95thKey;
         final String digest99thKey;
         final String maxKey;
-        final boolean omitWhenAbsent;
         final TDigest digest95th;
         final TDigest digest99th;
         Number maxValue;
-        boolean hasValue;
 
-        MetricConfig(String digest95thKey, String digest99thKey, String maxKey) {
-            this(digest95thKey, digest99thKey, maxKey, false);
-        }
-
-        MetricConfig(String digest95thKey, String digest99thKey, String maxKey, boolean omitWhenAbsent) {
+        MetricConfig(String digest95thKey, String digest99thKey,String maxKey) {
             this.digest95thKey = digest95thKey;
             this.digest99thKey = digest99thKey;
             this.maxKey = maxKey;
-            this.omitWhenAbsent = omitWhenAbsent;
             this.digest95th = TDigest.createMergingDigest(100);
             this.digest99th = TDigest.createMergingDigest(100);
-            this.maxValue = omitWhenAbsent ? null : 0;
-            this.hasValue = false;
+            this.maxValue = 0;
         }
     }
 

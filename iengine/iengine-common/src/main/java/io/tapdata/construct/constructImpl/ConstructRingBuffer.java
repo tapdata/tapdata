@@ -222,7 +222,6 @@ public class ConstructRingBuffer<T extends Document> extends BaseConstruct<T> im
 			try {
 				e = ringbuffer.readOne(sequence < 0 ? 0 : sequence);
 			} catch (InterruptedException ignore) {
-				Thread.currentThread().interrupt();
 			}
 			return e;
 		}
@@ -233,7 +232,7 @@ public class ConstructRingBuffer<T extends Document> extends BaseConstruct<T> im
 			E e;
 			while (true) {
 				e = peek();
-				if (null != e || Thread.currentThread().isInterrupted()) {
+				if (null != e) {
 					break;
 				}
 				if (System.currentTimeMillis() > endTs) {
@@ -242,7 +241,6 @@ public class ConstructRingBuffer<T extends Document> extends BaseConstruct<T> im
 				try {
 					TimeUnit.MILLISECONDS.sleep(10L);
 				} catch (InterruptedException ignored) {
-					Thread.currentThread().interrupt();
 					break;
 				}
 			}
@@ -252,9 +250,7 @@ public class ConstructRingBuffer<T extends Document> extends BaseConstruct<T> im
 		@Override
 		public E next() {
 			E e = peek();
-			if (null != e || !Thread.currentThread().isInterrupted()) {
-				sequence++;
-			}
+			sequence++;
 			return e;
 		}
 
