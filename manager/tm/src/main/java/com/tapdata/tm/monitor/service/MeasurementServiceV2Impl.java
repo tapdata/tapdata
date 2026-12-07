@@ -108,13 +108,6 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
     static final long HOURLY_TREND_WINDOW_MILLIS = 24L * 3_600_000L;
     private static final long LATEST_SAMPLE_LOOKBACK_MILLIS = 5L * 60L * 1000L;
     private static final int TASK_COUNTER_RECOVERY_SCHEMA_VERSION = 1;
-    private static final java.util.Set<String> NO_CARRY_FORWARD_FIELDS = java.util.Set.of(
-            MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE,
-            MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE,
-            MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE,
-            MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE,
-            MetricCons.SS.VS.F_THROTTLE_SAMPLE_QUALITY_CODE
-    );
     private static final Set<String> TASK_COUNTER_CORE_FIELDS = Set.of(
             MetricCons.SS.VS.F_INPUT_DDL_TOTAL,
             MetricCons.SS.VS.F_INPUT_INSERT_TOTAL,
@@ -1217,28 +1210,10 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
         includedFields.add(MetricCons.F_TAGS);
         includedFields.add(PATH_SS_DATE);
         if (!granularity.equals(Granularity.GRANULARITY_MINUTE)) {
-            List<String> fields = querySample.getFields();
-            if (fields == null) {
-                fields = new ArrayList<>();
-                querySample.setFields(fields);
-            }
-            for (String legacyMaxField : List.of(
-                    MetricCons.SS.VS.F_MAX_INPUT_QPS,
-                    MetricCons.SS.VS.F_MAX_OUTPUT_QPS,
-                    MetricCons.SS.VS.F_MAX_INPUT_SIZE_QPS,
-                    MetricCons.SS.VS.F_MAX_OUTPUT_SIZE_QPS)) {
-                if (!fields.contains(legacyMaxField)) {
-                    fields.add(legacyMaxField);
-                }
-            }
-            if (fields.contains(MetricCons.SS.VS.F_ESTIMATED_INPUT_BYTES_RATE)
-                    && !fields.contains(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE)) {
-                fields.add(MetricCons.SS.VS.F_MAX_ESTIMATED_INPUT_BYTES_RATE);
-            }
-            if (fields.contains(MetricCons.SS.VS.F_ESTIMATED_OUTPUT_BYTES_RATE)
-                    && !fields.contains(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE)) {
-                fields.add(MetricCons.SS.VS.F_MAX_ESTIMATED_OUTPUT_BYTES_RATE);
-            }
+            querySample.getFields().add(MetricCons.SS.VS.F_MAX_INPUT_QPS);
+            querySample.getFields().add(MetricCons.SS.VS.F_MAX_OUTPUT_QPS);
+            querySample.getFields().add(MetricCons.SS.VS.F_MAX_INPUT_SIZE_QPS);
+            querySample.getFields().add(MetricCons.SS.VS.F_MAX_OUTPUT_SIZE_QPS);
             includedFields.add(MetricCons.F_DIGEST);
         }
         for (String field : querySample.getFields()) {
@@ -1392,11 +1367,8 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
                 }
             }
 
-            // 补充null数据，取null上一个点的数据；估算速率与采样质量码严禁前值填补，确保真实区分有效零与缺测
+            // 补充null数据，取null上一个点的数据
             for (Map.Entry<String, Number[]> e : values.entrySet()) {
-                if (NO_CARRY_FORWARD_FIELDS.contains(e.getKey())) {
-                    continue;
-                }
                 Number[] v = e.getValue();
                 Number last = null;
                 for (int i = 0; i < v.length; i++) {

@@ -12,21 +12,7 @@ import io.tapdata.pdk.core.utils.CommonUtils;
 import io.tapdata.utils.AppType;
 import com.tapdata.entity.dataflow.DataFlow;
 import com.tapdata.mongo.ClientMongoOperator;
-import com.tapdata.tm.commons.dag.DAG;
-import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.task.dto.TaskDto;
-import com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto;
-import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
-import io.tapdata.flow.engine.V2.throttle.AgentThrottleSyncClient;
-import io.tapdata.flow.engine.V2.throttle.TaskRunKey;
-import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime;
-import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry;
-import java.util.ArrayDeque;
-import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import com.tapdata.tm.commons.task.dto.TaskOpRespDto;
 import com.tapdata.tm.commons.task.heartbeat.HeartbeatRecoveryProtocol;
@@ -113,8 +99,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	private SettingService settingService;
 	@Autowired
 	private TaskService<TaskDto> hazelcastTaskService;
-	@Autowired(required = false)
-	private AgentThrottleSyncClient agentThrottleSyncClient;
 	@Autowired
 	private MessageDao messageDao;
 	@Qualifier("taskControlScheduler")
@@ -148,12 +132,8 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	// Frequency control of task takeover during engine startup (value range [1s ~ 60s], default is 10s)
 	private static final long ENGINE_START_TASK_INTERVAL_MILLIS = Math.min(Math.max(CommonUtils.getPropertyLong("ENGINE_START_TASK_INTERVAL_MILLIS", 10_000L), 1_000L), 60_000L);
 	private static final long ENGINE_START_PENDING_REFRESH_INTERVAL_MILLIS = 10_000L;
-	private static final long STARTUP_RESUME_BASE_BACKOFF_MILLIS = 5_000L;
-	private static final long STARTUP_RESUME_MAX_BACKOFF_MILLIS = 30_000L;
-	static final int DEFAULT_MAX_STARTUP_RESUME_RETRY_ATTEMPTS = 60;
 	private final LinkedBlockingQueue<TaskDto> engineStartTaskQueue = new LinkedBlockingQueue<>();
 	private final Map<String, TaskDto> engineStartPendingTaskMap = new ConcurrentHashMap<>();
-	private final Map<String, Integer> startupResumeRetryAttempts = new ConcurrentHashMap<>();
 	private final ScheduledExecutorService engineStartTaskScheduler = new ScheduledThreadPoolExecutor(2, r -> new Thread(r, "Engine-Start-Task-Scheduler"));
 	private volatile boolean engineStartTaskSchedulerStarted = false;
 
@@ -182,9 +162,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	// 控制并发启动任务数量；acquire/release 严格成对（见 applyBatchStartTaskRateLimit / releaseStartTaskPermit）
 	private final Semaphore startTaskSemaphore = new Semaphore(maxConcurrentStartTask);
 
-	@org.springframework.beans.factory.annotation.Value("${tapdata.work.dir:}")
-	private String tapdataWorkDir;
-
 	@Bean(name = "taskControlScheduler")
 	public TaskScheduler taskControlScheduler() {
 		return new ThreadPoolTaskScheduler();
@@ -193,13 +170,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	@PostConstruct
 	public void init() {
 		instanceNo = (String) configCenter.getConfig(ConfigurationCenter.AGENT_ID);
-		String configuredWorkDir = resolvePersistenceWorkDir();
-		TaskThrottleRuntimeRegistry.getInstance().configurePersistence(
-				instanceNo, java.nio.file.Paths.get(configuredWorkDir));
-		if (agentThrottleSyncClient != null) {
-			agentThrottleSyncClient.ensureCapabilitiesRegistered(true);
-			agentThrottleSyncClient.flushPendingStopEvidences();
-		}
 		logger.info("[Task scheduler] instance no: {}", instanceNo);
 
 		TmStatusService.registeredTmAvailableHandler(() -> {
@@ -209,10 +179,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			 * 2、上报任务已停止/错误的状态信息
 			 */
 			try {
-				if (agentThrottleSyncClient != null) {
-					agentThrottleSyncClient.ensureCapabilitiesRegistered(true);
-					agentThrottleSyncClient.flushPendingStopEvidences();
-				}
 				scanAndInternalStopRescheduledTasks();
 			} catch (Exception e) {
 				logger.error("Scan reschedule task failed {}", e.getMessage(), e);
@@ -280,27 +246,12 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		logger.info("Stop schedule task: " + name);
 	}
 
-	protected String resolvePersistenceWorkDir() {
-		if (StringUtils.isNotBlank(tapdataWorkDir)) {
-			return tapdataWorkDir.trim();
-		}
-		Object rawWorkDir = configCenter != null ? configCenter.getConfig(ConfigurationCenter.WORK_DIR) : null;
-		if (rawWorkDir instanceof String dirStr && StringUtils.isNotBlank(dirStr)) {
-			return dirStr.trim();
-		}
-		return System.getProperty("user.dir", ".");
-	}
-
 	protected TaskDto safeQueryTaskById(String taskId) {
 		Query query = Query.query(where("_id").is(taskId));
 		query.fields().include("status").include("_id").include("name")
 				.include("syncType").include("shareCdcEnable").include("preview")
-				.include("agentId")
 				.include("attrs." + HeartbeatWatchdog.CONFIG)
-				.include("attrs." + TaskDto.ATTRS_USED_SHARE_CACHE)
-				.include("attrs.throttleRunEpoch")
-				.include("attrs.throttleProtected")
-				.include("attrs.throttlePolicy");
+				.include("attrs." + TaskDto.ATTRS_USED_SHARE_CACHE);
 		AtomicReference<TaskDto> taskDtoAtomicReference = new AtomicReference<>();
 		CompletableFuture.runAsync(() -> {
 			taskDtoAtomicReference.set(clientMongoOperator.findOne(query, ConnectorConstant.TASK_COLLECTION, TaskDto.class));
@@ -337,15 +288,10 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 						}
 					} finally {
 						engineStartPendingTaskMap.remove(taskId);
-						startupResumeRetryAttempts.remove(taskId);
 					}
 				} else if (taskOperation instanceof StopTaskOperation stopTaskOperation) {
 					Thread.currentThread().setName(String.format("Stop-Task-Operation-Handler-%s", stopTaskOperation.getTaskId()));
 					taskId = stopTaskOperation.getTaskId();
-					if (startupResumeRetryAttempts.remove(taskId) != null
-							|| isProtectedStartupResumeTask(engineStartPendingTaskMap.get(taskId))) {
-						engineStartPendingTaskMap.remove(taskId);
-					}
 					if (!taskLock.tryRun(taskId, () -> stopTask(taskId), 1L, TimeUnit.SECONDS)) {
 						logger.warn("Stop task {} failed because of task lock, will retry later", taskId);
 						Optional.ofNullable(ObsLoggerFactory.getInstance().getObsLogger(taskId))
@@ -583,7 +529,9 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		try {
 			TaskDto task = engineStartTaskQueue.poll();
 			if (task != null) {
-				processSingleEngineStartupTask(task);
+				logger.info("Processing rate-limited task startup: {} ({})", task.getName(), task.getId().toHexString());
+				sendStartTask(task);
+				logger.info("Successfully started task: {} ({})", task.getName(), task.getId().toHexString());
 			} else {
 				// 队列为空时，可以考虑停止调度器以节省资源
 				if (engineStartTaskQueue.isEmpty()) {
@@ -592,157 +540,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			}
 		} catch (Exception e) {
 			logger.error("Error processing engine start task queue: {}", e.getMessage(), e);
-		}
-	}
-
-	protected boolean processSingleEngineStartupTask(TaskDto task) {
-		if (task == null || task.getId() == null) {
-			return false;
-		}
-		String taskId = task.getId().toHexString();
-		if (!isProtectedStartupResumeTask(task)) {
-			logger.info("Processing rate-limited task startup: {} ({})", task.getName(), taskId);
-			sendStartTask(task);
-			logger.info("Successfully started task: {} ({})", task.getName(), taskId);
-			return true;
-		}
-		if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
-			startupResumeRetryAttempts.remove(taskId);
-			engineStartPendingTaskMap.remove(taskId);
-			logger.info("Skipping queued startup resume for protected task {} ({}): already handled or running",
-					task.getName(), taskId);
-			return false;
-		}
-		long expectedRunEpoch = extractProtectedStartupEpoch(task);
-		if (expectedRunEpoch <= 0L) {
-			startupResumeRetryAttempts.remove(taskId);
-			engineStartPendingTaskMap.remove(taskId);
-			logger.warn("Skipped local startup resume for protected task {} ({}): invalid snapshot throttleRunEpoch={}",
-					task.getName(), taskId, expectedRunEpoch);
-			return false;
-		}
-		if (agentThrottleSyncClient == null) {
-			scheduleStartupResumeRetry(task, "agentThrottleSyncClient unavailable");
-			return false;
-		}
-		com.tapdata.tm.commons.throttle.AgentThrottleResumeAuthorizeResponse resp =
-				agentThrottleSyncClient.authorizeStartupResume(
-						taskId, expectedRunEpoch, resolveCurrentWorkerSingletonLock());
-		if (resp != null && resp.isAllowed()) {
-			startupResumeRetryAttempts.remove(taskId);
-			if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
-				engineStartPendingTaskMap.remove(taskId);
-				logger.info("Skipping re-authorized startup resume for protected task {} ({}): concurrently handled while awaiting TM",
-						task.getName(), taskId);
-				return false;
-			}
-			Map<String, Object> attrs = task.getAttrs() != null ? new HashMap<>(task.getAttrs()) : new HashMap<>();
-			if (resp.isProtectedRun()) {
-				attrs.put("throttleRunEpoch", resp.getRunEpoch());
-				attrs.put("throttleProtected", true);
-				if (resp.getPolicy() != null) {
-					attrs.put("throttlePolicy", resp.getPolicy());
-				}
-			} else {
-				attrs.remove("throttleRunEpoch");
-				attrs.remove("throttleProtected");
-				attrs.remove("throttlePolicy");
-			}
-			task.setAttrs(attrs);
-			logger.info("Processing re-authorized protected task startup: {} ({}, runEpoch={})",
-					task.getName(), taskId, resp.getRunEpoch());
-			sendStartTask(task);
-			logger.info("Successfully started protected task: {} ({})", task.getName(), taskId);
-			return true;
-		}
-		if (resp != null && resp.isRetryable()) {
-			scheduleStartupResumeRetry(task, resp.getReason());
-			return false;
-		}
-		startupResumeRetryAttempts.remove(taskId);
-		engineStartPendingTaskMap.remove(taskId);
-		logger.warn("Skipped local startup resume for protected task {} ({}): rejected by TM ({})",
-				task.getName(), taskId, resp == null ? "null" : resp.getReason());
-		return false;
-	}
-
-	private static boolean isProtectedStartupResumeTask(TaskDto task) {
-		Map<String, Object> attrs = task != null ? task.getAttrs() : null;
-		return attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
-	}
-
-	private static long extractProtectedStartupEpoch(TaskDto task) {
-		Map<String, Object> attrs = task != null ? task.getAttrs() : null;
-		if (attrs == null) {
-			return 0L;
-		}
-		Object raw = attrs.get("throttleRunEpoch");
-		if (raw instanceof Number num) {
-			return num.longValue();
-		}
-		if (raw != null) {
-			try {
-				return Long.parseLong(String.valueOf(raw).trim());
-			} catch (NumberFormatException ignored) {
-				return 0L;
-			}
-		}
-		return 0L;
-	}
-
-	protected String resolveCurrentWorkerSingletonLock() {
-		try {
-			String tag = com.tapdata.tm.worker.WorkerSingletonLock.getCurrentTag();
-			if (StringUtils.isNotBlank(tag)) {
-				return tag.trim();
-			}
-		} catch (Exception ignored) {
-			// WorkerSingletonLock not initialized in standalone unit tests
-		}
-		String envLock = System.getenv("singletonLock");
-		return StringUtils.isNotBlank(envLock) ? envLock.trim() : null;
-	}
-
-	protected long computeStartupResumeBackoffMillis(int attempt) {
-		int shift = Math.max(0, Math.min(attempt - 1, 3));
-		return Math.min(STARTUP_RESUME_MAX_BACKOFF_MILLIS, STARTUP_RESUME_BASE_BACKOFF_MILLIS * (1L << shift));
-	}
-
-	protected int maxStartupResumeRetryAttempts() {
-		return DEFAULT_MAX_STARTUP_RESUME_RETRY_ATTEMPTS;
-	}
-
-	private void scheduleStartupResumeRetry(TaskDto task, String reason) {
-		if (destroying || task == null || task.getId() == null) {
-			return;
-		}
-		String taskId = task.getId().toHexString();
-		if (!engineStartPendingTaskMap.containsKey(taskId) || getTaskClient(taskId) != null) {
-			startupResumeRetryAttempts.remove(taskId);
-			engineStartPendingTaskMap.remove(taskId);
-			return;
-		}
-		int attempt = startupResumeRetryAttempts.merge(taskId, 1, Integer::sum);
-		int maxAttempts = maxStartupResumeRetryAttempts();
-		if (attempt > maxAttempts) {
-			startupResumeRetryAttempts.remove(taskId);
-			engineStartPendingTaskMap.remove(taskId);
-			logger.error("Giving up local startup resume for protected task {} ({}) after {} transient failures (lastReason={}); releasing startup ping refresh so TM timeout guard can surface status",
-					task.getName(), taskId, maxAttempts, reason);
-			return;
-		}
-		long delayMs = computeStartupResumeBackoffMillis(attempt);
-		logger.warn("Deferring local startup resume for protected task {} ({}) on transient control-plane failure (attempt={}/{}, retryInMs={}, reason={})",
-				task.getName(), taskId, attempt, maxAttempts, delayMs, reason);
-		if (!engineStartTaskScheduler.isShutdown()) {
-			engineStartTaskScheduler.schedule(() -> {
-				if (!destroying && engineStartPendingTaskMap.containsKey(taskId) && getTaskClient(taskId) == null) {
-					if (!engineStartTaskQueue.offer(task)) {
-						logger.warn("Failed to re-enqueue protected startup resume task {} ({}): startup queue rejected entry",
-								task.getName(), taskId);
-					}
-				}
-			}, delayMs, TimeUnit.MILLISECONDS);
 		}
 	}
 
@@ -846,7 +643,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 
 		ObsLoggerFactory.getInstance().removeTaskLoggerClearMark(taskDto);
 		boolean permitAcquired = false;
-		AtomicBoolean startSubmitted = new AtomicBoolean(false);
 		try {
 			logger.info("The task to be scheduled is found, task name {}, task id {}", taskDto.getName(), taskId);
 			TmStatusService.addNewTask(taskId);
@@ -865,32 +661,18 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 			permitAcquired = true;
 
 			// 使用 computeIfAbsent 防止创建重复的 TaskClient
-			taskClientMap.computeIfAbsent(taskId, id -> {
-				openThrottleRuntimeIfConfigured(taskDto);
-				startSubmitted.set(true);
-				return hazelcastTaskService.startTask(taskDto);
-			});
+			taskClientMap.computeIfAbsent(taskId, id -> hazelcastTaskService.startTask(taskDto));
 		} catch (Throwable e) {
-			boolean stoppedCleanly = false;
 			if (TmUnavailableException.isInstance(e)) {
 				logger.warn("Start task {} failed because TM unavailable: {}", taskDto.getName(), e.getMessage());
 			} else {
 				taskClient = getTaskClient(taskId);
 				if (null != taskClient) {
-					stoppedCleanly = taskClient.stop();
+					taskClient.stop();
 					logger.error("Start task {} failed, current status '{}', {}", taskDto.getName(), taskClient.getStatus(), e.getMessage(), e);
 				} else {
 					logger.error("Start task {} failed {}", taskDto.getName(), e.getMessage(), e);
 				}
-			}
-			if (!startSubmitted.get()) {
-				reportStartFailureThrottleStopEvidence(taskDto, true, "Start task failed before submit: " + e.getMessage());
-			} else if (stoppedCleanly) {
-				closeThrottleRuntimeOnStop(taskDto, true, "Start task failed and stopped cleanly: " + e.getMessage());
-			} else {
-				fenceThrottleRuntimeOnUncertainStop(taskDto, "Start task failed with uncertain job state: " + e.getMessage());
-			}
-			if (!TmUnavailableException.isInstance(e)) {
 				CompletableFuture.runAsync(() -> clientMongoOperator.updateById(new Update(), taskStatusResource(taskDto, "runError"), taskId, TaskDto.class)).join();
 			}
 			if (ObsLoggerFactory.getInstance().getObsLogger(taskDto) != null) {
@@ -982,78 +764,32 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 							if (taskClient.stop()) {
 								clearTaskCacheAfterStopped(taskClient);
 								clearTaskRetryCache(taskId);
-								closeThrottleRuntimeOnStop(taskClient.getTask(), true, "Task internally stopped");
 							}
 						} else {
 							logger.warn("Task status to error: {}", terminalMode);
-							TaskThrottleRuntime activeThrottle = TaskThrottleRuntimeRegistry.getInstance().getActive(taskId);
-							if (activeThrottle != null && activeThrottle.isFenced()) {
-								ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-										.warn("Task [{}] local auto-retry skipped because throttle runtime is fenced: {}",
-												taskClient.getTask().getName(), activeThrottle.getFenceReason());
-								TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
-								if (taskClient.stop()) {
-									clearTaskCacheAfterStopped(taskClient);
-									clearTaskRetryCache(taskId);
-									closeThrottleRuntimeOnStop(taskClient.getTask(), true,
-											"Local task stopped after throttle fence: " + activeThrottle.getFenceReason());
-								}
-							} else if (activeThrottle != null && activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry()) {
-								stopTaskResource = StopTaskResource.RUN_ERROR;
-								ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-										.warn("Task [{}] cannot auto-retry because CDC log position expired: {}",
-												taskClient.getTask().getName(), activeThrottle.getLogRetentionMonitor().getExpiredReason());
-							} else {
-								TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
-								if (null != taskRetryService) {
-									TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry(taskClient.getError());
-									if (taskRetryResult.isCanRetry()) {
-										TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
-										boolean stop = taskClient.stop();
-										if (stop) {
-											TaskDto taskDto = safeQueryTaskById(taskId);
-											RetryGuardDecision guardDecision = evaluateLocalAutoRetryGuard(taskDto, activeThrottle);
-											if (guardDecision == RetryGuardDecision.PROCEED) {
-												if (taskDto != null && taskDto.getDag() == null
-														&& taskClient.getTask() != null && taskClient.getTask().getDag() != null) {
-													taskDto.setDag(taskClient.getTask().getDag());
-												}
-												ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
-												clearTaskCacheAfterStopped(taskClient);
-												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
-												long retryStartTime = System.currentTimeMillis();
-												sendStartTask(taskDto);
-												taskRetryTimeMap.put(taskId, retryStartTime);
-											} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_STOPPED) {
-												stopTaskResource = StopTaskResource.STOPPED;
-												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-														.info("Task [{}] local auto-retry skipped because task is stopping",
-																taskClient.getTask().getName());
-											} else if (guardDecision == RetryGuardDecision.ABORT_REPORT_RUN_ERROR) {
-												stopTaskResource = StopTaskResource.RUN_ERROR;
-												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-														.warn("Task [{}] local auto-retry aborted with error by throttle guard",
-																taskClient.getTask().getName());
-											} else {
-												clearTaskCacheAfterStopped(taskClient);
-												clearTaskRetryCache(taskId);
-												closeThrottleRuntimeOnStop(taskClient.getTask(), true,
-														"Local auto-retry aborted: throttle authorization or task ownership changed");
-												ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-														.warn("Task [{}] local auto-retry aborted locally because throttle authorization or task ownership changed",
-																taskClient.getTask().getName());
-											}
-										}
-									} else {
-										stopTaskResource = StopTaskResource.RUN_ERROR;
-										if (StringUtils.isNotBlank(taskRetryResult.getCantRetryReason())) {
-											ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
-													.info("Task [{}] cannot retry, reason: {}", taskClient.getTask().getName(), taskRetryResult.getCantRetryReason());
-										}
+							TaskRetryService taskRetryService = TaskRetryFactory.getInstance().getTaskRetryService(taskId).orElse(null);
+							if (null != taskRetryService) {
+								TaskRetryService.TaskRetryResult taskRetryResult = taskRetryService.canTaskRetry(taskClient.getError());
+								if (taskRetryResult.isCanRetry()) {
+									boolean stop = taskClient.stop();
+									if (stop) {
+										TaskDto taskDto = safeQueryTaskById(taskId);
+										ConnectorConstant.TASK_STATUS_GAUGE.set(2, taskId, taskClient.getTask().getName(), taskClient.getTask().getSyncType());
+										clearTaskCacheAfterStopped(taskClient);
+										ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask()).info("Resume task[{}]", taskClient.getTask().getName());
+										long retryStartTime = System.currentTimeMillis();
+										sendStartTask(taskDto);
+										taskRetryTimeMap.put(taskId, retryStartTime);
 									}
 								} else {
 									stopTaskResource = StopTaskResource.RUN_ERROR;
+									if (StringUtils.isNotBlank(taskRetryResult.getCantRetryReason())) {
+										ObsLoggerFactory.getInstance().getObsLogger(taskClient.getTask())
+												.info("Task [{}] cannot retry, reason: {}", taskClient.getTask().getName(), taskRetryResult.getCantRetryReason());
+									}
 								}
+							} else {
+								stopTaskResource = StopTaskResource.RUN_ERROR;
 							}
 						}
 						if (null != stopTaskResource) {
@@ -1110,7 +846,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 				Map.Entry<String, TaskClient<TaskDto>> entry = iterator.next();
 				TaskClient<TaskDto> taskClient = entry.getValue();
 				final String taskId = taskClient.getTask().getId().toHexString();
-				TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskId);
 				final boolean stop = taskClient.stop();
 				if (stop) {
 					// 清理必须异步、且必须在 taskLock 内登记，两点缺一不可：
@@ -1126,7 +861,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 						continue;
 					}
 					clearTaskRetryCache(taskId);
-					closeThrottleRuntimeOnStop(taskClient.getTask(), true, "Task internally stopped");
 					ObsLoggerFactory.getInstance().removeTaskLoggerMarkRemove(taskClient.getTask());
 					iterator.remove();
 				}
@@ -1228,7 +962,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		if (taskClient == null || taskClient.getTask() == null || StringUtils.isBlank(taskClient.getTask().getId().toHexString())) {
 			return true;
 		}
-		TaskThrottleRuntimeRegistry.getInstance().markTaskStopping(taskClient.getTask().getId().toHexString());
 		final boolean stop = taskClient.stop();
 		if (stop) {
 			if (stopTaskResource.equals(StopTaskResource.RUN_ERROR)) {
@@ -1413,273 +1146,7 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		if (stopTaskCallAssignApi(taskDtoTaskClient, stopped)) {
 			clearTaskCacheAfterStopped(taskDtoTaskClient);
 			clearTaskRetryCache(taskId);
-			closeThrottleRuntimeOnStop(taskDtoTaskClient.getTask(), true, "Task stopped cleanly: " + stopped);
 			ObsLoggerFactory.getInstance().removeTaskLoggerMarkRemove(taskDtoTaskClient.getTask());
-		}
-	}
-
-	public static String resolveThrottleTenantId(TaskDto taskDto, TaskThrottlePolicyDto policyDto) {
-		if (policyDto != null && policyDto.getTenantId() != null && !policyDto.getTenantId().isBlank()) {
-			return policyDto.getTenantId().trim();
-		}
-		if (taskDto != null && taskDto.getCustomId() != null && !taskDto.getCustomId().isBlank()) {
-			return taskDto.getCustomId().trim();
-		}
-		if (taskDto != null && taskDto.getUserId() != null && !taskDto.getUserId().isBlank()) {
-			return taskDto.getUserId().trim();
-		}
-		return "";
-	}
-
-	protected enum RetryGuardDecision {
-		PROCEED,
-		ABORT_LOCAL_ONLY,
-		ABORT_REPORT_STOPPED,
-		ABORT_REPORT_RUN_ERROR
-	}
-
-	protected boolean canProceedLocalAutoRetryWithThrottleGuard(TaskDto freshTaskDto, TaskThrottleRuntime activeThrottle) {
-		return evaluateLocalAutoRetryGuard(freshTaskDto, activeThrottle) == RetryGuardDecision.PROCEED;
-	}
-
-	protected RetryGuardDecision evaluateLocalAutoRetryGuard(TaskDto freshTaskDto, TaskThrottleRuntime activeThrottle) {
-		if (activeThrottle != null && activeThrottle.getLogRetentionMonitor().shouldStopAutoRetry()) {
-			return RetryGuardDecision.ABORT_REPORT_RUN_ERROR;
-		}
-		if (activeThrottle != null && activeThrottle.isFenced()) {
-			return RetryGuardDecision.ABORT_LOCAL_ONLY;
-		}
-		Map<String, Object> attrs = freshTaskDto != null ? freshTaskDto.getAttrs() : null;
-		boolean freshProtected = attrs != null && Boolean.TRUE.equals(attrs.get("throttleProtected"));
-		boolean runtimeProtected = activeThrottle != null && activeThrottle.isProtectedRun();
-		if (!freshProtected && !runtimeProtected) {
-			// Unthrottled / unprotected tasks follow baseline local retry behavior untouched.
-			return RetryGuardDecision.PROCEED;
-		}
-		if (freshTaskDto == null) {
-			return RetryGuardDecision.ABORT_LOCAL_ONLY;
-		}
-		String status = freshTaskDto.getStatus();
-		if (TaskDto.STATUS_STOPPING.equals(status)) {
-			return RetryGuardDecision.ABORT_REPORT_STOPPED;
-		}
-		if (TaskDto.STATUS_STOP.equals(status)) {
-			return RetryGuardDecision.ABORT_LOCAL_ONLY;
-		}
-		String assignedAgent = freshTaskDto.getAgentId();
-		if (assignedAgent != null && !assignedAgent.isBlank()
-				&& instanceNo != null && !instanceNo.isBlank()
-				&& !instanceNo.equals(assignedAgent)) {
-			return RetryGuardDecision.ABORT_LOCAL_ONLY;
-		}
-		if (activeThrottle != null) {
-			long localEpoch = activeThrottle.getRunKey().getRunEpoch();
-			Object freshEpochObj = attrs != null ? attrs.get("throttleRunEpoch") : null;
-			long freshEpoch = (freshEpochObj instanceof Number num) ? num.longValue() : -1L;
-			if (freshEpoch > 0L && localEpoch > 0L && freshEpoch != localEpoch) {
-				return RetryGuardDecision.ABORT_LOCAL_ONLY;
-			}
-			// Preserve active runEpoch & latest applied policy across local auto-retry (e.g. after runtime lazy activation or hot update).
-			Map<String, Object> mutableAttrs = attrs != null ? new HashMap<>(attrs) : new HashMap<>();
-			if (localEpoch > 0L) {
-				mutableAttrs.put("throttleRunEpoch", localEpoch);
-			}
-			mutableAttrs.put("throttleProtected", true);
-			TaskThrottlePolicyDto latestPolicy = activeThrottle.getLatestPolicyDto();
-			if (latestPolicy != null) {
-				mutableAttrs.put("throttlePolicy", latestPolicy);
-			}
-			freshTaskDto.setAttrs(mutableAttrs);
-		}
-		return RetryGuardDecision.PROCEED;
-	}
-
-	private void openThrottleRuntimeIfConfigured(TaskDto taskDto) {
-		if (taskDto == null || taskDto.getId() == null) {
-			return;
-		}
-		String taskId = taskDto.getId().toHexString();
-		String taskKind = taskDto.getSyncType();
-		Map<String, Object> attrs = taskDto.getAttrs();
-		TaskThrottlePolicyDto policyDto = null;
-		if (attrs != null) {
-			Object policyObj = attrs.get("throttlePolicy");
-			if (policyObj instanceof TaskThrottlePolicyDto dto) {
-				policyDto = dto;
-			} else if (policyObj instanceof Map<?, ?> policyMap) {
-				try {
-					com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper()
-							.configure(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-					policyDto = mapper.convertValue(policyMap, TaskThrottlePolicyDto.class);
-				} catch (Exception e) {
-					logger.warn("Parse throttlePolicy from task attrs failed for task {}: {}", taskDto.getId(), e.getMessage());
-				}
-			}
-		}
-		String tenantId = resolveThrottleTenantId(taskDto, policyDto);
-		TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
-		Map<String, Set<String>> topology = extractSourceToTargetTopology(taskDto);
-		if (topology.isEmpty() && taskDto.getDag() == null) {
-			topology = registry.getRunningTaskTopology(taskId);
-		}
-		registry.registerRunningTask(taskId, tenantId, taskKind, topology);
-		if (attrs == null || (!attrs.containsKey("throttlePolicy") && !attrs.containsKey("throttleRunEpoch") && !attrs.containsKey("throttleProtected"))) {
-			return;
-		}
-		long runEpoch = 1L;
-		Object epochObj = attrs.get("throttleRunEpoch");
-		if (epochObj instanceof Number num && num.longValue() >= 0L) {
-			runEpoch = num.longValue();
-		}
-		boolean protectedRun = Boolean.TRUE.equals(attrs.get("throttleProtected"));
-		TaskRunKey runKey = new TaskRunKey(tenantId, taskKind, taskId, runEpoch);
-		TaskThrottleRuntime runtime = registry.openRuntime(runKey, policyDto, protectedRun || policyDto != null);
-		if (runtime != null && !topology.isEmpty()) {
-			runtime.registerTopology(topology);
-		}
-	}
-
-	public static Map<String, Set<String>> extractSourceToTargetTopology(TaskDto taskDto) {
-		if (taskDto == null || taskDto.getDag() == null) {
-			return Collections.emptyMap();
-		}
-		DAG dag = taskDto.getDag();
-		List<Node> sources = dag.getSourceNodes();
-		List<Node> targets = dag.getTargetNodes();
-		if (CollectionUtils.isEmpty(sources) || CollectionUtils.isEmpty(targets)) {
-			return Collections.emptyMap();
-		}
-		Set<String> targetIds = new HashSet<>();
-		for (Node t : targets) {
-			if (t != null && t.getId() != null && !t.getId().isBlank()) {
-				targetIds.add(t.getId());
-			}
-		}
-		if (targetIds.isEmpty()) {
-			return Collections.emptyMap();
-		}
-		Map<String, Set<String>> adj = new HashMap<>();
-		List<Edge> edges = dag.getEdges();
-		if (CollectionUtils.isNotEmpty(edges)) {
-			for (Edge edge : edges) {
-				if (edge != null && edge.getSource() != null && edge.getTarget() != null) {
-					adj.computeIfAbsent(edge.getSource(), k -> new HashSet<>()).add(edge.getTarget());
-				}
-			}
-		}
-		Map<String, Set<String>> topology = new HashMap<>();
-		for (Node src : sources) {
-			if (src == null || src.getId() == null || src.getId().isBlank()) {
-				continue;
-			}
-			Set<String> visited = new HashSet<>();
-			Set<String> reachableTargets = new HashSet<>();
-			ArrayDeque<String> queue = new ArrayDeque<>();
-			queue.add(src.getId());
-			visited.add(src.getId());
-			while (!queue.isEmpty()) {
-				String cur = queue.poll();
-				if (targetIds.contains(cur) && !cur.equals(src.getId())) {
-					reachableTargets.add(cur);
-				}
-				for (String next : adj.getOrDefault(cur, Collections.emptySet())) {
-					if (visited.add(next)) {
-						queue.add(next);
-					}
-				}
-			}
-			if (!reachableTargets.isEmpty()) {
-				topology.put(src.getId(), Collections.unmodifiableSet(reachableTargets));
-			}
-		}
-		return Collections.unmodifiableMap(topology);
-	}
-
-	private void reportStartFailureThrottleStopEvidence(TaskDto taskDto, boolean neverExecutedWrites, String note) {
-		if (taskDto == null || taskDto.getId() == null) {
-			return;
-		}
-		String taskId = taskDto.getId().toHexString();
-		TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
-		if (registry.getActive(taskId) != null) {
-			closeThrottleRuntimeOnStop(taskDto, neverExecutedWrites, note);
-			return;
-		}
-		registry.unregisterRunningTask(taskId);
-		if (!neverExecutedWrites || agentThrottleSyncClient == null) {
-			return;
-		}
-		Map<String, Object> attrs = taskDto.getAttrs();
-		if (attrs == null || !Boolean.TRUE.equals(attrs.get("throttleProtected"))) {
-			return;
-		}
-		Object epochObj = attrs.get("throttleRunEpoch");
-		long runEpoch = (epochObj instanceof Number num) ? num.longValue() : 0L;
-		if (runEpoch <= 0L) {
-			return;
-		}
-		String currentAgentId = registry.getAgentId();
-		if (currentAgentId == null || currentAgentId.isBlank() || "unknown-agent".equals(currentAgentId)) {
-			currentAgentId = taskDto.getAgentId();
-		}
-		if (currentAgentId == null || currentAgentId.isBlank()) {
-			return;
-		}
-		long now = System.currentTimeMillis();
-		TaskThrottleStopEvidenceDto evidence = registry.signStopEvidence(TaskThrottleStopEvidenceDto.builder()
-				.tenantId(resolveThrottleTenantId(taskDto, null))
-				.taskKind(taskDto.getSyncType())
-				.taskId(taskId)
-				.oldAgentId(currentAgentId)
-				.oldRunEpoch(runEpoch)
-				.source(TaskThrottleStopEvidenceDto.SOURCE_AGENT_GRACEFUL_STOP)
-				.evidenceRef(taskId + ":" + runEpoch + "#start-abort-" + now)
-				.observedAt(now)
-				.submittedBy("agent:" + currentAgentId)
-				.processExited(false)
-				.writeSettled(true)
-				.note(note == null ? "Task failed before starting execution" : note)
-				.build());
-		try {
-			agentThrottleSyncClient.reportStopEvidence(evidence);
-		} catch (Exception e) {
-			logger.warn("Report start-failure stop evidence failed for task {}: {}", taskId, e.getMessage());
-		}
-	}
-
-	private void fenceThrottleRuntimeOnUncertainStop(TaskDto taskDto, String reason) {
-		var taskOid = taskDto != null ? taskDto.getId() : null;
-		if (taskOid == null) {
-			return;
-		}
-		String taskId = taskOid.toHexString();
-		TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
-		registry.unregisterRunningTask(taskId);
-		registry.fenceRuntime(taskId, reason);
-	}
-
-	private void closeThrottleRuntimeOnStop(TaskDto taskDto, boolean writesSettled, String note) {
-		closeThrottleRuntimeOnStop(taskDto, writesSettled, TaskThrottleRuntimeRegistry.DEFAULT_WRITER_SETTLE_TIMEOUT_MILLIS, note);
-	}
-
-	void closeThrottleRuntimeOnStop(TaskDto taskDto, boolean writesSettled, long settleTimeoutMillis, String note) {
-		if (taskDto == null || taskDto.getId() == null) {
-			return;
-		}
-		String taskId = taskDto.getId().toHexString();
-		TaskThrottleRuntimeRegistry.getInstance().unregisterRunningTask(taskId);
-		TaskThrottleStopEvidenceDto evidence = TaskThrottleRuntimeRegistry.getInstance()
-				.closeRuntime(taskId, writesSettled, settleTimeoutMillis, note);
-		if (evidence != null && writesSettled && !evidence.isWriteSettled()) {
-			logger.warn("Throttle stop evidence for task {} downgraded to writeSettled=false because active target writes did not settle within {}ms",
-					taskId, Math.max(0L, settleTimeoutMillis));
-		}
-		if (evidence != null && agentThrottleSyncClient != null) {
-			try {
-				agentThrottleSyncClient.reportStopEvidence(evidence);
-			} catch (Exception e) {
-				logger.warn("Report throttle stop evidence failed for task {}: {}", taskId, e.getMessage());
-			}
 		}
 	}
 
@@ -1816,7 +1283,6 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		logger.info("Shutting down TapdataTaskScheduler resources");
 		destroying = true;
 		startsWaitingForCacheCleanup.clear();
-		shutdownActiveThrottleRuntimesOnDestroy();
 
 		// 关闭引擎启动任务调度器
 		if (engineStartTaskScheduler != null && !engineStartTaskScheduler.isShutdown()) {
@@ -1838,37 +1304,12 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		}
 
 		// 清空队列
-		startupResumeRetryAttempts.clear();
-		engineStartPendingTaskMap.clear();
 		if (!engineStartTaskQueue.isEmpty()) {
 			logger.info("Clearing {} remaining tasks from engine start task queue", engineStartTaskQueue.size());
 			engineStartTaskQueue.clear();
 		}
 
 		logger.info("TapdataTaskScheduler resources cleanup completed");
-	}
-
-	protected void shutdownActiveThrottleRuntimesOnDestroy() {
-		try {
-			TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
-			for (String taskId : registry.getActiveTaskIds()) {
-				TaskClient<TaskDto> client = taskClientMap == null ? null : taskClientMap.get(taskId);
-				if (client != null && client.isRunning()) {
-					try {
-						registry.markTaskStopping(taskId);
-						client.stop();
-					} catch (Exception stopEx) {
-						logger.warn("Stop running task {} during scheduler shutdown failed: {}", taskId, stopEx.getMessage());
-					}
-				}
-			}
-			registry.shutdownAllActiveRuntimes(5_000L, "Engine graceful shutdown");
-			if (agentThrottleSyncClient != null) {
-				agentThrottleSyncClient.shutdownGracefully();
-			}
-		} catch (Exception ex) {
-			logger.warn("Shutdown active throttle runtimes on scheduler destroy failed: {}", ex.getMessage());
-		}
 	}
 
 	public List<TaskDto> getRunningTaskInfos() {

@@ -93,30 +93,6 @@ public class ConstructRingBufferTest {
 		Assert.assertEquals(0, iterator.getSequence());
 	}
 
-	@Test
-	@SuppressWarnings("unchecked")
-	public void testInterruptedPeekRestoresFlagAndNextDoesNotAdvanceSequence() throws Exception {
-		com.hazelcast.ringbuffer.Ringbuffer<Document> mockRb = org.mockito.Mockito.mock(com.hazelcast.ringbuffer.Ringbuffer.class);
-		org.mockito.Mockito.when(mockRb.tailSequence()).thenReturn(10L);
-		org.mockito.Mockito.when(mockRb.readOne(5L)).thenThrow(new InterruptedException("shutdown interrupt"));
-		HazelcastInstance mockHz = org.mockito.Mockito.mock(HazelcastInstance.class);
-		org.mockito.Mockito.when(mockHz.<Document>getRingbuffer("mock-rb")).thenReturn(mockRb);
-
-		ConstructRingBuffer<Document> construct = new ConstructRingBuffer<>(mockHz, "mock-rb");
-		ConstructIterator<Document> iterator = construct.find(new HashMap<String, Object>() {{
-			put(ConstructRingBuffer.SEQUENCE_KEY, 5L);
-		}});
-		try {
-			Assert.assertNull(iterator.tryNext());
-			Assert.assertTrue("InterruptedException in peek() must restore thread interrupt status",
-					Thread.currentThread().isInterrupted());
-			Assert.assertEquals("Interrupted next() must not advance sequence and masquerade as TTL eviction",
-					5L, iterator.getSequence());
-		} finally {
-			Thread.interrupted();
-		}
-	}
-
 	private Document mockDocument() {
 		return new Document("name", RandomStringUtils.randomAlphabetic(10))
 				.append("insertTs", System.currentTimeMillis())
