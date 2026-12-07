@@ -35,6 +35,7 @@ import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.dto.TmPageable;
 import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.commons.function.ThrowableConsumer;
 import com.tapdata.tm.commons.task.dto.*;
 import com.tapdata.tm.commons.metrics.MetricCons;
@@ -168,6 +169,7 @@ import com.tapdata.tm.transform.service.MetadataTransformerService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.userLog.constant.Modular;
 import com.tapdata.tm.userLog.service.UserLogService;
+import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
 import com.tapdata.tm.utils.*;
 import com.tapdata.tm.commons.util.MetaType;
 import com.tapdata.tm.worker.entity.Worker;
@@ -408,6 +410,17 @@ public class TaskServiceImpl extends TaskService{
     private AgentGroupService agentGroupService;
     private DataSourceDefinitionService dataSourceDefinitionService;
     private BatchUpChecker batchUpChecker;
+    @lombok.Setter(lombok.AccessLevel.NONE)
+    @Autowired(required = false)
+    private TaskThrottlePolicyService taskThrottlePolicyService;
+    @lombok.Setter(lombok.AccessLevel.NONE)
+    @Autowired(required = false)
+    private com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService taskThrottleExecutionGuardService;
+
+    public void setTaskThrottleExecutionGuardService(
+            com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService taskThrottleExecutionGuardService) {
+        this.taskThrottleExecutionGuardService = taskThrottleExecutionGuardService;
+    }
     private ChartViewService chartViewService;
     private TaskDashboardService taskDashboardService;
     private UserDataReportService userDataReportService;
@@ -1388,6 +1401,9 @@ public class TaskServiceImpl extends TaskService{
         //删除收集的对象
         taskCollectionObjService.deleteById(taskDto.getId());
         taskRecordService.cleanTaskRecord(taskDto.getId().toHexString());
+        if (taskThrottlePolicyService != null && taskDto.getId() != null) {
+            taskThrottlePolicyService.onTaskDeleted(taskDto.getId().toHexString());
+        }
     }
 
     /**
@@ -1540,6 +1556,9 @@ public class TaskServiceImpl extends TaskService{
             attrs.remove(HeartbeatWatchdog.CONFIG);
             attrs.remove(HeartbeatWatchdog.HEALTH);
             attrs.remove(HeartbeatWatchdog.RECOVERY);
+            attrs.remove("throttleRunEpoch");
+            attrs.remove("throttleProtected");
+            attrs.remove("throttlePolicy");
         }
         //taskDto.setTemp(null);
         if(!checkCloudTaskLimit(id,user,false)){
@@ -1552,6 +1571,9 @@ public class TaskServiceImpl extends TaskService{
         log.info("create new task, task = {}", taskDto);
         taskDto = taskService.confirmById(taskDto, user, true);
         //taskService.flushStatus(taskDto, user);
+        if (taskThrottlePolicyService != null) {
+            taskThrottlePolicyService.copyPolicy(id.toHexString(), taskDto, user);
+        }
 
         try {
             Modular modular = Modular.ofTaskSyncType(taskDto.getSyncType());
@@ -2084,9 +2106,20 @@ public class TaskServiceImpl extends TaskService{
      */
     protected Page<TaskDto> findDataCopyList(Filter filter, UserDetail userDetail) {
         Where where = filter.getWhere();
+        if (where == null) {
+            where = new Where();
+        }
 
-        Criteria criteria = new Criteria();
+        List<Criteria> andCriteriaList = new ArrayList<>();
         Criteria orToCriteria = parseOrToCriteria(where);
+        if (orToCriteria != null
+                && orToCriteria.getCriteriaObject() != null
+                && !orToCriteria.getCriteriaObject().isEmpty()) {
+            andCriteriaList.add(orToCriteria);
+        }
+
+        collectAndClausesFromWhere(where, "$and", andCriteriaList);
+        collectAndClausesFromWhere(where, "and", andCriteriaList);
 
         // Supplementary data verification status
         Object inspectResult = where.get("inspectResult");
@@ -2097,18 +2130,21 @@ public class TaskServiceImpl extends TaskService{
             List<InspectDto> inspectDtoList = inspectService.findByResult(passed);
 
             List<String> taskIdList = inspectDtoList.stream().map(InspectDto::getFlowId).filter(StringUtils::isNotBlank).distinct().collect(Collectors.toList());
-            criteria.and("_id").in(taskIdList.stream().map(ObjectId::new).collect(Collectors.toList()));
+            List<ObjectId> inspectObjectIds = taskIdList.stream().map(ObjectId::new).collect(Collectors.toList());
+            andCriteriaList.add(Criteria.where("_id").in(inspectObjectIds));
         }
 
         Query query = new Query();
         parseWhereCondition(where, query);
         parseFieldCondition(filter, query);
 
-        criteria.andOperator(orToCriteria);
-        query.addCriteria(criteria);
-			if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
-					criteria.and(USER_ID).is(userDetail.getUserId());
-			}
+        if (!andCriteriaList.isEmpty()) {
+            query.addCriteria(new Criteria().andOperator(andCriteriaList.toArray(new Criteria[0])));
+        }
+        if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
+            BaseRepository.removeFilter(USER_ID, query);
+            query.addCriteria(Criteria.where(USER_ID).is(userDetail.getUserId()));
+        }
 
         TmPageable tmPageable = new TmPageable();
         Integer page = (filter.getSkip() / filter.getLimit()) + 1;
@@ -4516,6 +4552,32 @@ public class TaskServiceImpl extends TaskService{
         return nameCriteria;
     }
 
+    private void collectAndClausesFromWhere(Where where, String key, List<Criteria> target) {
+        Object rawAnd = where.remove(key);
+        if (!(rawAnd instanceof List<?> clauses)) {
+            return;
+        }
+        for (Object item : clauses) {
+            if (item instanceof Criteria c) {
+                if (c.getCriteriaObject() != null && !c.getCriteriaObject().isEmpty()) {
+                    target.add(c);
+                }
+            } else if (item instanceof Map<?, ?> map && !map.isEmpty()) {
+                Criteria c = null;
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    if (entry.getKey() == null) {
+                        continue;
+                    }
+                    String field = String.valueOf(entry.getKey());
+                    c = c == null ? Criteria.where(field).is(entry.getValue()) : c.and(field).is(entry.getValue());
+                }
+                if (c != null) {
+                    target.add(c);
+                }
+            }
+        }
+    }
+
     /**
      * 处理 where 第一层过滤条件
      *
@@ -5306,9 +5368,18 @@ public class TaskServiceImpl extends TaskService{
         //重启的特殊处理，共享挖掘的比较多
         Field field = new Field();
         field.put(STATUS, true);
+        field.put(AGENT_ID, true);
+        field.put(ATTRS, true);
         TaskDto statusTask = findById(taskDto.getId(), field);
-        taskDto.setStatus(statusTask.getStatus());
-        taskDto.setSyncStatus(statusTask.getSyncStatus());
+        String previousStatus = statusTask == null ? null : statusTask.getStatus();
+        taskDto.setStatus(previousStatus);
+        taskDto.setSyncStatus(statusTask == null ? null : statusTask.getSyncStatus());
+        if (taskDto.getAgentId() == null && statusTask != null) {
+            taskDto.setAgentId(statusTask.getAgentId());
+        }
+        if (taskDto.getAttrs() == null && statusTask != null) {
+            taskDto.setAttrs(statusTask.getAttrs());
+        }
         if ((TaskDto.STATUS_STOP.equals(taskDto.getStatus()) || TaskDto.STATUS_STOPPING.equals(taskDto.getStatus())) && restart) {
             Update update = Update.update(RESTART_FLAG, true).set("restartUserId", user.getUserId());
             Query query = new Query(Criteria.where("_id").is(taskDto.getId()));
@@ -5333,6 +5404,16 @@ public class TaskServiceImpl extends TaskService{
             //没有更新成功，说明可能是并发操作导致
             log.info("concurrent pause operations, this operation don‘t effective, task name = {}", taskDto.getName());
             return;
+        }
+
+        if (taskThrottleExecutionGuardService != null) {
+            if (TaskDto.STATUS_WAIT_RUN.equals(previousStatus)) {
+                taskThrottleExecutionGuardService.releaseUnstartedEpochIfPresent(
+                        taskDto, "Paused while in WAIT_RUN before engine start");
+            } else {
+                taskThrottleExecutionGuardService.releaseUnmaterializedLazyEpochIfPresent(
+                        taskDto, "Paused before lazy-activated throttle runtime materialized on Agent");
+            }
         }
 
         //将状态改为暂停中，给flowengin发送暂停消息，在回调的消息中将任务改为已暂停
@@ -5626,6 +5707,19 @@ public class TaskServiceImpl extends TaskService{
     public void updateSyncProgress(ObjectId taskId, Document document) {
         document.forEach((k, v) -> {
             Criteria criteria = Criteria.where("_id").is(taskId);
+            Update update = new Update().set("attrs.syncProgress." + k, v);
+            update(new Query(criteria), update);
+        });
+    }
+
+    @Override
+    public void updateSyncProgress(ObjectId taskId, Document document, Long runEpoch) {
+        if (runEpoch == null) {
+            updateSyncProgress(taskId, document);
+            return;
+        }
+        document.forEach((k, v) -> {
+            Criteria criteria = Criteria.where("_id").is(taskId).and("attrs.throttleRunEpoch").is(runEpoch);
             Update update = new Update().set("attrs.syncProgress." + k, v);
             update(new Query(criteria), update);
         });
