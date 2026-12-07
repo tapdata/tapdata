@@ -1,8 +1,13 @@
 package com.tapdata.tm.webhook.controller;
 
+import com.tapdata.tm.Permission.service.PermissionService;
+import com.tapdata.tm.Settings.service.SettingsService;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.utils.MessageUtil;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
@@ -39,6 +44,18 @@ import java.util.Locale;
 @Slf4j
 public class WebHookController extends BaseController {
     WebHookService<WebHookInfoVo> webHookService;
+    PermissionService permissionService;
+    SettingsService settingsService;
+
+    private UserDetail requireAlarmSettingsAccess() {
+        UserDetail user = getLoginUser();
+        if (user == null || (!settingsService.isCloud()
+                && !Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(
+                        DataPermissionEnumsName.V2_ALARM_SETTINGS_MENU, user.getUserId())))) {
+            throw new BizException("NotAuthorized");
+        }
+        return user;
+    }
 
     @Operation(summary = "find all web hook info of current user")
     @GetMapping("list")
@@ -47,35 +64,40 @@ public class WebHookController extends BaseController {
     )
                                                                            @RequestParam(value = "filter", required = false) String filterJson,
                                                                            HttpServletRequest request) {
+        UserDetail user = requireAlarmSettingsAccess();
         Locale locale = WebUtils.getLocale(request);
-        return success(webHookService.list(parseFilter(filterJson), getLoginUser(), locale));
+        return success(webHookService.list(parseFilter(filterJson), user, locale));
     }
 
     @Operation(summary = "create a web hook info")
     @PostMapping("create")
     public ResponseMessage<WebHookInfoVo> create(@RequestBody WebHookInfoDto dto, HttpServletRequest request) {
+        UserDetail user = requireAlarmSettingsAccess();
         Locale locale = WebUtils.getLocale(request);
         dto.setLocale(locale);
-        return success(webHookService.create(dto, getLoginUser()));
+        return success(webHookService.create(dto, user));
     }
 
     @Operation(summary = "find web hook info by hook id")
     @GetMapping("{id}")
     public ResponseMessage<WebHookInfoVo> findWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        return success(webHookService.findWebHookByHookId(hookId, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        return success(webHookService.findWebHookByHookId(hookId, user));
     }
 
     @Operation(summary = "update web hook info")
     @PostMapping("update")
     public ResponseMessage<WebHookInfoVo> update(@RequestBody WebHookInfoDto dto) {
-        return success(webHookService.update(dto, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        return success(webHookService.update(dto, user));
     }
 
 
     @Operation(summary = "close one web hook info by hook id")
     @PostMapping("closeOne/{id}")
     public ResponseMessage<WebHookInfoVo> closeOneWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        List<WebHookInfoVo> closed = webHookService.close(new String[]{hookId}, getLoginUser());
+        UserDetail user = requireAlarmSettingsAccess();
+        List<WebHookInfoVo> closed = webHookService.close(new String[]{hookId}, user);
         if (closed.isEmpty()) {
             return success(null);
         }
@@ -85,14 +107,16 @@ public class WebHookController extends BaseController {
     @Operation(summary = "close many web hook info by hook ids")
     @PostMapping("close")
     public ResponseMessage<List<WebHookInfoVo>> closeWebHookByHookIds(@RequestParam(value = "ids") String[] ids) {
-        return success(webHookService.close(ids, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        return success(webHookService.close(ids, user));
     }
 
 
     @Operation(summary = "Re-Open one web hook info by hook id")
     @PostMapping("re-open-one/{id}")
     public ResponseMessage<WebHookInfoVo> reOpenOne(@PathVariable(value = "id") String hookId) {
-        List<WebHookInfoVo> closed = webHookService.reOpen(new String[]{hookId}, getLoginUser());
+        UserDetail user = requireAlarmSettingsAccess();
+        List<WebHookInfoVo> closed = webHookService.reOpen(new String[]{hookId}, user);
         if (closed.isEmpty()) {
             return failed("webhook.reOpen.failed");
         }
@@ -102,28 +126,32 @@ public class WebHookController extends BaseController {
     @Operation(summary = "Re-Open many web hook info by hook ids")
     @PostMapping("re-open")
     public ResponseMessage<List<WebHookInfoVo>> reOpenAll(@RequestParam(value = "ids") String[] ids) {
-        return success(webHookService.reOpen(ids, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        return success(webHookService.reOpen(ids, user));
     }
 
 
     @Operation(summary = "delete one web hook info by hook id")
     @DeleteMapping("deleteOne/{id}")
     public ResponseMessage<Void> deleteOneWebHookByHookId(@PathVariable(value = "id") String hookId) {
-        webHookService.delete(new String[]{hookId}, getLoginUser());
+        UserDetail user = requireAlarmSettingsAccess();
+        webHookService.delete(new String[]{hookId}, user);
         return success();
     }
 
     @Operation(summary = "delete many web hook info by hook ids")
     @DeleteMapping("delete")
     public ResponseMessage<Void> deleteWebHookByHookIds(@RequestParam(value = "ids") String[] ids) {
-        webHookService.delete(ids, getLoginUser());
+        UserDetail user = requireAlarmSettingsAccess();
+        webHookService.delete(ids, user);
         return success();
     }
 
     @Operation(summary = "ping test")
     @PostMapping("ping")
     public ResponseMessage<HookOneHistoryDto> ping(@RequestBody WebHookInfoDto webHookEvent) {
-        ResponseMessage<HookOneHistoryDto> success = success(webHookService.ping(webHookEvent, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        ResponseMessage<HookOneHistoryDto> success = success(webHookService.ping(webHookEvent, user));
         success.setMessage(MessageUtil.getMessage("webhook.ping.succeed"));
         return success;
     }

@@ -1,10 +1,14 @@
 package com.tapdata.tm.webhook.controller;
 
 
+import com.tapdata.tm.Permission.service.PermissionService;
+import com.tapdata.tm.Settings.service.SettingsService;
 import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.utils.MessageUtil;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
@@ -29,11 +33,14 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class WebHookControllerTest {
     WebHookController webHookController;
     WebHookService<WebHookInfoVo> webHookService;
+    PermissionService permissionService;
+    SettingsService settingsService;
     WebHookAdapterService webHookAdapter;
     WebHookHttpUtilService webHookHttpUtil;
     UserDetail user;
@@ -41,15 +48,25 @@ class WebHookControllerTest {
     @BeforeEach
     void init() {
         user = mock(UserDetail.class);
+        when(user.getUserId()).thenReturn("user-1");
         webHookController = mock(WebHookController.class);
         webHookService = mock(WebHookService.class);
+        permissionService = mock(PermissionService.class);
+        settingsService = mock(SettingsService.class);
         webHookHttpUtil = mock(WebHookHttpUtilService.class);
         webHookAdapter = mock(WebHookAdapterService.class);
 
         doCallRealMethod().when(webHookController).setWebHookService(webHookService);
+        doCallRealMethod().when(webHookController).setPermissionService(permissionService);
+        doCallRealMethod().when(webHookController).setSettingsService(settingsService);
         webHookController.setWebHookService(webHookService);
+        webHookController.setPermissionService(permissionService);
+        webHookController.setSettingsService(settingsService);
 
         when(webHookController.getLoginUser()).thenReturn(user);
+        when(settingsService.isCloud()).thenReturn(false);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_ALARM_SETTINGS_MENU, "user-1"))
+                .thenReturn(true);
     }
 
     @Test
@@ -237,6 +254,73 @@ class WebHookControllerTest {
             verify(webHookController).success(vo);
             verify(webHookService).ping(dto, user);
             verify(webHookController).ping(dto);
+        }
+    }
+
+    @Nested
+    class AccessControlTest {
+        private void assertNotAuthorized(org.junit.jupiter.api.function.Executable call) {
+            BizException ex = Assertions.assertThrows(BizException.class, call);
+            Assertions.assertEquals("NotAuthorized", ex.getErrorCode());
+        }
+
+        @Test
+        void testRejectsAllEndpointsWithoutAlarmSettingsPermission() {
+            when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_ALARM_SETTINGS_MENU, "user-1"))
+                    .thenReturn(false);
+            HttpServletRequest request = mock(HttpServletRequest.class);
+            WebHookInfoDto dto = new WebHookInfoDto();
+            String[] ids = new String[]{"id"};
+            when(webHookController.currentUserWebHookInfoList("{}", request)).thenCallRealMethod();
+            when(webHookController.create(dto, request)).thenCallRealMethod();
+            when(webHookController.findWebHookByHookId("id")).thenCallRealMethod();
+            when(webHookController.update(dto)).thenCallRealMethod();
+            when(webHookController.closeOneWebHookByHookId("id")).thenCallRealMethod();
+            when(webHookController.closeWebHookByHookIds(ids)).thenCallRealMethod();
+            when(webHookController.reOpenOne("id")).thenCallRealMethod();
+            when(webHookController.reOpenAll(ids)).thenCallRealMethod();
+            when(webHookController.deleteOneWebHookByHookId("id")).thenCallRealMethod();
+            when(webHookController.deleteWebHookByHookIds(ids)).thenCallRealMethod();
+            when(webHookController.ping(dto)).thenCallRealMethod();
+
+            try (MockedStatic<MessageUtil> mu = mockStatic(MessageUtil.class)) {
+                mu.when(() -> MessageUtil.getMessage("NotAuthorized")).thenReturn("Not authorized");
+                assertNotAuthorized(() -> webHookController.currentUserWebHookInfoList("{}", request));
+                assertNotAuthorized(() -> webHookController.create(dto, request));
+                assertNotAuthorized(() -> webHookController.findWebHookByHookId("id"));
+                assertNotAuthorized(() -> webHookController.update(dto));
+                assertNotAuthorized(() -> webHookController.closeOneWebHookByHookId("id"));
+                assertNotAuthorized(() -> webHookController.closeWebHookByHookIds(ids));
+                assertNotAuthorized(() -> webHookController.reOpenOne("id"));
+                assertNotAuthorized(() -> webHookController.reOpenAll(ids));
+                assertNotAuthorized(() -> webHookController.deleteOneWebHookByHookId("id"));
+                assertNotAuthorized(() -> webHookController.deleteWebHookByHookIds(ids));
+                assertNotAuthorized(() -> webHookController.ping(dto));
+            }
+            verifyNoInteractions(webHookService);
+        }
+
+        @Test
+        void testRejectsNullLoginUser() {
+            when(webHookController.getLoginUser()).thenReturn(null);
+            when(webHookController.findWebHookByHookId("id")).thenCallRealMethod();
+            try (MockedStatic<MessageUtil> mu = mockStatic(MessageUtil.class)) {
+                mu.when(() -> MessageUtil.getMessage("NotAuthorized")).thenReturn("Not authorized");
+                assertNotAuthorized(() -> webHookController.findWebHookByHookId("id"));
+            }
+            verifyNoInteractions(permissionService, webHookService);
+        }
+
+        @Test
+        void testAllowsCloudWithoutPermissionQuery() {
+            when(settingsService.isCloud()).thenReturn(true);
+            WebHookInfoVo vo = new WebHookInfoVo();
+            when(webHookController.success(vo)).thenReturn(mock(ResponseMessage.class));
+            when(webHookService.findWebHookByHookId("id", user)).thenReturn(vo);
+            when(webHookController.findWebHookByHookId("id")).thenCallRealMethod();
+            Assertions.assertNotNull(webHookController.findWebHookByHookId("id"));
+            verifyNoInteractions(permissionService);
+            verify(webHookService).findWebHookByHookId("id", user);
         }
     }
 
