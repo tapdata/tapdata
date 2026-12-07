@@ -1,5 +1,10 @@
 package com.tapdata.tm.userLog.service;
 
+import com.tapdata.tm.audit.AuditAction;
+import com.tapdata.tm.audit.AuditEvent;
+import com.tapdata.tm.audit.AuditEventService;
+import com.tapdata.tm.audit.AuditRequestContext;
+import com.tapdata.tm.audit.LegacyAuditMapping;
 import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.Where;
@@ -418,6 +423,72 @@ public class UserLogServiceImplTest {
             verify(repository).findAll(filter, userDetail);
             verify(repository, never()).findAll(any(Filter.class));
             verify(repository, never()).count(any(Where.class));
+        }
+    }
+
+    @Nested
+    class LogoutAuditConversion {
+        private UserLogRepository repository;
+        private AuditEventService auditEventService;
+        private UserLogServiceImpl realUserLogService;
+
+        @BeforeEach
+        void setUp() {
+            repository = mock(UserLogRepository.class);
+            auditEventService = mock(AuditEventService.class);
+            when(auditEventService.currentOperationId()).thenReturn("op-logout-test");
+            realUserLogService = new UserLogServiceImpl(repository);
+            ReflectionTestUtils.setField(realUserLogService, "userLogRepository", repository);
+            ReflectionTestUtils.setField(realUserLogService, "auditEventService", auditEventService);
+        }
+
+        @Test
+        void should_map_system_logout_to_structured_logout_action_only() {
+            assertEquals(AuditAction.LOGOUT, LegacyAuditMapping.map(Modular.SYSTEM, Operation.LOGOUT));
+            assertNull(LegacyAuditMapping.map(Modular.SYSTEM, Operation.UPDATE));
+        }
+
+        @Test
+        void should_record_structured_logout_with_user_object_for_system_logout() {
+            UserDetail userDetail = mock(UserDetail.class);
+            when(userDetail.getUserId()).thenReturn("62bc5008d4958d013d97c7a6");
+            when(userDetail.getUsername()).thenReturn("");
+            when(userDetail.getEmail()).thenReturn("admin@admin.com");
+
+            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, (String) null, "", "单会话登录挤占", false);
+
+            ArgumentCaptor<AuditEvent> eventCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+            verify(auditEventService, times(1)).record(eventCaptor.capture(), eq(userDetail));
+            verify(repository, never()).insert(any(UserLogs.class), any(UserDetail.class));
+            AuditEvent event = eventCaptor.getValue();
+            assertEquals(AuditAction.LOGOUT, event.getAction());
+            assertEquals("62bc5008d4958d013d97c7a6", event.getObjectId());
+            assertEquals("admin@admin.com", event.getObjectName());
+            assertEquals("单会话登录挤占", event.getSummary());
+        }
+
+        @Test
+        void should_skip_unauthenticated_logout_when_user_detail_is_null() {
+            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, (UserDetail) null, "");
+
+            verify(auditEventService, never()).record(any(AuditEvent.class), any());
+            verify(repository, never()).insert(any(UserLogs.class), any());
+        }
+
+        @Test
+        void should_skip_legacy_logout_when_already_in_audited_scope() {
+            AuditRequestContext context = new AuditRequestContext();
+            context.setAuditedDepth(1);
+            AuditRequestContext.set(context);
+            try {
+                UserDetail userDetail = mock(UserDetail.class);
+                realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, "");
+
+                verify(auditEventService, never()).record(any(AuditEvent.class), any());
+                verify(repository, never()).insert(any(UserLogs.class), any());
+            } finally {
+                AuditRequestContext.clear();
+            }
         }
     }
 }

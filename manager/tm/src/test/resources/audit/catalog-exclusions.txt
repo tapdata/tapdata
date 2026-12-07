@@ -171,7 +171,6 @@ com.tapdata.tm.uploadlog.controller.UploadLogController#*  # 内部回写、运�
 com.tapdata.tm.user.controller.UserController#generateToken  # 认证事件由 LoginAuditRecorder 显式记录
 com.tapdata.tm.user.controller.UserController#generatetoken  # 引擎表单方式换取 token，认证失败由 LoginAuditRecorder 显式记录
 com.tapdata.tm.user.controller.UserController#login  # 认证事件由 UserController/LoginAuditRecorder 显式记录
-com.tapdata.tm.user.controller.UserController#logout  # 由 AccessTokenService 迁移后的统一事件记录
 com.tapdata.tm.user.controller.UserController#sendValidateCode  # 引擎、API Server 或 Agent 内部上报/校验，无用户业务副作用
 com.tapdata.tm.userGroup.controller.UserGroupController#upsertByWhere  # 通用回写接口（where/upsert/replace），由引擎与内部服务调用；用户操作经已审计的专用接口
 com.tapdata.tm.userLog.controller.UserLogController#*  # 内部回写、运行数据或不在需求第 9 章目录的对象；纳入时按第 21 章发布准入评审

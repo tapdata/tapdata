@@ -1158,7 +1158,7 @@ public class TapdataTaskSchedulerTest {
 
 			taskRetryFactory = mock(TaskRetryFactory.class);
 			TaskRetryService taskRetryService = mock(TaskRetryService.class);
-			when(taskRetryService.canTaskRetry()).thenReturn(new TaskRetryService.TaskRetryResult(true));
+			when(taskRetryService.canTaskRetry(nullable(Throwable.class))).thenReturn(new TaskRetryService.TaskRetryResult(true));
 			when(taskRetryFactory.getTaskRetryService(taskId)).thenReturn(Optional.of(taskRetryService));
 		}
 

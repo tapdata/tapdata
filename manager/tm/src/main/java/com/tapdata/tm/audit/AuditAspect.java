@@ -160,7 +160,18 @@ public class AuditAspect {
 			return false;
 		}
 		try {
-			return SKIP.equals(String.valueOf(evaluate(audited.action(), jp, null)));
+			return SKIP.equals(String.valueOf(evaluate(audited.action(), jp, null, false)));
+		} catch (Exception e) {
+			return false;
+		}
+	}
+
+	private boolean isSkippedAfter(ProceedingJoinPoint jp, Audited audited, Object data) {
+		if (StringUtils.isBlank(audited.action())) {
+			return false;
+		}
+		try {
+			return SKIP.equals(String.valueOf(evaluate(audited.action(), jp, data, true)));
 		} catch (Exception e) {
 			return false;
 		}
@@ -197,6 +208,11 @@ public class AuditAspect {
 
 	private void recordResult(AuditAction action, ProceedingJoinPoint jp, Audited audited, List<String> ids, Map<String, String> names, List<String> claimed, Object result) {
 		Object data = result instanceof ResponseMessage<?> rm ? rm.getData() : result;
+		boolean failedResponse = result instanceof ResponseMessage<?> rm && !ResponseMessage.OK.equals(rm.getCode());
+		if (!failedResponse && isSkippedAfter(jp, audited, data)) {
+			unregisterPending(action, claimed, auditEventService.currentOperationId());
+			return;
+		}
 		List<String> resolvedIds = ids.isEmpty() ? safeIds(jp, audited, data) : ids;
 		if (ids.isEmpty() && resolvedIds.size() == 1 && StringUtils.isNotBlank(audited.objectName())) {
 			// 对象 ID 来自返回值（如新建）时，执行前无法预取名称，执行后再取一次
@@ -444,9 +460,14 @@ public class AuditAspect {
 	}
 
 	private Object evaluate(String expression, ProceedingJoinPoint jp, Object data) {
+		return evaluate(expression, jp, data, false);
+	}
+
+	private Object evaluate(String expression, ProceedingJoinPoint jp, Object data, boolean afterReturn) {
 		MethodSignature signature = (MethodSignature) jp.getSignature();
 		MethodBasedEvaluationContext context = new MethodBasedEvaluationContext(jp.getTarget(), signature.getMethod(), jp.getArgs(), NAMES);
 		context.setVariable("result", data);
+		context.setVariable("afterReturn", afterReturn);
 		context.setVariable("request", currentRequest());
 		return expressions.computeIfAbsent(expression, PARSER::parseExpression).getValue(context);
 	}

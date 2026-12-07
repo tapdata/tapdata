@@ -42,4 +42,65 @@ class CustomQueryToleranceContractTest {
                     () -> config("\"role\":\"compare\",\"absoluteTolerance\":\"" + value + "\""));
         }
     }
+    @Test void matchedSamplesPreserveNestedValuesThroughJavaAndJsonSerialization() throws Exception {
+        var field = new CustomQueryConfig.MatchedField();
+        field.setSourceField("amount");
+        field.setTargetField("total");
+        // AbstractList itself is not Serializable; the contract must copy containers.
+        var nested = new java.util.AbstractList<Object>() {
+            @Override
+            public Object get(int index) { return index == 0 ? null : "12345678901234567890.123450"; }
+            @Override
+            public int size() { return 2; }
+        };
+        field.setSourceValue(java.util.Map.of("items", nested));
+        field.setTargetValue(null);
+        field.setWithinTolerance(true);
+        var row = new CustomQueryConfig.MatchedRow();
+        row.setResultKey(java.util.Map.of("id", 7, "nested", nested));
+        row.setFields(List.of(field));
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.ObjectOutputStream(bytes)) {
+            output.writeObject(row);
+        }
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            assertEquals(row, input.readObject());
+        }
+        var mapper = new ObjectMapper();
+        var json = mapper.writeValueAsString(row);
+        assertEquals(row, mapper.readValue(json, CustomQueryConfig.MatchedRow.class));
+        assertTrue(mapper.readTree(json).get("fields").get(0).get("sourceValue").get("items").isArray());
+        assertNull(field.getTargetValue());
+    }
+    @Test void opaqueSampleValuesDegradeOnlyDuringJavaSerialization() throws Exception {
+        var opaque = new Object() {
+            @Override
+            public String toString() { return "connector-value"; }
+        };
+        var field = new CustomQueryConfig.MatchedField();
+        field.setSourceValue(opaque);
+        field.setTargetValue(java.util.Map.of("nested", java.util.Set.of(opaque)));
+        var row = new CustomQueryConfig.MatchedRow();
+        row.setResultKey(java.util.Map.of("array", new Object[]{opaque, null, new int[]{1, 2}},
+                "collection", new java.util.ArrayDeque<>(List.of(opaque))));
+        row.setFields(List.of(field));
+        var bytes = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.ObjectOutputStream(bytes)) {
+            output.writeObject(row);
+        }
+        try (var input = new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(bytes.toByteArray()))) {
+            var restored = (CustomQueryConfig.MatchedRow) input.readObject();
+            assertEquals("connector-value", restored.getFields().get(0).getSourceValue());
+            assertEquals(java.util.Map.of("nested", List.of("connector-value")),
+                    restored.getFields().get(0).getTargetValue());
+            var array = (Object[]) restored.getResultKey().get("array");
+            assertEquals("connector-value", array[0]);
+            assertNull(array[1]);
+            assertArrayEquals(new int[]{1, 2}, (int[]) array[2]);
+            assertEquals(List.of("connector-value"), restored.getResultKey().get("collection"));
+        }
+        // Sample collection and serialization must leave the original query values intact.
+        assertSame(opaque, field.getSourceValue());
+        assertSame(opaque, ((Object[]) row.getResultKey().get("array"))[0]);
+    }
 }

@@ -216,12 +216,20 @@ public class UserLogServiceImpl extends BaseService implements UserLogService{
         if (action == null || auditEventService == null) {
             return false;
         }
+        if (action == AuditAction.LOGOUT && !systemStart && userDetail == null) {
+            return true;
+        }
         AuditEvent event = AuditEvent.of(action, action.isAsync() ? AuditOutcome.ACCEPTED : AuditOutcome.SUCCESS);
         if (action.isAsync()) {
             event.setPhase(AuditPhase.REQUEST);
         }
         String name = LegacyAuditMapping.parameterIsSecret(modular) ? null : parameter1;
-        event.object(sourceId == null ? null : sourceId.toHexString(), name);
+        String objectId = sourceId == null ? null : sourceId.toHexString();
+        if (action == AuditAction.LOGOUT && objectId == null && StringUtils.isBlank(name) && userDetail != null) {
+            objectId = userDetail.getUserId();
+            name = StringUtils.isBlank(userDetail.getUsername()) ? userDetail.getEmail() : userDetail.getUsername();
+        }
+        event.object(objectId, name);
         if (!LegacyAuditMapping.parameterIsSecret(modular) && StringUtils.isNotBlank(parameter2)) {
             event.setSummary(parameter2);
         }
