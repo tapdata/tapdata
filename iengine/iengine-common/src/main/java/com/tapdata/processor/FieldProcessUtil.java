@@ -16,6 +16,8 @@ import com.tapdata.processor.error.FieldProcessException;
 import com.tapdata.processor.error.FieldProcessRuntimeException;
 import io.tapdata.entity.codec.impl.utils.AnyTimeToDateTime;
 import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapDateValue;
+import io.tapdata.entity.schema.value.TapTimeValue;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.alter.Alter;
 import net.sf.jsqlparser.statement.alter.AlterExpression;
@@ -29,6 +31,12 @@ import org.apache.logging.log4j.Logger;
 import java.math.BigDecimal;
 import java.text.ParseException;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -40,6 +48,15 @@ public class FieldProcessUtil {
 
 	private static final Logger logger = LogManager.getLogger(FieldProcessUtil.class);
 	private static final String CONVERT_ERROR_TEMPLATE = "Convert type %s to %s does not supported, value: %s";
+	private static final String DATE_ONLY = "DateOnly";
+	private static final String TIME_ONLY = "TimeOnly";
+	private static final DateTimeFormatter PURE_TIME_FORMAT = new DateTimeFormatterBuilder()
+			.appendPattern("HH:mm:ss")
+			.optionalStart()
+			.appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+			.optionalEnd()
+			.toFormatter(Locale.ROOT)
+			.withResolverStyle(ResolverStyle.STRICT);
 
 	private FieldProcessUtil() {
 	}
@@ -346,7 +363,15 @@ public class FieldProcessUtil {
 
 			Object value = MapUtilV2.getValueByKeyV2(data, field);
 
-			Object afterConvertValue = convertType(newDataType, dataType, value);
+			Object afterConvertValue;
+			try {
+				afterConvertValue = convertType(newDataType, dataType, value);
+			} catch (FieldProcessException e) {
+				if (DATE_ONLY.equals(newDataType) || TIME_ONLY.equals(newDataType)) {
+					throw new FieldProcessException("Cannot convert field '" + field + "' to " + newDataType, e);
+				}
+				throw e;
+			}
 
 			if (afterConvertValue == null) {
 				return;
@@ -446,6 +471,14 @@ public class FieldProcessUtil {
 		if (value == null || StringUtils.isBlank(newDataType)) {
 			return value;
 		}
+		if (DATE_ONLY.equals(newDataType)) {
+			LocalDate date = LocalDate.parse(temporalString(value, newDataType));
+			return new TapDateValue(new DateTime(date.atStartOfDay()));
+		}
+		if (TIME_ONLY.equals(newDataType)) {
+			LocalTime time = LocalTime.parse(temporalString(value, newDataType), PURE_TIME_FORMAT);
+			return new TapTimeValue(new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano())));
+		}
 		switch (newDataType.toUpperCase()) {
 			case "STRING":
 				if (value instanceof Map || value instanceof List) {
@@ -527,6 +560,13 @@ public class FieldProcessUtil {
 		}
 
 		return value;
+	}
+
+	private static String temporalString(Object value, String targetType) {
+		if (value instanceof String) {
+			return (String) value;
+		}
+		throw new FieldProcessRuntimeException(targetType + " conversion requires a string");
 	}
 
 	public static Object convert2Date(Object value) {

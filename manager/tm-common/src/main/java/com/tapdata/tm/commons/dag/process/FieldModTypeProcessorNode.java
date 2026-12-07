@@ -5,6 +5,8 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.EqField;
 import com.tapdata.tm.commons.dag.NodeType;
 import com.tapdata.tm.commons.schema.Schema;
+import io.tapdata.entity.schema.type.TapDate;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.utils.JavaTypesToTapTypes;
 import lombok.Getter;
@@ -45,7 +47,7 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
                 if (StringUtils.isBlank(operand) || "CONVERT".equalsIgnoreCase(operand)) {
                     outputSchema.getFields().forEach(field -> {
                         if (fieldName.equals(field.getFieldName())) {
-                            field.setTapType(calTapType(operation.getOperand()));
+                            field.setTapType(conversionTapType(operation.getOperand()));
                             field.setDataTypeTemp(null);
                         }
                     });
@@ -86,6 +88,16 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
         return false;
     }
 
+
+    private static String conversionTapType(String operand) {
+        if ("DateOnly".equals(operand)) {
+            return JsonUtil.toJsonUseJackson(new TapDate());
+        }
+        if ("TimeOnly".equals(operand)) {
+            return JsonUtil.toJsonUseJackson(new TapTime().withTimeZone(false));
+        }
+        return calTapType(operand);
+    }
 
     public static String calTapType(String javaType) {
         TapType tapType = JavaTypesToTapTypes.toTapType(javaType);
