@@ -1,9 +1,13 @@
 package com.tapdata.tm.webhook.controller;
 
+import com.tapdata.tm.Permission.service.PermissionService;
+import com.tapdata.tm.Settings.service.SettingsService;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
 import com.tapdata.tm.webhook.params.HistoryPageParam;
@@ -34,6 +38,18 @@ import java.util.Locale;
 @Slf4j
 public class WebHookHistoryController extends BaseController {
     WebHookHistoryService<WebHookHistoryInfoVo> webHookHistoryService;
+    PermissionService permissionService;
+    SettingsService settingsService;
+
+    private UserDetail requireAlarmSettingsAccess() {
+        UserDetail user = getLoginUser();
+        if (user == null || (!settingsService.isCloud()
+                && !Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(
+                        DataPermissionEnumsName.V2_ALARM_SETTINGS_MENU, user.getUserId())))) {
+            throw new BizException("NotAuthorized");
+        }
+        return user;
+    }
 
     @Operation(summary = "find all web hook send history of current user")
     @GetMapping("list")
@@ -41,6 +57,7 @@ public class WebHookHistoryController extends BaseController {
                                                                                   @RequestParam(value = "pageFrom") int pageFrom,
                                                                                   @RequestParam(value = "pageSize") int pageSize,
                                                                                   HttpServletRequest request) {
+        UserDetail user = requireAlarmSettingsAccess();
         HistoryPageParam pageParam = new HistoryPageParam();
         if (StringUtils.isBlank(hookId)) {
             throw new BizException("webhook.history.hook.id.error");
@@ -55,12 +72,13 @@ public class WebHookHistoryController extends BaseController {
         }
         pageParam.setPageSize(pageSize);
         Locale locale = WebUtils.getLocale(request);
-        return success(webHookHistoryService.list(pageParam, getLoginUser(), locale));
+        return success(webHookHistoryService.list(pageParam, user, locale));
     }
 
     @Operation(summary = "Re-send a history message")
     @PostMapping("re-send")
     public ResponseMessage<WebHookHistoryInfoVo> reSend(@RequestBody HookOneHistoryDto historyDto) {
-        return success(webHookHistoryService.reSend(historyDto, getLoginUser()));
+        UserDetail user = requireAlarmSettingsAccess();
+        return success(webHookHistoryService.reSend(historyDto, user));
     }
 }
