@@ -1151,6 +1151,18 @@ public class TaskThrottleRuntime {
 
         aggregator.recordAdmitted(meter, appliedVersion);
         try (ActiveWriterHandle writerHandle = trackActiveTargetWriter(targetNodeId)) {
+            if (isFenced()) {
+                if (tokenDebited) {
+                    aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
+                }
+                throw buildFencedException("Target write");
+            }
+            if (closed) {
+                if (tokenDebited) {
+                    aggregator.recordCancelledAfterDebit(phase, ThrottleDirection.OUTPUT, meter.getDmlCount(), meter.getEstimatedBytes());
+                }
+                throw new ThrottleWriteCancelledException("Target throttled write cancelled because throttle runtime is closing");
+            }
             writer.write(chunk);
             backpressureSignal.clearTargetWaiting(targetNodeId);
         } catch (Exception ex) {
@@ -1377,6 +1389,7 @@ public class TaskThrottleRuntime {
      * @return {@code true} if all tracked target writers settled to zero within the deadline.
      */
     public boolean awaitActiveWritersSettled(long timeoutMillis) {
+        this.closed = true;
         controller.shutdown();
         inFlightBudget.cancelWaiting();
         backpressureSignal.signalDrainProgress();

@@ -1504,17 +1504,22 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 			PDKInvocationMonitor.invoke(connectorNode, PDKMethod.TARGET_WRITE_RECORD,
 					pdkMethodInvoker.runnable(() -> {
 								TaskThrottleRuntime activeRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
-								if (activeRuntime != null && activeRuntime.isFenced()) {
-									TaskThrottleRuntime.ThrottleRunFencedException fencedEx =
-											activeRuntime.buildFencedException("Target write");
-									pdkMethodInvoker.cancelRetry();
-									errorHandle(fencedEx, fencedEx.getMessage());
-									throw fencedEx;
-								}
 								TARGET_THROTTLE_PRE_ADMITTED.set(Boolean.TRUE);
 								try (TaskThrottleRuntime.ActiveWriterHandle writerHandle = activeRuntime != null
 										? activeRuntime.trackActiveTargetWriter(resolveThrottleTargetNodeId())
 										: null) {
+									if (activeRuntime != null && activeRuntime.isFenced()) {
+										TaskThrottleRuntime.ThrottleRunFencedException fencedEx =
+												activeRuntime.buildFencedException("Target write");
+										pdkMethodInvoker.cancelRetry();
+										errorHandle(fencedEx, fencedEx.getMessage());
+										throw fencedEx;
+									}
+									if (activeRuntime != null && activeRuntime.isClosed()) {
+										pdkMethodInvoker.cancelRetry();
+										throw new TaskThrottleRuntime.ThrottleWriteCancelledException(
+												"Target exactly-once transaction cancelled because throttle runtime is closing");
+									}
 									try {
 										transactionBegin();
 										ensureExactlyOnceWriteRunning();

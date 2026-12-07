@@ -1659,12 +1659,21 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 	}
 
 	private void closeThrottleRuntimeOnStop(TaskDto taskDto, boolean writesSettled, String note) {
+		closeThrottleRuntimeOnStop(taskDto, writesSettled, TaskThrottleRuntimeRegistry.DEFAULT_WRITER_SETTLE_TIMEOUT_MILLIS, note);
+	}
+
+	void closeThrottleRuntimeOnStop(TaskDto taskDto, boolean writesSettled, long settleTimeoutMillis, String note) {
 		if (taskDto == null || taskDto.getId() == null) {
 			return;
 		}
 		String taskId = taskDto.getId().toHexString();
 		TaskThrottleRuntimeRegistry.getInstance().unregisterRunningTask(taskId);
-		TaskThrottleStopEvidenceDto evidence = TaskThrottleRuntimeRegistry.getInstance().closeRuntime(taskId, writesSettled, note);
+		TaskThrottleStopEvidenceDto evidence = TaskThrottleRuntimeRegistry.getInstance()
+				.closeRuntime(taskId, writesSettled, settleTimeoutMillis, note);
+		if (evidence != null && writesSettled && !evidence.isWriteSettled()) {
+			logger.warn("Throttle stop evidence for task {} downgraded to writeSettled=false because active target writes did not settle within {}ms",
+					taskId, Math.max(0L, settleTimeoutMillis));
+		}
 		if (evidence != null && agentThrottleSyncClient != null) {
 			try {
 				agentThrottleSyncClient.reportStopEvidence(evidence);

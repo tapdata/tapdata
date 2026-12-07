@@ -480,6 +480,8 @@ public class TaskThrottleRuntimeRegistry {
         }
     }
 
+    public static final long DEFAULT_WRITER_SETTLE_TIMEOUT_MILLIS = 5_000L;
+
     /**
      * Gracefully drains and closes all active runtimes on JVM/Spring shutdown, queuing signed
      * {@code AGENT_GRACEFUL_STOP} evidences and persisting them to disk if configured.
@@ -492,9 +494,8 @@ public class TaskThrottleRuntimeRegistry {
             if (runtime == null) {
                 continue;
             }
-            boolean settled = runtime.awaitActiveWritersSettled(settleTimeoutMillis);
             unregisterRunningTask(taskId);
-            TaskThrottleStopEvidenceDto ev = closeRuntime(taskId, settled, effectiveNote);
+            TaskThrottleStopEvidenceDto ev = closeRuntime(taskId, true, settleTimeoutMillis, effectiveNote);
             if (ev != null && runtime.isProtectedRun()) {
                 generated.add(ev);
             }
@@ -513,12 +514,28 @@ public class TaskThrottleRuntimeRegistry {
     }
 
     public TaskThrottleStopEvidenceDto closeRuntime(String taskId, boolean writesSettled, String note) {
+        return closeRuntime(taskId, writesSettled, DEFAULT_WRITER_SETTLE_TIMEOUT_MILLIS, note);
+    }
+
+    public TaskThrottleStopEvidenceDto closeRuntime(
+            String taskId,
+            boolean writesSettled,
+            long settleTimeoutMillis,
+            String note) {
         if (taskId == null) {
             return null;
         }
         TaskThrottleRuntime removed = activeRuntimes.remove(taskId);
         if (removed == null) {
             return null;
+        }
+        long clampedTimeout = Math.max(0L, settleTimeoutMillis);
+        boolean effectiveSettled = writesSettled && removed.awaitActiveWritersSettled(clampedTimeout);
+        String effectiveNote = note;
+        if (writesSettled && !effectiveSettled) {
+            effectiveNote = (note == null || note.isBlank())
+                    ? "Active target writes did not settle within " + clampedTimeout + "ms"
+                    : note + " (active target writes did not settle within " + clampedTimeout + "ms)";
         }
         if (!removed.isFenced() && removed.hasPendingCriticalTelemetry()) {
             List<TaskThrottleTelemetrySample> finalTelemetry = removed.snapshotAndRollTelemetry();
@@ -528,7 +545,7 @@ public class TaskThrottleRuntimeRegistry {
         }
         ThrottleAggregatorRegistry.unregister(taskId, removed.getAggregator());
         TaskThrottleStopEvidenceDto evidence = signStopEvidence(
-                removed.shutdownAndBuildStopEvidence(agentId, writesSettled, note));
+                removed.shutdownAndBuildStopEvidence(agentId, effectiveSettled, effectiveNote));
         recordSampleSeqHighWater(taskId, removed.getRunKey().getRunEpoch(), removed.getAggregator().getCurrentSampleSeq());
         if (removed.isProtectedRun()) {
             requeueStopEvidence(evidence);

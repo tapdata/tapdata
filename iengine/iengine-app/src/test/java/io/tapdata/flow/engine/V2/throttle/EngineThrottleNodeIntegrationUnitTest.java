@@ -3123,6 +3123,83 @@ class EngineThrottleNodeIntegrationUnitTest {
                 "Once all fan-out targets (tgt-a & tgt-b) ack, source lease must be fully released");
     }
 
+    @Test
+    void closeThrottleRuntimeOnStopAwaitsActiveWritersAndDowngradesUnsettledEvidence() throws Exception {
+        TaskThrottlePolicyDto policyDto = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("migrate").taskId("65f00000000000000000099e").desiredVersion(1L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(100L).build()))
+                .build();
+
+        // 1. Active writer DOES NOT finish within timeout -> writeSettled MUST be downgraded to false
+        ObjectId unsettledOid = new ObjectId("65f00000000000000000099e");
+        String unsettledId = unsettledOid.toHexString();
+        TaskThrottleRuntime unsettledRt = this.registry.openRuntime(
+                new TaskRunKey("t1", "migrate", unsettledId, 1L), policyDto, true);
+        TaskDto unsettledTask = new TaskDto();
+        unsettledTask.setId(unsettledOid);
+        unsettledTask.setSyncType("migrate");
+        TapdataTaskScheduler scheduler = new TapdataTaskScheduler();
+        AgentThrottleSyncClient syncClient = mock(AgentThrottleSyncClient.class);
+        ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", syncClient);
+        ReflectionTestUtils.setField(scheduler, "logger", org.apache.logging.log4j.LogManager.getLogger(TapdataTaskScheduler.class));
+
+        try (TaskThrottleRuntime.ActiveWriterHandle inFlight = unsettledRt.trackActiveTargetWriter("tgt-eo")) {
+            ReflectionTestUtils.invokeMethod(
+                    scheduler, "closeThrottleRuntimeOnStop", unsettledTask, true, 60L, "Task stopped cleanly: STOPPED");
+        }
+        org.mockito.ArgumentCaptor<com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto> evCap =
+                org.mockito.ArgumentCaptor.forClass(com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto.class);
+        verify(syncClient, times(1)).reportStopEvidence(evCap.capture());
+        assertFalse(evCap.getValue().isWriteSettled(),
+                "Stop evidence MUST report writeSettled=false when an active target writer is still running past timeout");
+        assertTrue(evCap.getValue().getNote().contains("did not settle"),
+                "Downgraded evidence note should explain unsettled timeout");
+        assertTrue(unsettledRt.isClosed(), "awaitActiveWritersSettled must mark runtime closed to block late writers");
+
+        // 2. Active writer finishes before timeout -> closeThrottleRuntimeOnStop waits and reports writeSettled=true
+        ObjectId settledOid = new ObjectId("65f00000000000000000099f");
+        String settledId = settledOid.toHexString();
+        TaskThrottleRuntime settledRt = this.registry.openRuntime(
+                new TaskRunKey("t1", "migrate", settledId, 2L), policyDto, true);
+        TaskDto settledTask = new TaskDto();
+        settledTask.setId(settledOid);
+        settledTask.setSyncType("migrate");
+
+        TaskThrottleRuntime.ActiveWriterHandle draining = settledRt.trackActiveTargetWriter("tgt-eo");
+        java.util.concurrent.ScheduledExecutorService releaser = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        try {
+            releaser.schedule(draining::close, 80L, TimeUnit.MILLISECONDS);
+            long startMs = System.currentTimeMillis();
+            ReflectionTestUtils.invokeMethod(
+                    scheduler, "closeThrottleRuntimeOnStop", settledTask, true, 1_500L, "Task stopped cleanly: STOPPED");
+            long elapsedMs = System.currentTimeMillis() - startMs;
+            assertTrue(elapsedMs >= 50L, "closeThrottleRuntimeOnStop should wait until draining writer finishes");
+        } finally {
+            draining.close();
+            releaser.shutdownNow();
+        }
+        verify(syncClient, times(2)).reportStopEvidence(evCap.capture());
+        assertTrue(evCap.getValue().isWriteSettled(),
+                "Stop evidence MUST report writeSettled=true once active writer completes within timeout");
+        assertFalse(settledRt.hasActiveTargetWriters());
+
+        // 3. Direct closeRuntime with no active writers reports writeSettled=true immediately
+        TaskThrottleRuntime idleRt = this.registry.openRuntime(
+                new TaskRunKey("t1", "migrate", "65f0000000000000000009a0", 1L), policyDto, true);
+        assertNotNull(idleRt);
+        com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto idleEv =
+                this.registry.closeRuntime("65f0000000000000000009a0", true, "idle stop");
+        assertNotNull(idleEv);
+        assertTrue(idleEv.isWriteSettled());
+
+        // 4. After closeRuntime marks runtime closed, late write attempts must cancel without invoking writer
+        java.util.concurrent.atomic.AtomicBoolean invoked = new java.util.concurrent.atomic.AtomicBoolean(false);
+        assertThrows(TaskThrottleRuntime.ThrottleWriteCancelledException.class, () ->
+                idleRt.executeTargetWriteChunked("tgt-eo", "ep-1", ThrottlePhase.CDC, insertEvents(1),
+                        e -> ((TapRecordEvent) e).getTableId(), false, () -> false, chunk -> invoked.set(true)));
+        assertFalse(invoked.get(), "Closed runtime must never execute target writer callback");
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);
