@@ -2,6 +2,8 @@ package com.tapdata.processor;
 
 import com.tapdata.entity.FieldProcess;
 import com.tapdata.processor.error.FieldProcessException;
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
@@ -12,6 +14,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.internal.verification.Times;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.function.Function;
 
@@ -19,6 +24,7 @@ import static com.tapdata.processor.FieldProcessUtil.fieldProcess;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -48,12 +54,54 @@ public class FieldProcessUtilTest {
         }
 
         @Test
+        @DisplayName("原生 date 和 time(7) 字段通过节点解码后可以转换")
+        void convertsTypedSourceValues() throws Exception {
+            LocalDate sourceDate = LocalDate.of(2022, 1, 5);
+            LocalTime sourceTime = LocalTime.of(23, 59, 59, 123_456_700);
+            Map<String, Object> record = new HashMap<>();
+            record.put("a2", new TapDateValue(new DateTime(sourceDate.atStartOfDay())));
+            record.put("a3", new TapTimeValue(new DateTime(sourceTime.atDate(LocalDate.ofEpochDay(0)))));
+            TapCodecsFilterManager.create(TapCodecsRegistry.create()).transformFromTapValueMap(record);
+            assertInstanceOf(DateTime.class, record.get("a2"));
+            assertInstanceOf(DateTime.class, record.get("a3"));
+
+            FieldProcess dateConversion = conversion("a2", "DateOnly");
+            dateConversion.setOriginalDataType("date");
+            FieldProcess timeConversion = conversion("a3", "TimeOnly");
+            timeConversion.setOriginalDataType("time(7)");
+            fieldProcess(record, List.of(dateConversion, timeConversion));
+
+            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("a2"));
+            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("a3"));
+            assertEquals(sourceDate.atStartOfDay(), date.getValue().toLocalDateTime());
+            assertEquals(sourceTime, time.getValue().toLocalDateTime().toLocalTime());
+            assertNull(time.getValue().getTimeZone());
+        }
+
+        @Test
+        @DisplayName("从带偏移的日期时间取原值的日期和钟表时间")
+        void extractsLocalPartsFromZonedDateTime() throws Exception {
+            LocalDateTime source = LocalDateTime.of(2024, 2, 29, 23, 59, 58, 987_654_321);
+            DateTime value = new DateTime(source.atZone(ZoneOffset.ofHours(-8)));
+            Map<String, Object> record = new HashMap<>(Map.of("date", value, "time", value));
+
+            fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
+
+            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("date"));
+            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("time"));
+            assertEquals(source.toLocalDate().atStartOfDay(), date.getValue().toLocalDateTime());
+            assertEquals(source.toLocalTime(), time.getValue().toLocalDateTime().toLocalTime());
+        }
+
+        @Test
         @DisplayName("纯日期及纯时间拒绝非法值，并指明转换字段")
         void rejectsInvalidDateOrTimeWithFieldName() {
             assertInvalid("DateOnly", "2023-02-29");
             assertInvalid("TimeOnly", "24:00:00");
             assertInvalid("TimeOnly", "12:34");
             assertInvalid("TimeOnly", "");
+            assertInvalid("DateOnly", new DateTime("0000-00-00", DateTime.DATE_TYPE));
+            assertInvalid("TimeOnly", 123);
         }
 
         @Test
@@ -65,7 +113,7 @@ public class FieldProcessUtilTest {
             assertEquals(Collections.singletonMap("date", null), record);
         }
 
-        private void assertInvalid(String type, String value) {
+        private void assertInvalid(String type, Object value) {
             Map<String, Object> record = new HashMap<>();
             record.put("csv_value", value);
             FieldProcessException failure = assertThrows(FieldProcessException.class,

@@ -32,6 +32,7 @@ import java.math.BigDecimal;
 import java.text.ParseException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -472,11 +473,15 @@ public class FieldProcessUtil {
 			return value;
 		}
 		if (DATE_ONLY.equals(newDataType)) {
-			LocalDate date = LocalDate.parse(temporalString(value, newDataType));
+			LocalDate date = value instanceof DateTime
+					? temporalLocalDateTime((DateTime) value, newDataType).toLocalDate()
+					: LocalDate.parse(temporalString(value, newDataType));
 			return new TapDateValue(new DateTime(date.atStartOfDay()));
 		}
 		if (TIME_ONLY.equals(newDataType)) {
-			LocalTime time = LocalTime.parse(temporalString(value, newDataType), PURE_TIME_FORMAT);
+			LocalTime time = value instanceof DateTime
+					? temporalLocalDateTime((DateTime) value, newDataType).toLocalTime()
+					: LocalTime.parse(temporalString(value, newDataType), PURE_TIME_FORMAT);
 			return new TapTimeValue(new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano())));
 		}
 		switch (newDataType.toUpperCase()) {
@@ -562,11 +567,18 @@ public class FieldProcessUtil {
 		return value;
 	}
 
+	private static LocalDateTime temporalLocalDateTime(DateTime value, String targetType) {
+		if (value.isContainsIllegal() || value.getSeconds() == null || value.getNano() == null) {
+			throw new FieldProcessRuntimeException("Cannot convert an invalid DateTime to " + targetType);
+		}
+		return value.toLocalDateTime();
+	}
+
 	private static String temporalString(Object value, String targetType) {
 		if (value instanceof String) {
 			return (String) value;
 		}
-		throw new FieldProcessRuntimeException(targetType + " conversion requires a string");
+		throw new FieldProcessRuntimeException(targetType + " conversion requires a string or a DateTime value");
 	}
 
 	public static Object convert2Date(Object value) {
