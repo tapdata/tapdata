@@ -19,6 +19,8 @@ import com.tapdata.processor.ProcessorUtil;
 import com.tapdata.processor.ScriptConnection;
 import com.tapdata.processor.ScriptUtil;
 import com.tapdata.processor.constant.JSEngineEnum;
+import com.tapdata.tm.commons.dag.process.TemporalConversionType;
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.indices.IndicesUtil;
@@ -53,6 +55,8 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 
 	private List<FieldProcess> fieldProcesses;
 	private boolean convertsToDateOrTimeOnly;
+	private boolean requiresOutputTimeSchema;
+	private final Function<String, Map<String, TapField>> outputFieldsForTable;
 
 	private List<FieldScript> fieldScripts;
 
@@ -72,11 +76,16 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 	private Set<String> rollbackRemoveFields;
 
 	public FieldDataFlowProcessor() {
-		this.fieldScriptEngine = new ConcurrentHashMap<>();
+		this(false);
 	}
 
 	public FieldDataFlowProcessor(boolean deleteAllFields) {
+		this(deleteAllFields, null);
+	}
+
+	public FieldDataFlowProcessor(boolean deleteAllFields, Function<String, Map<String, TapField>> outputFieldsForTable) {
 		this.deleteAllFields = deleteAllFields;
+		this.outputFieldsForTable = outputFieldsForTable;
 		this.fieldScriptEngine = new ConcurrentHashMap<>();
 	}
 
@@ -89,6 +98,10 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 		this.cloneFieldProcesses = stage.getField_process();
 		this.convertsToDateOrTimeOnly = CollectionUtils.isNotEmpty(fieldProcesses)
 				&& fieldProcesses.stream().anyMatch(FieldProcessUtil::isPureTemporalConversion);
+		this.requiresOutputTimeSchema = outputFieldsForTable != null && convertsToDateOrTimeOnly
+				&& fieldProcesses.stream().anyMatch(operation ->
+				FieldProcess.FieldOp.fromOperation(operation.getOp()) == FieldProcess.FieldOp.OP_CONVERT
+						&& TemporalConversionType.fromKey(operation.getOperand()) == TemporalConversionType.TIME_ONLY);
 		if (CollectionUtils.isNotEmpty(fieldProcesses)) {
 			FieldProcessUtil.sortFieldProcess(fieldProcesses);
 		}
@@ -148,16 +161,17 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 				record = new HashMap<>();
 			}
 			if (fieldProcesses != null) {
+				Map<String, TapField> outputFields = requiresOutputTimeSchema ? outputFieldsForTable.apply(message.getTableName()) : null;
 				// field process may cause field name change, so we should call for both after and before
 				// so that it cat be get by mapping
 				Map<String, Object> before = message.getBefore();
 				if (MapUtils.isNotEmpty(before)) {
-					FieldProcessUtil.fieldProcess(before, fieldProcesses, rollbackRemoveFields, deleteAllFields);
+					FieldProcessUtil.fieldProcess(before, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
 					message.setBefore(before);
 				}
 				Map<String, Object> after = message.getAfter();
 				if (MapUtils.isNotEmpty(after)) {
-					FieldProcessUtil.fieldProcess(after, fieldProcesses, rollbackRemoveFields, deleteAllFields);
+					FieldProcessUtil.fieldProcess(after, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
 					message.setAfter(after);
 				}
 				if (MapUtils.isNotEmpty(before)){

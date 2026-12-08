@@ -18,6 +18,7 @@ import io.tapdata.entity.codec.ToTapValueCodec;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
+import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapValue;
@@ -278,8 +279,8 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 				}
 				stage.setScripts(fieldScripts);
 				stage.setOperations(fieldProcesses);
-				if (node instanceof FieldRenameProcessorNode) {
-					dataFlowProcessor = new FieldDataFlowProcessor();
+				if (node instanceof FieldModTypeProcessorNode) {
+					dataFlowProcessor = new FieldDataFlowProcessor(false, this::outputFieldsForTable);
 				} else if (node instanceof FieldAddDelProcessorNode) {
 					dataFlowProcessor = new FieldDataFlowProcessor(((FieldAddDelProcessorNode) node).isDeleteAllFields());
 				} else {
@@ -299,6 +300,16 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 		}
 
 		return dataFlowProcessor;
+	}
+
+	private Map<String, TapField> outputFieldsForTable(String tableName) {
+		TapTableMap<String, TapTable> tables = processorBaseContext.getTapTableMap();
+		if (tables == null) {
+			return null;
+		}
+		String tableId = getProcessResult(tableName).getTableId();
+		TapTable table = tables.get(tableId == null ? getNode().getId() : tableId);
+		return table == null ? null : table.getNameFieldMap();
 	}
 
 	@Override

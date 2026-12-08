@@ -17,6 +17,8 @@ import com.tapdata.processor.error.FieldProcessException;
 import com.tapdata.processor.error.FieldProcessRuntimeException;
 import com.tapdata.tm.commons.dag.process.TemporalConversionType;
 import io.tapdata.entity.codec.impl.utils.AnyTimeToDateTime;
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
@@ -71,6 +73,12 @@ public class FieldProcessUtil {
 	}
 
 	public static void fieldProcess(Map<String, Object> data, List<FieldProcess> fieldsProcess, Set<String> rollbackRemoveFields, boolean deleteAllFields) throws Exception {
+		fieldProcess(data, fieldsProcess, rollbackRemoveFields, deleteAllFields, null);
+	}
+
+	public static void fieldProcess(Map<String, Object> data, List<FieldProcess> fieldsProcess,
+									Set<String> rollbackRemoveFields, boolean deleteAllFields,
+									Map<String, TapField> outputFields) throws Exception {
 		// 记录字段改名的隐射关系
 		Map<String, String> renameMapping = new HashMap<>();
 
@@ -94,7 +102,7 @@ public class FieldProcessUtil {
 			switch (fieldOp) {
 				case OP_CONVERT:
 
-					convertDataTypeProcess(data, process, renameMapping);
+					convertDataTypeProcess(data, process, renameMapping, outputFields);
 					break;
 
 				case OP_REMOVE:
@@ -354,7 +362,7 @@ public class FieldProcessUtil {
 	}
 
 	private static void convertDataTypeProcess(Map<String, Object> data, FieldProcess fieldProcess,
-											  Map<String, String> renameMapping) throws Exception {
+											  Map<String, String> renameMapping, Map<String, TapField> outputFields) throws Exception {
 
 		if (MapUtils.isNotEmpty(data)) {
 			String field = fieldProcess.getField();
@@ -370,9 +378,10 @@ public class FieldProcessUtil {
 
 			String newDataType = fieldProcess.getOperand();
 			TemporalConversionType temporalType = TemporalConversionType.fromKey(newDataType);
+			TapTime zonedTimeType = temporalType == TemporalConversionType.TIME_ONLY ? getZonedTimeType(outputFields, field) : null;
 			Object afterConvertValue;
 			try {
-				afterConvertValue = convertType(newDataType, fieldProcess.getOriginalDataType(), value, temporalType);
+				afterConvertValue = convertType(newDataType, fieldProcess.getOriginalDataType(), value, temporalType, zonedTimeType);
 			} catch (FieldProcessException e) {
 				if (temporalType != null) {
 					throw new FieldProcessException("Cannot convert field '" + field + "' to " + temporalType.getDisplayName(), e);
@@ -440,13 +449,13 @@ public class FieldProcessUtil {
 	}
 
 	private static Object convertType(String newDataType, String dataType, Object value,
-									  TemporalConversionType temporalType) throws FieldProcessException {
+									  TemporalConversionType temporalType, TapTime zonedTimeType) throws FieldProcessException {
 		try {
 			if (value instanceof TapList list) {
-				convertTapList(list, newDataType, temporalType);
+				convertTapList(list, newDataType, temporalType, zonedTimeType);
 				return value;
 			}
-			Object converted = convert(value, newDataType, temporalType);
+			Object converted = convert(value, newDataType, temporalType, zonedTimeType);
 			return converted == null && temporalType == null ? value : converted;
 		} catch (Exception e) {
 			TemporalConversionType sourceType = TemporalConversionType.fromKey(dataType);
@@ -458,7 +467,7 @@ public class FieldProcessUtil {
 		}
 	}
 
-	private static void convertTapList(TapList value, String newDataType, TemporalConversionType temporalType) {
+	private static void convertTapList(TapList value, String newDataType, TemporalConversionType temporalType, TapTime zonedTimeType) {
 		if (CollectionUtils.isEmpty(value) || StringUtils.isBlank(newDataType)) {
 			return;
 		}
@@ -466,19 +475,19 @@ public class FieldProcessUtil {
 		for (int i = 0; i < value.size(); i++) {
 			Object tapValue = value.getValue(i);
 			if (tapValue instanceof TapList) {
-				convertTapList((TapList) tapValue, newDataType, temporalType);
+				convertTapList((TapList) tapValue, newDataType, temporalType, zonedTimeType);
 			} else {
-				tapValue = convert(tapValue, newDataType, temporalType);
+				tapValue = convert(tapValue, newDataType, temporalType, zonedTimeType);
 				value.setValue(i, tapValue);
 			}
 		}
 	}
 
 	protected static Object convert(Object value, String newDataType) {
-		return convert(value, newDataType, TemporalConversionType.fromKey(newDataType));
+		return convert(value, newDataType, TemporalConversionType.fromKey(newDataType), null);
 	}
 
-	private static Object convert(Object value, String newDataType, TemporalConversionType temporalType) {
+	private static Object convert(Object value, String newDataType, TemporalConversionType temporalType, TapTime zonedTimeType) {
 		if (value == null || StringUtils.isBlank(newDataType)) {
 			return value;
 		}
@@ -492,7 +501,13 @@ public class FieldProcessUtil {
 			}
 			return switch (temporalType) {
 				case DATE_ONLY -> new TapDateValue(convertDateOnly(value, temporalType));
-				case TIME_ONLY -> new TapTimeValue(convertTimeOnly(value, temporalType));
+				case TIME_ONLY -> {
+					TapTimeValue time = new TapTimeValue(convertTimeOnly(value, temporalType, zonedTimeType != null));
+					if (zonedTimeType != null) {
+						time.setTapType(zonedTimeType);
+					}
+					yield time;
+				}
 			};
 		}
 		switch (newDataType.toUpperCase()) {
@@ -583,6 +598,15 @@ public class FieldProcessUtil {
 				&& TemporalConversionType.fromKey(operation.getOperand()) != null;
 	}
 
+	private static TapTime getZonedTimeType(Map<String, TapField> outputFields, String field) {
+		TapField outputField = outputFields == null ? null : outputFields.get(field);
+		if (outputField != null && outputField.getTapType() instanceof TapTime time
+				&& Boolean.TRUE.equals(time.getWithTimeZone())) {
+			return time;
+		}
+		return null;
+	}
+
 	private static DateTime convertDateOnly(Object value, TemporalConversionType temporalType) {
 		if (value instanceof DateTime dateTime) {
 			return dateTime.isContainsIllegal() ? dateTime
@@ -599,13 +623,16 @@ public class FieldProcessUtil {
 		}
 	}
 
-	private static DateTime convertTimeOnly(Object value, TemporalConversionType temporalType) {
+	private static DateTime convertTimeOnly(Object value, TemporalConversionType temporalType, boolean preserveTimeZone) {
 		LocalTime time;
 		if (value instanceof DateTime dateTime) {
 			if (dateTime.isContainsIllegal()) {
 				return dateTime;
 			}
 			time = temporalLocalDateTime(dateTime, temporalType).toLocalTime();
+			if (preserveTimeZone && dateTime.getTimeZone() != null) {
+				return dateTime;
+			}
 		} else {
 			String text = temporalString(value, temporalType);
 			try {

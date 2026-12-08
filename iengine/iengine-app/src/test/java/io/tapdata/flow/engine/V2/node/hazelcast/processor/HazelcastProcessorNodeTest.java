@@ -14,8 +14,11 @@ import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.entity.task.context.ProcessorBaseContext;
 import com.tapdata.processor.FieldProcessor;
 import com.tapdata.processor.dataflow.DataFlowProcessor;
+import com.tapdata.processor.dataflow.FieldDataFlowProcessor;
+import com.tapdata.processor.dataflow.ProcessorContext;
 import com.tapdata.processor.dataflow.RowFilterProcessor;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.process.FieldModTypeProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.ProcessorNode;
@@ -25,6 +28,9 @@ import io.tapdata.MockTaskUtil;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.TapLogger;
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
@@ -32,6 +38,7 @@ import io.tapdata.error.TaskProcessorExCode_11;
 import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
 import io.tapdata.observable.logging.ObsLogger;
+import io.tapdata.schema.TapTableMap;
 import lombok.SneakyThrows;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +51,8 @@ import org.mockito.internal.verification.Times;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.File;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -63,6 +72,54 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 	@SneakyThrows
 	void setUp() {
 		hazelcastProcessorNode = spy(new HazelcastProcessorNode(dataProcessorContext));
+	}
+
+	@Test
+	void preservesNativeTimeZoneAccordingToOutputSchema() throws Exception {
+		FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+		node.setId("conversion");
+		node.setOperations(List.of(timeConversion("zoned"), timeConversion("plain")));
+		DataProcessorContext context = mock(DataProcessorContext.class);
+		doReturn(node).when(context).getNode();
+		when(context.getTaskDto()).thenReturn(new TaskDto());
+		TapTableMap<String, TapTable> tables = mock(TapTableMap.class);
+		TapTable table = new TapTable("conversion");
+		table.add(new TapField("zoned", "time with time zone").tapType(new TapTime().withTimeZone(true)));
+		table.add(new TapField("plain", "time").tapType(new TapTime().withTimeZone(false)));
+		when(tables.get("conversion")).thenReturn(table);
+		when(context.getTapTableMap()).thenReturn(tables);
+		Stage stage = new Stage();
+		FieldDataFlowProcessor processor = assertInstanceOf(FieldDataFlowProcessor.class,
+				new HazelcastProcessorNode(context).createDataFlowProcessor(node, stage));
+		processor.initialize(mock(ProcessorContext.class), stage);
+		DateTime sourceTime = new DateTime(LocalDateTime.of(2024, 2, 29, 3, 4, 5, 123_456_000)
+				.atZone(ZoneOffset.ofHoursMinutes(5, 30)));
+		MessageEntity input = new MessageEntity();
+		input.setOp("u");
+		input.setTableName("source");
+		input.setBefore(new HashMap<>(Map.of("zoned", sourceTime)));
+		input.setAfter(new HashMap<>(Map.of("zoned", sourceTime, "plain", sourceTime)));
+
+		MessageEntity output = processor.process(input);
+
+		TapTimeValue before = assertInstanceOf(TapTimeValue.class, output.getBefore().get("zoned"));
+		TapTimeValue after = assertInstanceOf(TapTimeValue.class, output.getAfter().get("zoned"));
+		assertSame(sourceTime, before.getValue());
+		assertSame(sourceTime, after.getValue());
+		assertEquals(ZoneOffset.ofHoursMinutes(5, 30), after.getValue().zoneOffset());
+		assertEquals(123_456_000, after.getValue().getNano());
+		assertEquals(Boolean.TRUE, after.getTapType().getWithTimeZone());
+		TapTimeValue plain = assertInstanceOf(TapTimeValue.class, output.getAfter().get("plain"));
+		assertNull(plain.getValue().getTimeZone());
+		assertEquals(sourceTime.toLocalDateTime().toLocalTime(), plain.getValue().toLocalDateTime().toLocalTime());
+	}
+
+	private static FieldProcessorNode.Operation timeConversion(String field) {
+		FieldProcessorNode.Operation operation = new FieldProcessorNode.Operation();
+		operation.setField(field);
+		operation.setOp("CONVERT");
+		operation.setOperand("TimeOnly");
+		return operation;
 	}
 
 	@Test
