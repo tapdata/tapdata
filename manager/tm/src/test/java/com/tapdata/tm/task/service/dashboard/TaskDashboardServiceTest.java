@@ -13,6 +13,8 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import com.tapdata.tm.monitor.vo.TaskMetricsTrendVo;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.chart.ChartViewService;
 import com.tapdata.tm.task.vo.TaskDashboardVo;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiRequestTrend;
@@ -61,22 +63,31 @@ class TaskDashboardServiceTest {
     private MeasurementServiceV2 measurementServiceV2;
     private DataSourceService dataSourceService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
+    private ModuleAccess moduleAccess;
     private UserDetail user;
 
     @BeforeEach
     void init() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(helper.check(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
         taskDashboardService = mock(TaskDashboardService.class);
         chartViewService = mock(ChartViewService.class);
         measurementServiceV2 = mock(MeasurementServiceV2.class);
         dataSourceService = mock(DataSourceService.class);
         apiMetricsChartQuery = mock(ApiMetricsChartQuery.class);
+        moduleAccess = mock(ModuleAccess.class);
         user = mock(UserDetail.class);
 
         ReflectionTestUtils.setField(taskDashboardService, "chartViewService", chartViewService);
         ReflectionTestUtils.setField(taskDashboardService, "measurementServiceV2", measurementServiceV2);
         ReflectionTestUtils.setField(taskDashboardService, "dataSourceService", dataSourceService);
         ReflectionTestUtils.setField(taskDashboardService, "apiMetricsChartQuery", apiMetricsChartQuery);
+        ReflectionTestUtils.setField(taskDashboardService, "moduleAccess", moduleAccess);
         ReflectionTestUtils.setField(taskDashboardService, "clock", Clock.fixed(Instant.ofEpochSecond(720_000_000L), ZoneOffset.UTC));
+        when(moduleAccess.allowed(any(), eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(true);
+        when(moduleAccess.allData(any(), eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(false);
 
         when(taskDashboardService.dashboard(any(UserDetail.class), any(), any(), any(), any())).thenCallRealMethod();
         when(taskDashboardService.dashboard(any(UserDetail.class), any(), any(), any(), any(), any(), any(), any(), any())).thenCallRealMethod();

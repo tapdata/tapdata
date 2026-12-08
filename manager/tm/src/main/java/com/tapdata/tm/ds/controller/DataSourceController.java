@@ -211,14 +211,7 @@ public class DataSourceController extends BaseController {
             }
         }
 
-        UserDetail userDetail;
-        if (filter.getWhere().containsKey("_id") && filter.getWhere().get("_id") instanceof String) {
-            DataSourceConnectionDto connectionDto = dataSourceService.findById(toObjectId(filter.getWhere().get("_id").toString()), "userId");
-            Assert.notNull(connectionDto, "connection is null");
-            userDetail = userService.loadUserById(MongoUtils.toObjectId(connectionDto.getUserId()));
-        } else {
-            userDetail = getLoginUser();
-        }
+        UserDetail userDetail = getLoginUser();
 
 			final NoSchemaFilter finalFilter = filter;
 			final Boolean finalNoSchema = noSchema;
@@ -256,9 +249,12 @@ public class DataSourceController extends BaseController {
         }
 
         //隐藏密码
-        List<DataSourceConnectionDto> dataSourceConnectionDtoList = dataSourceService.findAll(filter.getWhere(), getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        Where finalWhere = filter.getWhere();
+        List<DataSourceConnectionDto> dataSourceConnectionDtoList = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.findAll(finalWhere, userDetail));
         List<AllDataSourceConnectionVo> allDataSourceConnectionVoList = BeanUtil.deepCloneList(dataSourceConnectionDtoList, AllDataSourceConnectionVo.class);
-        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, getLoginUser());
+        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, userDetail);
         return success(allDataSourceConnectionVoList);
     }
 
@@ -286,7 +282,10 @@ public class DataSourceController extends BaseController {
             where.put("createType", createTypeMap);
         }
 
-        return success(dataSourceService.listAll(filter, getLoginUser()));
+        UserDetail userDetail = getLoginUser();
+        NoSchemaFilter finalFilter = filter;
+        return success(DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.listAll(finalFilter, userDetail)));
     }
 
     /**
@@ -457,7 +456,9 @@ public class DataSourceController extends BaseController {
         createTypeMap.put("$ne", CreateTypeEnum.System);
         where.put("createType", createTypeMap);
 
-        long count = dataSourceService.count(where, getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        long count = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.count(where, userDetail));
 
 
         HashMap<String, Long> returnMap = new HashMap<>();
@@ -495,7 +496,11 @@ public class DataSourceController extends BaseController {
             noSchema = (schema == null);
         }
 
-        return success(dataSourceService.findOne(filter, getLoginUser(), noSchema));
+        UserDetail userDetail = getLoginUser();
+        NoSchemaFilter finalFilter = filter;
+        boolean finalNoSchema = noSchema;
+        return success(DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.findOne(finalFilter, userDetail, finalNoSchema)));
     }
 
     /**

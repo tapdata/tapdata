@@ -15,8 +15,11 @@ import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
 import com.tapdata.tm.userLog.constant.Modular;
 import com.tapdata.tm.userLog.service.UserLogService;
 import com.tapdata.tm.utils.MongoUtils;
@@ -86,6 +89,59 @@ public class WorkerController extends BaseController {
     private WorkerService workerService;
     @Autowired
     private PermissionService permissionService;
+    @Autowired(required = false)
+    private ObjectAccessGuard objectAccessGuard;
+
+    private void requireClusterViewOrApiServerStatus(Filter filter) {
+        UserDetail user = getLoginUser();
+        if (settingsService != null && settingsService.isCloud()) {
+            return;
+        }
+        if (user != null && user.isRoot()) {
+            return;
+        }
+        if (user != null && permissionService != null
+                && (hasPermission(user, DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT)
+                || hasPermission(user, DataPermissionEnumsName.V2_DASHBOARD)
+                || (isApiServerStatusQuery(filter)
+                && (hasPermission(user, "v2_data-server-list")
+                || hasPermission(user, "v2_api-servers")
+                || hasPermission(user, DataPermissionEnumsName.V2_API_MONITOR))))) {
+            return;
+        }
+        throw new BizException("NotAuthorized");
+    }
+
+    private boolean hasPermission(UserDetail user, String code) {
+        return Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(code, user.getUserId()));
+    }
+
+    private boolean isApiServerStatusQuery(Filter filter) {
+        if (filter == null || filter.getWhere() == null || filter.getFields() == null) {
+            return false;
+        }
+        return "api-server".equals(filter.getWhere().get("worker_type"))
+                && filter.getFields().size() == 1
+                && Boolean.TRUE.equals(filter.getFields().get("worker_status"));
+    }
+
+    private void requireClusterView() {
+        requireClusterViewOrApiServerStatus(null);
+    }
+
+    private void requireClusterOperation() {
+        UserDetail user = getLoginUser();
+        if (settingsService != null && settingsService.isCloud()) {
+            return;
+        }
+        if (user != null && user.isRoot()) {
+            return;
+        }
+        if (user == null || permissionService == null
+                || !hasPermission(user, DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION)) {
+            throw new BizException("NotAuthorized");
+        }
+    }
 
     public WorkerController(WorkerService workerService, UserLogService userLogService, SettingsService settingsService) {
         this.workerService = workerService;
@@ -101,6 +157,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Create a new instance of the model and persist it into the data source")
     @PostMapping
     public ResponseMessage<WorkerDto> save(@RequestBody WorkerDto worker) {
+        requireClusterOperation();
         worker.setId(null);
         return success(workerService.save(worker, getLoginUser()));
     }
@@ -129,6 +186,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Patch an existing model instance or insert a new one into the data source")
     @PatchMapping()
     public ResponseMessage<WorkerDto> update(@RequestBody WorkerDto worker) {
+        requireClusterOperation();
         updateWorker(worker);
         return success(workerService.save(worker, getLoginUser()));
     }
@@ -150,6 +208,7 @@ public class WorkerController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
+        requireClusterViewOrApiServerStatus(filter);
         Where where=filter.getWhere();
         Map<String,Object> pingTime= (Map) where.get("ping_time");
         //todo 前端参数不好，这里待优化
@@ -191,6 +250,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Replace an existing model instance or insert a new one into the data source")
     @PutMapping
     public ResponseMessage<WorkerDto> put(@RequestBody WorkerDto worker) {
+        requireClusterOperation();
         updateWorker(worker);
         return success(workerService.replaceOrInsert(worker, getLoginUser()));
     }
@@ -203,6 +263,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Check whether a model instance exists in the data source")
     @RequestMapping(value = "{id}", method = RequestMethod.HEAD)
     public ResponseMessage<HashMap<String, Boolean>> checkById(@PathVariable("id") String id) {
+        requireClusterView();
         long count = workerService.count(Where.where("_id", MongoUtils.toObjectId(id)), getLoginUser());
         HashMap<String, Boolean> existsValue = new HashMap<>();
         existsValue.put("exists", count > 0);
@@ -217,6 +278,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Patch attributes for a model instance and persist it into the data source")
     @PatchMapping("{id}")
     public ResponseMessage<WorkerDto> updateById(@PathVariable("id") String id, @RequestBody WorkerDto worker) {
+        requireClusterOperation();
         worker.setId(MongoUtils.toObjectId(id));
         updateWorker(worker);
         return success(workerService.save(worker, getLoginUser()));
@@ -232,6 +294,7 @@ public class WorkerController extends BaseController {
     @GetMapping("{id}")
     public ResponseMessage<WorkerDto> findById(@PathVariable("id") String id,
                                                @RequestParam("fields") String fieldsJson) {
+        requireClusterView();
         Field fields = parseField(fieldsJson);
         return success(workerService.findById(MongoUtils.toObjectId(id),  fields, getLoginUser()));
     }
@@ -244,6 +307,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PutMapping("{id}")
     public ResponseMessage<WorkerDto> replceById(@PathVariable("id") String id, @RequestBody WorkerDto worker) {
+        requireClusterOperation();
         updateWorker(worker);
         return success(workerService.replaceById(MongoUtils.toObjectId(id), worker, getLoginUser()));
     }
@@ -256,6 +320,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PostMapping("{id}/replace")
     public ResponseMessage<WorkerDto> replaceById2(@PathVariable("id") String id, @RequestBody WorkerDto worker) {
+        requireClusterOperation();
         updateWorker(worker);
         return success(workerService.replaceById(MongoUtils.toObjectId(id), worker, getLoginUser()));
     }
@@ -271,6 +336,7 @@ public class WorkerController extends BaseController {
     @DeleteMapping("{id}")
     @Audited(value = AuditAction.AGENT_DELETE, objectId = "#id")
     public ResponseMessage<Void> delete(@PathVariable("id") String id) {
+        requireClusterOperation();
         workerService.deleteById(MongoUtils.toObjectId(id), getLoginUser());
         return success();
     }
@@ -283,6 +349,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Check whether a model instance exists in the data source")
     @GetMapping("{id}/exists")
     public ResponseMessage<HashMap<String, Boolean>> checkById1(@PathVariable("id") String id) {
+        requireClusterView();
         long count = workerService.count(Where.where("_id", MongoUtils.toObjectId(id)), getLoginUser());
         HashMap<String, Boolean> existsValue = new HashMap<>();
         existsValue.put("exists", count > 0);
@@ -297,6 +364,7 @@ public class WorkerController extends BaseController {
     @Operation(summary = "Count instances of the model matched by where from the data source")
     @GetMapping("count")
     public ResponseMessage<HashMap<String, Long>> count(@RequestParam("where") String whereJson) {
+        requireClusterView();
         Where where = parseWhere(whereJson);
         if (where == null) {
             where = new Where();
@@ -319,6 +387,7 @@ public class WorkerController extends BaseController {
                     description = "Filter defining fields, where, sort, skip, and limit - must be a JSON-encoded string (`{\"where\":{\"something\":\"value\"},\"field\":{\"something\":true|false},\"sort\": [\"name desc\"],\"page\":1,\"size\":20}`)."
             )
             @RequestParam(value = "filter", required = false) String filterJson) {
+        requireClusterView();
         Filter filter = parseFilter(filterJson);
         if (filter == null) {
             filter = new Filter();
@@ -335,7 +404,7 @@ public class WorkerController extends BaseController {
     @PostMapping("update")
     @Audited(value = AuditAction.AGENT_DELETE, action = "T(com.tapdata.tm.audit.AuditSpel).workerUpdateAction(#reqBody)", objectId = "T(com.tapdata.tm.audit.AuditSpel).idFromWhere(#whereJson)")
     public ResponseMessage<Map<String, Long>> updateByWhere(@RequestParam("where") String whereJson, @RequestBody String reqBody) {
-
+        requireClusterOperation();
         UserDetail userDetail = getLoginUser();
 
         Where where = parseWhere(whereJson);
@@ -461,12 +530,14 @@ public class WorkerController extends BaseController {
     @PostMapping("/createWorker")
     @Audited(value = AuditAction.AGENT_CREATE, objectId = "#result?.id")
     public ResponseMessage<WorkerDto> createWorker(@RequestBody WorkerDto workerDto) {
+        requireClusterOperation();
         return success(workerService.createWorker(workerDto, getLoginUser()));
     }
 
     @Operation(summary = "查询实例状态")
     @GetMapping("/getProcessInfo")
     public ResponseMessage<Map<String, WorkerProcessInfoDto>> getProcessInfo(@RequestParam("process_id") String processId) {
+        requireClusterView();
         if (processId == null) {
             return success();
         }
@@ -490,7 +561,11 @@ public class WorkerController extends BaseController {
     @Operation(summary = "校验任务所使用的agent是否可以强制停止")
     @GetMapping("/available/taskUsedAgent")
     public ResponseMessage<CheckTaskUsedAgentDto> checkTaskUsedAgent(@RequestParam("taskId") String taskId) {
-        String status = workerService.checkTaskUsedAgent(taskId, getLoginUser());
+        UserDetail user = getLoginUser();
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireTaskView(user, taskId);
+        }
+        String status = workerService.checkTaskUsedAgent(taskId, user);
 
         CheckTaskUsedAgentDto dto = new CheckTaskUsedAgentDto();
         dto.setStatus(status);
@@ -504,6 +579,7 @@ public class WorkerController extends BaseController {
     @PostMapping("/share/create")
     @Audited(value = AuditAction.AGENT_CREATE, summary = "'share agent'")
     public ResponseMessage<Void> createShareWorker(@RequestBody WorkerExpireDto workerExpireDto) {
+        requireClusterOperation();
         workerService.createShareWorker(workerExpireDto, getLoginUser());
         return success();
     }
@@ -517,16 +593,19 @@ public class WorkerController extends BaseController {
     @Operation(summary = "删除共享实例")
     @Audited(value = AuditAction.AGENT_DELETE, summary = "'share agent'")
     public ResponseMessage<Void> deleteShareWorker() {
+        requireClusterOperation();
         workerService.deleteShareWorker(getLoginUser());
         return success();
     }
     @GetMapping("/queryAllBindWorker")
     public ResponseMessage<List<Worker>> queryAllBindWorker() {
+        requireClusterView();
         return success(workerService.queryAllBindWorker());
     }
     @PostMapping("/unbindByProcessId")
     @Audited(value = AuditAction.AGENT_UNBIND, objectName = "#processId")
     public ResponseMessage<Boolean> unbindByProcessId(@RequestParam String processId) {
+        requireClusterOperation();
         return success(workerService.unbindByProcessId(processId));
     }
 

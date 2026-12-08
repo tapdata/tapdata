@@ -7,13 +7,17 @@ import com.tapdata.tm.audit.AuditAction;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.*;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.schema.MonitoringLogsDto;
 import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.monitoringlogs.param.MonitoringLogCountParam;
 import com.tapdata.tm.monitoringlogs.param.MonitoringLogExportParam;
 import com.tapdata.tm.monitoringlogs.param.MonitoringLogQueryParam;
 import com.tapdata.tm.monitoringlogs.service.MonitoringLogsService;
 import com.tapdata.tm.monitoringlogs.vo.MonitoringLogCountVo;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
+import org.apache.commons.lang3.StringUtils;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.extern.slf4j.Slf4j;
@@ -43,6 +47,22 @@ public class MonitoringLogsController extends BaseController {
 
     @Autowired
     private MonitoringLogsService monitoringLogsService;
+    @Autowired
+    private ObjectAccessGuard objectAccessGuard;
+
+    private void requireLogTaskView(String taskId) {
+        UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (user.isRoot()) {
+            return;
+        }
+        if (StringUtils.isBlank(taskId) || objectAccessGuard == null) {
+            throw new BizException("NotAuthorized");
+        }
+        objectAccessGuard.requireTaskView(user, taskId);
+    }
 
     /**
      * batch into the data source
@@ -86,6 +106,7 @@ public class MonitoringLogsController extends BaseController {
     @PostMapping("query")
     public ResponseMessage<Page<MonitoringLogsDto>> query(
             @RequestBody MonitoringLogQueryParam param) {
+        requireLogTaskView(param == null ? null : param.getTaskId());
         return success(monitoringLogsService.query(param));
     }
 
@@ -96,6 +117,7 @@ public class MonitoringLogsController extends BaseController {
     @PostMapping("count")
     public ResponseMessage<List<MonitoringLogCountVo>> count(
             @RequestBody MonitoringLogCountParam param) {
+        requireLogTaskView(param == null ? null : param.getTaskId());
         return success(monitoringLogsService.count(param.getTaskId(), param.getTaskRecordId()));
     }
 
@@ -109,6 +131,7 @@ public class MonitoringLogsController extends BaseController {
             @RequestBody MonitoringLogExportParam param,
             HttpServletResponse response
     ) throws IOException {
+        requireLogTaskView(param == null ? null : param.getTaskId());
         String date = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());
         String filename = param.getTaskId() +"-" + date + "-log";
 

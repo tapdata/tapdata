@@ -33,6 +33,28 @@ public class ModuleAccess {
         }
     }
 
+    /** 拥有任一权限点即可放行；云版放行，企业版按权限点 */
+    public boolean allowedAny(UserDetail user, String... permissions) {
+        if (user == null || permissions == null || permissions.length == 0) {
+            return false;
+        }
+        if (settingsService.isCloud() || user.isRoot()) {
+            return true;
+        }
+        for (String permission : permissions) {
+            if (permission != null && permissionService.checkCurrentUserHasPermission(permission, user.getUserId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void requireAny(UserDetail user, String... permissions) {
+        if (!allowedAny(user, permissions)) {
+            throw new BizException("NotAuthorized");
+        }
+    }
+
     /**
      * 能否查看模块全部数据。云版为多租户，直接查询集合不隔离租户，仍按原有个人/任务范围。
      */
@@ -40,6 +62,13 @@ public class ModuleAccess {
         if (user == null || settingsService.isCloud()) {
             return false;
         }
-        return permissionService.checkCurrentUserHasPermission(permission, user.getUserId());
+        return user.isRoot() || permissionService.checkCurrentUserHasPermission(permission, user.getUserId());
+    }
+
+    public boolean allDataAny(UserDetail user, String... permissions) {
+        if (user == null || settingsService.isCloud()) {
+            return false;
+        }
+        return allowedAny(user, permissions);
     }
 }

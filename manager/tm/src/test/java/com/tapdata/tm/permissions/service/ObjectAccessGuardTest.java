@@ -1,0 +1,144 @@
+package com.tapdata.tm.permissions.service;
+
+import com.tapdata.tm.Permission.service.PermissionService;
+import com.tapdata.tm.Settings.service.SettingsService;
+import com.tapdata.tm.base.dto.Field;
+import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.ds.service.impl.DataSourceService;
+import com.tapdata.tm.module.dto.ModulesDto;
+import com.tapdata.tm.modules.service.ModulesService;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.task.service.TaskService;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.query.Query;
+
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class ObjectAccessGuardTest {
+    private ObjectAccessGuard guard;
+    private PermissionService permissionService;
+    private SettingsService settingsService;
+    private TaskService taskService;
+    private DataSourceService dataSourceService;
+    private ModulesService modulesService;
+    private UserDetail user;
+    private UserDetail admin;
+
+    @BeforeEach
+    void setUp() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(helper.check(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+        permissionService = mock(PermissionService.class);
+        settingsService = mock(SettingsService.class);
+        when(settingsService.isCloud()).thenReturn(false);
+        ModuleAccess moduleAccess = new ModuleAccess(permissionService, settingsService);
+        taskService = mock(TaskService.class);
+        dataSourceService = mock(DataSourceService.class);
+        modulesService = mock(ModulesService.class);
+
+        guard = new ObjectAccessGuard();
+        guard.setModuleAccess(moduleAccess);
+        guard.setSettingsService(settingsService);
+        guard.setTaskService(taskService);
+        guard.setDataSourceService(dataSourceService);
+        guard.setModulesService(modulesService);
+
+        user = new UserDetail("u1", "cust-1", "u1", "pwd", List.of());
+        admin = new UserDetail("admin", "cust-1", "admin", "pwd",
+                List.of(new com.tapdata.tm.config.security.SimpleGrantedAuthority("ADMIN")));
+    }
+
+    @Test
+    void requireTaskViewBlocksCrossTenantAndOtherOwnerUnknownSyncType() {
+        ObjectId id = new ObjectId();
+        TaskDto other = new TaskDto();
+        other.setId(id);
+        other.setUserId("u2");
+        other.setCustomId("cust-1");
+        other.setSyncType("other");
+        when(taskService.dataPermissionFindById(eq(id), any(Field.class))).thenReturn(() -> other);
+
+        BizException ex = assertThrows(BizException.class, () -> guard.requireTaskView(user, id.toHexString()));
+        assertEquals("NotAuthorized", ex.getErrorCode());
+        assertDoesNotThrow(() -> guard.requireTaskView(admin, id.toHexString()));
+
+        TaskDto crossTenant = new TaskDto();
+        crossTenant.setId(id);
+        crossTenant.setUserId("u1");
+        crossTenant.setCustomId("cust-2");
+        crossTenant.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        when(taskService.dataPermissionFindById(eq(id), any(Field.class))).thenReturn(() -> crossTenant);
+        assertThrows(BizException.class, () -> guard.requireTaskView(user, id.toHexString()));
+    }
+
+    @Test
+    void requireConnectionViewRejectsWhenNotReturnedByPermissionQuery() {
+        ObjectId connId = new ObjectId();
+        DataSourceConnectionDto existing = new DataSourceConnectionDto();
+        existing.setId(connId);
+        existing.setUserId("u2");
+        when(dataSourceService.findById(eq(connId), eq("userId"), eq("customId"))).thenReturn(existing);
+        when(dataSourceService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of());
+
+        assertThrows(BizException.class, () -> guard.requireConnectionView(user, connId.toHexString()));
+
+        when(dataSourceService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(existing));
+        assertDoesNotThrow(() -> guard.requireConnectionView(user, connId.toHexString()));
+    }
+
+    @Test
+    void apiIdentifierMatchingSupportsNormalizedPathsAndIds() {
+        ObjectId modId = new ObjectId();
+        ModulesDto dto = new ModulesDto();
+        dto.setId(modId);
+        dto.setPrefix("api");
+        dto.setApiVersion("v1");
+        dto.setBasePath("orders");
+        when(modulesService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(dto));
+
+        Set<String> ids = guard.findAllVisibleApiIdentifiers(user);
+        assertTrue(guard.matchesVisibleApi(modId.toHexString(), null, ids));
+        assertTrue(guard.matchesVisibleApi(null, "/api/v1/orders/", ids));
+        assertFalse(guard.matchesVisibleApi(null, "/api/v1/secret", ids));
+        assertDoesNotThrow(() -> guard.requireApiMonitorView(user, "/api/v1/orders"));
+        assertThrows(BizException.class, () -> guard.requireApiMonitorView(user, "/api/v1/secret"));
+    }
+
+    @Test
+    void countNodeTasksRequiresAgentIdAndOverviewOrClusterPermissionInDaas() {
+        Where where = new Where();
+        where.put("agentId", "agent-1");
+        where.put("syncType", TaskDto.SYNC_TYPE_MIGRATE);
+        where.put("status", TaskDto.STATUS_RUNNING);
+        when(taskService.count(any(Query.class))).thenReturn(12L);
+
+        assertNull(guard.countNodeTasksIfAuthorized(user, where, null, null));
+
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, "u1")).thenReturn(true);
+        assertEquals(12L, guard.countNodeTasksIfAuthorized(user, where, null, null));
+        assertNull(guard.countNodeTasksIfAuthorized(user, new Where(), null, null));
+
+        when(settingsService.isCloud()).thenReturn(true);
+        assertNull(guard.countNodeTasksIfAuthorized(user, where, null, null));
+    }
+}

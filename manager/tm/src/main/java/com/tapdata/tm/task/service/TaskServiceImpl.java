@@ -273,6 +273,8 @@ public class TaskServiceImpl extends TaskService{
             "database_host", "database_port", "database_username", "database_password", "database_uri");
     protected static final String PROCESSOR_THREAD_NUM="processorThreadNum";
     protected static final String CATALOG="catalog";
+    @Autowired(required = false)
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
     protected static final String ELEMENT_TYEP="elementType";
     protected static final String PROCESSOR="processor";
     public static final String RM_ID_KEY = "rm_id";
@@ -2101,10 +2103,14 @@ public class TaskServiceImpl extends TaskService{
         }
 
         Query query = new Query();
+        where.remove("customId");
         parseWhereCondition(where, query);
         parseFieldCondition(filter, query);
 
         criteria.andOperator(orToCriteria);
+        if (userDetail != null && StringUtils.isNotBlank(userDetail.getCustomerId())) {
+            criteria.and("customId").is(userDetail.getCustomerId());
+        }
         query.addCriteria(criteria);
 			if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
 					criteria.and(USER_ID).is(userDetail.getUserId());
@@ -2632,6 +2638,9 @@ public class TaskServiceImpl extends TaskService{
      */
     public TaskDetailVo findTaskDetailById(String id, Field field, UserDetail userDetail) {
         TaskDto taskDto = super.findById(MongoUtils.toObjectId(id), field, userDetail);
+        if (taskDto == null) {
+            return null;
+        }
         TaskDetailVo taskDetailVo = BeanUtil.copyProperties(taskDto, TaskDetailVo.class);
 
         if (StringUtils.isNotEmpty(userDetail.getUsername())) {
@@ -5918,7 +5927,22 @@ public class TaskServiceImpl extends TaskService{
             );
         }
         Query query = Query.query(criteria);
-        return findAll(query);
+        List<TaskDto> tasks = findAll(query);
+        if (CollectionUtils.isEmpty(tasks) || (userDetail != null && userDetail.isRoot())) {
+            return tasks;
+        }
+        if (userDetail == null) {
+            return Collections.emptyList();
+        }
+        if (objectAccessGuard != null) {
+            Set<ObjectId> visibleIds = objectAccessGuard.filterVisibleTaskIds(userDetail, tasks);
+            return tasks.stream()
+                    .filter(t -> t.getId() != null && visibleIds.contains(t.getId()))
+                    .collect(Collectors.toList());
+        }
+        return tasks.stream()
+                .filter(t -> Objects.equals(userDetail.getUserId(), t.getUserId()))
+                .collect(Collectors.toList());
     }
 
     public TableStatusInfoDto getTableStatus(String connectionId, String tableName, UserDetail userDetail) {

@@ -17,7 +17,10 @@ public class MeasureControllerTest {
     @Test
     void testFindLastMinuteByTaskId(){
 
-        MeasureController measureController = new MeasureController();
+        MeasureController measureController = org.mockito.Mockito.spy(new MeasureController());
+        com.tapdata.tm.config.security.UserDetail admin = mock(com.tapdata.tm.config.security.UserDetail.class);
+        when(admin.isRoot()).thenReturn(true);
+        org.mockito.Mockito.doReturn(admin).when(measureController).getLoginUser();
         MeasurementServiceV2 measurementServiceV2 = mock(MeasurementServiceV2Impl.class);
         String taskId = "66616f30c7a14d46120ef0b1";
           ReflectionTestUtils.setField(measureController, "measurementServiceV2", measurementServiceV2);

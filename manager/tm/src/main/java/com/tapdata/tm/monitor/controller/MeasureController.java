@@ -5,7 +5,12 @@ import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
+import org.apache.commons.lang3.StringUtils;
 import com.tapdata.tm.monitor.dto.BatchRequestDto;
 import com.tapdata.tm.monitor.dto.TableSyncStaticDto;
 import com.tapdata.tm.monitor.entity.MeasurementEntity;
@@ -44,6 +49,84 @@ import java.util.concurrent.ExecutionException;
 public class MeasureController extends BaseController {
     private MeasurementServiceV2 measurementServiceV2;
     private BatchService batchService;
+    private ObjectAccessGuard objectAccessGuard;
+    private ModuleAccess moduleAccess;
+
+    private void requireMeasurementQueryAccess(UserDetail user, MeasurementQueryParam param) {
+        if (user == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (user.isRoot()) {
+            return;
+        }
+        if (param == null || param.getSamples() == null || param.getSamples().isEmpty()) {
+            requireOverviewOrClusterView(user);
+            return;
+        }
+        for (MeasurementQueryParam.MeasurementQuerySample sample : param.getSamples().values()) {
+            Map<String, String> tags = sample == null ? null : sample.getTags();
+            if (tags == null || tags.isEmpty()) {
+                requireOverviewOrClusterView(user);
+                continue;
+            }
+            String taskId = tags.get("taskId");
+            if (StringUtils.isNotBlank(taskId)) {
+                requireTaskView(user, taskId);
+            } else {
+                requireOverviewOrClusterView(user);
+            }
+        }
+    }
+
+    private void requireBatchAccess(UserDetail user, Object node, java.util.concurrent.atomic.AtomicBoolean checkedAny) {
+        if (node instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                String key = String.valueOf(entry.getKey());
+                Object val = entry.getValue();
+                if (("taskId".equals(key) || "dataFlowId".equals(key)) && val instanceof String s && StringUtils.isNotBlank(s)) {
+                    requireTaskView(user, s);
+                    checkedAny.set(true);
+                } else if ("engineId".equals(key) && val instanceof String s && StringUtils.isNotBlank(s)) {
+                    requireOverviewOrClusterView(user);
+                    checkedAny.set(true);
+                } else if ("connectionId".equals(key) && val instanceof String s && StringUtils.isNotBlank(s)) {
+                    if (objectAccessGuard == null) {
+                        throw new BizException("NotAuthorized");
+                    }
+                    objectAccessGuard.requireConnectionView(user, s);
+                    checkedAny.set(true);
+                } else {
+                    requireBatchAccess(user, val, checkedAny);
+                }
+            }
+        } else if (node instanceof java.util.Collection<?> col) {
+            for (Object item : col) {
+                requireBatchAccess(user, item, checkedAny);
+            }
+        }
+    }
+
+    private void requireTaskView(UserDetail user, String taskId) {
+        if (user == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (user.isRoot()) {
+            return;
+        }
+        if (objectAccessGuard == null || StringUtils.isBlank(taskId)) {
+            throw new BizException("NotAuthorized");
+        }
+        objectAccessGuard.requireTaskView(user, taskId);
+    }
+
+    private void requireOverviewOrClusterView(UserDetail user) {
+        if (moduleAccess == null) {
+            throw new BizException("NotAuthorized");
+        }
+        moduleAccess.requireAny(user,
+                DataPermissionEnumsName.V2_DASHBOARD,
+                DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT);
+    }
 
     @PostMapping("points/v2")
     public ResponseMessage<Void> pointsV2(@RequestBody BulkRequest bulkRequest) {
@@ -65,6 +148,7 @@ public class MeasureController extends BaseController {
     @PostMapping("query/v2")
     public ResponseMessage<Object> queryV2(@RequestBody MeasurementQueryParam measurementQueryParam,
                                            @RequestParam(value = "taskCounterRecovery", required = false) Boolean taskCounterRecovery) {
+        requireMeasurementQueryAccess(getLoginUser(), measurementQueryParam);
         Object data = Boolean.TRUE.equals(taskCounterRecovery)
                 ? measurementServiceV2.getSamples(measurementQueryParam, true)
                 : measurementServiceV2.getSamples(measurementQueryParam);
@@ -77,6 +161,17 @@ public class MeasureController extends BaseController {
                                                          content = @Content(schema = @Schema(implementation = BatchRequestDto.class)))
                                                  @RequestBody BatchRequestDto batchRequestDto,
                                                       HttpServletRequest request) throws ExecutionException, InterruptedException {
+        UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (!user.isRoot()) {
+            java.util.concurrent.atomic.AtomicBoolean checkedAny = new java.util.concurrent.atomic.AtomicBoolean(false);
+            requireBatchAccess(user, batchRequestDto, checkedAny);
+            if (!checkedAny.get()) {
+                requireOverviewOrClusterView(user);
+            }
+        }
         Locale locale = WebUtils.getLocale(request);
         Map<String, Object> data = batchService.batch(batchRequestDto, locale);
         return success(data);
@@ -90,7 +185,6 @@ public class MeasureController extends BaseController {
                                                                      @RequestParam(defaultValue = "1") Integer page,
                                                                      @RequestParam(defaultValue = "20") Integer size) {
 			UserDetail userDetail = getLoginUser();
-			userDetail.setFreeAuth();
 			return success(measurementServiceV2.querySyncStatic(new TableSyncStaticDto(taskRecordId, page, size,tableName, skipErrorTable), userDetail));
     }
 
@@ -100,6 +194,7 @@ public class MeasureController extends BaseController {
 			@RequestParam String taskId,
 			@RequestParam String taskRecordId
 		) {
+			requireTaskView(getLoginUser(), taskId);
 			return success(measurementServiceV2.queryTableSyncStatusStatistics(new SyncStatusStatisticsParam(taskId, taskRecordId)));
 		}
 
@@ -111,6 +206,7 @@ public class MeasureController extends BaseController {
 
         Where where = filter.getWhere();
         String taskId = where.get("taskId").toString();
+        requireTaskView(getLoginUser(), taskId);
         return success(measurementServiceV2.findLastMinuteByTaskId(taskId));
     }
 }
