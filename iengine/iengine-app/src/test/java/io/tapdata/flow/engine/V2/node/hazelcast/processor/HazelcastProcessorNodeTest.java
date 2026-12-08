@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.hazelcast.jet.core.Processor;
 import com.tapdata.constant.HazelcastUtil;
 import com.tapdata.entity.FieldProcess;
+import com.tapdata.entity.MessageEntity;
 import com.tapdata.entity.TapdataEvent;
 import com.tapdata.entity.TransformToTapValueResult;
 import com.tapdata.entity.dataflow.Capitalized;
@@ -15,6 +16,7 @@ import com.tapdata.processor.FieldProcessor;
 import com.tapdata.processor.dataflow.DataFlowProcessor;
 import com.tapdata.processor.dataflow.RowFilterProcessor;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.process.FieldModTypeProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.ProcessorNode;
@@ -24,8 +26,12 @@ import io.tapdata.MockTaskUtil;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.TapLogger;
+import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapDateValue;
+import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.error.TaskProcessorExCode_11;
 import io.tapdata.exception.TapCodeException;
+import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
 import io.tapdata.observable.logging.ObsLogger;
 import lombok.SneakyThrows;
 import org.bson.types.ObjectId;
@@ -58,6 +64,42 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 	@SneakyThrows
 	void setUp() {
 		hazelcastProcessorNode = spy(new HazelcastProcessorNode(dataProcessorContext));
+	}
+
+	@Test
+	void marksIllegalTemporalValuesForTargetPolicy() {
+		doReturn(new FieldModTypeProcessorNode()).when(hazelcastProcessorNode).getNode();
+		doReturn(null).when(hazelcastProcessorNode).getProcessResult("source");
+		DataFlowProcessor processor = mock(DataFlowProcessor.class);
+		ReflectionTestUtils.setField(hazelcastProcessorNode, "dataFlowProcessor", processor);
+		DateTime illegalDate = new DateTime("2023-02-29", DateTime.DATE_TYPE);
+		DateTime illegalTime = new DateTime("24-00-00", DateTime.TIME_TYPE);
+		MessageEntity processed = new MessageEntity();
+		processed.setTableName("source");
+		processed.setBefore(new HashMap<>(Map.of("date", new TapDateValue(illegalDate))));
+		processed.setAfter(new HashMap<>(Map.of("time", new TapTimeValue(illegalTime))));
+		when(processor.process(anyList())).thenReturn(List.of(processed));
+		TapUpdateRecordEvent input = TapUpdateRecordEvent.create();
+		input.setBefore(new HashMap<>(Map.of("date", "2023-02-29")));
+		input.setAfter(new HashMap<>(Map.of("time", "24:00:00")));
+		TapdataEvent event = new TapdataEvent();
+		event.setTapEvent(input);
+
+		hazelcastProcessorNode.tryProcess(event, (result, schema) -> {});
+
+		TapUpdateRecordEvent output = assertInstanceOf(TapUpdateRecordEvent.class, event.getTapEvent());
+		assertTrue(output.getContainsIllegalDate());
+		assertFalse(input.getContainsIllegalDate());
+		HazelcastTargetPdkBaseNode target = mock(HazelcastTargetPdkBaseNode.class, CALLS_REAL_METHODS);
+		ReflectionTestUtils.setField(target, "illegalDateAcceptable", true);
+		ReflectionTestUtils.invokeMethod(target, "replaceIllegalDateWithNullIfNeed", output);
+		assertSame(illegalDate, assertInstanceOf(TapDateValue.class, output.getBefore().get("date")).getValue());
+		assertSame(illegalTime, assertInstanceOf(TapTimeValue.class, output.getAfter().get("time")).getValue());
+
+		ReflectionTestUtils.setField(target, "illegalDateAcceptable", false);
+		ReflectionTestUtils.invokeMethod(target, "replaceIllegalDateWithNullIfNeed", output);
+		assertNull(output.getBefore().get("date"));
+		assertNull(output.getAfter().get("time"));
 	}
 
 	@Nested

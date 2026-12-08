@@ -1,5 +1,6 @@
 package com.tapdata.processor;
 
+import com.google.common.base.CharMatcher;
 import com.tapdata.constant.CollectionUtil;
 import com.tapdata.constant.JSONUtil;
 import com.tapdata.constant.JdbcUtil;
@@ -36,10 +37,12 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.util.*;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -51,6 +54,8 @@ public class FieldProcessUtil {
 	private static final String CONVERT_ERROR_TEMPLATE = "Convert type %s to %s does not supported, value: %s";
 	private static final String DATE_ONLY = "DateOnly";
 	private static final String TIME_ONLY = "TimeOnly";
+	private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
+	private static final Pattern TIME_TEXT = Pattern.compile("[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
 	private static final DateTimeFormatter PURE_TIME_FORMAT = new DateTimeFormatterBuilder()
 			.appendPattern("HH:mm:ss")
 			.optionalStart()
@@ -363,22 +368,25 @@ public class FieldProcessUtil {
 			String dataType = filedProcess.getOriginalDataType();
 
 			Object value = MapUtilV2.getValueByKeyV2(data, field);
+			if (value == null) {
+				return;
+			}
 
 			Object afterConvertValue;
 			try {
 				afterConvertValue = convertType(newDataType, dataType, value);
 			} catch (FieldProcessException e) {
-				if (DATE_ONLY.equals(newDataType) || TIME_ONLY.equals(newDataType)) {
+				if (isDateOrTimeOnly(newDataType)) {
 					throw new FieldProcessException("Cannot convert field '" + field + "' to " + newDataType, e);
 				}
 				throw e;
 			}
 
-			if (afterConvertValue == null) {
-				return;
+			if (isDateOrTimeOnly(newDataType) && afterConvertValue instanceof TapList) {
+				MapUtilV2.putValueInMap(data, field, "\\.", afterConvertValue);
+			} else {
+				MapUtilV2.putValueInMap(data, field, afterConvertValue);
 			}
-
-			MapUtilV2.putValueInMap(data, field, afterConvertValue);
 		}
 	}
 
@@ -434,7 +442,6 @@ public class FieldProcessUtil {
 	}
 
 	private static Object convertType(String newDataType, String dataType, Object value) throws FieldProcessException {
-		Object afterConvertValue = null;
 		if (value instanceof TapList) {
 			try {
 				convertTapList((TapList) value, newDataType);
@@ -442,14 +449,14 @@ public class FieldProcessUtil {
 				throw new FieldProcessException(String.format("Convert embedded list value %s to %s failed: %s, value: %s",
 						e.getMessage(), dataType, newDataType, value), e);
 			}
-		} else {
-			try {
-				afterConvertValue = convert(value, newDataType);
-			} catch (Exception e) {
-				throw new FieldProcessException(String.format("Convert value %s to %s failed: %s, value: %s", dataType, newDataType, e.getMessage(), value), e);
-			}
+			return value;
 		}
-		return afterConvertValue == null ? value : afterConvertValue;
+		try {
+			Object converted = convert(value, newDataType);
+			return converted == null && !isDateOrTimeOnly(newDataType) ? value : converted;
+		} catch (Exception e) {
+			throw new FieldProcessException(String.format("Convert value %s to %s failed: %s, value: %s", dataType, newDataType, e.getMessage(), value), e);
+		}
 	}
 
 	private static void convertTapList(TapList value, String newDataType) {
@@ -472,17 +479,18 @@ public class FieldProcessUtil {
 		if (value == null || StringUtils.isBlank(newDataType)) {
 			return value;
 		}
+		if (isDateOrTimeOnly(newDataType) && value instanceof String) {
+			String text = CharMatcher.whitespace().trimFrom((String) value);
+			if (text.isEmpty()) {
+				return null;
+			}
+			value = text;
+		}
 		if (DATE_ONLY.equals(newDataType)) {
-			LocalDate date = value instanceof DateTime
-					? temporalLocalDateTime((DateTime) value, newDataType).toLocalDate()
-					: LocalDate.parse(temporalString(value, newDataType));
-			return new TapDateValue(new DateTime(date.atStartOfDay()));
+			return new TapDateValue(convertDateOnly(value));
 		}
 		if (TIME_ONLY.equals(newDataType)) {
-			LocalTime time = value instanceof DateTime
-					? temporalLocalDateTime((DateTime) value, newDataType).toLocalTime()
-					: LocalTime.parse(temporalString(value, newDataType), PURE_TIME_FORMAT);
-			return new TapTimeValue(new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano())));
+			return new TapTimeValue(convertTimeOnly(value));
 		}
 		switch (newDataType.toUpperCase()) {
 			case "STRING":
@@ -567,9 +575,51 @@ public class FieldProcessUtil {
 		return value;
 	}
 
+	private static boolean isDateOrTimeOnly(String dataType) {
+		return DATE_ONLY.equals(dataType) || TIME_ONLY.equals(dataType);
+	}
+
+	private static DateTime convertDateOnly(Object value) {
+		if (value instanceof DateTime dateTime) {
+			return dateTime.isContainsIllegal() ? dateTime
+					: new DateTime(temporalLocalDateTime(dateTime, DATE_ONLY).toLocalDate().atStartOfDay());
+		}
+		String text = temporalString(value, DATE_ONLY);
+		try {
+			return new DateTime(LocalDate.parse(text).atStartOfDay());
+		} catch (DateTimeParseException e) {
+			if (!DATE_TEXT.matcher(text).matches()) {
+				throw e;
+			}
+			return new DateTime(text, DateTime.DATE_TYPE);
+		}
+	}
+
+	private static DateTime convertTimeOnly(Object value) {
+		LocalTime time;
+		if (value instanceof DateTime dateTime) {
+			if (dateTime.isContainsIllegal()) {
+				return dateTime;
+			}
+			time = temporalLocalDateTime(dateTime, TIME_ONLY).toLocalTime();
+		} else {
+			String text = temporalString(value, TIME_ONLY);
+			try {
+				time = LocalTime.parse(text, PURE_TIME_FORMAT);
+			} catch (DateTimeParseException e) {
+				if (!TIME_TEXT.matcher(text).matches()) {
+					throw e;
+				}
+				// DateTime takes dash-separated components when constructing an illegal time.
+				return new DateTime(text.replace(':', '-').replace('.', '-'), DateTime.TIME_TYPE);
+			}
+		}
+		return new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano()));
+	}
+
 	private static LocalDateTime temporalLocalDateTime(DateTime value, String targetType) {
-		if (value.isContainsIllegal() || value.getSeconds() == null || value.getNano() == null) {
-			throw new FieldProcessRuntimeException("Cannot convert an invalid DateTime to " + targetType);
+		if (value.getSeconds() == null || value.getNano() == null) {
+			throw new FieldProcessRuntimeException("Cannot convert an incomplete DateTime to " + targetType);
 		}
 		return value.toLocalDateTime();
 	}

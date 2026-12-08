@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -38,8 +39,8 @@ public class FieldProcessUtilTest {
         @DisplayName("纯日期和纯时间转换保留日期、钟表值及纳秒精度")
         void convertsOnlyTheSelectedParts() throws Exception {
             Map<String, Object> record = new HashMap<>();
-            record.put("date", "2024-02-29");
-            record.put("time", "23:59:59.123456789");
+            record.put("date", " 2024-02-29\u00a0");
+            record.put("time", "\t23:59:59.123456789 ");
             record.put("tenths", "00:00:00.1");
 
             fieldProcess(record, List.of(conversion("date", "DateOnly"),
@@ -94,13 +95,68 @@ public class FieldProcessUtilTest {
         }
 
         @Test
-        @DisplayName("纯日期及纯时间拒绝非法值，并指明转换字段")
-        void rejectsInvalidDateOrTimeWithFieldName() {
-            assertInvalid("DateOnly", "2023-02-29");
-            assertInvalid("TimeOnly", "24:00:00");
+        @DisplayName("空字符串和纯空白转为空值，保留字段")
+        void convertsBlankTextToNull() throws Exception {
+            for (String blank : List.of("  ", "", "\t\n", "\u00a0\u3000")) {
+                Map<String, Object> record = new HashMap<>(Map.of("date", blank, "time", blank));
+
+                fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
+
+                assertTrue(record.containsKey("date"));
+                assertTrue(record.containsKey("time"));
+                assertNull(record.get("date"));
+                assertNull(record.get("time"));
+            }
+        }
+
+        @Test
+        @DisplayName("数组元素中的空白日期转为空值")
+        void convertsBlankDateInArrayToNull() throws Exception {
+            Map<String, Object> first = new HashMap<>(Map.of("date", "  "));
+            Map<String, Object> second = new HashMap<>(Map.of("date", "2024-02-29"));
+            Map<String, Object> record = new HashMap<>(Map.of("rows", List.of(first, second)));
+
+            fieldProcess(record, List.of(conversion("rows.date", "DateOnly")));
+
+            assertTrue(first.containsKey("date"));
+            assertNull(first.get("date"));
+            TapDateValue date = assertInstanceOf(TapDateValue.class, second.get("date"));
+            assertEquals(LocalDate.of(2024, 2, 29), date.getValue().toLocalDateTime().toLocalDate());
+        }
+
+        @Test
+        @DisplayName("按目标类型标记日期和钟表时间越界的文本并保留内容")
+        void preservesInvalidTemporalText() throws Exception {
+            Map<String, Object> record = new HashMap<>(Map.of("date", "2023-02-29", "time", "24:00:00.1234567"));
+
+            fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
+
+            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("date"));
+            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("time"));
+            assertTrue(date.getValue().isContainsIllegal());
+            assertTrue(time.getValue().isContainsIllegal());
+            assertEquals("2023-02-29", date.getValue().getIllegalDate());
+            assertEquals("24:00:00.1234567", time.getValue().getIllegalDate());
+        }
+
+        @Test
+        @DisplayName("保留上游已标记的非法日期和时间")
+        void retainsSourceIllegalTemporalValues() throws Exception {
+            DateTime illegalDate = new DateTime("0000-00-00", DateTime.DATE_TYPE);
+            DateTime illegalTime = new DateTime("24-00-00", DateTime.TIME_TYPE);
+            Map<String, Object> record = new HashMap<>(Map.of("date", illegalDate, "time", illegalTime));
+
+            fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
+
+            assertSame(illegalDate, assertInstanceOf(TapDateValue.class, record.get("date")).getValue());
+            assertSame(illegalTime, assertInstanceOf(TapTimeValue.class, record.get("time")).getValue());
+        }
+
+        @Test
+        @DisplayName("输入不是目标时间格式时，转换错误保留字段名")
+        void rejectsUnsupportedInputWithFieldName() {
             assertInvalid("TimeOnly", "12:34");
-            assertInvalid("TimeOnly", "");
-            assertInvalid("DateOnly", new DateTime("0000-00-00", DateTime.DATE_TYPE));
+            assertInvalid("DateOnly", "null");
             assertInvalid("TimeOnly", 123);
         }
 
