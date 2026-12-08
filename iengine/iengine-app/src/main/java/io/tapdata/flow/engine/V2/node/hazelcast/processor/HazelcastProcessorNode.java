@@ -20,8 +20,6 @@ import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapType;
-import io.tapdata.entity.schema.value.TapDateValue;
-import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.entity.utils.JavaTypesToTapTypes;
 import io.tapdata.error.TaskProcessorExCode_11;
@@ -145,10 +143,7 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 					if (cloneRecordEvent == null) continue;
 					TapEventUtil.setBefore(cloneRecordEvent, processedMessage.getBefore());
 					TapEventUtil.setAfter(cloneRecordEvent, processedMessage.getAfter());
-					if (getNode() instanceof FieldModTypeProcessorNode
-							&& (hasIllegalTemporalValue(processedMessage.getBefore())
-							|| hasIllegalTemporalValue(processedMessage.getAfter()))) {
-						// Typed illegal values are handled by the target capability policy.
+					if (processedMessage.isContainsIllegalDate()) {
 						cloneRecordEvent.setContainsIllegalDate(true);
 					}
 					tapdataEvent.setTapEvent(cloneRecordEvent);
@@ -157,12 +152,6 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 				consumer.accept(tapdataEvent, getProcessResult(processedMessage.getTableName()));
 			}
 		}
-	}
-
-	private static boolean hasIllegalTemporalValue(Map<String, Object> record) {
-		return MapUtils.isNotEmpty(record) && record.values().stream().anyMatch(value ->
-				(value instanceof TapDateValue date && date.getValue() != null && date.getValue().isContainsIllegal())
-						|| (value instanceof TapTimeValue time && time.getValue() != null && time.getValue().isContainsIllegal()));
 	}
 
 	@Override

@@ -16,7 +16,6 @@ import com.tapdata.processor.FieldProcessor;
 import com.tapdata.processor.dataflow.DataFlowProcessor;
 import com.tapdata.processor.dataflow.RowFilterProcessor;
 import com.tapdata.tm.commons.dag.Node;
-import com.tapdata.tm.commons.dag.process.FieldModTypeProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.ProcessorNode;
@@ -67,8 +66,8 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 	}
 
 	@Test
-	void marksIllegalTemporalValuesForTargetPolicy() {
-		doReturn(new FieldModTypeProcessorNode()).when(hazelcastProcessorNode).getNode();
+	void copiesProcessedIllegalDateFlagForTargetPolicy() {
+		doReturn(new FieldRenameProcessorNode()).when(hazelcastProcessorNode).getNode();
 		doReturn(null).when(hazelcastProcessorNode).getProcessResult("source");
 		DataFlowProcessor processor = mock(DataFlowProcessor.class);
 		ReflectionTestUtils.setField(hazelcastProcessorNode, "dataFlowProcessor", processor);
@@ -78,6 +77,7 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		processed.setTableName("source");
 		processed.setBefore(new HashMap<>(Map.of("date", new TapDateValue(illegalDate))));
 		processed.setAfter(new HashMap<>(Map.of("time", new TapTimeValue(illegalTime))));
+		processed.setContainsIllegalDate(true);
 		when(processor.process(anyList())).thenReturn(List.of(processed));
 		TapUpdateRecordEvent input = TapUpdateRecordEvent.create();
 		input.setBefore(new HashMap<>(Map.of("date", "2023-02-29")));

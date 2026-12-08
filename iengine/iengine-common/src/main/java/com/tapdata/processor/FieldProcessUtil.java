@@ -575,6 +575,11 @@ public class FieldProcessUtil {
 		return value;
 	}
 
+	public static boolean isPureTemporalConversion(FieldProcess operation) {
+		return FieldProcess.FieldOp.fromOperation(operation.getOp()) == FieldProcess.FieldOp.OP_CONVERT
+				&& isDateOrTimeOnly(operation.getOperand());
+	}
+
 	private static boolean isDateOrTimeOnly(String dataType) {
 		return DATE_ONLY.equals(dataType) || TIME_ONLY.equals(dataType);
 	}

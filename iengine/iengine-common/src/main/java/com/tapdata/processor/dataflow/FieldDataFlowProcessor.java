@@ -19,6 +19,8 @@ import com.tapdata.processor.ProcessorUtil;
 import com.tapdata.processor.ScriptConnection;
 import com.tapdata.processor.ScriptUtil;
 import com.tapdata.processor.constant.JSEngineEnum;
+import io.tapdata.entity.schema.value.TapDateValue;
+import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.indices.IndicesUtil;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.Statement;
@@ -50,6 +52,7 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 	private ProcessorContext context;
 
 	private List<FieldProcess> fieldProcesses;
+	private boolean convertsToDateOrTimeOnly;
 
 	private List<FieldScript> fieldScripts;
 
@@ -84,6 +87,8 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 
 		this.fieldProcesses = stage.getOperations();
 		this.cloneFieldProcesses = stage.getField_process();
+		this.convertsToDateOrTimeOnly = CollectionUtils.isNotEmpty(fieldProcesses)
+				&& fieldProcesses.stream().anyMatch(FieldProcessUtil::isPureTemporalConversion);
 		if (CollectionUtils.isNotEmpty(fieldProcesses)) {
 			FieldProcessUtil.sortFieldProcess(fieldProcesses);
 		}
@@ -185,6 +190,10 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 					message.setBefore(record);
 				}
 			}
+			if (convertsToDateOrTimeOnly && !message.isContainsIllegalDate()
+					&& (hasIllegalTemporalValue(message.getBefore()) || hasIllegalTemporalValue(message.getAfter()))) {
+				message.setContainsIllegalDate(true);
+			}
 		} else if (OperationType.CREATE_INDEX.getOp().equalsIgnoreCase(messageOp)) {
 			List<FieldProcess> tmpFieldProcess = getFieldProcesses(message);
 			// 判断是否丢弃事件
@@ -217,6 +226,12 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 		}
 
 		return message;
+	}
+
+	private static boolean hasIllegalTemporalValue(Map<String, Object> record) {
+		return MapUtils.isNotEmpty(record) && record.values().stream().anyMatch(value ->
+				(value instanceof TapDateValue date && date.getValue() != null && date.getValue().isContainsIllegal())
+						|| (value instanceof TapTimeValue time && time.getValue() != null && time.getValue().isContainsIllegal()));
 	}
 
 	@Nullable
