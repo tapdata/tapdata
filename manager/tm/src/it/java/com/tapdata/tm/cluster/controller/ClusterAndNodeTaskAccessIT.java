@@ -1,0 +1,413 @@
+package com.tapdata.tm.cluster.controller;
+
+import com.tapdata.tm.Permission.service.PermissionService;
+import com.tapdata.tm.Settings.service.SettingsService;
+import com.tapdata.tm.accessToken.service.AccessTokenService;
+import com.tapdata.tm.agent.controller.AgentGroupController;
+import com.tapdata.tm.agent.dto.AgentGroupDto;
+import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.base.dto.Field;
+import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
+import com.tapdata.tm.base.handler.ExceptionHandler;
+import com.tapdata.tm.base.security.LoginUserResolver;
+import com.tapdata.tm.cluster.service.ClusterStateService;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.config.LocaleConfig;
+import com.tapdata.tm.config.component.ProductComponent;
+import com.tapdata.tm.config.security.LoginUserInterceptor;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.ds.controller.DataSourceController;
+import com.tapdata.tm.ds.service.impl.DataSourceService;
+import com.tapdata.tm.monitor.controller.MeasureController;
+import com.tapdata.tm.monitor.service.MeasurementServiceV2;
+import com.tapdata.tm.monitoringlogs.controller.MonitoringLogsController;
+import com.tapdata.tm.monitoringlogs.service.MonitoringLogsService;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
+import com.tapdata.tm.task.controller.TaskController;
+import com.tapdata.tm.task.service.TaskRecordService;
+import com.tapdata.tm.task.service.TaskService;
+import com.tapdata.tm.taskrebalance.controller.TaskRebalanceController;
+import com.tapdata.tm.taskrebalance.repository.TaskRebalanceRepository;
+import com.tapdata.tm.taskrebalance.service.TaskRebalanceJobService;
+import com.tapdata.tm.taskrebalance.service.TaskRebalanceService;
+import com.tapdata.tm.user.service.UserService;
+import com.tapdata.tm.userLog.service.UserLogService;
+import com.tapdata.tm.v2.api.monitor.controller.ApiServerMonitorController;
+import com.tapdata.tm.v2.api.monitor.main.dto.ApiItem;
+import com.tapdata.tm.v2.api.monitor.service.ApiMetricsChartQuery;
+import com.tapdata.tm.v2.api.monitor.service.ApiMetricsRawMergeService;
+import com.tapdata.tm.worker.controller.ApiWorkerController;
+import com.tapdata.tm.worker.controller.WorkerController;
+import com.tapdata.tm.worker.service.ApiWorkerServer;
+import com.tapdata.tm.worker.service.WorkerService;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.http.MediaType;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+import static org.hamcrest.Matchers.hasSize;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * L1: TAP-13390 集群管理读写权限分离、任务调度均衡鉴权修复、节点任务列表 nodeTotal、单 _id 越权拦截及明细接口鉴权。
+ */
+class ClusterAndNodeTaskAccessIT {
+
+    private static final String VIEWER = "cluster-viewer";
+    private static final String OPERATOR = "cluster-operator";
+    private static final String NO_PERM = "no-perm-user";
+    private static final String OTHER_OWNER = new ObjectId().toHexString();
+
+    private MockMvc mvc;
+    private ClusterStateService clusterStateService;
+    private WorkerService workerService;
+    private ApiWorkerServer apiWorkerServer;
+    private AgentGroupService agentGroupService;
+    private TaskService taskService;
+    private UserService userService;
+    private DataSourceService dataSourceService;
+    private MonitoringLogsService monitoringLogsService;
+    private MeasurementServiceV2 measurementServiceV2;
+    private TaskRecordService taskRecordService;
+    private ApiMetricsRawMergeService apiMetricsRawMergeService;
+    private ApiMetricsChartQuery apiMetricsChartQuery;
+    private ObjectId secretTaskId;
+    private ObjectId secretConnId;
+
+    @BeforeEach
+    void setUp() {
+        com.tapdata.tm.permissions.IDataPermissionHelper dpHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(dpHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+        new com.tapdata.tm.permissions.DataPermissionHelper(dpHelper);
+
+        UserDetail viewer = new UserDetail(VIEWER, "cust-1", VIEWER, "pwd", List.of());
+        UserDetail operator = new UserDetail(OPERATOR, "cust-1", OPERATOR, "pwd", List.of());
+        UserDetail noPerm = new UserDetail(NO_PERM, "cust-1", NO_PERM, "pwd", List.of());
+
+        userService = mock(UserService.class);
+        when(userService.loadUserByExternalId(VIEWER)).thenReturn(viewer);
+        when(userService.loadUserByExternalId(OPERATOR)).thenReturn(operator);
+        when(userService.loadUserByExternalId(NO_PERM)).thenReturn(noPerm);
+
+        ProductComponent productComponent = mock(ProductComponent.class);
+        when(productComponent.isDAAS()).thenReturn(true);
+
+        LoginUserResolver resolver = new LoginUserResolver();
+        ReflectionTestUtils.setField(resolver, "userService", userService);
+        ReflectionTestUtils.setField(resolver, "accessTokenService", mock(AccessTokenService.class));
+        ReflectionTestUtils.setField(resolver, "productComponent", productComponent);
+
+        SettingsService settingsService = mock(SettingsService.class);
+        when(settingsService.isCloud()).thenReturn(false);
+
+        PermissionService permissionService = mock(PermissionService.class);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, VIEWER)).thenReturn(true);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_TASK_REBALANCE, VIEWER)).thenReturn(true);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_API_MONITOR, VIEWER)).thenReturn(true);
+
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, OPERATOR)).thenReturn(true);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION, OPERATOR)).thenReturn(true);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_TASK_REBALANCE, OPERATOR)).thenReturn(true);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT, OPERATOR)).thenReturn(true);
+
+        ModuleAccess moduleAccess = new ModuleAccess(permissionService, settingsService);
+
+        secretTaskId = new ObjectId();
+        secretConnId = new ObjectId();
+        taskService = mock(TaskService.class);
+        TaskDto secretTask = new TaskDto();
+        secretTask.setId(secretTaskId);
+        secretTask.setUserId(OTHER_OWNER);
+        secretTask.setCustomId("cust-1");
+        secretTask.setSyncType("unknown_type");
+        when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
+        when(taskService.find(any(Filter.class), eq(viewer))).thenReturn(Page.page(List.of(new TaskDto()), 1));
+        when(taskService.find(any(Filter.class), eq(noPerm))).thenReturn(Page.empty());
+        when(taskService.count(any(Query.class))).thenReturn(12L);
+
+        ObjectAccessGuard guard = new ObjectAccessGuard() {
+            @Override
+            public Set<String> findAllVisibleApiIdentifiers(UserDetail user) {
+                return VIEWER.equals(user.getUserId()) ? Set.of("/api/public-ok") : Set.of();
+            }
+        };
+        guard.setModuleAccess(moduleAccess);
+        guard.setSettingsService(settingsService);
+        guard.setTaskService(taskService);
+
+        clusterStateService = mock(ClusterStateService.class);
+        when(clusterStateService.getAll(any(Filter.class))).thenReturn(Page.empty());
+        when(clusterStateService.findAccessNodeInfo(any())).thenReturn(List.of());
+        when(clusterStateService.deleteCluster(any(), any())).thenReturn(true);
+        when(clusterStateService.updateStatus(any(), any())).thenReturn(1L);
+
+        ClusterStateController clusterController = new ClusterStateController();
+        ReflectionTestUtils.setField(clusterController, "clusterStateService", clusterStateService);
+        ReflectionTestUtils.setField(clusterController, "permissionService", permissionService);
+        ReflectionTestUtils.setField(clusterController, "settingsService", settingsService);
+        ReflectionTestUtils.setField(clusterController, "loginUserResolver", resolver);
+
+        workerService = mock(WorkerService.class);
+        when(workerService.find(any(Filter.class), any())).thenReturn(Page.empty());
+        when(workerService.unbindByProcessId("p1")).thenReturn(true);
+        WorkerController workerController = new WorkerController(workerService, mock(UserLogService.class), settingsService);
+        ReflectionTestUtils.setField(workerController, "permissionService", permissionService);
+        ReflectionTestUtils.setField(workerController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(workerController, "loginUserResolver", resolver);
+
+        apiWorkerServer = mock(ApiWorkerServer.class);
+        ApiWorkerController apiWorkerController = new ApiWorkerController();
+        ReflectionTestUtils.setField(apiWorkerController, "apiWorkerServer", apiWorkerServer);
+        ReflectionTestUtils.setField(apiWorkerController, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(apiWorkerController, "loginUserResolver", resolver);
+
+        agentGroupService = mock(AgentGroupService.class);
+        when(agentGroupService.createGroup(any(), any())).thenReturn(new AgentGroupDto());
+        AgentGroupController agentGroupController = new AgentGroupController();
+        ReflectionTestUtils.setField(agentGroupController, "agentGroupService", agentGroupService);
+        ReflectionTestUtils.setField(agentGroupController, "permissionService", permissionService);
+        ReflectionTestUtils.setField(agentGroupController, "settingsService", settingsService);
+        ReflectionTestUtils.setField(agentGroupController, "loginUserResolver", resolver);
+
+        TaskRebalanceService rebalanceService = new TaskRebalanceService(
+                mock(TaskRebalanceRepository.class),
+                mock(TaskRebalanceJobService.class),
+                taskService,
+                workerService,
+                userService,
+                settingsService,
+                null,
+                null,
+                agentGroupService
+        );
+        ReflectionTestUtils.setField(rebalanceService, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(rebalanceService, "permissionService", permissionService);
+        TaskRebalanceController rebalanceController = new TaskRebalanceController(rebalanceService);
+        ReflectionTestUtils.setField(rebalanceController, "loginUserResolver", resolver);
+
+        taskRecordService = mock(TaskRecordService.class);
+        TaskController taskController = new TaskController();
+        ReflectionTestUtils.setField(taskController, "taskService", taskService);
+        ReflectionTestUtils.setField(taskController, "userService", userService);
+        ReflectionTestUtils.setField(taskController, "taskRecordService", taskRecordService);
+        ReflectionTestUtils.setField(taskController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(taskController, "loginUserResolver", resolver);
+
+        dataSourceService = mock(DataSourceService.class);
+        when(dataSourceService.list(any(), anyBoolean(), any())).thenReturn(Page.empty());
+        DataSourceController dsController = new DataSourceController();
+        dsController.setDataSourceService(dataSourceService);
+        ReflectionTestUtils.setField(dsController, "userService", userService);
+        ReflectionTestUtils.setField(dsController, "loginUserResolver", resolver);
+
+        monitoringLogsService = mock(MonitoringLogsService.class);
+        MonitoringLogsController logsController = new MonitoringLogsController();
+        ReflectionTestUtils.setField(logsController, "monitoringLogsService", monitoringLogsService);
+        ReflectionTestUtils.setField(logsController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(logsController, "loginUserResolver", resolver);
+
+        measurementServiceV2 = mock(MeasurementServiceV2.class);
+        MeasureController measureController = new MeasureController();
+        ReflectionTestUtils.setField(measureController, "measurementServiceV2", measurementServiceV2);
+        ReflectionTestUtils.setField(measureController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(measureController, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(measureController, "loginUserResolver", resolver);
+
+        apiMetricsRawMergeService = mock(ApiMetricsRawMergeService.class);
+        apiMetricsChartQuery = mock(ApiMetricsChartQuery.class);
+        ApiItem visibleApi = ApiItem.create();
+        visibleApi.setApiId("/api/public-ok");
+        visibleApi.setApiPath("/api/public-ok");
+        visibleApi.setApiName("public-ok");
+        ApiItem secretApi = ApiItem.create();
+        secretApi.setApiId("/api/secret");
+        secretApi.setApiPath("/api/secret");
+        secretApi.setApiName("secret");
+        when(apiMetricsRawMergeService.apiOverviewList(any()))
+                .thenReturn(Page.page(List.of(visibleApi, secretApi), 2));
+
+        ApiServerMonitorController apiMonitorController = new ApiServerMonitorController();
+        ReflectionTestUtils.setField(apiMonitorController, "apiMetricsRawMergeService", apiMetricsRawMergeService);
+        ReflectionTestUtils.setField(apiMonitorController, "apiMetricsChartQuery", apiMetricsChartQuery);
+        ReflectionTestUtils.setField(apiMonitorController, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(apiMonitorController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(apiMonitorController, "loginUserResolver", resolver);
+
+        LocaleConfig localeConfig = new LocaleConfig();
+        ReflectionTestUtils.setField(localeConfig, "loginUserInterceptor", new LoginUserInterceptor(resolver));
+        List<HandlerInterceptor> interceptors = new ArrayList<>();
+        localeConfig.addInterceptors(new InterceptorRegistry() {
+            @Override
+            public org.springframework.web.servlet.config.annotation.InterceptorRegistration addInterceptor(HandlerInterceptor interceptor) {
+                interceptors.add(interceptor);
+                return super.addInterceptor(interceptor);
+            }
+        });
+
+        mvc = MockMvcBuilders.standaloneSetup(
+                        clusterController, workerController, apiWorkerController, agentGroupController,
+                        rebalanceController, taskController, dsController, logsController,
+                        measureController, apiMonitorController)
+                .setControllerAdvice(new ExceptionHandler())
+                .addInterceptors(interceptors.toArray(new HandlerInterceptor[0]))
+                .build();
+    }
+
+    @AfterEach
+    void tearDown() {
+        RequestContextHolder.resetRequestAttributes();
+    }
+
+    @Test
+    @DisplayName("TAP-13390 AC3：仅查看权限可查集群状态，直调重启/删除/配置/解绑/分组/调度均衡被拒绝且不触发副作用")
+    void should_separate_cluster_view_from_cluster_and_rebalance_operations() throws Exception {
+        String id = new ObjectId().toHexString();
+        mvc.perform(get("/api/clusterStates").header("user_id", VIEWER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(get("/api/Workers").header("user_id", VIEWER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        mvc.perform(post("/api/clusterStates/updataStatus")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"uuid\":\"u1\",\"server\":\"engine\",\"operation\":\"restart\"}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(delete("/api/clusterStates/" + id).header("user_id", VIEWER))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(patch("/api/clusterStates/" + id)
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"agentName\":\"hacked\"}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/Workers/unbindByProcessId").header("user_id", VIEWER).param("processId", "p1"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/agent-group/create-group")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"g1\"}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(delete("/api/api-server-worker/delete").header("user_id", VIEWER).param("processId", "api-1"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // 任务调度均衡：修复 id=null 导致 isUnAuth 恒 false 的缺陷
+        mvc.perform(post("/api/task/rebalance/preview").header("user_id", VIEWER))
+                .andExpect(jsonPath("$.code").value("insufficient.permissions"));
+        mvc.perform(post("/api/task/rebalance/" + id + "/cancel").header("user_id", VIEWER))
+                .andExpect(jsonPath("$.code").value("insufficient.permissions"));
+
+        verify(clusterStateService, never()).updateStatus(any(), any());
+        verify(clusterStateService, never()).deleteCluster(any(), any());
+        verify(workerService, never()).unbindByProcessId(any());
+        verify(agentGroupService, never()).createGroup(any(), any());
+        verify(apiWorkerServer, never()).delete(any(), any());
+
+        // 拥有操作权放行
+        mvc.perform(delete("/api/clusterStates/" + id).header("user_id", OPERATOR))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(post("/api/Workers/unbindByProcessId").header("user_id", OPERATOR).param("processId", "p1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(post("/api/task/rebalance/preview").header("user_id", OPERATOR))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+    }
+
+    @Test
+    @DisplayName("TAP-13390 AC3：无页面查看权拒绝集群/API 监控读接口，但保留 findAccessNodeInfo 供非集群下拉使用")
+    void should_reject_cluster_and_api_monitor_reads_without_page_permission() throws Exception {
+        mvc.perform(get("/api/clusterStates").header("user_id", NO_PERM))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/Workers").header("user_id", NO_PERM))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/Workers/getProcessInfo").header("user_id", NO_PERM).param("process_id", "[\"p1\"]"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/api-server-worker/cpu-mem").header("user_id", NO_PERM))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/monitor/api/list").header("user_id", NO_PERM))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        mvc.perform(get("/api/clusterStates/findAccessNodeInfo").header("user_id", NO_PERM))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+    }
+
+    @Test
+    @DisplayName("TAP-13390 AC2：节点任务列表返回 nodeTotal，拦截单 _id 冒充创建者绕过与未授权明细接口")
+    void should_return_node_total_and_block_unauthorized_details() throws Exception {
+        mvc.perform(get("/api/Task")
+                        .header("user_id", VIEWER)
+                        .param("filter", "{\"where\":{\"agentId\":\"p1\",\"syncType\":\"migrate\",\"status\":\"running\"}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.nodeTotal").value(12));
+
+        // 单 _id 查询不得替换为任务或连接创建者
+        mvc.perform(get("/api/Task")
+                        .header("user_id", NO_PERM)
+                        .param("filter", "{\"where\":{\"_id\":\"" + secretTaskId.toHexString() + "\"}}"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/api/Connections")
+                        .header("user_id", NO_PERM)
+                        .param("filter", "{\"where\":{\"_id\":\"" + secretConnId.toHexString() + "\"}}"))
+                .andExpect(status().isOk());
+        verify(userService, never()).loadUserById(any());
+
+        // 未授权任务日志 / 指标 / 运行记录拒绝
+        mvc.perform(post("/api/MonitoringLogs/query")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"taskId\":\"" + secretTaskId.toHexString() + "\"}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/measurement/query/v2")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"s1\":{\"tags\":{\"taskId\":\"" + secretTaskId.toHexString() + "\"}}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/Task/records/" + secretTaskId.toHexString()).header("user_id", VIEWER))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        verify(monitoringLogsService, never()).query(any());
+        verify(measurementServiceV2, never()).getSamples(any());
+        verify(taskRecordService, never()).queryRecords(any());
+
+        // API 监控列表仅返回可见 API，无权详情拒绝
+        mvc.perform(get("/api/monitor/api/list").header("user_id", VIEWER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.total").value(1))
+                .andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andExpect(jsonPath("$.data.items[0].apiPath").value("/api/public-ok"));
+        mvc.perform(get("/api/monitor/api/detail").header("user_id", VIEWER).param("apiId", "/api/secret"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+    }
+}

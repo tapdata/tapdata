@@ -384,11 +384,64 @@ class PatchesRunnerIT {
         return executedCommands;
     }
 
+    @Test
+    @DisplayName("4.25-5 升级到 4.26-1：幂等写入 v2_cluster-management_operation 且仅默认授予内置 admin 角色")
+    void shouldApplyAndReRun4_26_1ClusterOperationPatchIdempotently() throws Exception {
+        withIsolatedMongo((uri, defaultTemplate, obsTemplate) -> {
+            defaultTemplate.getCollection("Version").insertOne(new Document()
+                    .append("type", "daas_script_version")
+                    .append("version", "4.25-5"));
+
+            PatchesRunner runner = buildRunner(uri, defaultTemplate, PatchVersion.valueOf("4.26-1"));
+            try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
+                initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
+                runner.run(null);
+            }
+
+            Document versionDoc = defaultTemplate.getCollection("Version")
+                    .find(new Document("type", "daas_script_version")).first();
+            assertNotNull(versionDoc);
+            assertEquals("4.26-1", versionDoc.getString("version"));
+            List<String> executed = versionDoc.getList("executedPatches", String.class);
+            assertNotNull(executed);
+            assertTrue(executed.contains("script:4.26-1.json"));
+
+            Document permFilter = new Document("name", "v2_cluster-management_operation");
+            assertEquals(1L, defaultTemplate.getCollection("Permission").countDocuments(permFilter));
+            Document perm = defaultTemplate.getCollection("Permission").find(permFilter).first();
+            assertNotNull(perm);
+            assertEquals("v2_cluster-management_menu", perm.getString("parentId"));
+            assertEquals("enable", perm.getString("status"));
+
+            Document mappingFilter = new Document("principalId", "v2_cluster-management_operation")
+                    .append("principalType", "PERMISSION");
+            assertEquals(1L, defaultTemplate.getCollection("RoleMapping").countDocuments(mappingFilter));
+            Document adminMapping = defaultTemplate.getCollection("RoleMapping").find(mappingFilter).first();
+            assertNotNull(adminMapping);
+            assertEquals(new ObjectId(ADMIN_ROLE_OID), adminMapping.getObjectId("roleId"));
+
+            // 模拟未记录 executedPatches 时重放 4.26-1.json，验证 upsert 幂等
+            defaultTemplate.getCollection("Version").updateOne(
+                    new Document("type", "daas_script_version"),
+                    new Document("$set", new Document("version", "4.25-5").append("executedPatches", Collections.emptyList())));
+            try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
+                initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
+                runner.run(null);
+            }
+            assertEquals(1L, defaultTemplate.getCollection("Permission").countDocuments(permFilter));
+            assertEquals(1L, defaultTemplate.getCollection("RoleMapping").countDocuments(mappingFilter));
+        });
+    }
+
     private PatchesRunner buildRunner(String uri, MongoTemplate defaultTemplate) {
+        return buildRunner(uri, defaultTemplate, TARGET_VERSION);
+    }
+
+    private PatchesRunner buildRunner(String uri, MongoTemplate defaultTemplate, PatchVersion targetVersion) {
         PatchesRunner runner = new PatchesRunner() {
             @Override
             protected PatchVersion getCurrentVersion(AppType appType) {
-                return TARGET_VERSION;
+                return targetVersion;
             }
         };
         VersionRepository repository = new VersionRepository(defaultTemplate);
