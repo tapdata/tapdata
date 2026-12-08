@@ -55,6 +55,9 @@ class ClusterRolePermissionMappingIT {
     private static final String SYSTEM_MGMT = "v2_system-management";
     private static final String CLUSTER_VIEW = DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT;
     private static final String CLUSTER_OP = DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION;
+    private static final String ADVANCED_FEATURES = "v2_advanced_features";
+    private static final String REBALANCE_VIEW = DataPermissionEnumsName.V2_TASK_REBALANCE;
+    private static final String REBALANCE_EDIT = DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT;
 
     private GenericApplicationContext context;
     private UserServiceImpl service;
@@ -169,6 +172,34 @@ class ClusterRolePermissionMappingIT {
         assertThat(granted()).containsExactly(SYSTEM_MGMT);
     }
 
+    @Test
+    @DisplayName("TAP-13390 仅勾选任务均衡查看：只授予查看与高级功能菜单，不自动授予任务均衡编辑权")
+    void should_not_grant_rebalance_edit_when_only_rebalance_view_added() {
+        service.updatePermissionRoleMapping(update(List.of(REBALANCE_VIEW), List.of()), admin);
+
+        assertThat(granted()).containsExactlyInAnyOrder(REBALANCE_VIEW, ADVANCED_FEATURES);
+    }
+
+    @Test
+    @DisplayName("TAP-13390 单独取消任务均衡编辑权：保留任务均衡查看与高级功能菜单")
+    void should_keep_rebalance_view_when_only_rebalance_edit_removed() {
+        grant(ADVANCED_FEATURES, REBALANCE_VIEW, REBALANCE_EDIT);
+
+        service.updatePermissionRoleMapping(update(List.of(), List.of(REBALANCE_EDIT)), admin);
+
+        assertThat(granted()).containsExactlyInAnyOrder(REBALANCE_VIEW, ADVANCED_FEATURES);
+    }
+
+    @Test
+    @DisplayName("TAP-13390 取消任务均衡查看权：连带删除任务均衡编辑权，高级功能菜单保留")
+    void should_remove_rebalance_edit_when_rebalance_view_removed() {
+        grant(ADVANCED_FEATURES, REBALANCE_VIEW, REBALANCE_EDIT);
+
+        service.updatePermissionRoleMapping(update(List.of(), List.of(REBALANCE_VIEW)), admin);
+
+        assertThat(granted()).containsExactly(ADVANCED_FEATURES);
+    }
+
     private UpdatePermissionRoleMappingDto update(List<String> adds, List<String> deletes) {
         UpdatePermissionRoleMappingDto dto = new UpdatePermissionRoleMappingDto();
         dto.setAdds(adds.stream().map(this::mapping).collect(Collectors.toList()));
@@ -202,7 +233,19 @@ class ClusterRolePermissionMappingIT {
         clusterView.setParentId(SYSTEM_MGMT);
         permissions.add(clusterView);
 
-        JsonNode seed = new ObjectMapper().readTree(readText("init/idaas/" + SEED_VERSION + ".json"));
+        PermissionEntity advFeatures = new PermissionEntity();
+        advFeatures.setName(ADVANCED_FEATURES);
+        advFeatures.setParentId("");
+        permissions.add(advFeatures);
+
+        loadPermissionSeed("init/idaas/4.20-1.json");
+        loadPermissionSeed("init/idaas/" + SEED_VERSION + ".json");
+        assertThat(permissions).extracting(PermissionEntity::getName)
+                .contains(SYSTEM_MGMT, CLUSTER_VIEW, CLUSTER_OP, ADVANCED_FEATURES, REBALANCE_VIEW, REBALANCE_EDIT);
+    }
+
+    private void loadPermissionSeed(String resourcePath) throws IOException {
+        JsonNode seed = new ObjectMapper().readTree(readText(resourcePath));
         for (JsonNode block : seed) {
             if (!"Permission".equals(block.path("update").asText())) {
                 continue;
@@ -215,7 +258,6 @@ class ClusterRolePermissionMappingIT {
                 permissions.add(entity);
             }
         }
-        assertThat(permissions).extracting(PermissionEntity::getName).contains(SYSTEM_MGMT, CLUSTER_VIEW, CLUSTER_OP);
     }
 
     private static String readText(String path) throws IOException {
