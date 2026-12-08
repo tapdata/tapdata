@@ -114,15 +114,15 @@ public class ObjectAccessGuard {
             }
             return;
         }
-        Boolean allowed = DataPermissionHelper.checkOfQuery(
+        Boolean allowed = runWithoutFreeAuth(user, () -> DataPermissionHelper.checkOfQuery(
                 user,
                 DataPermissionDataTypeEnums.Task,
                 DataPermissionActionEnums.View,
-                () -> task,
+                taskSupplier,
                 dto -> menu,
                 () -> Boolean.TRUE,
                 () -> Boolean.FALSE
-        );
+        ));
         if (!Boolean.TRUE.equals(allowed)) {
             throw new BizException(NOT_AUTHORIZED);
         }
@@ -169,18 +169,21 @@ public class ObjectAccessGuard {
             }
         }
         Set<ObjectId> visible = new HashSet<>();
-        for (Map.Entry<DataPermissionMenuEnums, List<ObjectId>> entry : grouped.entrySet()) {
-            Query q = Query.query(Criteria.where("_id").in(entry.getValue()));
-            q.fields().include("_id");
-            List<TaskDto> found = entry.getKey().checkAndSetFilter(
-                    user,
-                    DataPermissionActionEnums.View,
-                    () -> taskService.findAllDto(q, user)
-            );
-            if (CollectionUtils.isNotEmpty(found)) {
-                found.stream().map(TaskDto::getId).filter(Objects::nonNull).forEach(visible::add);
+        runWithoutFreeAuth(user, () -> {
+            for (Map.Entry<DataPermissionMenuEnums, List<ObjectId>> entry : grouped.entrySet()) {
+                Query q = Query.query(Criteria.where("_id").in(entry.getValue()));
+                q.fields().include("_id");
+                List<TaskDto> found = entry.getKey().checkAndSetFilter(
+                        user,
+                        DataPermissionActionEnums.View,
+                        () -> taskService.findAllDto(q, user)
+                );
+                if (CollectionUtils.isNotEmpty(found)) {
+                    found.stream().map(TaskDto::getId).filter(Objects::nonNull).forEach(visible::add);
+                }
             }
-        }
+            return visible;
+        });
         for (TaskDto task : unknownMenuTasks) {
             if (sameCustomer(user, task.getCustomId()) && Objects.equals(user.getUserId(), task.getUserId())) {
                 visible.add(task.getId());
@@ -206,11 +209,11 @@ public class ObjectAccessGuard {
         }
         Query q = Query.query(Criteria.where("_id").is(objectId));
         q.fields().include("_id");
-        List<DataSourceConnectionDto> found = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+        List<DataSourceConnectionDto> found = runWithoutFreeAuth(user, () -> DataPermissionMenuEnums.Connections.checkAndSetFilter(
                 user,
                 DataPermissionActionEnums.View,
                 () -> dataSourceService.findAllDto(q, user)
-        );
+        ));
         if (CollectionUtils.isEmpty(found)) {
             throw new BizException(NOT_AUTHORIZED);
         }
@@ -256,11 +259,11 @@ public class ObjectAccessGuard {
         }
         Query q = Query.query(Criteria.where("_id").in(objectIds));
         q.fields().include("_id");
-        List<ModulesDto> visible = DataPermissionMenuEnums.Modules.checkAndSetFilter(
+        List<ModulesDto> visible = runWithoutFreeAuth(user, () -> DataPermissionMenuEnums.Modules.checkAndSetFilter(
                 user,
                 DataPermissionActionEnums.View,
                 () -> modulesService.findAllDto(q, user)
-        );
+        ));
         if (CollectionUtils.isEmpty(visible)) {
             return Collections.emptySet();
         }
@@ -277,11 +280,11 @@ public class ObjectAccessGuard {
         }
         Query q = Query.query(Criteria.where("is_deleted").ne(true));
         q.fields().include("_id");
-        List<ModulesDto> visible = DataPermissionMenuEnums.Modules.checkAndSetFilter(
+        List<ModulesDto> visible = runWithoutFreeAuth(user, () -> DataPermissionMenuEnums.Modules.checkAndSetFilter(
                 user,
                 DataPermissionActionEnums.View,
                 () -> modulesService.findAllDto(q, user)
-        );
+        ));
         if (CollectionUtils.isEmpty(visible)) {
             return Collections.emptyList();
         }
@@ -298,11 +301,11 @@ public class ObjectAccessGuard {
         }
         Query q = Query.query(Criteria.where("is_deleted").ne(true));
         q.fields().include("_id", "path", "basePath", "prefix", "apiVersion");
-        List<ModulesDto> visible = DataPermissionMenuEnums.Modules.checkAndSetFilter(
+        List<ModulesDto> visible = runWithoutFreeAuth(user, () -> DataPermissionMenuEnums.Modules.checkAndSetFilter(
                 user,
                 DataPermissionActionEnums.View,
                 () -> modulesService.findAllDto(q, user)
-        );
+        ));
         if (CollectionUtils.isEmpty(visible)) {
             return Collections.emptySet();
         }
@@ -485,5 +488,18 @@ public class ObjectAccessGuard {
             return true;
         }
         return Objects.equals(user.getCustomerId(), entityCustomId);
+    }
+
+    /** Temporarily clears request-level freeAuth so object-level data permissions are never bypassed. */
+    private static <T> T runWithoutFreeAuth(UserDetail user, java.util.function.Supplier<T> action) {
+        if (user == null || !user.isFreeAuth()) {
+            return action.get();
+        }
+        user.setAuth();
+        try {
+            return action.get();
+        } finally {
+            user.setFreeAuth();
+        }
     }
 }

@@ -53,7 +53,10 @@ public class LoginUserResolver {
 	);
 
 	private static final Map<String, Set<String>> authWhitoutListMap = Map.of(
-			"GET", Set.of("/api/clusterStates/findAccessNodeInfo")
+			"GET", Set.of(
+					"/api/clusterStates/findAccessNodeInfo",
+					"/api/Workers/getProcessInfo"
+			)
 	);
 
 	@Autowired

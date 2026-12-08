@@ -20,6 +20,7 @@ import org.springframework.data.mongodb.core.query.Query;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -140,5 +141,65 @@ class ObjectAccessGuardTest {
 
         when(settingsService.isCloud()).thenReturn(true);
         assertNull(guard.countNodeTasksIfAuthorized(user, where, null, null));
+    }
+
+    @Test
+    void requireTaskViewEvaluatesSupplierInsideCheckOfQueryAndClearsFreeAuth() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+
+        ObjectId taskId = new ObjectId();
+        AtomicInteger calls = new AtomicInteger();
+        when(taskService.dataPermissionFindById(eq(taskId), any(Field.class))).thenReturn(() -> {
+            TaskDto dto = new TaskDto();
+            dto.setId(taskId);
+            dto.setUserId("admin");
+            dto.setCustomId("cust-1");
+            dto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            if (calls.incrementAndGet() > 1) {
+                dto.setPermissionActions(Set.of("View"));
+            }
+            return dto;
+        });
+        when(helper.checkOfQuery(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            UserDetail ud = inv.getArgument(0);
+            assertFalse(ud.isFreeAuth(), "freeAuth must be cleared inside checkOfQuery");
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<TaskDto> sup = inv.getArgument(3);
+            TaskDto fetched = sup.get();
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> okSup = inv.getArgument(5);
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> failSup = inv.getArgument(6);
+            return fetched != null && fetched.getPermissionActions() != null && fetched.getPermissionActions().contains("View")
+                    ? okSup.get()
+                    : failSup.get();
+        });
+
+        user.setFreeAuth();
+        assertDoesNotThrow(() -> guard.requireTaskView(user, taskId.toHexString()));
+        assertTrue(user.isFreeAuth(), "freeAuth must be restored after requireTaskView");
+    }
+
+    @Test
+    void filterVisibleTaskIdsTemporarilyClearsFreeAuth() {
+        ObjectId taskId = new ObjectId();
+        TaskDto t = new TaskDto();
+        t.setId(taskId);
+        t.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(helper.check(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            UserDetail ud = inv.getArgument(0);
+            assertFalse(ud.isFreeAuth(), "freeAuth must be cleared inside filterVisibleTaskIds");
+            return ((java.util.function.Supplier<?>) inv.getArgument(5)).get();
+        });
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+        when(taskService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(t));
+
+        user.setFreeAuth();
+        Set<ObjectId> visible = guard.filterVisibleTaskIds(user, List.of(t));
+        assertEquals(Set.of(taskId), visible);
+        assertTrue(user.isFreeAuth(), "freeAuth must be restored after filterVisibleTaskIds");
     }
 }
