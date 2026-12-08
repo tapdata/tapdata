@@ -361,6 +361,7 @@ class ClusterAndNodeTaskAccessIT {
         mvc.perform(get("/api/clusterStates/findAccessNodeInfo").header("user_id", NO_PERM))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("ok"));
+        org.junit.jupiter.api.Assertions.assertFalse(LoginUserResolver.isFreeAuth("/api/Workers/getProcessInfo", "GET"));
     }
 
     @Test
