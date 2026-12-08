@@ -226,6 +226,10 @@ public class HazelcastSourcePartitionReadDataNode extends HazelcastSourcePdkData
 
 		} else {
 			doSnapshot(pendingInitialSyncTables);
+			if (isRunning()) {
+				enqueue(new TapdataCompleteSnapshotEvent());
+				notifyThrottleSourceInitialSyncCompleted();
+			}
 		}
 		executeAspect(new SnapshotReadEndAspect().dataProcessorContext(dataProcessorContext));
 		return null;

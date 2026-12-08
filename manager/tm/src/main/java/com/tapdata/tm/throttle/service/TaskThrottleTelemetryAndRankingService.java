@@ -624,6 +624,9 @@ public class TaskThrottleTelemetryAndRankingService {
                 TaskThrottleLiveStatusView view = entry.getValue();
                 view.setConfiguredPhases(phases);
                 view.setPolicyConfigured(!phases.isEmpty());
+                if (phases.isEmpty()) {
+                    view.setStatusUnknown(false);
+                }
             }
         } else if (!normalizedIds.isEmpty()) {
             for (String taskId : normalizedIds) {
@@ -1122,6 +1125,9 @@ public class TaskThrottleTelemetryAndRankingService {
                             unknownIds.add(tid);
                         }
                     }
+                }
+                if (!unknownIds.isEmpty()) {
+                    unknownIds.retainAll(loadConfiguredPhases(unknownIds).keySet());
                 }
             }
         } else {
