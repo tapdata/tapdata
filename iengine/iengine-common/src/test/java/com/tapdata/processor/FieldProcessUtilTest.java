@@ -17,12 +17,14 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.*;
 import java.util.function.Function;
 
 import static com.tapdata.processor.FieldProcessUtil.fieldProcess;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -153,11 +155,30 @@ public class FieldProcessUtilTest {
         }
 
         @Test
-        @DisplayName("输入不是目标时间格式时，转换错误保留字段名")
-        void rejectsUnsupportedInputWithFieldName() {
-            assertInvalid("TimeOnly", "12:34");
-            assertInvalid("DateOnly", "null");
-            assertInvalid("TimeOnly", 123);
+        @DisplayName("转换失败显示选项名称并保留解析原因")
+        void rejectsUnsupportedInputWithDisplayName() {
+            Map<String, Object> record = new HashMap<>(Map.of("date", "not-a-date", "time", "12:34"));
+
+            FieldProcessException dateFailure = assertThrows(FieldProcessException.class,
+                    () -> fieldProcess(record, List.of(conversion("date", "DateOnly"))));
+            assertDisplayName(dateFailure, "date", "DateOnly", "Date");
+            assertInstanceOf(DateTimeParseException.class, dateFailure.getCause().getCause());
+
+            FieldProcessException timeFailure = assertThrows(FieldProcessException.class,
+                    () -> fieldProcess(record, List.of(conversion("time", "TimeOnly"))));
+            assertDisplayName(timeFailure, "time", "TimeOnly", "Time");
+        }
+
+        @Test
+        @DisplayName("数组元素类型不符时，异常链仍显示选项名称")
+        void rejectsUnsupportedArrayValueWithDisplayName() {
+            Map<String, Object> item = new HashMap<>(Map.of("time", 123));
+            Map<String, Object> record = new HashMap<>(Map.of("rows", List.of(item)));
+
+            FieldProcessException failure = assertThrows(FieldProcessException.class,
+                    () -> fieldProcess(record, List.of(conversion("rows.time", "TimeOnly"))));
+
+            assertDisplayName(failure, "rows.time", "TimeOnly", "Time");
         }
 
         @Test
@@ -169,12 +190,12 @@ public class FieldProcessUtilTest {
             assertEquals(Collections.singletonMap("date", null), record);
         }
 
-        private void assertInvalid(String type, Object value) {
-            Map<String, Object> record = new HashMap<>();
-            record.put("csv_value", value);
-            FieldProcessException failure = assertThrows(FieldProcessException.class,
-                    () -> fieldProcess(record, List.of(conversion("csv_value", type))));
-            assertTrue(failure.getMessage().contains("csv_value"));
+        private void assertDisplayName(FieldProcessException failure, String field, String key, String displayName) {
+            assertEquals("Cannot convert field '" + field + "' to " + displayName, failure.getMessage());
+            for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
+                String message = String.valueOf(cause.getMessage());
+                assertFalse(message.contains(key), message);
+            }
         }
 
         private FieldProcess conversion(String field, String type) {

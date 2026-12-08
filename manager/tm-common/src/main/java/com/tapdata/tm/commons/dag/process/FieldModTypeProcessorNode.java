@@ -5,8 +5,6 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.EqField;
 import com.tapdata.tm.commons.dag.NodeType;
 import com.tapdata.tm.commons.schema.Schema;
-import io.tapdata.entity.schema.type.TapDate;
-import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.utils.JavaTypesToTapTypes;
 import lombok.Getter;
@@ -90,13 +88,8 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
 
 
     private static String conversionTapType(String operand) {
-        if ("DateOnly".equals(operand)) {
-            return JsonUtil.toJsonUseJackson(new TapDate());
-        }
-        if ("TimeOnly".equals(operand)) {
-            return JsonUtil.toJsonUseJackson(new TapTime().withTimeZone(false));
-        }
-        return calTapType(operand);
+        TemporalConversionType temporalType = TemporalConversionType.fromKey(operand);
+        return temporalType == null ? calTapType(operand) : JsonUtil.toJsonUseJackson(temporalType.newTapType());
     }
 
     public static String calTapType(String javaType) {

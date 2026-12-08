@@ -15,6 +15,7 @@ import com.tapdata.entity.TableIndex;
 import com.tapdata.entity.TableIndexColumn;
 import com.tapdata.processor.error.FieldProcessException;
 import com.tapdata.processor.error.FieldProcessRuntimeException;
+import com.tapdata.tm.commons.dag.process.TemporalConversionType;
 import io.tapdata.entity.codec.impl.utils.AnyTimeToDateTime;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateValue;
@@ -52,8 +53,6 @@ public class FieldProcessUtil {
 
 	private static final Logger logger = LogManager.getLogger(FieldProcessUtil.class);
 	private static final String CONVERT_ERROR_TEMPLATE = "Convert type %s to %s does not supported, value: %s";
-	private static final String DATE_ONLY = "DateOnly";
-	private static final String TIME_ONLY = "TimeOnly";
 	private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
 	private static final Pattern TIME_TEXT = Pattern.compile("[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
 	private static final DateTimeFormatter PURE_TIME_FORMAT = new DateTimeFormatterBuilder()
@@ -95,7 +94,7 @@ public class FieldProcessUtil {
 			switch (fieldOp) {
 				case OP_CONVERT:
 
-					convertDataTyeProcess(data, process, renameMapping);
+					convertDataTypeProcess(data, process, renameMapping);
 					break;
 
 				case OP_REMOVE:
@@ -354,35 +353,34 @@ public class FieldProcessUtil {
 		return result;
 	}
 
-	private static void convertDataTyeProcess(Map<String, Object> data, FieldProcess filedProcess,
+	private static void convertDataTypeProcess(Map<String, Object> data, FieldProcess fieldProcess,
 											  Map<String, String> renameMapping) throws Exception {
 
 		if (MapUtils.isNotEmpty(data)) {
-			String field = filedProcess.getField();
+			String field = fieldProcess.getField();
 
 			// 从renameMapping里面，找到改名后的字段
 			// 防止改名后无法获取到值，导致无法正确进行类型转换
 			field = handleRename(field, renameMapping);
-
-			String newDataType = filedProcess.getOperand();
-			String dataType = filedProcess.getOriginalDataType();
 
 			Object value = MapUtilV2.getValueByKeyV2(data, field);
 			if (value == null) {
 				return;
 			}
 
+			String newDataType = fieldProcess.getOperand();
+			TemporalConversionType temporalType = TemporalConversionType.fromKey(newDataType);
 			Object afterConvertValue;
 			try {
-				afterConvertValue = convertType(newDataType, dataType, value);
+				afterConvertValue = convertType(newDataType, fieldProcess.getOriginalDataType(), value, temporalType);
 			} catch (FieldProcessException e) {
-				if (isDateOrTimeOnly(newDataType)) {
-					throw new FieldProcessException("Cannot convert field '" + field + "' to " + newDataType, e);
+				if (temporalType != null) {
+					throw new FieldProcessException("Cannot convert field '" + field + "' to " + temporalType.getDisplayName(), e);
 				}
 				throw e;
 			}
 
-			if (isDateOrTimeOnly(newDataType) && afterConvertValue instanceof TapList) {
+			if (temporalType != null && afterConvertValue instanceof TapList) {
 				MapUtilV2.putValueInMap(data, field, "\\.", afterConvertValue);
 			} else {
 				MapUtilV2.putValueInMap(data, field, afterConvertValue);
@@ -441,25 +439,26 @@ public class FieldProcessUtil {
 		return field;
 	}
 
-	private static Object convertType(String newDataType, String dataType, Object value) throws FieldProcessException {
-		if (value instanceof TapList) {
-			try {
-				convertTapList((TapList) value, newDataType);
-			} catch (Exception e) {
-				throw new FieldProcessException(String.format("Convert embedded list value %s to %s failed: %s, value: %s",
-						e.getMessage(), dataType, newDataType, value), e);
-			}
-			return value;
-		}
+	private static Object convertType(String newDataType, String dataType, Object value,
+									  TemporalConversionType temporalType) throws FieldProcessException {
 		try {
-			Object converted = convert(value, newDataType);
-			return converted == null && !isDateOrTimeOnly(newDataType) ? value : converted;
+			if (value instanceof TapList list) {
+				convertTapList(list, newDataType, temporalType);
+				return value;
+			}
+			Object converted = convert(value, newDataType, temporalType);
+			return converted == null && temporalType == null ? value : converted;
 		} catch (Exception e) {
-			throw new FieldProcessException(String.format("Convert value %s to %s failed: %s, value: %s", dataType, newDataType, e.getMessage(), value), e);
+			TemporalConversionType sourceType = TemporalConversionType.fromKey(dataType);
+			String sourceName = sourceType == null ? dataType : sourceType.getDisplayName();
+			String targetName = temporalType == null ? newDataType : temporalType.getDisplayName();
+			String valueKind = value instanceof TapList ? "embedded list value" : "value";
+			throw new FieldProcessException(String.format("Convert %s %s to %s failed: %s, value: %s",
+					valueKind, sourceName, targetName, e.getMessage(), value), e);
 		}
 	}
 
-	private static void convertTapList(TapList value, String newDataType) {
+	private static void convertTapList(TapList value, String newDataType, TemporalConversionType temporalType) {
 		if (CollectionUtils.isEmpty(value) || StringUtils.isBlank(newDataType)) {
 			return;
 		}
@@ -467,30 +466,34 @@ public class FieldProcessUtil {
 		for (int i = 0; i < value.size(); i++) {
 			Object tapValue = value.getValue(i);
 			if (tapValue instanceof TapList) {
-				convertTapList((TapList) tapValue, newDataType);
+				convertTapList((TapList) tapValue, newDataType, temporalType);
 			} else {
-				tapValue = convert(tapValue, newDataType);
+				tapValue = convert(tapValue, newDataType, temporalType);
 				value.setValue(i, tapValue);
 			}
 		}
 	}
 
 	protected static Object convert(Object value, String newDataType) {
+		return convert(value, newDataType, TemporalConversionType.fromKey(newDataType));
+	}
+
+	private static Object convert(Object value, String newDataType, TemporalConversionType temporalType) {
 		if (value == null || StringUtils.isBlank(newDataType)) {
 			return value;
 		}
-		if (isDateOrTimeOnly(newDataType) && value instanceof String) {
-			String text = CharMatcher.whitespace().trimFrom((String) value);
-			if (text.isEmpty()) {
-				return null;
+		if (temporalType != null) {
+			if (value instanceof String text) {
+				String trimmed = CharMatcher.whitespace().trimFrom(text);
+				if (trimmed.isEmpty()) {
+					return null;
+				}
+				value = trimmed;
 			}
-			value = text;
-		}
-		if (DATE_ONLY.equals(newDataType)) {
-			return new TapDateValue(convertDateOnly(value));
-		}
-		if (TIME_ONLY.equals(newDataType)) {
-			return new TapTimeValue(convertTimeOnly(value));
+			return switch (temporalType) {
+				case DATE_ONLY -> new TapDateValue(convertDateOnly(value, temporalType));
+				case TIME_ONLY -> new TapTimeValue(convertTimeOnly(value, temporalType));
+			};
 		}
 		switch (newDataType.toUpperCase()) {
 			case "STRING":
@@ -577,19 +580,15 @@ public class FieldProcessUtil {
 
 	public static boolean isPureTemporalConversion(FieldProcess operation) {
 		return FieldProcess.FieldOp.fromOperation(operation.getOp()) == FieldProcess.FieldOp.OP_CONVERT
-				&& isDateOrTimeOnly(operation.getOperand());
+				&& TemporalConversionType.fromKey(operation.getOperand()) != null;
 	}
 
-	private static boolean isDateOrTimeOnly(String dataType) {
-		return DATE_ONLY.equals(dataType) || TIME_ONLY.equals(dataType);
-	}
-
-	private static DateTime convertDateOnly(Object value) {
+	private static DateTime convertDateOnly(Object value, TemporalConversionType temporalType) {
 		if (value instanceof DateTime dateTime) {
 			return dateTime.isContainsIllegal() ? dateTime
-					: new DateTime(temporalLocalDateTime(dateTime, DATE_ONLY).toLocalDate().atStartOfDay());
+					: new DateTime(temporalLocalDateTime(dateTime, temporalType).toLocalDate().atStartOfDay());
 		}
-		String text = temporalString(value, DATE_ONLY);
+		String text = temporalString(value, temporalType);
 		try {
 			return new DateTime(LocalDate.parse(text).atStartOfDay());
 		} catch (DateTimeParseException e) {
@@ -600,15 +599,15 @@ public class FieldProcessUtil {
 		}
 	}
 
-	private static DateTime convertTimeOnly(Object value) {
+	private static DateTime convertTimeOnly(Object value, TemporalConversionType temporalType) {
 		LocalTime time;
 		if (value instanceof DateTime dateTime) {
 			if (dateTime.isContainsIllegal()) {
 				return dateTime;
 			}
-			time = temporalLocalDateTime(dateTime, TIME_ONLY).toLocalTime();
+			time = temporalLocalDateTime(dateTime, temporalType).toLocalTime();
 		} else {
-			String text = temporalString(value, TIME_ONLY);
+			String text = temporalString(value, temporalType);
 			try {
 				time = LocalTime.parse(text, PURE_TIME_FORMAT);
 			} catch (DateTimeParseException e) {
@@ -622,18 +621,18 @@ public class FieldProcessUtil {
 		return new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano()));
 	}
 
-	private static LocalDateTime temporalLocalDateTime(DateTime value, String targetType) {
+	private static LocalDateTime temporalLocalDateTime(DateTime value, TemporalConversionType targetType) {
 		if (value.getSeconds() == null || value.getNano() == null) {
-			throw new FieldProcessRuntimeException("Cannot convert an incomplete DateTime to " + targetType);
+			throw new FieldProcessRuntimeException("Cannot convert an incomplete DateTime to " + targetType.getDisplayName());
 		}
 		return value.toLocalDateTime();
 	}
 
-	private static String temporalString(Object value, String targetType) {
+	private static String temporalString(Object value, TemporalConversionType targetType) {
 		if (value instanceof String) {
 			return (String) value;
 		}
-		throw new FieldProcessRuntimeException(targetType + " conversion requires a string or a DateTime value");
+		throw new FieldProcessRuntimeException(targetType.getDisplayName() + " conversion requires a string or a DateTime value");
 	}
 
 	public static Object convert2Date(Object value) {
