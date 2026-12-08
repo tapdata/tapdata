@@ -2085,6 +2085,9 @@ public class TaskServiceImpl extends TaskService{
      * @return
      */
     protected Page<TaskDto> findDataCopyList(Filter filter, UserDetail userDetail) {
+        if (userDetail == null) {
+            return Page.empty();
+        }
         Where where = filter.getWhere();
 
         Criteria criteria = new Criteria();
@@ -2108,7 +2111,7 @@ public class TaskServiceImpl extends TaskService{
         parseFieldCondition(filter, query);
 
         criteria.andOperator(orToCriteria);
-        if (userDetail != null && StringUtils.isNotBlank(userDetail.getCustomerId())) {
+        if (StringUtils.isNotBlank(userDetail.getCustomerId())) {
             criteria.and("customId").is(userDetail.getCustomerId());
         }
         query.addCriteria(criteria);
