@@ -1096,6 +1096,36 @@ class TaskThrottleTelemetryAndRankingServiceTest {
                 "Unavailable mongo storage must never mark empty response as fullSync=true");
     }
 
+    @Test
+    void unthrottledTaskStaleTelemetryIsNotMarkedUnknownAndRemainsDisabled() {
+        ObjectId unthrottledOid = MongoUtils.toObjectId("65f000000000000000000499");
+        String unthrottledId = unthrottledOid.toHexString();
+        telemetryService.ingestTelemetry("agent-1", Map.of(unthrottledId, List.of(sample(
+                unthrottledId, 0L, 1L, ThrottlePhase.CDC, ThrottleDirection.OUTPUT,
+                clock.millis() - 5_000L, clock.millis(),
+                WaitReason.NONE, Set.of(), 512L, SampleQuality.VALID, TimeQuality.ALIGNED))));
+
+        // Advance beyond the 15s live-status expiry window after an unthrottled task stops without stop-evidence
+        clock.advanceMillis(20_000L);
+
+        Map<String, TaskThrottleLiveStatusView> liveStatuses = telemetryService.evaluateLiveStatuses(List.of(unthrottledId));
+        TaskThrottleLiveStatusView view = liveStatuses.get(unthrottledId);
+        assertNotNull(view);
+        assertFalse(view.isPolicyConfigured());
+        assertFalse(view.isStatusUnknown(), "Unthrottled task must not be flagged statusUnknown after stopping");
+
+        com.tapdata.tm.base.dto.Where unknownWhere = new com.tapdata.tm.base.dto.Where();
+        unknownWhere.put("throttleStatus", "unknown");
+        assertFalse(telemetryService.applyThrottleStatusWhere(unknownWhere),
+                "Unthrottled task with expired metering telemetry must not match throttleStatus=unknown");
+
+        com.tapdata.tm.base.dto.Where disabledWhere = new com.tapdata.tm.base.dto.Where();
+        disabledWhere.put("throttleStatus", "disabled");
+        assertTrue(telemetryService.applyThrottleStatusWhere(disabledWhere));
+        assertNull(disabledWhere.get("_id"),
+                "Unthrottled task with expired metering telemetry must remain included in throttleStatus=disabled");
+    }
+
     private static final class MutableClock extends Clock {
         private final AtomicLong millis;
 

@@ -529,13 +529,17 @@ public class TaskThrottleRuntimeRegistry {
         if (removed == null) {
             return null;
         }
-        long clampedTimeout = Math.max(0L, settleTimeoutMillis);
-        boolean effectiveSettled = writesSettled && removed.awaitActiveWritersSettled(clampedTimeout);
+        boolean protectedRun = removed.isProtectedRun();
+        boolean effectiveSettled = writesSettled;
         String effectiveNote = note;
-        if (writesSettled && !effectiveSettled) {
-            effectiveNote = (note == null || note.isBlank())
-                    ? "Active target writes did not settle within " + clampedTimeout + "ms"
-                    : note + " (active target writes did not settle within " + clampedTimeout + "ms)";
+        if (protectedRun) {
+            long clampedTimeout = Math.max(0L, settleTimeoutMillis);
+            effectiveSettled = writesSettled && removed.awaitActiveWritersSettled(clampedTimeout);
+            if (writesSettled && !effectiveSettled) {
+                effectiveNote = (note == null || note.isBlank())
+                        ? "Active target writes did not settle within " + clampedTimeout + "ms"
+                        : note + " (active target writes did not settle within " + clampedTimeout + "ms)";
+            }
         }
         if (!removed.isFenced() && removed.hasPendingCriticalTelemetry()) {
             List<TaskThrottleTelemetrySample> finalTelemetry = removed.snapshotAndRollTelemetry();
@@ -544,12 +548,13 @@ public class TaskThrottleRuntimeRegistry {
             }
         }
         ThrottleAggregatorRegistry.unregister(taskId, removed.getAggregator());
-        TaskThrottleStopEvidenceDto evidence = signStopEvidence(
-                removed.shutdownAndBuildStopEvidence(agentId, effectiveSettled, effectiveNote));
+        TaskThrottleStopEvidenceDto rawEvidence = removed.shutdownAndBuildStopEvidence(agentId, effectiveSettled, effectiveNote);
         recordSampleSeqHighWater(taskId, removed.getRunKey().getRunEpoch(), removed.getAggregator().getCurrentSampleSeq());
-        if (removed.isProtectedRun()) {
-            requeueStopEvidence(evidence);
+        if (!protectedRun) {
+            return null;
         }
+        TaskThrottleStopEvidenceDto evidence = signStopEvidence(rawEvidence);
+        requeueStopEvidence(evidence);
         return evidence;
     }
 
@@ -663,20 +668,29 @@ public class TaskThrottleRuntimeRegistry {
         if (localEpoch > 0L && directiveEpoch > 0L && directiveEpoch < localEpoch) {
             return;
         }
-        if (!directive.isFenced()
-                && localEpoch == 0L
-                && directiveEpoch > 0L) {
-            TaskRunKey currentKey = runtime.getRunKey();
-            String tenantId = directive.getTenantId() != null ? directive.getTenantId() : currentKey.getTenantId();
-            String taskKind = directive.getTaskKind() != null ? directive.getTaskKind() : currentKey.getTaskKind();
-            TaskRunKey upgradedKey = new TaskRunKey(
-                    tenantId,
-                    taskKind,
-                    directive.getTaskId(),
-                    directiveEpoch
-            );
-            migratePlaceholderRuntime(runtime, upgradedKey, directive.getPolicy(), directive.isProtectedRun());
-            return;
+        if (localEpoch == 0L) {
+            if (directive.isFenced() && !runtime.isProtectedRun()) {
+                clearSampleSeqEntriesForTask(directive.getTaskId());
+                return;
+            }
+            if (!directive.isFenced() && directiveEpoch > 0L) {
+                if (!runtime.isProtectedRun()
+                        && !directive.isProtectedRun()
+                        && !hasEnabledPhase(directive.getPolicy())) {
+                    return;
+                }
+                TaskRunKey currentKey = runtime.getRunKey();
+                String tenantId = directive.getTenantId() != null ? directive.getTenantId() : currentKey.getTenantId();
+                String taskKind = directive.getTaskKind() != null ? directive.getTaskKind() : currentKey.getTaskKind();
+                TaskRunKey upgradedKey = new TaskRunKey(
+                        tenantId,
+                        taskKind,
+                        directive.getTaskId(),
+                        directiveEpoch
+                );
+                migratePlaceholderRuntime(runtime, upgradedKey, directive.getPolicy(), directive.isProtectedRun());
+                return;
+            }
         }
         if (directive.isFenced()
                 || (directiveEpoch > 0L && directiveEpoch != localEpoch)) {

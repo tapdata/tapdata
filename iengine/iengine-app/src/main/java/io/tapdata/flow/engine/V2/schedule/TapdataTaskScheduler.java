@@ -1524,6 +1524,15 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		}
 		registry.registerRunningTask(taskId, tenantId, taskKind, topology);
 		if (attrs == null || (!attrs.containsKey("throttlePolicy") && !attrs.containsKey("throttleRunEpoch") && !attrs.containsKey("throttleProtected"))) {
+			String normalizedKind = normalizeSupportedThrottleTaskKind(taskKind);
+			if (normalizedKind == null) {
+				return;
+			}
+			TaskThrottleRuntime meteringRuntime = registry.openRuntime(
+					new TaskRunKey(tenantId, normalizedKind, taskId, 0L), null, false);
+			if (meteringRuntime != null && !topology.isEmpty()) {
+				meteringRuntime.registerTopology(topology);
+			}
 			return;
 		}
 		long runEpoch = 1L;
@@ -1537,6 +1546,23 @@ public class TapdataTaskScheduler implements MemoryFetcher {
 		if (runtime != null && !topology.isEmpty()) {
 			runtime.registerTopology(topology);
 		}
+	}
+
+	private static String normalizeSupportedThrottleTaskKind(String rawKind) {
+		if (rawKind == null || rawKind.isBlank()) {
+			return null;
+		}
+		String trimmed = rawKind.trim();
+		if ("sync".equalsIgnoreCase(trimmed)) {
+			return "sync";
+		}
+		if ("migrate".equalsIgnoreCase(trimmed)) {
+			return "migrate";
+		}
+		if ("logCollector".equalsIgnoreCase(trimmed) || "log_collector".equalsIgnoreCase(trimmed)) {
+			return "logCollector";
+		}
+		return null;
 	}
 
 	public static Map<String, Set<String>> extractSourceToTargetTopology(TaskDto taskDto) {

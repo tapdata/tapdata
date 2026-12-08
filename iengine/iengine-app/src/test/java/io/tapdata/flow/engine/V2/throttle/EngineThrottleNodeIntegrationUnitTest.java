@@ -3200,6 +3200,113 @@ class EngineThrottleNodeIntegrationUnitTest {
         assertFalse(invoked.get(), "Closed runtime must never execute target writer callback");
     }
 
+    @Test
+    void unthrottledSupportedTaskOpensZeroEpochMeteringRuntimeAndSkipsStopEvidence() {
+        TapdataTaskScheduler scheduler = new TapdataTaskScheduler();
+        AgentThrottleSyncClient syncClient = mock(AgentThrottleSyncClient.class);
+        ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", syncClient);
+        ReflectionTestUtils.setField(scheduler, "logger", org.apache.logging.log4j.LogManager.getLogger(TapdataTaskScheduler.class));
+
+        // 1. Internal unsupported task kind must NOT open a metering runtime
+        ObjectId hbOid = new ObjectId("65f0000000000000000009b0");
+        TaskDto hbTask = new TaskDto();
+        hbTask.setId(hbOid);
+        hbTask.setSyncType("connHeartbeat");
+        hbTask.setCustomId("t1");
+        ReflectionTestUtils.invokeMethod(scheduler, "openThrottleRuntimeIfConfigured", hbTask);
+        assertNull(this.registry.getActive(hbOid.toHexString()),
+                "Unsupported internal task kind must skip permanent metering runtime");
+
+        // 2. Unthrottled supported task (sync/migrate/log_collector) opens runEpoch=0L, protectedRun=false runtime
+        ObjectId unthOid = new ObjectId("65f0000000000000000009b1");
+        String unthId = unthOid.toHexString();
+        TaskDto unthTask = new TaskDto();
+        unthTask.setId(unthOid);
+        unthTask.setSyncType("log_collector");
+        unthTask.setCustomId("t1");
+        unthTask.setAttrs(new java.util.HashMap<>());
+        ReflectionTestUtils.invokeMethod(scheduler, "openThrottleRuntimeIfConfigured", unthTask);
+
+        TaskThrottleRuntime meteringRt = this.registry.getActive(unthId);
+        assertNotNull(meteringRt, "Unthrottled supported task must open permanent metering runtime");
+        assertEquals(0L, meteringRt.getRunKey().getRunEpoch());
+        assertEquals("logCollector", meteringRt.getRunKey().getTaskKind());
+        assertFalse(meteringRt.isProtectedRun());
+        assertNotNull(io.tapdata.observable.metric.throttle.ThrottleAggregatorRegistry.get(unthId));
+
+        // Zero-lease bypass still records telemetry samples
+        assertEquals(TaskThrottleRuntime.AdmitOutcome.ADMITTED,
+                meteringRt.admitSourceBatch("src-1", "ep-1", ThrottlePhase.CDC, insertEvents(2),
+                        e -> ((TapRecordEvent) e).getTableId(), () -> false, slice -> assertNull(slice.lease())));
+        assertFalse(meteringRt.snapshotAndRollTelemetry().isEmpty(),
+                "Unthrottled metering runtime must emit telemetry samples");
+
+        // 3. Stale fenced or disabled directive must NOT fence or migrate an unprotected epoch=0 runtime
+        this.registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                .cursor(10L)
+                .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                        .tenantId("t1").taskKind("logCollector").taskId(unthId)
+                        .authorizedRunEpoch(5L).protectedRun(false).fenced(true).build()))
+                .build());
+        assertFalse(meteringRt.isFenced(), "Stale fenced directive must not fence unprotected epoch=0 metering runtime");
+
+        TaskThrottlePolicyDto disabledPolicy = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("logCollector").taskId(unthId).desiredVersion(3L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(false).eventsPerSec(100L).build()))
+                .build();
+        this.registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                .cursor(11L)
+                .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                        .tenantId("t1").taskKind("logCollector").taskId(unthId)
+                        .authorizedRunEpoch(5L).protectedRun(false).fenced(false).policy(disabledPolicy).build()))
+                .build());
+        assertSame(meteringRt, this.registry.getActive(unthId),
+                "Stale disabled policy must not upgrade unprotected epoch=0 runtime");
+        assertTrue(this.registry.drainPendingReceipts().isEmpty());
+
+        // 4. Stopping an unprotected metering runtime must NOT wait for writers or report stop evidence
+        try (TaskThrottleRuntime.ActiveWriterHandle ignored = meteringRt.trackActiveTargetWriter("tgt-1")) {
+            long t0 = System.currentTimeMillis();
+            ReflectionTestUtils.invokeMethod(
+                    scheduler, "closeThrottleRuntimeOnStop", unthTask, true, 1_500L, "unthrottled stop");
+            assertTrue(System.currentTimeMillis() - t0 < 500L,
+                    "Stopping unprotected metering runtime must not block on writer settle timeout");
+        }
+        assertTrue(meteringRt.isClosed());
+        assertNull(this.registry.getActive(unthId));
+        assertNull(io.tapdata.observable.metric.throttle.ThrottleAggregatorRegistry.get(unthId));
+        verify(syncClient, never()).reportStopEvidence(any());
+
+        // 5. Hot-enabling throttling on a running epoch=0 metering runtime still upgrades cleanly
+        ObjectId hotOid = new ObjectId("65f0000000000000000009b2");
+        String hotId = hotOid.toHexString();
+        TaskDto hotTask = new TaskDto();
+        hotTask.setId(hotOid);
+        hotTask.setSyncType("sync");
+        hotTask.setCustomId("t1");
+        ReflectionTestUtils.invokeMethod(scheduler, "openThrottleRuntimeIfConfigured", hotTask);
+        TaskThrottleRuntime initialHot = this.registry.getActive(hotId);
+        assertNotNull(initialHot);
+        assertEquals(0L, initialHot.getRunKey().getRunEpoch());
+
+        TaskThrottlePolicyDto enabledPolicy = TaskThrottlePolicyDto.builder()
+                .tenantId("t1").taskKind("sync").taskId(hotId).desiredVersion(1L)
+                .phases(Map.of(ThrottlePhase.CDC, ThrottlePhaseLimit.builder().enabled(true).eventsPerSec(50L).build()))
+                .build();
+        this.registry.applyDelta(AgentThrottleDeltaResponse.builder()
+                .cursor(12L)
+                .directives(List.of(AgentThrottleDeltaResponse.TaskDirective.builder()
+                        .tenantId("t1").taskKind("sync").taskId(hotId)
+                        .authorizedRunEpoch(2L).protectedRun(true).fenced(false).policy(enabledPolicy).build()))
+                .build());
+        TaskThrottleRuntime upgraded = this.registry.getActive(hotId);
+        assertNotNull(upgraded);
+        assertNotSame(initialHot, upgraded);
+        assertEquals(2L, upgraded.getRunKey().getRunEpoch());
+        assertTrue(upgraded.isProtectedRun());
+        this.registry.closeRuntime(hotId, true, "cleanup");
+    }
+
     private static com.tapdata.entity.TapdataShareLogEvent shareLogEvent(String tag, boolean withTapEvent) {
         com.tapdata.entity.TapdataShareLogEvent ev = new com.tapdata.entity.TapdataShareLogEvent();
         ev.addInfo("tag", tag);
