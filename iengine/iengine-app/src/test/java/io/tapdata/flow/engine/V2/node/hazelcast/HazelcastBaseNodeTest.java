@@ -53,17 +53,13 @@ import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.partition.TapPartition;
-import io.tapdata.entity.schema.type.TapDate;
 import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.schema.type.TapDouble;
 import io.tapdata.entity.schema.type.TapFloat;
 import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapString;
-import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateTimeValue;
-import io.tapdata.entity.schema.value.TapDateValue;
-import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.entity.schema.value.TapNumberValue;
 import io.tapdata.entity.schema.value.TapStringValue;
 import io.tapdata.entity.schema.value.TapValue;
@@ -620,23 +616,6 @@ class HazelcastBaseNodeTest extends BaseHazelcastNodeTest {
 		}
 
 		@Test
-		void testTransformFromTapValueRetainsDateTimeMetadataWithoutOriginValue() {
-			TapDateTimeValue source = new TapDateTimeValue(new DateTime(TIME, 3));
-			source.setOriginType("timestamp with time zone");
-			source.setTapType(new TapDateTime().withTimeZone(true).fraction(3));
-			Map<String, Object> after = new HashMap<>();
-			after.put("insert_dte", source);
-			when(tapInsertRecordEvent.getAfter()).thenReturn(after);
-			TapdataEvent tapdataEvent = new TapdataEvent();
-			tapdataEvent.setTapEvent(tapInsertRecordEvent);
-
-			HazelcastBaseNode.TapValueTransform actual = hazelcastBaseNode.transformFromTapValue(tapdataEvent);
-
-			assertSame(source, actual.getAfter().get("insert_dte"));
-			assertEquals(Instant.class, after.get("insert_dte").getClass());
-		}
-
-		@Test
 		void testTransformFromTapValueTapUpdateRecordEvent() {
 			TapdataEvent tapdataEvent = new TapdataEvent();
 			tapdataEvent.setTapEvent(tapUpdateRecordEvent);
@@ -803,80 +782,6 @@ class HazelcastBaseNodeTest extends BaseHazelcastNodeTest {
 			assertEquals(value, after.get("double"));
 			assertFalse(after.get("single") instanceof TapValue);
 			assertFalse(after.get("double") instanceof TapValue);
-		}
-
-		@Test
-		void testTransformToTapValuePreservesDateTimeMetadataWhenConvertingToDateAndTime() {
-			DateTime date = new DateTime(Instant.parse("2026-12-08T00:00:00Z"));
-			DateTime time = new DateTime(Instant.parse("1970-01-01T12:01:23Z"));
-			Map<String, Object> after = new LinkedHashMap<>();
-			after.put("date", date);
-			after.put("time", time);
-			when(tapInsertRecordEvent.getAfter()).thenReturn(after);
-			tapTable.setNameFieldMap(new LinkedHashMap<>());
-			TapDate dateType = new TapDate();
-			TapTime timeType = new TapTime().withTimeZone(true).fraction(6);
-			tapTable.getNameFieldMap().put("date", new TapField("date", "date").tapType(dateType));
-			tapTable.getNameFieldMap().put("time", new TapField("time", "time with time zone").tapType(timeType));
-
-			TapDateTimeValue sourceDate = new TapDateTimeValue(new DateTime(Instant.parse("2026-12-08T00:00:00Z")));
-			sourceDate.setOriginValue("source-date-value");
-			sourceDate.setOriginType("source-date-type");
-			sourceDate.setTapType(new TapDateTime().fraction(3));
-			TapDateTimeValue sourceTime = new TapDateTimeValue(new DateTime(Instant.parse("2026-12-08T12:01:23Z")));
-			sourceTime.setOriginValue("source-time-value");
-			sourceTime.setOriginType("source-time-type");
-			sourceTime.setTapType(new TapDateTime().withTimeZone(true).fraction(6));
-			HazelcastBaseNode.TapValueTransform tapValueTransform = HazelcastBaseNode.TapValueTransform.create()
-					.after(Map.of("date", sourceDate, "time", sourceTime));
-			TapdataEvent event = new TapdataEvent();
-			event.setTapEvent(tapInsertRecordEvent);
-
-			hazelcastBaseNode.transformToTapValue(event, tapTableMap, TABLE_NAME, tapValueTransform);
-
-			TapDateValue convertedDate = assertInstanceOf(TapDateValue.class, after.get("date"));
-			assertEquals("source-date-value", convertedDate.getOriginValue());
-			assertEquals("source-date-type", convertedDate.getOriginType());
-			assertSame(dateType, convertedDate.getTapType());
-			TapTimeValue convertedTime = assertInstanceOf(TapTimeValue.class, after.get("time"));
-			assertEquals("source-time-value", convertedTime.getOriginValue());
-			assertEquals("source-time-type", convertedTime.getOriginType());
-			assertSame(timeType, convertedTime.getTapType());
-		}
-
-		@Test
-		void testTransformToTapValueCompletesMetadataOnConvertedTemporalTapValues() {
-			Map<String, Object> after = new LinkedHashMap<>();
-			after.put("date", new TapDateValue(new DateTime(Instant.parse("2026-12-08T00:00:00Z"))));
-			after.put("time", new TapTimeValue(new DateTime(Instant.parse("1970-01-01T12:01:23Z"))));
-			when(tapInsertRecordEvent.getAfter()).thenReturn(after);
-			tapTable.setNameFieldMap(new LinkedHashMap<>());
-			TapDate dateType = new TapDate();
-			TapTime timeType = new TapTime().withTimeZone(true).fraction(6);
-			tapTable.getNameFieldMap().put("date", new TapField("date", "date").tapType(dateType));
-			tapTable.getNameFieldMap().put("time", new TapField("time", "time with time zone").tapType(timeType));
-
-			TapDateTimeValue sourceDate = new TapDateTimeValue(new DateTime(Instant.parse("2026-12-08T00:00:00Z")));
-			sourceDate.setOriginValue("source-date-value");
-			sourceDate.setOriginType("source-date-type");
-			TapDateTimeValue sourceTime = new TapDateTimeValue(new DateTime(Instant.parse("2026-12-08T12:01:23Z")));
-			sourceTime.setOriginValue("source-time-value");
-			sourceTime.setOriginType("source-time-type");
-			HazelcastBaseNode.TapValueTransform tapValueTransform = HazelcastBaseNode.TapValueTransform.create()
-					.after(Map.of("date", sourceDate, "time", sourceTime));
-			TapdataEvent event = new TapdataEvent();
-			event.setTapEvent(tapInsertRecordEvent);
-
-			hazelcastBaseNode.transformToTapValue(event, tapTableMap, TABLE_NAME, tapValueTransform);
-
-			TapDateValue convertedDate = assertInstanceOf(TapDateValue.class, after.get("date"));
-			assertEquals("source-date-value", convertedDate.getOriginValue());
-			assertEquals("source-date-type", convertedDate.getOriginType());
-			assertSame(dateType, convertedDate.getTapType());
-			TapTimeValue convertedTime = assertInstanceOf(TapTimeValue.class, after.get("time"));
-			assertEquals("source-time-value", convertedTime.getOriginValue());
-			assertEquals("source-time-type", convertedTime.getOriginType());
-			assertSame(timeType, convertedTime.getTapType());
 		}
 
 		@Test

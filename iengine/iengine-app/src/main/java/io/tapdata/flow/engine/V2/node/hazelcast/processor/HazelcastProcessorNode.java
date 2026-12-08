@@ -15,11 +15,15 @@ import com.tapdata.tm.commons.dag.process.script.py.MigratePyProcessNode;
 import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.entity.codec.ToTapValueCodec;
+import io.tapdata.entity.codec.detector.TapSkipper;
+import io.tapdata.entity.codec.filter.FloatingPointTransformMode;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.type.TapDate;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.entity.utils.JavaTypesToTapTypes;
@@ -168,6 +172,88 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 			Map<String, Object> after = TapEventUtil.getAfter(tapEvent);
 			updateTapType(after, afterTapTypeMap);
 		}
+	}
+
+	@Override
+	protected void transformToTapValue(TapdataEvent tapdataEvent, TapTableMap<String, TapTable> tapTableMap,
+									   String tableName, TapValueTransform tapValueTransform) {
+		Set<String> nativeTemporalFields = nativeTemporalFields(tapTableMap, tableName);
+		if (CollectionUtils.isEmpty(nativeTemporalFields)) {
+			super.transformToTapValue(tapdataEvent, tapTableMap, tableName, tapValueTransform);
+			return;
+		}
+		if (processorBaseContext.getTaskDto().isPreviewTask() && !processorBaseContext.getTaskDto().isTestTask()) {
+			return;
+		}
+		TapEvent tapEvent = tapdataEvent.getTapEvent();
+		if (!(tapEvent instanceof TapRecordEvent)) {
+			return;
+		}
+		if (tapTableMap == null) {
+			throw new IllegalArgumentException("Transform to TapValue failed, tapTableMap is empty, table name: " + tableName);
+		}
+		TapTable tapTable = tapTableMap.get(tableName);
+		if (tapTable == null) {
+			throw new IllegalArgumentException("Transform to TapValue failed, table schema is empty, table name: " + tableName);
+		}
+		LinkedHashMap<String, TapField> nameFieldMap = tapTable.getNameFieldMap();
+		if (nameFieldMap == null) {
+			throw new IllegalArgumentException("Transform to TapValue failed, field map is empty, table name: " + tableName);
+		}
+
+		TapSkipper skipper = new TapSkipper() {
+			@Override
+			public boolean skip(TapField field) {
+				return field != null && nativeTemporalFields.contains(field.getName());
+			}
+		};
+		Map<String, Object> before = TapEventUtil.getBefore(tapEvent);
+		Map<String, Object> after = TapEventUtil.getAfter(tapEvent);
+		if (tapValueTransform != null) {
+			if (MapUtils.isNotEmpty(before)) {
+				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, before, nameFieldMap,
+						tapValueTransform.getBefore(), skipper);
+			}
+			if (MapUtils.isNotEmpty(after)) {
+				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, after, nameFieldMap,
+						tapValueTransform.getAfter(), skipper);
+			}
+		} else {
+			if (MapUtils.isNotEmpty(before)) {
+				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, before, nameFieldMap, skipper);
+			}
+			if (MapUtils.isNotEmpty(after)) {
+				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, after, nameFieldMap, skipper);
+			}
+		}
+	}
+
+	private Set<String> nativeTemporalFields(TapTableMap<String, TapTable> tapTableMap, String tableName) {
+		if (!(getNode() instanceof FieldModTypeProcessorNode fieldModTypeProcessorNode)
+				|| CollectionUtils.isEmpty(fieldModTypeProcessorNode.getOperations()) || tapTableMap == null) {
+			return Collections.emptySet();
+		}
+		TapTable outputTable = tapTableMap.get(tableName);
+		if (outputTable == null) {
+			outputTable = tapTableMap.get(getNode().getId());
+		}
+		if (outputTable == null || outputTable.getNameFieldMap() == null) {
+			return Collections.emptySet();
+		}
+
+		Set<String> fields = new HashSet<>();
+		for (FieldProcessorNode.Operation operation : fieldModTypeProcessorNode.getOperations()) {
+			if (operation == null || !"CONVERT".equalsIgnoreCase(operation.getOp())) {
+				continue;
+			}
+			TemporalConversionType conversionType = TemporalConversionType.fromKey(operation.getOperand());
+			TapField outputField = outputTable.getNameFieldMap().get(operation.getField());
+			if ((conversionType == TemporalConversionType.DATE_ONLY && outputField != null && outputField.getTapType() instanceof TapDate)
+					|| (conversionType == TemporalConversionType.TIME_ONLY && outputField != null && outputField.getTapType() instanceof TapTime)) {
+				fields.add(operation.getField());
+			}
+		}
+		return fields;
 	}
 
 	private Map<String, TapType> getTapTypeMap(Map<String, Object> map) {

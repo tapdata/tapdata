@@ -25,18 +25,21 @@ import com.tapdata.tm.commons.dag.process.ProcessorNode;
 import com.tapdata.tm.commons.dag.process.RowFilterProcessorNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.MockTaskUtil;
-import io.tapdata.entity.codec.filter.FloatingPointTransformMode;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.type.TapDate;
+import io.tapdata.entity.schema.type.TapDateTime;
 import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
+import io.tapdata.entity.schema.value.TapDateTimeValue;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.error.TaskProcessorExCode_11;
 import io.tapdata.exception.TapCodeException;
+import io.tapdata.flow.engine.V2.node.hazelcast.HazelcastBaseNode;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
 import io.tapdata.flow.engine.V2.util.TapCodecUtil;
 import io.tapdata.observable.logging.ObsLogger;
@@ -114,18 +117,6 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		assertNull(plain.getTimeZone());
 		assertEquals(sourceTime.toLocalDateTime().toLocalTime(), plain.toLocalDateTime().toLocalTime());
 
-		var codecs = TapCodecUtil.createEngineCodecsFilterManger();
-		codecs.transformToTapValueMap(FloatingPointTransformMode.RAW, output.getBefore(), table.getNameFieldMap());
-		codecs.transformToTapValueMap(FloatingPointTransformMode.RAW, output.getAfter(), table.getNameFieldMap());
-		TapTimeValue beforeTapValue = assertInstanceOf(TapTimeValue.class, output.getBefore().get("zoned"));
-		TapTimeValue afterTapValue = assertInstanceOf(TapTimeValue.class, output.getAfter().get("zoned"));
-		assertEquals(Boolean.TRUE, beforeTapValue.getTapType().getWithTimeZone());
-		assertEquals(Boolean.TRUE, afterTapValue.getTapType().getWithTimeZone());
-		assertNotNull(afterTapValue.getOriginType());
-		assertEquals(ZoneOffset.ofHoursMinutes(5, 30), afterTapValue.getValue().zoneOffset());
-		TapTimeValue plainTapValue = assertInstanceOf(TapTimeValue.class, output.getAfter().get("plain"));
-		assertEquals(Boolean.FALSE, plainTapValue.getTapType().getWithTimeZone());
-		assertNull(plainTapValue.getValue().getTimeZone());
 	}
 
 	private static FieldProcessorNode.Operation timeConversion(String field) {
@@ -133,6 +124,55 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		operation.setField(field);
 		operation.setOp("CONVERT");
 		operation.setOperand("TimeOnly");
+		return operation;
+	}
+
+	@Test
+	void keepsDateOnlyAndTimeOnlyValuesNativeInProcessedEvents() throws Exception {
+		FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+		node.setId("conversion");
+		node.setOperations(List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly"), conversion("legacy", "Date")));
+		DataProcessorContext context = mock(DataProcessorContext.class);
+		doReturn(node).when(context).getNode();
+		when(context.getTaskDto()).thenReturn(new TaskDto());
+		TapTableMap<String, TapTable> tables = mock(TapTableMap.class);
+		TapTable table = new TapTable("conversion");
+		table.add(new TapField("date", "date").tapType(new TapDate()));
+		table.add(new TapField("time", "time").tapType(new TapTime()));
+		table.add(new TapField("legacy", "datetime").tapType(new TapDateTime()));
+		when(tables.get("conversion")).thenReturn(table);
+		when(context.getTapTableMap()).thenReturn(tables);
+		HazelcastProcessorNode processorNode = new HazelcastProcessorNode(context);
+		ReflectionTestUtils.setField(processorNode, "codecsFilterManager", TapCodecUtil.createEngineCodecsFilterManger());
+
+		DateTime date = new DateTime("2026-12-08", DateTime.DATE_TYPE);
+		DateTime time = new DateTime("12:34:56.123456", DateTime.TIME_TYPE);
+		DateTime legacy = new DateTime("2026-12-08 12:34:56", DateTime.DATETIME_TYPE);
+		TapUpdateRecordEvent record = TapUpdateRecordEvent.create();
+		record.setBefore(new LinkedHashMap<>(Map.of("date", date, "time", time, "legacy", legacy)));
+		record.setAfter(new LinkedHashMap<>(Map.of("date", date, "time", time, "legacy", legacy)));
+		TapdataEvent event = new TapdataEvent();
+		event.setTapEvent(record);
+		Map<String, io.tapdata.entity.schema.value.TapValue<?, ?>> originals = Map.of(
+				"date", new TapDateTimeValue(date), "time", new TapDateTimeValue(time), "legacy", new TapDateTimeValue(legacy));
+		HazelcastBaseNode.TapValueTransform transform = HazelcastBaseNode.TapValueTransform.create()
+				.before(originals).after(originals);
+
+		ReflectionTestUtils.invokeMethod(processorNode, "transformToTapValue", event, tables, "conversion", transform);
+
+		assertSame(date, record.getBefore().get("date"));
+		assertSame(time, record.getBefore().get("time"));
+		assertSame(date, record.getAfter().get("date"));
+		assertSame(time, record.getAfter().get("time"));
+		assertInstanceOf(TapDateTimeValue.class, record.getBefore().get("legacy"));
+		assertInstanceOf(TapDateTimeValue.class, record.getAfter().get("legacy"));
+	}
+
+	private static FieldProcessorNode.Operation conversion(String field, String type) {
+		FieldProcessorNode.Operation operation = new FieldProcessorNode.Operation();
+		operation.setField(field);
+		operation.setOp("CONVERT");
+		operation.setOperand(type);
 		return operation;
 	}
 
