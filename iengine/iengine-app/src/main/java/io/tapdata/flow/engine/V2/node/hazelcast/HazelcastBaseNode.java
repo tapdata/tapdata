@@ -52,6 +52,11 @@ import io.tapdata.entity.event.dml.*;
 import io.tapdata.entity.logger.TapLogger;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.type.TapDate;
+import io.tapdata.entity.schema.type.TapTime;
+import io.tapdata.entity.schema.value.TapDateTimeValue;
+import io.tapdata.entity.schema.value.TapDateValue;
+import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.entity.schema.value.TapValue;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.error.TapProcessorUnknownException;
@@ -385,13 +390,26 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 		TapValueTransform tapValueTransform = TapValueTransform.create();
 		Map<String, Object> before = TapEventUtil.getBefore(tapEvent);
 		if (MapUtils.isNotEmpty(before)) {
-			tapValueTransform.before(codecsFilterManager.transformFromTapValueMap(before));
+			tapValueTransform.before(transformFromTapValueMapPreservingDateTimeMetadata(before));
 		}
 		Map<String, Object> after = TapEventUtil.getAfter(tapEvent);
 		if (MapUtils.isNotEmpty(after)) {
-			tapValueTransform.after(codecsFilterManager.transformFromTapValueMap(after));
+			tapValueTransform.after(transformFromTapValueMapPreservingDateTimeMetadata(after));
 		}
 		return tapValueTransform;
+	}
+
+	private Map<String, TapValue<?, ?>> transformFromTapValueMapPreservingDateTimeMetadata(Map<String, Object> values) {
+		Map<String, TapValue<?, ?>> temporalValues = new HashMap<>();
+		for (Map.Entry<String, Object> entry : values.entrySet()) {
+			if (entry.getValue() instanceof TapDateTimeValue source
+					&& (source.getOriginValue() != null || source.getOriginType() != null || source.getTapType() != null)) {
+				temporalValues.put(entry.getKey(), source);
+			}
+		}
+		Map<String, TapValue<?, ?>> originalValues = codecsFilterManager.transformFromTapValueMap(values);
+		temporalValues.forEach(originalValues::putIfAbsent);
+		return originalValues;
 	}
 
 	protected void transformToTapValue(TapdataEvent tapdataEvent, TapTableMap<String, TapTable> tapTableMap, String tableName) {
@@ -416,13 +434,56 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 		Map<String, Object> before = TapEventUtil.getBefore(tapEvent);
 		Map<String, Object> after = TapEventUtil.getAfter(tapEvent);
 		if (null != tapValueTransform) {
-			if (MapUtils.isNotEmpty(before))
+			if (MapUtils.isNotEmpty(before)) {
 				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, before, nameFieldMap, tapValueTransform.getBefore());
-			if (MapUtils.isNotEmpty(after))
+				preserveConvertedDateTimeMetadata(before, tapValueTransform.getBefore(), nameFieldMap);
+			}
+			if (MapUtils.isNotEmpty(after)) {
 				codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, after, nameFieldMap, tapValueTransform.getAfter());
+				preserveConvertedDateTimeMetadata(after, tapValueTransform.getAfter(), nameFieldMap);
+			}
 		} else {
 			if (MapUtils.isNotEmpty(before)) codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, before, nameFieldMap);
 			if (MapUtils.isNotEmpty(after)) codecsFilterManager.transformToTapValueMap(FloatingPointTransformMode.RAW, after, nameFieldMap);
+		}
+	}
+
+	/**
+	 * Preserve source metadata when a processor changes a DateTime TapValue into a Date or Time TapValue.
+	 * The output TapType comes from the converted field schema; the source TapType belongs to the old DateTime.
+	 */
+	private void preserveConvertedDateTimeMetadata(Map<String, Object> values,
+			Map<String, TapValue<?, ?>> originalValues, Map<String, TapField> outputFields) {
+		if (MapUtils.isEmpty(values) || MapUtils.isEmpty(originalValues)) {
+			return;
+		}
+		for (Map.Entry<String, Object> entry : values.entrySet()) {
+			TapValue<?, ?> original = originalValues.get(entry.getKey());
+			Object value = entry.getValue();
+			if (!(original instanceof TapDateTimeValue) || !(value instanceof TapDateValue || value instanceof TapTimeValue)) {
+				continue;
+			}
+
+			TapValue<?, ?> converted = (TapValue<?, ?>) value;
+			if (original.getOriginValue() != null) {
+				converted.setOriginValue(original.getOriginValue());
+			}
+			if (original.getOriginType() != null) {
+				converted.setOriginType(original.getOriginType());
+			}
+
+			TapField outputField = outputFields == null ? null : outputFields.get(entry.getKey());
+			if (converted instanceof TapDateValue dateValue) {
+				TapDate outputType = outputField != null && outputField.getTapType() instanceof TapDate
+						? (TapDate) outputField.getTapType()
+						: dateValue.getTapType() instanceof TapDate ? dateValue.getTapType() : new TapDate();
+				dateValue.setTapType(outputType);
+			} else if (converted instanceof TapTimeValue timeValue) {
+				TapTime outputType = outputField != null && outputField.getTapType() instanceof TapTime
+						? (TapTime) outputField.getTapType()
+						: timeValue.getTapType() instanceof TapTime ? timeValue.getTapType() : new TapTime();
+				timeValue.setTapType(outputType);
+			}
 		}
 	}
 
