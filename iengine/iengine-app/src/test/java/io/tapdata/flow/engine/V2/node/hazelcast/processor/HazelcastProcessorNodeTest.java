@@ -25,6 +25,7 @@ import com.tapdata.tm.commons.dag.process.ProcessorNode;
 import com.tapdata.tm.commons.dag.process.RowFilterProcessorNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.MockTaskUtil;
+import io.tapdata.entity.codec.filter.FloatingPointTransformMode;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.TapLogger;
@@ -37,6 +38,7 @@ import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.error.TaskProcessorExCode_11;
 import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
+import io.tapdata.flow.engine.V2.util.TapCodecUtil;
 import io.tapdata.observable.logging.ObsLogger;
 import io.tapdata.schema.TapTableMap;
 import lombok.SneakyThrows;
@@ -102,16 +104,28 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 
 		MessageEntity output = processor.process(input);
 
-		TapTimeValue before = assertInstanceOf(TapTimeValue.class, output.getBefore().get("zoned"));
-		TapTimeValue after = assertInstanceOf(TapTimeValue.class, output.getAfter().get("zoned"));
-		assertSame(sourceTime, before.getValue());
-		assertSame(sourceTime, after.getValue());
-		assertEquals(ZoneOffset.ofHoursMinutes(5, 30), after.getValue().zoneOffset());
-		assertEquals(123_456_000, after.getValue().getNano());
-		assertEquals(Boolean.TRUE, after.getTapType().getWithTimeZone());
-		TapTimeValue plain = assertInstanceOf(TapTimeValue.class, output.getAfter().get("plain"));
-		assertNull(plain.getValue().getTimeZone());
-		assertEquals(sourceTime.toLocalDateTime().toLocalTime(), plain.getValue().toLocalDateTime().toLocalTime());
+		DateTime before = assertInstanceOf(DateTime.class, output.getBefore().get("zoned"));
+		DateTime after = assertInstanceOf(DateTime.class, output.getAfter().get("zoned"));
+		assertSame(sourceTime, before);
+		assertSame(sourceTime, after);
+		assertEquals(ZoneOffset.ofHoursMinutes(5, 30), after.zoneOffset());
+		assertEquals(123_456_000, after.getNano());
+		DateTime plain = assertInstanceOf(DateTime.class, output.getAfter().get("plain"));
+		assertNull(plain.getTimeZone());
+		assertEquals(sourceTime.toLocalDateTime().toLocalTime(), plain.toLocalDateTime().toLocalTime());
+
+		var codecs = TapCodecUtil.createEngineCodecsFilterManger();
+		codecs.transformToTapValueMap(FloatingPointTransformMode.RAW, output.getBefore(), table.getNameFieldMap());
+		codecs.transformToTapValueMap(FloatingPointTransformMode.RAW, output.getAfter(), table.getNameFieldMap());
+		TapTimeValue beforeTapValue = assertInstanceOf(TapTimeValue.class, output.getBefore().get("zoned"));
+		TapTimeValue afterTapValue = assertInstanceOf(TapTimeValue.class, output.getAfter().get("zoned"));
+		assertEquals(Boolean.TRUE, beforeTapValue.getTapType().getWithTimeZone());
+		assertEquals(Boolean.TRUE, afterTapValue.getTapType().getWithTimeZone());
+		assertNotNull(afterTapValue.getOriginType());
+		assertEquals(ZoneOffset.ofHoursMinutes(5, 30), afterTapValue.getValue().zoneOffset());
+		TapTimeValue plainTapValue = assertInstanceOf(TapTimeValue.class, output.getAfter().get("plain"));
+		assertEquals(Boolean.FALSE, plainTapValue.getTapType().getWithTimeZone());
+		assertNull(plainTapValue.getValue().getTimeZone());
 	}
 
 	private static FieldProcessorNode.Operation timeConversion(String field) {

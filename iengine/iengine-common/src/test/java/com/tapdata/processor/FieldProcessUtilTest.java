@@ -48,12 +48,12 @@ public class FieldProcessUtilTest {
             fieldProcess(record, List.of(conversion("date", "DateOnly"),
                     conversion("time", "TimeOnly"), conversion("tenths", "TimeOnly")));
 
-            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("date"));
-            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("time"));
-            TapTimeValue tenths = assertInstanceOf(TapTimeValue.class, record.get("tenths"));
-            assertEquals(LocalDate.of(2024, 2, 29), date.getValue().toLocalDateTime().toLocalDate());
-            assertEquals("23:59:59.123456789", time.getValue().toTimeStr());
-            assertEquals(100_000_000, tenths.getValue().getNano());
+            DateTime date = assertInstanceOf(DateTime.class, record.get("date"));
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            DateTime tenths = assertInstanceOf(DateTime.class, record.get("tenths"));
+            assertEquals(LocalDate.of(2024, 2, 29), date.toLocalDateTime().toLocalDate());
+            assertEquals("23:59:59.123456789", time.toTimeStr());
+            assertEquals(100_000_000, tenths.getNano());
         }
 
         @Test
@@ -74,11 +74,11 @@ public class FieldProcessUtilTest {
             timeConversion.setOriginalDataType("time(7)");
             fieldProcess(record, List.of(dateConversion, timeConversion));
 
-            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("a2"));
-            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("a3"));
-            assertEquals(sourceDate.atStartOfDay(), date.getValue().toLocalDateTime());
-            assertEquals(sourceTime, time.getValue().toLocalDateTime().toLocalTime());
-            assertNull(time.getValue().getTimeZone());
+            DateTime date = assertInstanceOf(DateTime.class, record.get("a2"));
+            DateTime time = assertInstanceOf(DateTime.class, record.get("a3"));
+            assertEquals(sourceDate.atStartOfDay(), date.toLocalDateTime());
+            assertEquals(sourceTime, time.toLocalDateTime().toLocalTime());
+            assertNull(time.getTimeZone());
         }
 
         @Test
@@ -90,10 +90,10 @@ public class FieldProcessUtilTest {
 
             fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
 
-            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("date"));
-            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("time"));
-            assertEquals(source.toLocalDate().atStartOfDay(), date.getValue().toLocalDateTime());
-            assertEquals(source.toLocalTime(), time.getValue().toLocalDateTime().toLocalTime());
+            DateTime date = assertInstanceOf(DateTime.class, record.get("date"));
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            assertEquals(source.toLocalDate().atStartOfDay(), date.toLocalDateTime());
+            assertEquals(source.toLocalTime(), time.toLocalDateTime().toLocalTime());
         }
 
         @Test
@@ -122,8 +122,8 @@ public class FieldProcessUtilTest {
 
             assertTrue(first.containsKey("date"));
             assertNull(first.get("date"));
-            TapDateValue date = assertInstanceOf(TapDateValue.class, second.get("date"));
-            assertEquals(LocalDate.of(2024, 2, 29), date.getValue().toLocalDateTime().toLocalDate());
+            DateTime date = assertInstanceOf(DateTime.class, second.get("date"));
+            assertEquals(LocalDate.of(2024, 2, 29), date.toLocalDateTime().toLocalDate());
         }
 
         @Test
@@ -133,12 +133,12 @@ public class FieldProcessUtilTest {
 
             fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
 
-            TapDateValue date = assertInstanceOf(TapDateValue.class, record.get("date"));
-            TapTimeValue time = assertInstanceOf(TapTimeValue.class, record.get("time"));
-            assertTrue(date.getValue().isContainsIllegal());
-            assertTrue(time.getValue().isContainsIllegal());
-            assertEquals("2023-02-29", date.getValue().getIllegalDate());
-            assertEquals("24:00:00.1234567", time.getValue().getIllegalDate());
+            DateTime date = assertInstanceOf(DateTime.class, record.get("date"));
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            assertTrue(date.isContainsIllegal());
+            assertTrue(time.isContainsIllegal());
+            assertEquals("2023-02-29", date.getIllegalDate());
+            assertEquals("24:00:00.1234567", time.getIllegalDate());
         }
 
         @Test
@@ -150,8 +150,8 @@ public class FieldProcessUtilTest {
 
             fieldProcess(record, List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly")));
 
-            assertSame(illegalDate, assertInstanceOf(TapDateValue.class, record.get("date")).getValue());
-            assertSame(illegalTime, assertInstanceOf(TapTimeValue.class, record.get("time")).getValue());
+            assertSame(illegalDate, assertInstanceOf(DateTime.class, record.get("date")));
+            assertSame(illegalTime, assertInstanceOf(DateTime.class, record.get("time")));
         }
 
         @Test

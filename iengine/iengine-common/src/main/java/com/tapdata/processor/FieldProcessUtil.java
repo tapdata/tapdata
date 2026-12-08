@@ -20,8 +20,6 @@ import io.tapdata.entity.codec.impl.utils.AnyTimeToDateTime;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
-import io.tapdata.entity.schema.value.TapDateValue;
-import io.tapdata.entity.schema.value.TapTimeValue;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.statement.alter.Alter;
 import net.sf.jsqlparser.statement.alter.AlterExpression;
@@ -79,6 +77,19 @@ public class FieldProcessUtil {
 	public static void fieldProcess(Map<String, Object> data, List<FieldProcess> fieldsProcess,
 									Set<String> rollbackRemoveFields, boolean deleteAllFields,
 									Map<String, TapField> outputFields) throws Exception {
+		fieldProcessInternal(data, fieldsProcess, rollbackRemoveFields, deleteAllFields, outputFields);
+	}
+
+	public static boolean fieldProcessAndContainsIllegalTemporal(Map<String, Object> data, List<FieldProcess> fieldsProcess,
+															 Set<String> rollbackRemoveFields, boolean deleteAllFields,
+															 Map<String, TapField> outputFields) throws Exception {
+		return fieldProcessInternal(data, fieldsProcess, rollbackRemoveFields, deleteAllFields, outputFields);
+	}
+
+	private static boolean fieldProcessInternal(Map<String, Object> data, List<FieldProcess> fieldsProcess,
+													Set<String> rollbackRemoveFields, boolean deleteAllFields,
+													Map<String, TapField> outputFields) throws Exception {
+		boolean containsIllegalTemporal = false;
 		// 记录字段改名的隐射关系
 		Map<String, String> renameMapping = new HashMap<>();
 
@@ -102,7 +113,7 @@ public class FieldProcessUtil {
 			switch (fieldOp) {
 				case OP_CONVERT:
 
-					convertDataTypeProcess(data, process, renameMapping, outputFields);
+					containsIllegalTemporal |= convertDataTypeProcess(data, process, renameMapping, outputFields);
 					break;
 
 				case OP_REMOVE:
@@ -129,6 +140,7 @@ public class FieldProcessUtil {
 					break;
 			}
 		}
+		return containsIllegalTemporal;
 	}
 
 	public static boolean fieldProcess(TableIndex tableIndex, List<FieldProcess> fieldsProcess) throws FieldProcessException {
@@ -361,7 +373,29 @@ public class FieldProcessUtil {
 		return result;
 	}
 
-	private static void convertDataTypeProcess(Map<String, Object> data, FieldProcess fieldProcess,
+	private static boolean containsIllegalTemporalValue(Object value) {
+		if (value instanceof DateTime dateTime) {
+			return dateTime.isContainsIllegal();
+		}
+		if (value instanceof TapList list) {
+			for (int i = 0; i < list.size(); i++) {
+				if (containsIllegalTemporalValue(list.getValue(i))) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if (value instanceof Iterable<?> iterable) {
+			for (Object item : iterable) {
+				if (containsIllegalTemporalValue(item)) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	private static boolean convertDataTypeProcess(Map<String, Object> data, FieldProcess fieldProcess,
 											  Map<String, String> renameMapping, Map<String, TapField> outputFields) throws Exception {
 
 		if (MapUtils.isNotEmpty(data)) {
@@ -373,7 +407,7 @@ public class FieldProcessUtil {
 
 			Object value = MapUtilV2.getValueByKeyV2(data, field);
 			if (value == null) {
-				return;
+				return false;
 			}
 
 			String newDataType = fieldProcess.getOperand();
@@ -394,7 +428,9 @@ public class FieldProcessUtil {
 			} else {
 				MapUtilV2.putValueInMap(data, field, afterConvertValue);
 			}
+			return temporalType != null && containsIllegalTemporalValue(afterConvertValue);
 		}
+		return false;
 	}
 
 	/**
@@ -500,14 +536,8 @@ public class FieldProcessUtil {
 				value = trimmed;
 			}
 			return switch (temporalType) {
-				case DATE_ONLY -> new TapDateValue(convertDateOnly(value, temporalType));
-				case TIME_ONLY -> {
-					TapTimeValue time = new TapTimeValue(convertTimeOnly(value, temporalType, zonedTimeType != null));
-					if (zonedTimeType != null) {
-						time.setTapType(zonedTimeType);
-					}
-					yield time;
-				}
+				case DATE_ONLY -> convertDateOnly(value, temporalType);
+				case TIME_ONLY -> convertTimeOnly(value, temporalType, zonedTimeType != null);
 			};
 		}
 		switch (newDataType.toUpperCase()) {

@@ -21,8 +21,6 @@ import com.tapdata.processor.ScriptUtil;
 import com.tapdata.processor.constant.JSEngineEnum;
 import com.tapdata.tm.commons.dag.process.TemporalConversionType;
 import io.tapdata.entity.schema.TapField;
-import io.tapdata.entity.schema.value.TapDateValue;
-import io.tapdata.entity.schema.value.TapTimeValue;
 import io.tapdata.indices.IndicesUtil;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.statement.Statement;
@@ -160,18 +158,22 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 			if (record == null) {
 				record = new HashMap<>();
 			}
+			boolean beforeContainsIllegalTemporal = false;
+			boolean afterContainsIllegalTemporal = false;
 			if (fieldProcesses != null) {
 				Map<String, TapField> outputFields = requiresOutputTimeSchema ? outputFieldsForTable.apply(message.getTableName()) : null;
 				// field process may cause field name change, so we should call for both after and before
 				// so that it cat be get by mapping
 				Map<String, Object> before = message.getBefore();
 				if (MapUtils.isNotEmpty(before)) {
-					FieldProcessUtil.fieldProcess(before, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
+					beforeContainsIllegalTemporal = FieldProcessUtil.fieldProcessAndContainsIllegalTemporal(
+							before, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
 					message.setBefore(before);
 				}
 				Map<String, Object> after = message.getAfter();
 				if (MapUtils.isNotEmpty(after)) {
-					FieldProcessUtil.fieldProcess(after, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
+					afterContainsIllegalTemporal = FieldProcessUtil.fieldProcessAndContainsIllegalTemporal(
+							after, fieldProcesses, rollbackRemoveFields, deleteAllFields, outputFields);
 					message.setAfter(after);
 				}
 				if (MapUtils.isNotEmpty(before)){
@@ -205,7 +207,7 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 				}
 			}
 			if (convertsToDateOrTimeOnly && !message.isContainsIllegalDate()
-					&& (hasIllegalTemporalValue(message.getBefore()) || hasIllegalTemporalValue(message.getAfter()))) {
+					&& (beforeContainsIllegalTemporal || afterContainsIllegalTemporal)) {
 				message.setContainsIllegalDate(true);
 			}
 		} else if (OperationType.CREATE_INDEX.getOp().equalsIgnoreCase(messageOp)) {
@@ -240,12 +242,6 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 		}
 
 		return message;
-	}
-
-	private static boolean hasIllegalTemporalValue(Map<String, Object> record) {
-		return MapUtils.isNotEmpty(record) && record.values().stream().anyMatch(value ->
-				(value instanceof TapDateValue date && date.getValue() != null && date.getValue().isContainsIllegal())
-						|| (value instanceof TapTimeValue time && time.getValue() != null && time.getValue().isContainsIllegal()));
 	}
 
 	@Nullable
