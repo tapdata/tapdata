@@ -36,10 +36,15 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
+import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
 import java.util.*;
 import java.util.function.Function;
@@ -54,9 +59,10 @@ public class FieldProcessUtil {
 	private static final Logger logger = LogManager.getLogger(FieldProcessUtil.class);
 	private static final String CONVERT_ERROR_TEMPLATE = "Convert type %s to %s does not supported, value: %s";
 	private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
-	private static final Pattern TIME_TEXT = Pattern.compile("[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
+	private static final Pattern TIME_TEXT = Pattern.compile("[0-9]{1,2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
 	private static final DateTimeFormatter PURE_TIME_FORMAT = new DateTimeFormatterBuilder()
-			.appendPattern("HH:mm:ss")
+			.appendValue(ChronoField.HOUR_OF_DAY, 1, 2, SignStyle.NOT_NEGATIVE)
+			.appendPattern(":mm:ss")
 			.optionalStart()
 			.appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
 			.optionalEnd()
@@ -488,10 +494,10 @@ public class FieldProcessUtil {
 									  TemporalConversionType temporalType, TapTime zonedTimeType) throws FieldProcessException {
 		try {
 			if (value instanceof TapList list) {
-				convertTapList(list, newDataType, temporalType, zonedTimeType);
+				convertTapList(list, newDataType, dataType, temporalType, zonedTimeType);
 				return value;
 			}
-			Object converted = convert(value, newDataType, temporalType, zonedTimeType);
+			Object converted = convert(value, newDataType, dataType, temporalType, zonedTimeType);
 			return converted == null && temporalType == null ? value : converted;
 		} catch (Exception e) {
 			TemporalConversionType sourceType = TemporalConversionType.fromKey(dataType);
@@ -503,7 +509,8 @@ public class FieldProcessUtil {
 		}
 	}
 
-	private static void convertTapList(TapList value, String newDataType, TemporalConversionType temporalType, TapTime zonedTimeType) {
+	private static void convertTapList(TapList value, String newDataType, String dataType,
+										TemporalConversionType temporalType, TapTime zonedTimeType) {
 		if (CollectionUtils.isEmpty(value) || StringUtils.isBlank(newDataType)) {
 			return;
 		}
@@ -511,19 +518,20 @@ public class FieldProcessUtil {
 		for (int i = 0; i < value.size(); i++) {
 			Object tapValue = value.getValue(i);
 			if (tapValue instanceof TapList) {
-				convertTapList((TapList) tapValue, newDataType, temporalType, zonedTimeType);
+				convertTapList((TapList) tapValue, newDataType, dataType, temporalType, zonedTimeType);
 			} else {
-				tapValue = convert(tapValue, newDataType, temporalType, zonedTimeType);
+				tapValue = convert(tapValue, newDataType, dataType, temporalType, zonedTimeType);
 				value.setValue(i, tapValue);
 			}
 		}
 	}
 
 	protected static Object convert(Object value, String newDataType) {
-		return convert(value, newDataType, TemporalConversionType.fromKey(newDataType), null);
+		return convert(value, newDataType, null, TemporalConversionType.fromKey(newDataType), null);
 	}
 
-	private static Object convert(Object value, String newDataType, TemporalConversionType temporalType, TapTime zonedTimeType) {
+	private static Object convert(Object value, String newDataType, String sourceDataType,
+								  TemporalConversionType temporalType, TapTime zonedTimeType) {
 		if (value == null || StringUtils.isBlank(newDataType)) {
 			return value;
 		}
@@ -536,8 +544,8 @@ public class FieldProcessUtil {
 				value = trimmed;
 			}
 			return switch (temporalType) {
-				case DATE_ONLY -> convertDateOnly(value, temporalType);
-				case TIME_ONLY -> convertTimeOnly(value, temporalType, zonedTimeType != null);
+				case DATE_ONLY -> convertDateOnly(value, sourceDataType, temporalType);
+				case TIME_ONLY -> convertTimeOnly(value, sourceDataType, temporalType, zonedTimeType != null);
 			};
 		}
 		switch (newDataType.toUpperCase()) {
@@ -637,45 +645,207 @@ public class FieldProcessUtil {
 		return null;
 	}
 
-	private static DateTime convertDateOnly(Object value, TemporalConversionType temporalType) {
+	private static DateTime convertDateOnly(Object value, String sourceDataType, TemporalConversionType temporalType) {
 		if (value instanceof DateTime dateTime) {
 			return dateTime.isContainsIllegal() ? dateTime
 					: new DateTime(temporalLocalDateTime(dateTime, temporalType).toLocalDate().atStartOfDay());
 		}
-		String text = temporalString(value, temporalType);
-		try {
-			return new DateTime(LocalDate.parse(text).atStartOfDay());
-		} catch (DateTimeParseException e) {
-			if (!DATE_TEXT.matcher(text).matches()) {
-				throw e;
-			}
-			return new DateTime(text, DateTime.DATE_TYPE);
+		if (value instanceof LocalDate localDate) {
+			return new DateTime(localDate.atStartOfDay());
 		}
+		if (value instanceof java.sql.Date sqlDate) {
+			return new DateTime(sqlDate.toLocalDate().atStartOfDay());
+		}
+		if (value instanceof String text) {
+			try {
+				return new DateTime(LocalDate.parse(text).atStartOfDay());
+			} catch (DateTimeParseException dateParseException) {
+				if (DATE_TEXT.matcher(text).matches()) {
+					return new DateTime(text, DateTime.DATE_TYPE);
+				}
+				try {
+					return new DateTime(parseDateTimeText(text).localDateTime.toLocalDate().atStartOfDay());
+				} catch (DateTimeParseException dateTimeParseException) {
+					if (hasDateTimePrefix(text) && isInvalidCalendarDate(text.substring(0, 10))) {
+						return new DateTime(text.substring(0, 10), DateTime.DATE_TYPE);
+					}
+					throw dateTimeParseException;
+				}
+			}
+		}
+		if (value instanceof OffsetDateTime offsetDateTime) {
+			return new DateTime(offsetDateTime.toLocalDate().atStartOfDay());
+		}
+		if (value instanceof ZonedDateTime zonedDateTime) {
+			return new DateTime(zonedDateTime.toLocalDate().atStartOfDay());
+		}
+		if (value instanceof LocalDateTime localDateTime) {
+			return new DateTime(localDateTime.toLocalDate().atStartOfDay());
+		}
+		if (value instanceof Long millis && isDateOrDateTimeSourceType(sourceDataType)) {
+			DateTime dateTime = new DateTime(millis);
+			return new DateTime(dateTime.toLocalDateTime().toLocalDate().atStartOfDay());
+		}
+		if (value instanceof java.util.Date date && !(value instanceof java.sql.Time)) {
+			DateTime dateTime = date instanceof java.sql.Timestamp timestamp ? new DateTime(timestamp) : new DateTime(date);
+			return new DateTime(dateTime.toLocalDateTime().toLocalDate().atStartOfDay());
+		}
+		if (value instanceof Instant instant) {
+			DateTime dateTime = new DateTime(instant);
+			return new DateTime(dateTime.toLocalDateTime().toLocalDate().atStartOfDay());
+		}
+		throw new FieldProcessRuntimeException(temporalType.getDisplayName()
+				+ " conversion requires a string, DateTime, or compatible Java temporal value");
 	}
 
-	private static DateTime convertTimeOnly(Object value, TemporalConversionType temporalType, boolean preserveTimeZone) {
-		LocalTime time;
+	private static DateTime convertTimeOnly(Object value, String sourceDataType,
+									 TemporalConversionType temporalType, boolean preserveTimeZone) {
 		if (value instanceof DateTime dateTime) {
 			if (dateTime.isContainsIllegal()) {
 				return dateTime;
 			}
-			time = temporalLocalDateTime(dateTime, temporalType).toLocalTime();
+			temporalLocalDateTime(dateTime, temporalType);
 			if (preserveTimeZone && dateTime.getTimeZone() != null) {
 				return dateTime;
 			}
-		} else {
-			String text = temporalString(value, temporalType);
+			return dateTimeFromLocalTime(dateTime.toLocalDateTime().toLocalTime());
+		}
+		if (value instanceof String text) {
 			try {
-				time = LocalTime.parse(text, PURE_TIME_FORMAT);
-			} catch (DateTimeParseException e) {
-				if (!TIME_TEXT.matcher(text).matches()) {
-					throw e;
+				return dateTimeFromLocalTime(LocalTime.parse(text, PURE_TIME_FORMAT));
+			} catch (DateTimeParseException pureTimeParseException) {
+				try {
+					ParsedDateTime parsed = parseDateTimeText(text);
+					if (preserveTimeZone && parsed.offset != null) {
+						return parsed.toDateTime();
+					}
+					return dateTimeFromLocalTime(parsed.localDateTime.toLocalTime());
+				} catch (DateTimeParseException dateTimeParseException) {
+					if (hasDateTimePrefix(text) && isInvalidCalendarDate(text.substring(0, 10))) {
+						return new DateTime(text.substring(0, 10), DateTime.DATE_TYPE);
+					}
+					if (!TIME_TEXT.matcher(text).matches()) {
+						throw dateTimeParseException;
+					}
+					// DateTime takes dash-separated components when constructing an illegal time.
+					return new DateTime(text.replace(':', '-').replace('.', '-'), DateTime.TIME_TYPE);
 				}
-				// DateTime takes dash-separated components when constructing an illegal time.
-				return new DateTime(text.replace(':', '-').replace('.', '-'), DateTime.TIME_TYPE);
 			}
 		}
-		return new DateTime(Instant.ofEpochSecond(time.toSecondOfDay(), time.getNano()));
+		if (value instanceof LocalTime localTime) {
+			return dateTimeFromLocalTime(localTime);
+		}
+		if (value instanceof java.sql.Time sqlTime) {
+			return dateTimeFromLocalTime(sqlTime.toLocalTime());
+		}
+		if (value instanceof OffsetTime offsetTime) {
+			return preserveTimeZone ? dateTimeFromOffsetTime(offsetTime)
+					: dateTimeFromLocalTime(offsetTime.toLocalTime());
+		}
+		if (value instanceof OffsetDateTime offsetDateTime) {
+			return preserveTimeZone ? new DateTime(offsetDateTime.toZonedDateTime())
+					: dateTimeFromLocalTime(offsetDateTime.toLocalTime());
+		}
+		if (value instanceof ZonedDateTime zonedDateTime) {
+			return preserveTimeZone ? new DateTime(zonedDateTime)
+					: dateTimeFromLocalTime(zonedDateTime.toLocalTime());
+		}
+		if (value instanceof LocalDateTime localDateTime) {
+			return dateTimeFromLocalTime(localDateTime.toLocalTime());
+		}
+		if (value instanceof Long valueMicros && isTimeSourceType(sourceDataType)) {
+			return new DateTime(valueMicros, 6);
+		}
+		if (value instanceof Long millis && isDateTimeSourceType(sourceDataType)) {
+			DateTime dateTime = new DateTime(millis);
+			return dateTimeFromLocalTime(dateTime.toLocalDateTime().toLocalTime());
+		}
+		if (value instanceof java.sql.Timestamp timestamp) {
+			return dateTimeFromLocalTime(new DateTime(timestamp).toLocalDateTime().toLocalTime());
+		}
+		if (value instanceof java.util.Date date) {
+			return dateTimeFromLocalTime(new DateTime(date).toLocalDateTime().toLocalTime());
+		}
+		if (value instanceof Instant instant) {
+			return dateTimeFromLocalTime(new DateTime(instant).toLocalDateTime().toLocalTime());
+		}
+		throw new FieldProcessRuntimeException(temporalType.getDisplayName()
+				+ " conversion requires a string, DateTime, or compatible Java temporal value");
+	}
+
+	private static DateTime dateTimeFromLocalTime(LocalTime time) {
+		return new DateTime(time.atDate(LocalDate.ofEpochDay(0)));
+	}
+
+	private static DateTime dateTimeFromOffsetTime(OffsetTime time) {
+		return new DateTime(time.atDate(LocalDate.ofEpochDay(0)).toZonedDateTime());
+	}
+
+	private static ParsedDateTime parseDateTimeText(String text) {
+		String normalized = normalizeDateTimeSeparator(text);
+		try {
+			return new ParsedDateTime(LocalDateTime.parse(normalized, DateTimeFormatter.ISO_LOCAL_DATE_TIME), null);
+		} catch (DateTimeParseException localParseException) {
+			OffsetDateTime offsetDateTime = OffsetDateTime.parse(normalized, DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+			return new ParsedDateTime(offsetDateTime.toLocalDateTime(), offsetDateTime.getOffset());
+		}
+	}
+
+	private static String normalizeDateTimeSeparator(String text) {
+		return text.length() > 10 && text.charAt(10) == ' ' ? text.substring(0, 10) + 'T' + text.substring(11) : text;
+	}
+
+	private static boolean hasDateTimePrefix(String text) {
+		return text.length() > 10 && (text.charAt(10) == 'T' || text.charAt(10) == ' ')
+				&& DATE_TEXT.matcher(text.substring(0, 10)).matches();
+	}
+
+	private static boolean isInvalidCalendarDate(String text) {
+		try {
+			LocalDate.parse(text);
+			return false;
+		} catch (DateTimeParseException e) {
+			return true;
+		}
+	}
+
+	private static boolean isDateOrDateTimeSourceType(String dataType) {
+		return isDateSourceType(dataType) || isDateTimeSourceType(dataType);
+	}
+
+	private static boolean isDateSourceType(String dataType) {
+		return normalizedSourceDataType(dataType).equals("date");
+	}
+
+	private static boolean isTimeSourceType(String dataType) {
+		String normalized = normalizedSourceDataType(dataType);
+		return normalized.equals("time") || normalized.startsWith("time(")
+				|| normalized.startsWith("time with time zone") || normalized.startsWith("time without time zone");
+	}
+
+	private static boolean isDateTimeSourceType(String dataType) {
+		String normalized = normalizedSourceDataType(dataType);
+		return normalized.startsWith("timestamp") || normalized.startsWith("datetime")
+				|| normalized.startsWith("smalldatetime");
+	}
+
+	private static String normalizedSourceDataType(String dataType) {
+		return dataType == null ? "" : dataType.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+	}
+
+	private static final class ParsedDateTime {
+		private final LocalDateTime localDateTime;
+		private final ZoneOffset offset;
+
+		private ParsedDateTime(LocalDateTime localDateTime, ZoneOffset offset) {
+			this.localDateTime = localDateTime;
+			this.offset = offset;
+		}
+
+		private DateTime toDateTime() {
+			return offset == null ? new DateTime(localDateTime)
+					: new DateTime(localDateTime.atOffset(offset).toZonedDateTime());
+		}
 	}
 
 	private static LocalDateTime temporalLocalDateTime(DateTime value, TemporalConversionType targetType) {
@@ -683,13 +853,6 @@ public class FieldProcessUtil {
 			throw new FieldProcessRuntimeException("Cannot convert an incomplete DateTime to " + targetType.getDisplayName());
 		}
 		return value.toLocalDateTime();
-	}
-
-	private static String temporalString(Object value, TemporalConversionType targetType) {
-		if (value instanceof String) {
-			return (String) value;
-		}
-		throw new FieldProcessRuntimeException(targetType.getDisplayName() + " conversion requires a string or a DateTime value");
 	}
 
 	public static Object convert2Date(Object value) {

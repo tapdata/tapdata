@@ -461,8 +461,21 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 	@Override
 	protected void handleTransformToTapValueResult(TapdataEvent tapdataEvent) {
 		TransformToTapValueResult transformToTapValueResult = tapdataEvent.getTransformToTapValueResult();
+		Node<?> node = getNode();
+		List<FieldProcessorNode.Operation> operations = node instanceof FieldProcessorNode
+				? ((FieldProcessorNode) node).getOperations() : null;
+		boolean hasTemporalConversion = tapdataEvent.getTapEvent() instanceof TapRecordEvent
+				&& CollectionUtils.isNotEmpty(operations)
+				&& operations.stream().anyMatch(operation -> "CONVERT".equals(operation.getOp())
+						&& TemporalConversionType.fromKey(operation.getOperand()) != null);
 		if (null == transformToTapValueResult || transformToTapValueResult.isEmpty()) {
-			return;
+			if (!hasTemporalConversion) {
+				return;
+			}
+			transformToTapValueResult = TransformToTapValueResult.create()
+					.beforeTransformedToTapValueFieldNames(new HashSet<>())
+					.afterTransformedToTapValueFieldNames(new HashSet<>());
+			tapdataEvent.setTransformToTapValueResult(transformToTapValueResult);
 		}
 		if (null != fieldRenameProcessorNode && null != capitalized) {
 			Set<String> beforeTransformedToTapValueFieldNames = transformToTapValueResult.getBeforeTransformedToTapValueFieldNames();
@@ -488,9 +501,7 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 				transformToTapValueResult.afterTransformedToTapValueFieldNames(newAfterTransformedToTapValueFieldNames);
 			}
 		}
-		Node<?> node = getNode();
 		if (node instanceof FieldProcessorNode) {
-			List<FieldProcessorNode.Operation> operations = ((FieldProcessorNode) node).getOperations();
 			if (null != operations) {
 				for (FieldProcessorNode.Operation operation : operations) {
 					String op = operation.getOp();
@@ -525,9 +536,24 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 								}
 							});
 							break;
+						case "CONVERT":
+							if (tapdataEvent.getTapEvent() instanceof TapRecordEvent
+									&& TemporalConversionType.fromKey(operation.getOperand()) != null) {
+								addTransformedToTapValueField(transformToTapValueResult, operation.getField());
+							}
+							break;
 					}
 				}
 			}
 		}
+	}
+
+	private void addTransformedToTapValueField(TransformToTapValueResult result, String fieldName) {
+		Set<String> beforeFields = new HashSet<>(Optional.ofNullable(result.getBeforeTransformedToTapValueFieldNames()).orElse(Collections.emptySet()));
+		Set<String> afterFields = new HashSet<>(Optional.ofNullable(result.getAfterTransformedToTapValueFieldNames()).orElse(Collections.emptySet()));
+		beforeFields.add(fieldName);
+		afterFields.add(fieldName);
+		result.beforeTransformedToTapValueFieldNames(beforeFields);
+		result.afterTransformedToTapValueFieldNames(afterFields);
 	}
 }

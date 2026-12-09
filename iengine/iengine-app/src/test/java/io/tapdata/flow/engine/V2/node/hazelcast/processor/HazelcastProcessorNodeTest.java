@@ -25,6 +25,8 @@ import com.tapdata.tm.commons.dag.process.ProcessorNode;
 import com.tapdata.tm.commons.dag.process.RowFilterProcessorNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.MockTaskUtil;
+import io.tapdata.entity.codec.TapCodecsRegistry;
+import io.tapdata.entity.codec.filter.TapCodecsFilterManagerSchemaEnforced;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.entity.logger.TapLogger;
@@ -463,6 +465,71 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 
 			assertEquals(expect, tapdataEvent.getTransformToTapValueResult().getBeforeTransformedToTapValueFieldNames());
 			assertEquals(expect, tapdataEvent.getTransformToTapValueResult().getAfterTransformedToTapValueFieldNames());
+		}
+
+		@Test
+		@DisplayName("没有源 codec 标记时为 DateOnly/TimeOnly 输出创建 before/after 解码标记")
+		void addsTemporalConversionFieldsWhenSourceHasNoCodecMarkers() {
+			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+			node.setOperations(List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly"), conversion("legacy", "Date")));
+			when(dataProcessorContext.getNode()).thenReturn((Node) node);
+			TapdataEvent tapdataEvent = new TapdataEvent();
+			tapdataEvent.setTapEvent(TapInsertRecordEvent.create());
+
+			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
+
+			TransformToTapValueResult result = tapdataEvent.getTransformToTapValueResult();
+			assertNotNull(result);
+			Set<String> expected = Set.of("date", "time");
+			assertEquals(expected, result.getBeforeTransformedToTapValueFieldNames());
+			assertEquals(expected, result.getAfterTransformedToTapValueFieldNames());
+		}
+
+		@Test
+		@DisplayName("保留旧 Date 的源 codec 标记，并让目标 codec 解码 DateOnly/TimeOnly before/after")
+		void keepsLegacyMarkersAndEnablesTargetCodecsForTemporalConversions() {
+			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+			node.setOperations(List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly"), conversion("legacy", "Date")));
+			when(dataProcessorContext.getNode()).thenReturn((Node) node);
+			TapDate dateType = new TapDate();
+			TapTime timeType = new TapTime();
+			TapDateTime legacyType = new TapDateTime();
+			TapTable table = new TapTable("table");
+			table.add(new TapField("date", "date").tapType(dateType));
+			table.add(new TapField("time", "time").tapType(timeType));
+			table.add(new TapField("legacy", "datetime").tapType(legacyType));
+			DateTime date = new DateTime(LocalDateTime.of(2024, 2, 29, 0, 0));
+			DateTime time = new DateTime(LocalDateTime.of(1970, 1, 1, 9, 5, 1));
+			DateTime legacy = new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1));
+			Map<String, Object> before = new LinkedHashMap<>(Map.of(
+					"date", new TapDateValue(date), "time", new TapTimeValue(time), "legacy", new TapDateTimeValue(legacy)));
+			Map<String, Object> after = new LinkedHashMap<>(before);
+			TapdataEvent tapdataEvent = new TapdataEvent();
+			tapdataEvent.setTapEvent(TapUpdateRecordEvent.create().before(before).after(after));
+			tapdataEvent.setTransformToTapValueResult(TransformToTapValueResult.create()
+					.beforeTransformedToTapValueFieldNames(new HashSet<>(Set.of("legacy")))
+					.afterTransformedToTapValueFieldNames(new HashSet<>(Set.of("legacy"))));
+
+			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
+
+			Set<String> expected = Set.of("date", "time", "legacy");
+			assertEquals(expected, tapdataEvent.getTransformToTapValueResult().getBeforeTransformedToTapValueFieldNames());
+			assertEquals(expected, tapdataEvent.getTransformToTapValueResult().getAfterTransformedToTapValueFieldNames());
+			TapCodecsRegistry registry = TapCodecsRegistry.create()
+					.registerFromTapValue(TapDateValue.class, value -> value.getValue().toLocalDateTime().toLocalDate())
+					.registerFromTapValue(TapTimeValue.class, value -> value.getValue().toLocalDateTime().toLocalTime())
+					.registerFromTapValue(TapDateTimeValue.class, value -> value.getValue().toLocalDateTime());
+			TapCodecsFilterManagerSchemaEnforced codecs = new TapCodecsFilterManagerSchemaEnforced(registry);
+			codecs.transformFromTapValueMap(before, table.getNameFieldMap(), table.getNameFieldMap(),
+					tapdataEvent.getTransformToTapValueResult().getBeforeTransformedToTapValueFieldNames());
+			codecs.transformFromTapValueMap(after, table.getNameFieldMap(), table.getNameFieldMap(),
+					tapdataEvent.getTransformToTapValueResult().getAfterTransformedToTapValueFieldNames());
+			assertInstanceOf(java.time.LocalDate.class, before.get("date"));
+			assertInstanceOf(java.time.LocalTime.class, before.get("time"));
+			assertInstanceOf(LocalDateTime.class, before.get("legacy"));
+			assertInstanceOf(java.time.LocalDate.class, after.get("date"));
+			assertInstanceOf(java.time.LocalTime.class, after.get("time"));
+			assertInstanceOf(LocalDateTime.class, after.get("legacy"));
 		}
 	}
 

@@ -4,6 +4,8 @@ import com.tapdata.entity.FieldProcess;
 import com.tapdata.processor.error.FieldProcessException;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
+import io.tapdata.entity.schema.TapField;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.schema.value.TapDateValue;
 import io.tapdata.entity.schema.value.TapTimeValue;
@@ -54,6 +56,91 @@ public class FieldProcessUtilTest {
             assertEquals(LocalDate.of(2024, 2, 29), date.toLocalDateTime().toLocalDate());
             assertEquals("23:59:59.123456789", time.toTimeStr());
             assertEquals(100_000_000, tenths.getNano());
+        }
+
+        @Test
+        @DisplayName("完整日期时间文本和单数字小时可以严格提取日期或时间")
+        void convertsFullDateTimeTextAndSingleDigitHour() throws Exception {
+            Map<String, Object> record = new HashMap<>();
+            record.put("date", "2024-02-29 10:00:00");
+            record.put("time", "2024-02-29T09:05:01.123456789+05:30");
+            record.put("singleDigitHour", "9:05:01");
+
+            fieldProcess(record, List.of(conversion("date", "DateOnly"),
+                    conversion("time", "TimeOnly"), conversion("singleDigitHour", "TimeOnly")));
+
+            DateTime date = assertInstanceOf(DateTime.class, record.get("date"));
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            DateTime singleDigitHour = assertInstanceOf(DateTime.class, record.get("singleDigitHour"));
+            assertEquals(LocalDate.of(2024, 2, 29), date.toLocalDateTime().toLocalDate());
+            assertEquals(LocalTime.of(9, 5, 1, 123_456_789), time.toLocalDateTime().toLocalTime());
+            assertEquals(LocalTime.of(9, 5, 1), singleDigitHour.toLocalDateTime().toLocalTime());
+        }
+
+        @Test
+        @DisplayName("目标 time with time zone 保留完整日期时间文本的来源偏移")
+        void retainsOffsetFromFullDateTimeTextForZonedTimeTarget() throws Exception {
+            Map<String, Object> record = new HashMap<>(Map.of("time", "2024-02-29T09:05:01.123456789+05:30"));
+            FieldProcess conversion = conversion("time", "TimeOnly");
+            TapField outputField = new TapField("time", "time with time zone").tapType(new TapTime().withTimeZone(true));
+
+            FieldProcessUtil.fieldProcess(record, List.of(conversion), new HashSet<>(), false, Map.of("time", outputField));
+
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            assertEquals(LocalTime.of(9, 5, 1, 123_456_789), time.toLocalDateTime().toLocalTime());
+            assertEquals(ZoneOffset.ofHoursMinutes(5, 30), time.zoneOffset());
+        }
+
+        @Test
+        @DisplayName("原生 Java 日期时间和明确源类型的 Long 按框架单位转换")
+        void convertsNativeTemporalValuesAndTypedLongValues() throws Exception {
+            LocalDate sourceDate = LocalDate.of(2024, 2, 29);
+            LocalTime sourceTime = LocalTime.of(9, 5, 1);
+            long timestampMillis = java.time.Instant.parse("2024-02-29T23:59:58Z").toEpochMilli();
+            long timeMicros = 9L * 3_600_000_000L + 5L * 60_000_000L + 1_123_456L;
+            Map<String, Object> record = new HashMap<>();
+            record.put("localDate", sourceDate);
+            record.put("sqlDate", java.sql.Date.valueOf(sourceDate));
+            record.put("javaDate", new java.util.Date(timestampMillis));
+            record.put("dateMillis", timestampMillis);
+            record.put("localTime", sourceTime);
+            record.put("sqlTime", java.sql.Time.valueOf(sourceTime));
+            record.put("timeMicros", timeMicros);
+
+            FieldProcess localDate = conversion("localDate", "DateOnly");
+            localDate.setOriginalDataType("date");
+            FieldProcess sqlDate = conversion("sqlDate", "DateOnly");
+            sqlDate.setOriginalDataType("date");
+            FieldProcess javaDate = conversion("javaDate", "DateOnly");
+            javaDate.setOriginalDataType(null);
+            FieldProcess dateMillis = conversion("dateMillis", "DateOnly");
+            dateMillis.setOriginalDataType("datetime");
+            FieldProcess localTime = conversion("localTime", "TimeOnly");
+            localTime.setOriginalDataType("time");
+            FieldProcess sqlTime = conversion("sqlTime", "TimeOnly");
+            sqlTime.setOriginalDataType("time");
+            FieldProcess timeMicrosConversion = conversion("timeMicros", "TimeOnly");
+            timeMicrosConversion.setOriginalDataType("time(6)");
+
+            fieldProcess(record, List.of(localDate, sqlDate, javaDate, dateMillis, localTime, sqlTime, timeMicrosConversion));
+
+            assertEquals(sourceDate, assertInstanceOf(DateTime.class, record.get("localDate")).toLocalDateTime().toLocalDate());
+            assertEquals(sourceDate, assertInstanceOf(DateTime.class, record.get("sqlDate")).toLocalDateTime().toLocalDate());
+            assertEquals(sourceDate, assertInstanceOf(DateTime.class, record.get("javaDate")).toLocalDateTime().toLocalDate());
+            assertEquals(sourceDate, assertInstanceOf(DateTime.class, record.get("dateMillis")).toLocalDateTime().toLocalDate());
+            assertEquals(sourceTime, assertInstanceOf(DateTime.class, record.get("localTime")).toLocalDateTime().toLocalTime());
+            assertEquals(sourceTime, assertInstanceOf(DateTime.class, record.get("sqlTime")).toLocalDateTime().toLocalTime());
+            assertEquals(LocalTime.of(9, 5, 1, 123_456_000), assertInstanceOf(DateTime.class, record.get("timeMicros")).toLocalDateTime().toLocalTime());
+        }
+
+        @Test
+        @DisplayName("源类型不能确定单位时拒绝把 Long 猜成日期")
+        void rejectsAmbiguousLongTemporalInput() {
+            Map<String, Object> record = new HashMap<>(Map.of("date", 1_709_251_200_000L));
+            FieldProcess conversion = conversion("date", "DateOnly");
+            conversion.setOriginalDataType("bigint");
+
+            assertThrows(FieldProcessException.class, () -> fieldProcess(record, List.of(conversion)));
         }
 
         @Test
@@ -139,6 +226,35 @@ public class FieldProcessUtilTest {
             assertTrue(time.isContainsIllegal());
             assertEquals("2023-02-29", date.getIllegalDate());
             assertEquals("24:00:00.1234567", time.getIllegalDate());
+        }
+
+        @Test
+        @DisplayName("完整日期时间中的非法日历日期遵循框架 illegal DateTime 处理")
+        void preservesInvalidCalendarDateFromFullDateTimeText() throws Exception {
+            String invalidDateTime = "2023-02-29 10:00:00";
+            Map<String, Object> record = new HashMap<>(Map.of("date", invalidDateTime));
+
+            boolean containsIllegalTemporal = FieldProcessUtil.fieldProcessAndContainsIllegalTemporal(
+                    record, List.of(conversion("date", "DateOnly")), new HashSet<>(), false, null);
+
+            DateTime date = assertInstanceOf(DateTime.class, record.get("date"));
+            assertTrue(date.isContainsIllegal());
+            assertEquals("2023-02-29", date.getIllegalDate());
+            assertTrue(containsIllegalTemporal);
+        }
+
+        @Test
+        @DisplayName("TimeOnly 不丢弃完整日期时间文本中的非法日期")
+        void preservesInvalidCalendarDateWhenConvertingTimeOnly() throws Exception {
+            Map<String, Object> record = new HashMap<>(Map.of("time", "2023-02-29 10:00:00"));
+
+            boolean containsIllegalTemporal = FieldProcessUtil.fieldProcessAndContainsIllegalTemporal(
+                    record, List.of(conversion("time", "TimeOnly")), new HashSet<>(), false, null);
+
+            DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
+            assertTrue(time.isContainsIllegal());
+            assertEquals("2023-02-29", time.getIllegalDate());
+            assertTrue(containsIllegalTemporal);
         }
 
         @Test
