@@ -5,6 +5,7 @@ import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.utils.WebUtils;
 import com.tapdata.tm.webhook.dto.HookOneHistoryDto;
 import com.tapdata.tm.webhook.params.HistoryPageParam;
@@ -30,6 +31,7 @@ import static org.mockito.Mockito.when;
 class WebHookHistoryControllerTest {
     WebHookHistoryService<WebHookHistoryInfoVo> webHookHistoryService;
     WebHookHistoryController controller;
+    ModuleAccess moduleAccess;
     UserDetail user;
 
     @BeforeEach
@@ -37,7 +39,9 @@ class WebHookHistoryControllerTest {
         user = mock(UserDetail.class);
         controller = mock(WebHookHistoryController.class);
         webHookHistoryService = mock(WebHookHistoryService.class);
+        moduleAccess = mock(ModuleAccess.class);
         ReflectionTestUtils.setField(controller, "webHookHistoryService", webHookHistoryService);
+        ReflectionTestUtils.setField(controller, "moduleAccess", moduleAccess);
         when(controller.getLoginUser()).thenReturn(user);
     }
 
@@ -78,7 +82,8 @@ class WebHookHistoryControllerTest {
                         throw e;
                     }
                 });
-                verify(controller, times(0)).getLoginUser();
+                verify(controller).getLoginUser();
+                verify(moduleAccess).require(user, WebHookController.WEBHOOK_PERMISSION);
                 verify(controller, times(0)).success(page);
                 verify(webHookHistoryService, times(0)).list(pageParam, user, locale);
             }
@@ -102,7 +107,8 @@ class WebHookHistoryControllerTest {
                         throw e;
                     }
                 });
-                verify(controller, times(0)).getLoginUser();
+                verify(controller).getLoginUser();
+                verify(moduleAccess).require(user, WebHookController.WEBHOOK_PERMISSION);
                 verify(controller, times(0)).success(page);
                 verify(webHookHistoryService, times(0)).list(pageParam, user, locale);
             }
@@ -126,7 +132,8 @@ class WebHookHistoryControllerTest {
                         throw e;
                     }
                 });
-                verify(controller, times(0)).getLoginUser();
+                verify(controller).getLoginUser();
+                verify(moduleAccess).require(user, WebHookController.WEBHOOK_PERMISSION);
                 verify(controller, times(0)).success(page);
                 verify(webHookHistoryService, times(0)).list(pageParam, user, locale);
             }

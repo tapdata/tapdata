@@ -105,6 +105,8 @@ public abstract class TaskService extends BaseService<TaskDto, TaskEntity, Objec
 
     public abstract void checkDagAgentConflict(TaskDto taskDto, UserDetail user, boolean showListMsg);
 
+    public abstract void validateConnectionAgentPolicy(TaskDto taskDto, UserDetail user);
+
     public abstract TaskDto remove(ObjectId id, UserDetail user);
 
     public abstract void afterRemove(TaskDto taskDto, UserDetail user);
@@ -166,6 +168,11 @@ public abstract class TaskService extends BaseService<TaskDto, TaskEntity, Objec
     public abstract ShareCacheDetailVo findShareCacheById(String id);
 
     public abstract TaskDashboardVo dashboard(UserDetail user, String type, Long step, String dashboardType, Integer top);
+
+    public abstract TaskDashboardVo dashboard(UserDetail user, String type, Long step, String dashboardType, Integer top,
+                                              String physicalNodeId, Long startAt, Long endAt, Integer trendSchemaVersion);
+
+    public abstract List<TaskDashboardVo.NodeOption> dashboardNodes(UserDetail user);
 
     public abstract Map<String, Integer> inspectChart(UserDetail user);
 

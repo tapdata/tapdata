@@ -6,6 +6,10 @@
  */
 package com.tapdata.tm.ws.handler;
 
+import com.tapdata.tm.audit.AuditAction;
+import com.tapdata.tm.audit.WebSocketAudit;
+import org.springframework.beans.factory.annotation.Autowired;
+
 import com.alibaba.fastjson.JSONObject;
 import com.mongodb.ConnectionString;
 import com.tapdata.tm.agent.service.AgentGroupService;
@@ -68,6 +72,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 
 	private final AgentGroupService agentGroupService;
 
+	@Autowired(required = false)
+	private WebSocketAudit webSocketAudit;
+
 	public TestConnectionHandler(AgentGroupService agentGroupService, MessageQueueService messageQueueService, DataSourceService dataSourceService, UserService userService
 			, WorkerService workerService, DataSourceDefinitionService dataSourceDefinitionService) {
 		this.messageQueueService = messageQueueService;
@@ -110,6 +117,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 			WebSocketManager.sendMessage(context.getSender(), "UserDetail is null");
 			return;
 		}
+		if (webSocketAudit != null) {
+			webSocketAudit.testRequested(AuditAction.DATASOURCE_TEST, userDetail, data);
+		}
 		if (config != null) {
 			String database_type = (String)data.get("database_type");
 			if (StringUtils.isBlank(database_type)) {
@@ -151,8 +161,10 @@ public class TestConnectionHandler implements WebSocketHandler {
 					dataSourceService.generatePasswordTag(dataSourceConnectionDto, userDetail);
 					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
 					if (CollectionUtils.isNotEmpty(dataSourceConnectionDto.getPasswordTag())) {
+						boolean editTest = Boolean.TRUE.equals(data.get("editTest"));
 						dataSourceConnectionDto.getPasswordTag().forEach(tag -> {
-							if (config1.get(tag) == null && dataSourceConfig.containsKey(tag)) {
+							Object submitted = config1.get(tag);
+							if ((submitted == null || (editTest && "".equals(submitted))) && dataSourceConfig.containsKey(tag)) {
 								config1.put(tag, dataSourceConfig.get(tag));
 							}
 						});

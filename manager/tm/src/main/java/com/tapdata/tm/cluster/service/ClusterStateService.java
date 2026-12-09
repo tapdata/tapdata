@@ -1,5 +1,8 @@
 package com.tapdata.tm.cluster.service;
 
+import com.tapdata.tm.audit.AuditNode;
+import com.tapdata.tm.audit.ClusterOperationAudit;
+
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.bean.copier.CopyOptions;
 import cn.hutool.core.map.MapUtil;
@@ -32,6 +35,7 @@ import com.tapdata.tm.message.service.MessageService;
 import com.tapdata.tm.worker.dto.ApiServerStatus;
 import com.tapdata.tm.worker.dto.WorkerDto;
 import com.tapdata.tm.worker.entity.Worker;
+import com.tapdata.tm.worker.entity.field.WorkerField;
 import com.tapdata.tm.worker.entity.field.WorkerType;
 import com.tapdata.tm.worker.service.WorkerService;
 import lombok.NonNull;
@@ -68,6 +72,9 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
     @Autowired(required = false)
     @Lazy
     WorkerService workerService;
+    @Autowired(required = false)
+    private ClusterOperationAudit clusterOperationAudit;
+
 
     @Autowired
     ClusterOperationService clusterOperationService;
@@ -134,12 +141,12 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
             if (ClusterOperationTypeEnum.upgrade.name().equals(param.getOp())) {
                 List<String> downList = Arrays.asList("tapdata", "tapdata.exe", "tapdata-agent", "log4j2.yml");
                 clusterStateDtoList.forEach(clusterStateDto -> {
-                    addNewClusterOperation(clusterStateDto, param, downList);
+                    addNewClusterOperation(clusterStateDto, param, downList, userDetail);
                     updateWorker(processId, param.getVersion(), userDetail);
                 });
             } else {
                 clusterStateDtoList.forEach(clusterStateDto -> {
-                    addNewClusterOperation(clusterStateDto, param, null);
+                    addNewClusterOperation(clusterStateDto, param, null, userDetail);
                 });
             }
 
@@ -158,6 +165,10 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
         clusterOperationDto.setOperation(updataStatusRequest.getOperation());
         clusterOperationDto.setStatus(0);
         ClusterOperationDto clusterOper = clusterOperationService.save(clusterOperationDto, userDetail);
+        if (clusterOperationAudit != null && clusterOper.getId() != null) {
+            clusterOperationAudit.accepted(updataStatusRequest.getOperation(), clusterOper.getId().toHexString(),
+                    updataStatusRequest.getServer(), auditNode(updataStatusRequest.getUuid(), updataStatusRequest.getServer()), userDetail);
+        }
         String server = updataStatusRequest.getServer() + "Operation";
         Map<String, Object> data = new HashMap<>();
         data.put("_id", clusterOper.getId());
@@ -267,7 +278,19 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
         return 1;
     }
 
-    private void addNewClusterOperation(ClusterStateDto clusterStateDto, UpdateAgentVersionParam param, List downloadList) {
+    private AuditNode auditNode(String uuid, String server) {
+        try {
+            ClusterStateDto state = findOne(Query.query(Criteria.where("systemInfo.uuid").is(uuid)));
+            if (state == null || state.getSystemInfo() == null) {
+                return new AuditNode(server, uuid, null, null);
+            }
+            return new AuditNode(server, uuid, state.getSystemInfo().getHostname(), state.getSystemInfo().getIp());
+        } catch (Exception e) {
+            return new AuditNode(server, uuid, null, null);
+        }
+    }
+
+    private void addNewClusterOperation(ClusterStateDto clusterStateDto, UpdateAgentVersionParam param, List downloadList, UserDetail userDetail) {
         ClusterOperationEntity cluserOperationEntity = new ClusterOperationEntity();
         cluserOperationEntity.setOperationTime(new Date());
         cluserOperationEntity.setProcess_id(param.getProcessId());
@@ -288,6 +311,14 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
         cluserOperationEntity.setCreateAt(new Date());
         cluserOperationEntity.setLastUpdAt(new Date());
         repository.getMongoOperations().insert(cluserOperationEntity);
+        if (clusterOperationAudit != null && cluserOperationEntity.getId() != null) {
+            boolean upgrade = ClusterOperationTypeEnum.upgrade.name().equals(param.getOp());
+            String server = upgrade ? "agent" : "engine";
+            clusterOperationAudit.accepted(param.getOp(),
+                    upgrade ? ClusterOperationAudit.UPGRADE_OBJECT_TYPE : ClusterOperationAudit.OBJECT_TYPE,
+                    upgrade ? param.getProcessId() : cluserOperationEntity.getId().toHexString(), server,
+                    auditNode(clusterStateDto.getUuid(), server), userDetail);
+        }
     }
 
     private void updateWorker(String processId, String version, UserDetail user) {
@@ -398,18 +429,30 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
      * @return accessNodeInfo list
      */
     public List<AccessNodeInfo> findAccessNodeInfo(UserDetail userDetail) {
-        //需要过滤有效的work数据
+        return findAccessNodeInfo(userDetail, null);
+    }
+
+    public List<AccessNodeInfo> findAccessNodeInfo(UserDetail userDetail, Collection<String> processIds) {
         List<AccessNodeInfo> result = Lists.newArrayList();
-        boolean isCloud = settingsService.isCloud();
-        List<Worker> workerList = workerService.findAllAgent(userDetail);
-        if (CollectionUtils.isEmpty(workerList)) {
+        if (processIds != null && processIds.isEmpty()) {
             return result;
         }
-        List<String> processIdList = workerList.stream().map(Worker::getProcessId).collect(Collectors.toList());
+        boolean isCloud = settingsService.isCloud();
+        List<Worker> foundWorkers = Optional.ofNullable(processIds == null
+                ? workerService.findAllAgent(userDetail)
+                : workerService.findAllAgent(userDetail, processIds)).orElseGet(ArrayList::new);
+        if (CollectionUtils.isEmpty(foundWorkers)) {
+            return result;
+        }
+        List<String> processIdList = foundWorkers.stream().filter(Objects::nonNull).map(Worker::getProcessId)
+                .distinct().collect(Collectors.toList());
         List<ClusterStateDto> clusterStateDtos = findAll(Query.query(Criteria.where("systemInfo.process_id").in(processIdList)));
-        Map<String, ClusterStateDto> processIdClusterStateMap = clusterStateDtos.stream().collect(Collectors.toMap(clusterStateDto -> clusterStateDto.getSystemInfo().getProcess_id(), Function.identity(), (e1, e2) -> e1));
+        Map<String, ClusterStateDto> processIdClusterStateMap = clusterStateDtos.stream()
+                .collect(Collectors.toMap(state -> state.getSystemInfo().getProcess_id(), Function.identity(), (e1, e2) -> e1));
+        // Heartbeat cutoff is taken after the ClusterState query so the status reflects the time we return.
         int overTime = SettingsEnum.WORKER_HEART_OVERTIME.getIntValue(30);
         long liveTime = System.currentTimeMillis() - (overTime * 1000L);
+        List<Worker> workerList = distinctByProcessId(foundWorkers, liveTime);
 
         workerList.forEach(worker -> {
             AtomicReference<String> hostname = new AtomicReference<>(worker.getHostname());
@@ -438,8 +481,42 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
             }
             result.add(accessNodeInfo);
         });
-
         return agentGroupService.filterGroupList(result, userDetail);
+    }
+
+    /**
+     * Workers may keep several active records for one process_id (e.g. stale rows left by an
+     * earlier heartbeat upsert mismatch). Keep the record that best represents the live engine:
+     * not deleted first, then alive, latest heartbeat, license bound, and newest document.
+     */
+    static List<Worker> distinctByProcessId(List<Worker> workers, long liveTime) {
+        Comparator<Worker> preference = Comparator
+                .comparing((Worker w) -> !Boolean.TRUE.equals(w.getDeleted()) && !Boolean.TRUE.equals(w.getIsDeleted()))
+                .thenComparing(w -> isAliveWorker(w, liveTime))
+                .thenComparingLong(w -> Objects.isNull(w.getPingTime()) ? 0L : w.getPingTime())
+                .thenComparing(w -> Boolean.TRUE.equals(w.getLicenseBind()))
+                .thenComparing(Worker::getId, Comparator.nullsFirst(Comparator.naturalOrder()));
+        Map<String, Worker> byProcessId = new LinkedHashMap<>();
+        List<Worker> result = new ArrayList<>();
+        for (Worker worker : workers) {
+            if (Objects.isNull(worker)) {
+                continue;
+            }
+            String processId = worker.getProcessId();
+            if (Objects.isNull(processId)) {
+                result.add(worker);
+                continue;
+            }
+            byProcessId.merge(processId, worker,
+                    (current, candidate) -> preference.compare(candidate, current) > 0 ? candidate : current);
+        }
+        result.addAll(0, byProcessId.values());
+        return result;
+    }
+
+    private static boolean isAliveWorker(Worker worker, long liveTime) {
+        return !Boolean.TRUE.equals(worker.getStopping())
+                && Objects.nonNull(worker.getPingTime()) && worker.getPingTime() >= liveTime;
     }
 
     public void stopCluster() {
@@ -487,7 +564,9 @@ public class ClusterStateService extends BaseService<ClusterStateDto, ClusterSta
             List<Worker> workers = workerService.findAvailableAgentBySystem(processIds);
             Map<String, Worker> apiMap;
             if (!apiServerId.isEmpty()) {
-                List<Worker> allApiServerInfo = workerService.findAllEntity(Query.query(Criteria.where("process_id").in(apiServerId).and("worker_type").is(WorkerType.API_SERVER.getType())));
+                List<Worker> allApiServerInfo = workerService.findAllEntity(Query.query(Criteria.where(WorkerField.PROCESS_ID.field()).in(apiServerId)
+                        .and(WorkerField.WORKER_TYPE.field()).is(WorkerType.API_SERVER.getType())
+                        .and(WorkerField.DELETED.field()).ne(true)));
                 apiMap = allApiServerInfo.stream()
                         .filter(Objects::nonNull)
                         .filter(e -> WorkerType.API_SERVER.getType().equals(e.getWorkerType()))

@@ -1,5 +1,8 @@
 package com.tapdata.tm.task.service;
 
+import com.tapdata.tm.audit.AuditAction;
+import com.tapdata.tm.audit.AuditFinalizer;
+
 import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.date.DateTime;
 import cn.hutool.core.date.DateUnit;
@@ -65,6 +68,7 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.DmlPolicyEnum;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.UnknownNode;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.DataNode;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
@@ -506,6 +510,7 @@ public class TaskServiceImpl extends TaskService{
 
         //模型推演
         setDefault(taskDto);
+        validateConnectionAgentPolicy(taskDto, user);
         taskDto.setOldVersionTimezone(false);
         taskDto = save(taskDto, user);
         if (dag != null) {
@@ -679,34 +684,6 @@ public class TaskServiceImpl extends TaskService{
                 taskDto.setTransformTaskId(oldTaskDto.getTransformTaskId());
 
                 TaskServiceUtil.copyAccessNodeInfo(oldTaskDto, taskDto);
-
-                if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType()) && !ParentTaskDto.TYPE_CDC.equals(taskDto.getType())) {
-                    DAG newDag = taskDto.getDag();
-                    if (newDag != null) {
-                        List<String> runTables = measurementServiceV2.findRunTable(taskDto.getId().toHexString(), oldTaskDto.getTaskRecordId());
-                        if (CollectionUtils.isNotEmpty(runTables)) {
-                            LinkedList<DatabaseNode> newSourceNode = newDag.getSourceNode();
-                            if (CollectionUtils.isNotEmpty(newSourceNode)) {
-                                DatabaseNode newFirst = newSourceNode.getFirst();
-                                if (newFirst.getTableNames() != null) {
-                                    List<String> newTableNames = new ArrayList<>(newFirst.getTableNames());
-                                    newTableNames.removeAll(runTables);
-                                    taskDto.setLdpNewTables(newTableNames);
-                                }
-
-                            }
-                        } else {
-                            if (null != taskDto.getAttrs() && taskDto.getAttrs().get("syncProgress") instanceof Map) {
-                                buildLdpNewTablesFromBatchOffset(taskDto, newDag);
-                            } else {
-                                List<String> ldpNewTables = taskDto.getLdpNewTables();
-                                if (CollectionUtils.isNotEmpty(ldpNewTables)) {
-                                    taskDto.setLdpNewTables(null);
-                                }
-                            }
-                        }
-                    }
-                }
                 log.debug("old task = {}", oldTaskDto);
             }
         }
@@ -715,6 +692,8 @@ public class TaskServiceImpl extends TaskService{
             log.debug("task not found, need create new task, task id = {}", taskDto.getId());
             return create(taskDto, user);
         }
+
+        validateConnectionAgentPolicyBeforeSave(taskDto, oldTaskDto, user);
 
 
         dateNodeService.checkTaskDateNode(taskDto, user);
@@ -736,6 +715,8 @@ public class TaskServiceImpl extends TaskService{
         // supplement migrate_field_rename_processor fieldMapping data
         //supplementMigrateFieldMapping(taskDto, user);
         taskSaveService.syncTaskSetting(taskDto, user);
+        // 正则选表的最新匹配表由 syncTaskSetting 写回 tableNames，新增表必须在其之后计算
+        buildLdpNewTables(taskDto, oldTaskDto);
 
         //校验dag
         DAG dag = taskDto.getDag();
@@ -789,6 +770,34 @@ public class TaskServiceImpl extends TaskService{
             restrictNewTaskAlarmReceivers(taskDto, user);
         }
         return null;
+    }
+
+    private void validateConnectionAgentPolicyBeforeSave(TaskDto taskDto, TaskDto oldTaskDto, UserDetail user) {
+        TaskDto validationTask = taskDto;
+        if (taskDto.getDag() == null && oldTaskDto != null) {
+            validationTask = new TaskDto();
+            BeanUtils.copyProperties(oldTaskDto, validationTask);
+            if (StringUtils.isNotBlank(taskDto.getAccessNodeType())) {
+                validationTask.setAccessNodeType(taskDto.getAccessNodeType());
+            }
+            if (taskDto.getAccessNodeProcessId() != null) {
+                validationTask.setAccessNodeProcessId(taskDto.getAccessNodeProcessId());
+            }
+            if (taskDto.getPriorityProcessId() != null) {
+                validationTask.setPriorityProcessId(taskDto.getPriorityProcessId());
+            }
+            if (taskDto.getAttrs() != null) {
+                validationTask.setAttrs(taskDto.getAttrs());
+            }
+        } else if (oldTaskDto != null) {
+            validationTask = new TaskDto();
+            BeanUtils.copyProperties(taskDto, validationTask);
+        }
+        if (oldTaskDto != null) {
+            // The request may omit or spoof user_id. Resolve task groups as the stored owner.
+            validationTask.setUserId(oldTaskDto.getUserId());
+        }
+        validateConnectionAgentPolicy(validationTask, user);
     }
 
     /**
@@ -875,6 +884,9 @@ public class TaskServiceImpl extends TaskService{
         }
         return warnings;
     }
+    @Autowired(required = false)
+    private AuditFinalizer auditFinalizer;
+
 
     @Autowired
     @Lazy
@@ -919,6 +931,32 @@ public class TaskServiceImpl extends TaskService{
             return result;
         }
         return save(taskDto, user);
+    }
+
+    protected void buildLdpNewTables(TaskDto taskDto, TaskDto oldTaskDto) {
+        if (!TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType()) || ParentTaskDto.TYPE_CDC.equals(taskDto.getType())) {
+            return;
+        }
+        DAG newDag = taskDto.getDag();
+        if (newDag == null) {
+            return;
+        }
+        List<String> runTables = measurementServiceV2.findRunTable(taskDto.getId().toHexString(), oldTaskDto.getTaskRecordId());
+        if (CollectionUtils.isNotEmpty(runTables)) {
+            LinkedList<DatabaseNode> newSourceNode = newDag.getSourceNode();
+            if (CollectionUtils.isNotEmpty(newSourceNode)) {
+                DatabaseNode newFirst = newSourceNode.getFirst();
+                if (newFirst.getTableNames() != null) {
+                    List<String> newTableNames = new ArrayList<>(newFirst.getTableNames());
+                    newTableNames.removeAll(runTables);
+                    taskDto.setLdpNewTables(newTableNames);
+                }
+            }
+        } else if (null != taskDto.getAttrs() && taskDto.getAttrs().get("syncProgress") instanceof Map) {
+            buildLdpNewTablesFromBatchOffset(taskDto, newDag);
+        } else if (CollectionUtils.isNotEmpty(taskDto.getLdpNewTables())) {
+            taskDto.setLdpNewTables(null);
+        }
     }
 
     protected void buildLdpNewTablesFromBatchOffset(TaskDto taskDto, DAG newDag) {
@@ -1009,7 +1047,11 @@ public class TaskServiceImpl extends TaskService{
     public TaskDto confirmStart(TaskDto taskDto, UserDetail user, boolean confirm) {
         taskDto = confirmById(taskDto, user, confirm);
         try {
-            start(taskDto, user, "11");
+            if (taskScheduleService != null && taskDto.usesConnectionAgentPolicy()) {
+                startWithValidatedConnectionPolicy(taskDto, user, "11");
+            } else {
+                start(taskDto, user, "11");
+            }
         } catch (Exception e) {
             monitoringLogsService.startTaskErrorLog(taskDto, user, e, Level.ERROR);
             throw e;
@@ -1032,7 +1074,9 @@ public class TaskServiceImpl extends TaskService{
         // check task inspect flag
         checkTaskInspectFlag(taskDto);
 
-        checkDagAgentConflict(taskDto, user, true);
+        if (taskScheduleService == null || !taskDto.usesConnectionAgentPolicy()) {
+            checkDagAgentConflict(taskDto, user, true);
+        }
 
         checkDDLConflict(taskDto);
 
@@ -1169,7 +1213,11 @@ public class TaskServiceImpl extends TaskService{
     }
 
     public void checkDagAgentConflict(TaskDto taskDto, UserDetail user, boolean showListMsg) {
-        if (taskDto.getShareCache()) {
+        if (Boolean.TRUE.equals(taskDto.getShareCache())) {
+            return;
+        }
+        if (taskScheduleService != null && taskDto.usesConnectionAgentPolicy()) {
+            validateConnectionAgentPolicy(taskDto, user);
             return;
         }
 
@@ -1206,6 +1254,13 @@ public class TaskServiceImpl extends TaskService{
                 Message message = validateMessage.values().iterator().next().get(0);
                 throw new BizException(message.getCode(), message.getMsg());
             }
+        }
+    }
+
+    @Override
+    public void validateConnectionAgentPolicy(TaskDto taskDto, UserDetail user) {
+        if (taskScheduleService != null && !Boolean.TRUE.equals(taskDto.getShareCache())) {
+            taskScheduleService.validateConnectionAgentPolicy(taskDto, user);
         }
     }
 
@@ -1315,7 +1370,13 @@ public class TaskServiceImpl extends TaskService{
         } else if (SyncType.SYNC.getValue().equals(taskDto.getSyncType())) {
             messageService.addSync(taskDto.getDeleteName(), taskDto.getId().toString(), MsgTypeEnum.DELETED, "", Level.WARN, user);
         }
-        userLogService.addUserLog(modular, Operation.DELETE, user, id.toString(), taskDto.getName());
+        if (auditFinalizer != null) {
+            boolean liveCache = TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType());
+            auditFinalizer.finishOrRecord(liveCache ? "live_cache" : "task", id.toHexString(), taskDto.getName(),
+                    liveCache ? AuditAction.LIVE_CACHE_DELETE : AuditAction.TASK_DELETE, user);
+        } else {
+            userLogService.addUserLog(modular, Operation.DELETE, user, id.toString(), taskDto.getName());
+        }
 
         try {
             metadataInstancesService.deleteTaskMetadata(id.toHexString(), user);
@@ -1360,6 +1421,14 @@ public class TaskServiceImpl extends TaskService{
 
         TaskDto taskDto = checkExistById(id, user);
         DAG dag = taskDto.getDag();
+        if (dag != null) {
+            // Node references inside the kept properties of such nodes (e.g. a join's leftNodeId) cannot be told
+            // apart from other values, so they cannot be remapped to the new node ids: refuse rather than guess.
+            Set<String> unknownTypes = UnknownNode.typesOf(dag.getNodes());
+            if (!unknownTypes.isEmpty()) {
+                throw new BizException("Task.CopyUnknownNodeType", String.join(", ", unknownTypes));
+            }
+        }
 
         log.debug("old task = {}", taskDto);
         //将所有的node id置为空
@@ -2390,6 +2459,17 @@ public class TaskServiceImpl extends TaskService{
     @Override
     public TaskDashboardVo dashboard(UserDetail user, String type, Long step, String dashboardType, Integer top) {
         return taskDashboardService.dashboard(user, type, step, dashboardType, top);
+    }
+
+    @Override
+    public TaskDashboardVo dashboard(UserDetail user, String type, Long step, String dashboardType, Integer top,
+                                     String physicalNodeId, Long startAt, Long endAt, Integer trendSchemaVersion) {
+        return taskDashboardService.dashboard(user, type, step, dashboardType, top, physicalNodeId, startAt, endAt, trendSchemaVersion);
+    }
+
+    @Override
+    public List<TaskDashboardVo.NodeOption> dashboardNodes(UserDetail user) {
+        return taskDashboardService.dashboardNodes(user);
     }
 
     protected List<InspectDto> inspectTaskList(Filter filter, UserDetail user) {
@@ -3774,7 +3854,8 @@ public class TaskServiceImpl extends TaskService{
             DAG dag = task.getDag();
             List<Node> nodes = dag.getNodes();
             for (Node node : nodes) {
-                if (!node.getType().equals("js_processor")) {
+                // A js_processor kept as UnknownNode (properties this version cannot read) cannot be test run.
+                if (!"js_processor".equals(node.getType()) || !(node instanceof ScriptProcessNode)) {
                     continue;
                 }
                 TestRunDto testRunDto = new TestRunDto();
@@ -3922,9 +4003,8 @@ public class TaskServiceImpl extends TaskService{
 
                // 目标环境该任务已被删除时，删除本身就是一种变更：必须导入并把记录从删除态拉回来，
                // 否则误删的任务再导入也恢复不了。其余运行状态差异（如 stop → running）仍按无变化处理。
-               // 只在项目导入（GROUP_IMPORT）下恢复——REPLACE / IMPORT_AS_COPY 走按 name 查重，
-               // 复活后 DB 里的名字仍是删除时改过的「原名_随机6位」，查不到会另分配 _id 变成副本。
-               boolean restoreDeleted = ImportModeEnum.GROUP_IMPORT.equals(importMode)
+               // 只对「按 _id 覆盖」的模式恢复；导入副本 / 冲突即取消两种模式的语义不是恢复，保持原样。
+               boolean restoreDeleted = RESTORE_DELETED_IMPORT_MODES.contains(importMode)
                        && isDeletedTask(taskDto.getId(), user);
 
                if(ImportModeEnum.GROUP_IMPORT.equals(importMode)
@@ -3994,6 +4074,10 @@ public class TaskServiceImpl extends TaskService{
         }
         return importResult;
     }
+
+    /** 按 _id 覆盖目标记录的导入模式——只有这些模式下「目标已删除」才意味着要恢复它 */
+    private static final Set<ImportModeEnum> RESTORE_DELETED_IMPORT_MODES = EnumSet.of(
+            ImportModeEnum.GROUP_IMPORT, ImportModeEnum.REPLACE, ImportModeEnum.REUSE_EXISTING);
 
     /**
      * 目标环境该任务是否处于删除态：is_deleted 已置位，或仍停在 deleting / delete_failed。
@@ -4766,6 +4850,20 @@ public class TaskServiceImpl extends TaskService{
         start(taskDto, user, startFlag);
     }
 
+    /**
+     * Reject tasks whose DAG contains node types not registered in this version (kept as {@link UnknownNode}),
+     * otherwise the engine would run such nodes as blank pass-through nodes.
+     */
+    protected void validateUnknownNodes(TaskDto taskDto) {
+        if (taskDto.getDag() == null) {
+            return;
+        }
+        Set<String> types = UnknownNode.typesOf(taskDto.getDag().getNodes());
+        if (!types.isEmpty()) {
+            throw new BizException("Task.UnknownNodeType", String.join(", ", types));
+        }
+    }
+
     protected void validateViewCdc(TaskDto taskDto, UserDetail user) {
         if ((!TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())
                 && !TaskDto.SYNC_TYPE_SYNC.equals(taskDto.getSyncType()))
@@ -4847,6 +4945,14 @@ public class TaskServiceImpl extends TaskService{
      *                  第二位 是否开启打点任务      1 是   0 否
      */
     public void start(TaskDto taskDto, UserDetail user, String startFlag) {
+        startInternal(taskDto, user, startFlag, false);
+    }
+
+    protected void startWithValidatedConnectionPolicy(TaskDto taskDto, UserDetail user, String startFlag) {
+        startInternal(taskDto, user, startFlag, true);
+    }
+
+    private void startInternal(TaskDto taskDto, UserDetail user, String startFlag, boolean connectionPolicyValidated) {
         assertTaskNotRebalancing(taskDto.getId(), user);
         //filter heartbeat task when status is renew failed for automatic test
         if (TaskDto.SYNC_TYPE_CONN_HEARTBEAT.equals(taskDto.getSyncType()) && TaskDto.STATUS_RENEW_FAILED.equals(taskDto.getStatus())) {
@@ -4863,6 +4969,7 @@ public class TaskServiceImpl extends TaskService{
             throw new BizException("Task.StartStatusInvalid");
         }
 
+        validateUnknownNodes(taskDto);
         validateViewCdc(taskDto, user);
         cleanRemovedTableMeasurementAndIfNeed(taskDto);
         boolean canStart = iLicenseService.checkTaskPipelineLimit(taskDto, user);
@@ -4924,7 +5031,9 @@ public class TaskServiceImpl extends TaskService{
         }
         update(Query.query(Criteria.where("_id").is(taskDto.getId().toHexString())), update);
 
-        checkDagAgentConflict(taskDto, user, false);
+        if (!connectionPolicyValidated || !taskDto.usesConnectionAgentPolicy()) {
+            checkDagAgentConflict(taskDto, user, false);
+        }
         checkEngineStatus(taskDto, user);
         if (!taskDto.getShareCache()) {
                 Map<String, List<Message>> validateMessage = taskDto.getDag().validate();

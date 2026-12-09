@@ -16,6 +16,7 @@ import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmImpactView;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmReceiverCandidates;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmReceiverPreview;
+import com.tapdata.tm.commons.task.dto.alarm.AlarmReceiver;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmVO;
 import com.tapdata.tm.commons.task.dto.alarm.BatchAlarmDetail;
 import com.tapdata.tm.commons.task.dto.alarm.BatchAlarmResult;
@@ -109,6 +110,12 @@ public interface AlarmService {
         return previewReceivers(taskId);
     }
 
+    default AlarmReceiverPreview previewInspectReceivers(List<AlarmReceiver> receivers,
+                                                         List<String> emailReceivers,
+                                                         String ownerUserId) {
+        throw new BizException("TapOssNonSupportFunctionException");
+    }
+
     default AlarmReceiverCandidates receiverCandidates() {
         throw new BizException("TapOssNonSupportFunctionException");
     }
@@ -137,4 +144,17 @@ public interface AlarmService {
     }
 
     void ingestTaskAlert(TaskAlertRequest request);
+
+    /**
+     * 按当前语言渲染告警摘要；企业版补齐模板参数后渲染，默认直接返回原始摘要。
+     */
+    default String renderSummary(AlarmInfo info, Locale locale) {
+        return info == null ? null : info.getSummary();
+    }
+
+    /**
+     * 任务新建运行记录时归档该任务的告警事件，保留历史并使新一轮运行重新聚合；默认无告警可归档。
+     */
+    default void archiveTaskAlarms(String taskId) {
+    }
 }

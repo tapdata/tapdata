@@ -1,5 +1,13 @@
 package com.tapdata.tm.userLog.service;
 
+import com.tapdata.tm.audit.AuditAction;
+import com.tapdata.tm.audit.AuditEvent;
+import com.tapdata.tm.audit.AuditEventService;
+import com.tapdata.tm.audit.AuditRequestContext;
+import com.tapdata.tm.audit.LegacyAuditMapping;
+import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
+import com.tapdata.tm.base.dto.Where;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.task.constant.SyncType;
@@ -298,6 +306,15 @@ public class UserLogServiceImplTest {
         }
 
         @Test
+        void should_mask_bare_access_code_on_write() {
+            realUserLogService.addUserLog(Modular.ACCESS_CODE, Operation.UPDATE, userDetail, (String) null,
+                    "synthetic-code", null, (String) null);
+            ArgumentCaptor<UserLogs> captor = ArgumentCaptor.forClass(UserLogs.class);
+            verify(userLogRepository).insert(captor.capture(), eq(userDetail));
+            assertEquals("***", captor.getValue().getParameter1());
+        }
+
+        @Test
         void testAddUserLogWithNullSourceId() {
             String p1 = "param1";
             String p2 = null;
@@ -321,4 +338,157 @@ public class UserLogServiceImplTest {
         }
     }
 
+
+    @Nested
+    class FindScope {
+        private UserLogRepository repository;
+        private UserDetail userDetail;
+        private Filter filter;
+
+        @BeforeEach
+        void beforeEach() {
+            repository = mock(UserLogRepository.class);
+            userLogService = new UserLogServiceImpl(repository);
+            ReflectionTestUtils.setField(userLogService, "userLogRepository", repository);
+            userDetail = mock(UserDetail.class);
+            filter = new Filter(new Where());
+        }
+
+        @Test
+        void testAllDataQueriesAllUsers() {
+            UserLogs log = new UserLogs();
+            log.setId(new ObjectId());
+            log.setUsername("bob");
+            when(repository.findAll(filter)).thenReturn(List.of(log));
+            when(repository.count(filter.getWhere())).thenReturn(1L);
+
+            Page<UserLogDto> page = userLogService.find(filter, userDetail, true);
+
+            assertEquals(1L, page.getTotal());
+            assertEquals("bob", page.getItems().get(0).getUsername());
+            verify(repository, never()).findAll(any(Filter.class), any(UserDetail.class));
+            verify(repository, never()).count(any(Where.class), any(UserDetail.class));
+        }
+
+        @Test
+        void should_mask_bare_historical_access_code_on_read() {
+            UserLogs log = new UserLogs();
+            log.setId(new ObjectId());
+            log.setModular(Modular.ACCESS_CODE.getValue());
+            log.setOperation(Operation.UPDATE.getValue());
+            log.setParameter1("synthetic-code");
+            when(repository.findAll(filter)).thenReturn(List.of(log));
+            when(repository.count(filter.getWhere())).thenReturn(1L);
+
+            UserLogDto safe = userLogService.find(filter, userDetail, true).getItems().get(0);
+
+            assertEquals("***", safe.getParameter1());
+        }
+
+        @Test
+        @org.junit.jupiter.api.DisplayName("历史审计查询：脱敏参数、URL和兜底文案，不修改原实体")
+        void should_mask_historical_audit() {
+            UserLogs log = new UserLogs();
+            log.setId(new ObjectId());
+            log.setUsername("operator");
+            log.setModular("mcp");
+            log.setOperation("unknown-operation");
+            log.setParameter1("MCP POST /mcp?accessCode=synthetic-code");
+            log.setParameter2("token=synthetic-token");
+            log.setParameter3("{\"password\":\"synthetic password\"}");
+            log.setUrl("/mcp?access%43ode=synthetic-encoded");
+            log.setDesc("Bearer synthetic-bearer");
+            when(repository.findAll(filter)).thenReturn(List.of(log));
+            when(repository.count(filter.getWhere())).thenReturn(1L);
+
+            UserLogDto safe = userLogService.find(filter, userDetail, true).getItems().get(0);
+
+            assertEquals("MCP POST /mcp?accessCode=***", safe.getParameter1());
+            assertEquals("token=***", safe.getParameter2());
+            assertEquals("{\"password\":\"***\"}", safe.getParameter3());
+            assertEquals("/mcp?access%43ode=***", safe.getUrl());
+            assertEquals("Bearer ***", safe.getDesc());
+            assertTrue(!safe.getI18nMessage().contains("synthetic-code"));
+            assertTrue(log.getParameter1().contains("synthetic-code"));
+        }
+
+        @Test
+        void testOwnDataQueriesCurrentUserScope() {
+            when(repository.findAll(filter, userDetail)).thenReturn(new ArrayList<>());
+            when(repository.count(filter.getWhere(), userDetail)).thenReturn(0L);
+
+            Page<UserLogDto> page = userLogService.find(filter, userDetail);
+
+            assertEquals(0L, page.getTotal());
+            verify(repository).findAll(filter, userDetail);
+            verify(repository, never()).findAll(any(Filter.class));
+            verify(repository, never()).count(any(Where.class));
+        }
+    }
+
+    @Nested
+    class LogoutAuditConversion {
+        private UserLogRepository repository;
+        private AuditEventService auditEventService;
+        private UserLogServiceImpl realUserLogService;
+
+        @BeforeEach
+        void setUp() {
+            repository = mock(UserLogRepository.class);
+            auditEventService = mock(AuditEventService.class);
+            when(auditEventService.currentOperationId()).thenReturn("op-logout-test");
+            realUserLogService = new UserLogServiceImpl(repository);
+            ReflectionTestUtils.setField(realUserLogService, "userLogRepository", repository);
+            ReflectionTestUtils.setField(realUserLogService, "auditEventService", auditEventService);
+        }
+
+        @Test
+        void should_map_system_logout_to_structured_logout_action_only() {
+            assertEquals(AuditAction.LOGOUT, LegacyAuditMapping.map(Modular.SYSTEM, Operation.LOGOUT));
+            assertNull(LegacyAuditMapping.map(Modular.SYSTEM, Operation.UPDATE));
+        }
+
+        @Test
+        void should_record_structured_logout_with_user_object_for_system_logout() {
+            UserDetail userDetail = mock(UserDetail.class);
+            when(userDetail.getUserId()).thenReturn("62bc5008d4958d013d97c7a6");
+            when(userDetail.getUsername()).thenReturn("");
+            when(userDetail.getEmail()).thenReturn("admin@admin.com");
+
+            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, (String) null, "", "单会话登录挤占", false);
+
+            ArgumentCaptor<AuditEvent> eventCaptor = ArgumentCaptor.forClass(AuditEvent.class);
+            verify(auditEventService, times(1)).record(eventCaptor.capture(), eq(userDetail));
+            verify(repository, never()).insert(any(UserLogs.class), any(UserDetail.class));
+            AuditEvent event = eventCaptor.getValue();
+            assertEquals(AuditAction.LOGOUT, event.getAction());
+            assertEquals("62bc5008d4958d013d97c7a6", event.getObjectId());
+            assertEquals("admin@admin.com", event.getObjectName());
+            assertEquals("单会话登录挤占", event.getSummary());
+        }
+
+        @Test
+        void should_skip_unauthenticated_logout_when_user_detail_is_null() {
+            realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, (UserDetail) null, "");
+
+            verify(auditEventService, never()).record(any(AuditEvent.class), any());
+            verify(repository, never()).insert(any(UserLogs.class), any());
+        }
+
+        @Test
+        void should_skip_legacy_logout_when_already_in_audited_scope() {
+            AuditRequestContext context = new AuditRequestContext();
+            context.setAuditedDepth(1);
+            AuditRequestContext.set(context);
+            try {
+                UserDetail userDetail = mock(UserDetail.class);
+                realUserLogService.addUserLog(Modular.SYSTEM, Operation.LOGOUT, userDetail, "");
+
+                verify(auditEventService, never()).record(any(AuditEvent.class), any());
+                verify(repository, never()).insert(any(UserLogs.class), any());
+            } finally {
+                AuditRequestContext.clear();
+            }
+        }
+    }
 }

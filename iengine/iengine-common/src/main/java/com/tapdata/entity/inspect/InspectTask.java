@@ -1,11 +1,15 @@
 package com.tapdata.entity.inspect;
 
+import com.tapdata.tm.commons.inspect.CustomQueryConfig;
+
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
 
 import java.io.Serializable;
+import java.util.List;
+import java.util.Map;
 
 /**
  * @author lg<lirufei0808 @ gmail.com>
@@ -17,6 +21,8 @@ import java.io.Serializable;
 @ToString
 @EqualsAndHashCode
 public class InspectTask implements Serializable {
+    private CustomQueryConfig customQueryConfig;
+
 
 	private String taskId; // "1",  // 子任务id，可以objectid/uuid/数字，任务内唯一
 	private boolean fullMatch = false; // false,  // 是否执行行匹配
@@ -36,6 +42,18 @@ public class InspectTask implements Serializable {
 
 	private InspectDataSource source;
 	private InspectDataSource target;
+
+	/** Maps source custom-query result column names/aliases to target result column names/aliases. */
+	private Map<String, String> fieldMapping;
+
+	/**
+	 * Source custom-query result column names/aliases used to order multi-row {@code custom_query}
+	 * results. Target rows are mapped through {@link #fieldMapping} before these names are applied.
+	 * This is separate from the legacy per-side {@code sortColumn}, which is used by table-based
+	 * inspection and does not control custom-query result ordering. Every configured name must be
+	 * present in the source results and in the mapped target results.
+	 */
+	private List<String> sortFields;
 
 	private InspectLimit limit;
 
