@@ -75,6 +75,7 @@ class DashboardAccessAndScopeIT {
     private static final String USER_NO_PERM = "user-no-perm";
 
     private MockMvc mvc;
+    private ClusterStateService clusterStateService;
     private TaskDto task1;
     private TaskDto task2;
     private TaskDto taskError;
@@ -137,6 +138,8 @@ class DashboardAccessAndScopeIT {
         trendVo.setStatus("ok");
         when(measurementServiceV2.aggregateTaskMetricsByTaskIdsV2(anyList(), anyLong(), anyLong(), eq("node-online")))
                 .thenReturn(trendVo);
+        when(measurementServiceV2.aggregateTaskMetricsByTaskIdsV2(anyList(), anyLong(), anyLong(), eq("node-25")))
+                .thenReturn(trendVo);
 
         conn1 = new DataSourceConnectionDto();
         conn1.setId(new ObjectId());
@@ -149,7 +152,7 @@ class DashboardAccessAndScopeIT {
         when(dataSourceService.findAllDto(any(Query.class), eq(detailA))).thenReturn(List.of(conn1));
         when(dataSourceService.findAllDto(any(Query.class), eq(detailB))).thenReturn(List.of());
 
-        ClusterStateService clusterStateService = mock(ClusterStateService.class);
+        clusterStateService = mock(ClusterStateService.class);
         ClusterStateDto onlineApiOnly = clusterState("node-online", "api-host", "stopped", null, "running");
         ClusterStateDto staleStopped = clusterState("node-offline", "stale-host", "running", "stopped", null);
         when(clusterStateService.getAll(any(Filter.class)))
@@ -285,6 +288,38 @@ class DashboardAccessAndScopeIT {
                 .andExpect(jsonPath("$.data[0].apiServerDeployed").value(true))
                 .andExpect(jsonPath("$.data[1].physicalNodeId").value("node-offline"))
                 .andExpect(jsonPath("$.data[1].status").value("offline"));
+    }
+
+    @Test
+    @DisplayName("TAP-13390 超过 20 个节点时 dashboard/nodes 与单节点校验不被默认分页截断")
+    void should_load_more_than_20_nodes_and_validate_25th_node() throws Exception {
+        List<ClusterStateDto> states = new ArrayList<>();
+        for (int i = 1; i <= 25; i++) {
+            states.add(clusterState(String.format("node-%02d", i), String.format("host-%02d", i), "running", "running", null));
+        }
+        when(clusterStateService.getAll(any(Filter.class))).thenAnswer(inv -> {
+            Filter filter = inv.getArgument(0);
+            int limit = filter.getLimit();
+            List<ClusterStateDto> slice = limit > 0 ? states.subList(0, Math.min(limit, states.size())) : states;
+            return Page.page(slice, states.size());
+        });
+
+        mvc.perform(get("/api/Task/dashboard/nodes").header("user_id", USER_B))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data", hasSize(25)))
+                .andExpect(jsonPath("$.data[24].physicalNodeId").value("node-25"));
+
+        mvc.perform(get("/api/Task/dashboard")
+                        .header("user_id", USER_B)
+                        .param("dashboardType", "trends")
+                        .param("trendSchemaVersion", "2")
+                        .param("type", "range")
+                        .param("startAt", String.valueOf(NOW_SECONDS - 10))
+                        .param("endAt", String.valueOf(NOW_SECONDS))
+                        .param("physicalNodeId", "node-25"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"))
+                .andExpect(jsonPath("$.data.trends.throughput.values[0]").value(1000.0));
     }
 
     @Test

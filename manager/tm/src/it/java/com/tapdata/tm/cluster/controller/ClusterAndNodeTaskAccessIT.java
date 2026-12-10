@@ -96,10 +96,12 @@ class ClusterAndNodeTaskAccessIT {
     private DataSourceService dataSourceService;
     private MonitoringLogsService monitoringLogsService;
     private MeasurementServiceV2 measurementServiceV2;
+    private com.tapdata.tm.monitor.service.BatchService batchService;
     private TaskRecordService taskRecordService;
     private ApiMetricsRawMergeService apiMetricsRawMergeService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
     private ObjectId secretTaskId;
+    private ObjectId allowedTaskId;
     private ObjectId secretConnId;
 
     @BeforeEach
@@ -142,6 +144,7 @@ class ClusterAndNodeTaskAccessIT {
         ModuleAccess moduleAccess = new ModuleAccess(permissionService, settingsService);
 
         secretTaskId = new ObjectId();
+        allowedTaskId = new ObjectId();
         secretConnId = new ObjectId();
         taskService = mock(TaskService.class);
         TaskDto secretTask = new TaskDto();
@@ -150,19 +153,30 @@ class ClusterAndNodeTaskAccessIT {
         secretTask.setCustomId("cust-1");
         secretTask.setSyncType("unknown_type");
         when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
+        TaskDto allowedTask = new TaskDto();
+        allowedTask.setId(allowedTaskId);
+        allowedTask.setUserId(VIEWER);
+        allowedTask.setCustomId("cust-1");
+        allowedTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        when(taskService.dataPermissionFindById(eq(allowedTaskId), any(Field.class))).thenReturn(() -> allowedTask);
         when(taskService.find(any(Filter.class), eq(viewer))).thenReturn(Page.page(List.of(new TaskDto()), 1));
         when(taskService.find(any(Filter.class), eq(noPerm))).thenReturn(Page.empty());
         when(taskService.count(any(Query.class))).thenReturn(12L);
 
-        ObjectAccessGuard guard = new ObjectAccessGuard() {
-            @Override
-            public Set<String> findAllVisibleApiIdentifiers(UserDetail user) {
-                return VIEWER.equals(user.getUserId()) ? Set.of("/api/public-ok") : Set.of();
-            }
-        };
+        com.tapdata.tm.modules.service.ModulesService modulesService = mock(com.tapdata.tm.modules.service.ModulesService.class);
+        com.tapdata.tm.module.dto.ModulesDto visibleModule = new com.tapdata.tm.module.dto.ModulesDto();
+        visibleModule.setId(new ObjectId());
+        visibleModule.setApiVersion("v1");
+        visibleModule.setBasePath("orders");
+        visibleModule.setPrefix("list");
+        when(modulesService.findAllDto(any(Query.class), eq(viewer))).thenReturn(List.of(visibleModule));
+        when(modulesService.findAllDto(any(Query.class), eq(noPerm))).thenReturn(List.of());
+
+        ObjectAccessGuard guard = new ObjectAccessGuard();
         guard.setModuleAccess(moduleAccess);
         guard.setSettingsService(settingsService);
         guard.setTaskService(taskService);
+        guard.setModulesService(modulesService);
 
         clusterStateService = mock(ClusterStateService.class);
         when(clusterStateService.getAll(any(Filter.class))).thenReturn(Page.empty());
@@ -236,8 +250,10 @@ class ClusterAndNodeTaskAccessIT {
         ReflectionTestUtils.setField(logsController, "loginUserResolver", resolver);
 
         measurementServiceV2 = mock(MeasurementServiceV2.class);
+        batchService = mock(com.tapdata.tm.monitor.service.BatchService.class);
         MeasureController measureController = new MeasureController();
         ReflectionTestUtils.setField(measureController, "measurementServiceV2", measurementServiceV2);
+        ReflectionTestUtils.setField(measureController, "batchService", batchService);
         ReflectionTestUtils.setField(measureController, "objectAccessGuard", guard);
         ReflectionTestUtils.setField(measureController, "moduleAccess", moduleAccess);
         ReflectionTestUtils.setField(measureController, "loginUserResolver", resolver);
@@ -245,15 +261,16 @@ class ClusterAndNodeTaskAccessIT {
         apiMetricsRawMergeService = mock(ApiMetricsRawMergeService.class);
         apiMetricsChartQuery = mock(ApiMetricsChartQuery.class);
         ApiItem visibleApi = ApiItem.create();
-        visibleApi.setApiId("/api/public-ok");
-        visibleApi.setApiPath("/api/public-ok");
-        visibleApi.setApiName("public-ok");
+        visibleApi.setApiId("/api/v1/orders/list");
+        visibleApi.setApiPath("/api/v1/orders/list");
+        visibleApi.setApiName("orders-list");
         ApiItem secretApi = ApiItem.create();
-        secretApi.setApiId("/api/secret");
-        secretApi.setApiPath("/api/secret");
+        secretApi.setApiId("/api/v1/secret/list");
+        secretApi.setApiPath("/api/v1/secret/list");
         secretApi.setApiName("secret");
         when(apiMetricsRawMergeService.apiOverviewList(any()))
                 .thenReturn(Page.page(List.of(visibleApi, secretApi), 2));
+        when(apiMetricsChartQuery.apiOverviewDetail(any())).thenReturn(new com.tapdata.tm.v2.api.monitor.main.dto.ApiDetail());
 
         ApiServerMonitorController apiMonitorController = new ApiServerMonitorController();
         ReflectionTestUtils.setField(apiMonitorController, "apiMetricsRawMergeService", apiMetricsRawMergeService);
@@ -367,12 +384,17 @@ class ClusterAndNodeTaskAccessIT {
     @Test
     @DisplayName("TAP-13390 AC2：节点任务列表返回 nodeTotal，拦截单 _id 冒充创建者绕过与未授权明细接口")
     void should_return_node_total_and_block_unauthorized_details() throws Exception {
+        org.mockito.ArgumentCaptor<Query> countQueryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
         mvc.perform(get("/api/Task")
                         .header("user_id", VIEWER)
                         .param("filter", "{\"where\":{\"agentId\":\"p1\",\"syncType\":\"migrate\",\"status\":\"running\"}}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(1))
                 .andExpect(jsonPath("$.data.nodeTotal").value(12));
+        verify(taskService).count(countQueryCaptor.capture());
+        org.bson.Document shareCacheCond = (org.bson.Document) countQueryCaptor.getValue().getQueryObject().get("shareCache");
+        org.junit.jupiter.api.Assertions.assertNotNull(shareCacheCond);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.TRUE, shareCacheCond.get("$ne"));
 
         // 单 _id 查询不得替换为任务或连接创建者
         mvc.perform(get("/api/Task")
@@ -396,19 +418,33 @@ class ClusterAndNodeTaskAccessIT {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"s1\":{\"tags\":{\"taskId\":\"" + secretTaskId.toHexString() + "\"}}}}"))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"verify\":{\"uri\":\"/api/task/auto-inspect-results-group-by-table\",\"param\":{\"id\":\"" + secretTaskId.toHexString() + "\"}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", VIEWER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ok\":{\"uri\":\"/api/alarm/list_task\",\"param\":{\"taskId\":\"" + allowedTaskId.toHexString() + "\"}},\"bad\":{\"uri\":\"/api/task/auto-inspect-totals\",\"param\":{\"id\":\"" + secretTaskId.toHexString() + "\"}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
         mvc.perform(get("/api/Task/records/" + secretTaskId.toHexString()).header("user_id", VIEWER))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
         verify(monitoringLogsService, never()).query(any());
         verify(measurementServiceV2, never()).getSamples(any());
+        verify(batchService, never()).batch(any(), any());
         verify(taskRecordService, never()).queryRecords(any());
 
-        // API 监控列表仅返回可见 API，无权详情拒绝
+        // API 监控列表仅返回可见 API（按 ApiPathUtil.apiPath 派生路径匹配），有权详情放行、无权详情拒绝
         mvc.perform(get("/api/monitor/api/list").header("user_id", VIEWER))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.total").value(1))
                 .andExpect(jsonPath("$.data.items", hasSize(1)))
-                .andExpect(jsonPath("$.data.items[0].apiPath").value("/api/public-ok"));
-        mvc.perform(get("/api/monitor/api/detail").header("user_id", VIEWER).param("apiId", "/api/secret"))
+                .andExpect(jsonPath("$.data.items[0].apiPath").value("/api/v1/orders/list"));
+        mvc.perform(get("/api/monitor/api/detail").header("user_id", VIEWER).param("apiId", "/api/v1/orders/list"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(get("/api/monitor/api/detail").header("user_id", VIEWER).param("apiId", "/api/v1/secret/list"))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
     }
 }
