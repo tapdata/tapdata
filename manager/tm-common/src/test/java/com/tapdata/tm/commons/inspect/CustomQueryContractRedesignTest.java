@@ -7,9 +7,23 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CustomQueryContractRedesignTest {
     CustomQueryRequest request(String sql) { CustomQueryRequest r=new CustomQueryRequest();r.setConnectionId("connection");r.setQuery(sql);r.setTimezone("UTC");return r; }
-    @Test void readOnlySqlIncludesCteJoinAndSubqueryButRejectsWrites() {
-        for (String sql:List.of("select count(*) c from t", "with c as (select id from t) select c.id from c join t on c.id=t.id", "select * from (select id from t) q")) request(sql).validate();
-        for (String sql:List.of("delete from t", "select * into newtable from t", "select * from t for update", "select 1;delete from t", "with c as (delete from t returning id) select * from c")) assertThrows(IllegalArgumentException.class,()->request(sql).validate(),sql);
+    @Test void sqlValidationLeavesDialectAndStatementHandlingToConnector() {
+        for (String sql : List.of("select payload #>> '{a,b}' from t",
+                "select /*!50000 SQL_NO_CACHE */ * from `t`",
+                "select * from t for update", "delete from t", "select 1; select 2")) {
+            for (String kind : Arrays.asList(null, "sql")) {
+                var r = request(sql); r.setKind(kind);
+                assertDoesNotThrow(r::validate, sql);
+                assertEquals(sql, r.getQuery());
+            }
+        }
+    }
+    @Test void commonRequestValidationRemainsRequired() {
+        var r = request(" "); assertThrows(IllegalArgumentException.class, r::validate);
+        r.setQuery("select 1"); r.setConnectionId(" "); assertThrows(IllegalArgumentException.class, r::validate);
+        r.setConnectionId("connection"); r.setKind("unknown"); assertThrows(IllegalArgumentException.class, r::validate);
+        r.setKind("sql"); r.setTimeoutSeconds(3601); assertThrows(IllegalArgumentException.class, r::validate);
+        r.setTimeoutSeconds(10); r.setTimezone("invalid-zone"); assertThrows(java.time.DateTimeException.class, r::validate);
     }
     @Test void mongoNestedWriteStagesAndScriptsAreRejected() {
         for (String json:List.of("[{\"$match\":{\"id\":1}}]","[{\"$group\":{\"_id\":\"$id\",\"total\":{\"$sum\":\"$amount\"}}}]")) { var r=request(json);r.setKind("mongoPipeline");r.setCollection("rows");r.validate(); }
@@ -35,24 +49,6 @@ class CustomQueryContractRedesignTest {
         assertThrows(IllegalArgumentException.class,r::validate);
         r.setTimeoutSeconds(1);r.setTimezone(" ");assertDoesNotThrow(r::validate);
         assertEquals(java.time.ZoneId.of("UTC"),CustomQueryRequest.zoneId(r.getTimezone()));
-    }
-
-    @Test void selectFunctionsCannotMutateSequencesSessionsOrRemoteDatabases() {
-        for (String sql : List.of("select load_file('/etc/passwd')", "select pg_read_file('/etc/passwd')",
-                "select pg_read_binary_file('/etc/passwd')", "select pg_ls_dir('.')", "select pg_stat_file('/etc/passwd')",
-                "select * from openrowset('SQLNCLI','Server=remote','select 1')",
-                "select * from openquery(remote,'select 1')", "select opendatasource('SQLNCLI','remote')",
-                "select /*!50000 load_file('/etc/passwd') */ 1", "select pg_catalog.\"pg_read_file\"('/etc/passwd')",
-                "select nextval('s')", "select pg_catalog.\"setval\"('s',1)",
-                "select pg_terminate_backend(1)", "select lo_export(1,'/tmp/file')", "select dblink_exec('c','delete from t')",
-                "select next value for s", "select s.nextval from dual", "select dbms_lock.request(1) from dual",
-                "select 1 from t order by nextval('s')", "select count(*) from t group by nextval('s')",
-                "with c as (select set_config('x','y',false)) select * from c",
-                "select coalesce((select nextval('s')),0)", "select sum(nextval('s')) from t")) {
-            assertThrows(IllegalArgumentException.class, () -> request(sql).validate(), sql);
-        }
-        for (String sql : List.of("select sum(v),count(*) from t", "select coalesce(v,0) from t", "select 'nextval' as v"))
-            assertDoesNotThrow(() -> request(sql).validate(), sql);
     }
 
     @Test void resolvedPreviewTimezoneIsFallbackButExplicitUtcWins() {

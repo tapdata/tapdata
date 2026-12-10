@@ -30,6 +30,25 @@ class CustomQueryRunnerReviewTest {
         request.setConnectionId("connection"); request.setQuery("select 1"); request.setTimeoutSeconds(10);
         return request;
     }
+    @Test void sqlReachesExecuteCommandUnchangedForRelationalAndPaimonConnections() {
+        for (String connector : List.of("postgres", "mysql", "Paimon")) {
+            String sql = "postgres".equals(connector) ? "  select payload #>> '{a,b}' from t  "
+                    : "mysql".equals(connector) ? "select /*!50000 SQL_NO_CACHE */ * from `t`"
+                    : "select count(*) from t where id > 1";
+            for (boolean preview : List.of(true, false)) {
+                AtomicInteger calls = new AtomicInteger();
+                ConnectorNode node = node(connector, (ctx, cmd, consumer) -> {
+                    calls.incrementAndGet();
+                    assertEquals("executeQuery", cmd.getCommand());
+                    assertEquals(sql, cmd.getParams().get("sql"));
+                    consumer.accept(new ExecuteResult<>().result(List.of(Collections.singletonMap("value", 42L))));
+                });
+                CustomQueryRequest request = request(); request.setQuery(sql);
+                CustomQueryRunner.execute(node, request, 20, preview, new CustomQueryConfig.SideSummary());
+                assertEquals(1, calls.get());
+            }
+        }
+    }
     @Test void paimonCountAndRowSetsRemainSupported() {
         for (Object result : List.of(42L, List.of(Collections.singletonMap("value", 42L)))) {
             AtomicInteger cleanups = new AtomicInteger();

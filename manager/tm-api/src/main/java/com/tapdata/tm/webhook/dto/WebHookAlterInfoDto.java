@@ -110,7 +110,9 @@ public class WebHookAlterInfoDto {
             case TASK_FULL_COMPLETE:
                 this.metricTxt = "任务全量完成";break;
             case INSPECT_VALUE_ERROR:
-                this.metricTxt = "值校验结果的表数据差大于阈值";break;
+                this.metricTxt = "INSPECT_CUSTOM_QUERY_ERROR".equals(this.summary)
+                        ? "自定义查询校验结果的差异行/结果组数大于阈值"
+                        : "值校验结果的表数据差大于阈值";break;
             case TASK_INSPECT_ERROR:
                 this.metricTxt = "任务校验出错";break;
             case DATANODE_CANNOT_CONNECT:

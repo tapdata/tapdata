@@ -9,13 +9,22 @@ import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CustomQuerySaveRedesignTest {
-    @Test void saveRejectsUnsafeSqlBeforeCallingConnectionsOrPersistence() {
+    @Test void savePassesDialectSqlUnchangedThroughAuthorization() {
         InspectDto inspect=new InspectDto();inspect.setInspectMethod("custom_query");Task task=new Task();
         CustomQueryConfig config=new CustomQueryConfig();CustomQueryConfig.Mapping mapping=new CustomQueryConfig.Mapping();mapping.setSource("v");mapping.setTarget("v");config.setMappings(List.of(mapping));task.setCustomQueryConfig(config);
-        Source source=new Source();source.setConnectionId("000000000000000000000001");source.setCustomQuery("DELETE FROM customer");
+        Source source=new Source();source.setConnectionId("000000000000000000000001");source.setCustomQuery("select payload #>> '{customer,name}' as v from customer");source.setQueryTimezone("UTC");
         CustomQueryRequest request=new CustomQueryRequest();request.setConnectionId(source.getConnectionId());request.setQuery(source.getCustomQuery());request.setTimezone(source.getQueryTimezone());
         CustomQueryConfig.Snapshot snapshot=new CustomQueryConfig.Snapshot();snapshot.setFingerprint(request.fingerprint());CustomQueryConfig.Column column=new CustomQueryConfig.Column();column.setName("v");snapshot.setColumns(List.of(column));source.setQuerySnapshot(snapshot);task.setSource(source);task.setTarget(source);inspect.setTasks(List.of(task));
-        assertThrows(IllegalArgumentException.class,()->new CustomQueryInspectSupport().validate(inspect,null));
+        List<String> authorizedQueries = new ArrayList<>();
+        CustomQueryInspectSupport support = new CustomQueryInspectSupport() {
+            @Override public void authorize(CustomQueryRequest query, com.tapdata.tm.config.security.UserDetail user) {
+                query.validate();
+                authorizedQueries.add(query.getQuery());
+            }
+        };
+        assertDoesNotThrow(() -> support.validate(inspect, null));
+        assertEquals(List.of(source.getCustomQuery(), source.getCustomQuery()), authorizedQueries);
+        assertEquals(source.getCustomQuery(), inspect.getTasks().get(0).getSource().getCustomQuery());
     }
     @Test void oldTaskMustRetestInsteadOfInferringKeysFromSortFields() {
         InspectDto inspect=new InspectDto();inspect.setInspectMethod("custom_query");Task task=new Task();task.setSortFields(List.of("id"));inspect.setTasks(List.of(task));
