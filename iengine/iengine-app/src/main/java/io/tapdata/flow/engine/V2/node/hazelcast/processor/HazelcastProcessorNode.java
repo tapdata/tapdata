@@ -467,7 +467,7 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 		boolean hasTemporalConversion = tapdataEvent.getTapEvent() instanceof TapRecordEvent
 				&& CollectionUtils.isNotEmpty(operations)
 				&& operations.stream().anyMatch(operation -> "CONVERT".equals(operation.getOp())
-						&& TemporalConversionType.fromKey(operation.getOperand()) != null);
+						&& isTemporalConversionOperand(operation.getOperand()));
 		if (null == transformToTapValueResult || transformToTapValueResult.isEmpty()) {
 			if (!hasTemporalConversion) {
 				return;
@@ -538,7 +538,7 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 							break;
 						case "CONVERT":
 							if (tapdataEvent.getTapEvent() instanceof TapRecordEvent
-									&& TemporalConversionType.fromKey(operation.getOperand()) != null) {
+									&& isTemporalConversionOperand(operation.getOperand())) {
 								addTransformedToTapValueField(transformToTapValueResult, operation.getField());
 							}
 							break;
@@ -546,6 +546,11 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 				}
 			}
 		}
+	}
+
+	private static boolean isTemporalConversionOperand(String operand) {
+		// "Date" is the legacy persisted option key; it still produces a TapDateTimeValue.
+		return TemporalConversionType.fromKey(operand) != null || "Date".equalsIgnoreCase(operand);
 	}
 
 	private void addTransformedToTapValueField(TransformToTapValueResult result, String fieldName) {

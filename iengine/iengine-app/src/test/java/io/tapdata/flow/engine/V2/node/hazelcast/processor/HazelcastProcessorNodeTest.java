@@ -468,7 +468,7 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		}
 
 		@Test
-		@DisplayName("没有源 codec 标记时为 DateOnly/TimeOnly 输出创建 before/after 解码标记")
+		@DisplayName("没有源 codec 标记时为 DateOnly/TimeOnly/旧 Date 输出创建 before/after 解码标记")
 		void addsTemporalConversionFieldsWhenSourceHasNoCodecMarkers() {
 			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
 			node.setOperations(List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly"), conversion("legacy", "Date")));
@@ -480,9 +480,26 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 
 			TransformToTapValueResult result = tapdataEvent.getTransformToTapValueResult();
 			assertNotNull(result);
-			Set<String> expected = Set.of("date", "time");
+			Set<String> expected = Set.of("date", "time", "legacy");
 			assertEquals(expected, result.getBeforeTransformedToTapValueFieldNames());
 			assertEquals(expected, result.getAfterTransformedToTapValueFieldNames());
+		}
+
+		@Test
+		@DisplayName("没有源 codec 标记时仅旧 Date 转换也会创建 before/after 解码标记")
+		void addsLegacyDateConversionFieldWhenSourceHasNoCodecMarkers() {
+			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+			node.setOperations(List.of(conversion("legacy", "Date")));
+			when(dataProcessorContext.getNode()).thenReturn((Node) node);
+			TapdataEvent tapdataEvent = new TapdataEvent();
+			tapdataEvent.setTapEvent(TapInsertRecordEvent.create());
+
+			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
+
+			TransformToTapValueResult result = tapdataEvent.getTransformToTapValueResult();
+			assertNotNull(result);
+			assertEquals(Set.of("legacy"), result.getBeforeTransformedToTapValueFieldNames());
+			assertEquals(Set.of("legacy"), result.getAfterTransformedToTapValueFieldNames());
 		}
 
 		@Test
