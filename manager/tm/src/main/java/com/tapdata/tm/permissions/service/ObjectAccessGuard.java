@@ -9,6 +9,8 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.module.dto.ModulesDto;
+import com.tapdata.tm.module.dto.PathSetting;
+import com.tapdata.tm.module.entity.Path;
 import com.tapdata.tm.modules.service.ModulesService;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
@@ -17,6 +19,7 @@ import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.utils.MongoUtils;
+import com.tapdata.tm.v2.api.monitor.utils.ApiPathUtil;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.bson.types.ObjectId;
@@ -300,7 +303,7 @@ public class ObjectAccessGuard {
             return Collections.emptySet();
         }
         Query q = Query.query(Criteria.where("is_deleted").ne(true));
-        q.fields().include("_id", "path", "basePath", "prefix", "apiVersion");
+        q.fields().include("_id", "path", "basePath", "prefix", "apiVersion", "paths", "pathSetting");
         List<ModulesDto> visible = runWithoutFreeAuth(user, () -> DataPermissionMenuEnums.Modules.checkAndSetFilter(
                 user,
                 DataPermissionActionEnums.View,
@@ -365,17 +368,50 @@ public class ObjectAccessGuard {
         }
         addNormalizedPath(dto.getPath(), out);
         addNormalizedPath(dto.getBasePath(), out);
-        if (StringUtils.isNotBlank(dto.getBasePath())) {
-            StringBuilder sb = new StringBuilder();
-            if (StringUtils.isNotBlank(dto.getPrefix())) {
-                sb.append('/').append(stripSlashes(dto.getPrefix()));
+        if (CollectionUtils.isNotEmpty(dto.getPaths())) {
+            for (Path path : dto.getPaths()) {
+                if (path != null) {
+                    addNormalizedPath(path.getPath(), out);
+                }
             }
-            if (StringUtils.isNotBlank(dto.getApiVersion())) {
-                sb.append('/').append(stripSlashes(dto.getApiVersion()));
-            }
-            sb.append('/').append(stripSlashes(dto.getBasePath()));
-            addNormalizedPath(sb.toString(), out);
         }
+        if (StringUtils.isNotBlank(dto.getBasePath())
+                || StringUtils.isNotBlank(dto.getPrefix())
+                || StringUtils.isNotBlank(dto.getApiVersion())) {
+            addNormalizedPath(ApiPathUtil.apiPath(dto.getApiVersion(), dto.getBasePath(), dto.getPrefix(), null), out);
+            Set<String> pathEnds = collectApiPathEnds(dto.getPathSetting());
+            for (String pathEnd : pathEnds) {
+                addNormalizedPath(ApiPathUtil.apiPath(dto.getApiVersion(), dto.getBasePath(), dto.getPrefix(), pathEnd), out);
+            }
+        }
+    }
+
+    private static Set<String> collectApiPathEnds(List<PathSetting> pathSettings) {
+        Set<String> ends = new HashSet<>();
+        Map<String, String> byMethod = new HashMap<>();
+        if (CollectionUtils.isNotEmpty(pathSettings)) {
+            for (PathSetting setting : pathSettings) {
+                if (setting == null) {
+                    continue;
+                }
+                if (StringUtils.isNotBlank(setting.getPath())) {
+                    ends.add(setting.getPath());
+                }
+                if (setting.getMethod() != null && setting.getPath() != null) {
+                    byMethod.put(setting.getMethod(), setting.getPath());
+                }
+            }
+        }
+        for (PathSetting.PathSettingType type : PathSetting.PathSettingType.values()) {
+            String configured = byMethod.get(type.getMethod());
+            if (configured != null) {
+                ends.add(configured);
+            } else {
+                ends.add(type.getDefaultPath());
+                ends.add(type.getMethod());
+            }
+        }
+        return ends;
     }
 
     private static void addNormalizedPath(String path, Set<String> out) {
@@ -393,8 +429,8 @@ public class ObjectAccessGuard {
         if (StringUtils.isBlank(path)) {
             return null;
         }
-        String trimmed = path.trim();
-        String stripped = stripSlashes(trimmed);
+        String collapsed = path.trim().replaceAll("/+", "/");
+        String stripped = stripSlashes(collapsed);
         return "/" + stripped;
     }
 
@@ -440,6 +476,17 @@ public class ObjectAccessGuard {
                 criteria.and("shareCache").is(true);
             } else {
                 criteria.and("shareCache").ne(true);
+            }
+        } else {
+            Object shareCacheObj = where.get("shareCache");
+            if (shareCacheObj instanceof Boolean shareCacheFlag) {
+                if (shareCacheFlag) {
+                    criteria.and("shareCache").is(true);
+                } else {
+                    criteria.and("shareCache").ne(true);
+                }
+            } else if (shareCacheObj instanceof Map<?, ?> shareCacheMap) {
+                applyMapOperator(criteria, "shareCache", shareCacheMap);
             }
         }
         Object statusObj = where.get("status");

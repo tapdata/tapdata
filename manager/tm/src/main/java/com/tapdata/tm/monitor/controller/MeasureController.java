@@ -11,6 +11,7 @@ import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.permissions.service.ObjectAccessGuard;
 import org.apache.commons.lang3.StringUtils;
+import com.tapdata.tm.monitor.constant.BatchServiceEnum;
 import com.tapdata.tm.monitor.dto.BatchRequestDto;
 import com.tapdata.tm.monitor.dto.TableSyncStaticDto;
 import com.tapdata.tm.monitor.entity.MeasurementEntity;
@@ -76,6 +77,74 @@ public class MeasureController extends BaseController {
                 requireOverviewOrClusterView(user);
             }
         }
+    }
+
+    private void requireBatchRequestAccess(UserDetail user, BatchRequestDto batchRequestDto) {
+        if (batchRequestDto == null || batchRequestDto.isEmpty()) {
+            requireOverviewOrClusterView(user);
+            return;
+        }
+        for (Object entry : batchRequestDto.values()) {
+            requireBatchEntryAccess(user, entry);
+        }
+    }
+
+    private void requireBatchEntryAccess(UserDetail user, Object entry) {
+        if (entry instanceof Map<?, ?> entryMap && entryMap.get("uri") instanceof String uri && StringUtils.isNotBlank(uri)) {
+            Object param = entryMap.get("param");
+            BatchServiceEnum serviceEnum = BatchServiceEnum.getEnumByServiceAndMethod(uri);
+            if (serviceEnum != null) {
+                requireBatchServiceAccess(user, serviceEnum, param);
+                return;
+            }
+        }
+        java.util.concurrent.atomic.AtomicBoolean checkedAny = new java.util.concurrent.atomic.AtomicBoolean(false);
+        requireBatchAccess(user, entry, checkedAny);
+        if (!checkedAny.get()) {
+            requireOverviewOrClusterView(user);
+        }
+    }
+
+    private void requireBatchServiceAccess(UserDetail user, BatchServiceEnum serviceEnum, Object param) {
+        switch (serviceEnum) {
+            case TASK_AUTO_INSPECT_RESULTS_TOTAL, TASK_AUTO_INSPECT_RESULTS_GROUP_BY_TABLE ->
+                    requireTaskView(user, extractStringField(param, "id", "taskId", "dataFlowId"));
+            case TASKCONSOLE, TASK_MONITORING_LOG_QUERY, TASK_MONITORING_LOG_COUNT,
+                    TASK_ALARM_LIST, TASK_RELATION, TASK_RECORD, TABLE_SYNC_STATUS_STATISTICS ->
+                    requireTaskView(user, extractStringField(param, "taskId", "dataFlowId"));
+            case MEASUREMENTQUERY -> requireBatchMeasurementAccess(user, param);
+        }
+    }
+
+    private void requireBatchMeasurementAccess(UserDetail user, Object param) {
+        if (param instanceof Map<?, ?> paramMap && paramMap.get("samples") instanceof Map<?, ?> samplesMap && !samplesMap.isEmpty()) {
+            for (Object sample : samplesMap.values()) {
+                java.util.concurrent.atomic.AtomicBoolean sampleChecked = new java.util.concurrent.atomic.AtomicBoolean(false);
+                requireBatchAccess(user, sample, sampleChecked);
+                if (!sampleChecked.get()) {
+                    requireOverviewOrClusterView(user);
+                }
+            }
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean checkedAny = new java.util.concurrent.atomic.AtomicBoolean(false);
+        requireBatchAccess(user, param, checkedAny);
+        if (!checkedAny.get()) {
+            requireOverviewOrClusterView(user);
+        }
+    }
+
+    private String extractStringField(Object param, String... keys) {
+        if (!(param instanceof Map<?, ?> map)) {
+            return null;
+        }
+        for (String key : keys) {
+            Object val = map.get(key);
+            if (val instanceof String s && StringUtils.isNotBlank(s)) {
+                return s;
+            }
+        }
+        return null;
     }
 
     private void requireBatchAccess(UserDetail user, Object node, java.util.concurrent.atomic.AtomicBoolean checkedAny) {
@@ -166,11 +235,7 @@ public class MeasureController extends BaseController {
             throw new BizException("NotAuthorized");
         }
         if (!user.isRoot()) {
-            java.util.concurrent.atomic.AtomicBoolean checkedAny = new java.util.concurrent.atomic.AtomicBoolean(false);
-            requireBatchAccess(user, batchRequestDto, checkedAny);
-            if (!checkedAny.get()) {
-                requireOverviewOrClusterView(user);
-            }
+            requireBatchRequestAccess(user, batchRequestDto);
         }
         Locale locale = WebUtils.getLocale(request);
         Map<String, Object> data = batchService.batch(batchRequestDto, locale);

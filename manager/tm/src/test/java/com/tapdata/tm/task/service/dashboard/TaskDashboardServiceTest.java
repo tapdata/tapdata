@@ -1,6 +1,8 @@
 package com.tapdata.tm.task.service.dashboard;
 
 import com.tapdata.tm.apiServer.enums.TimeGranularity;
+import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.base.exception.BizException;
@@ -532,6 +534,42 @@ class TaskDashboardServiceTest {
         assertEquals(5, result.getTops().getTopThroughputTasks().size());
         assertEquals(0L, result.getSummary().getApiRequests().getTotal());
         assertEquals(0, result.getSummary().getConnectedDbs().getItems().size());
+    }
+
+    @Test
+    void testDashboardNodesClearsDefaultFilterSizeAndLoadsMoreThan20Nodes() {
+        ClusterStateService clusterStateService = mock(ClusterStateService.class);
+        ReflectionTestUtils.setField(taskDashboardService, "clusterStateService", clusterStateService);
+        when(moduleAccess.allData(user, DataPermissionEnumsName.V2_DASHBOARD)).thenReturn(true);
+        when(taskDashboardService.dashboardNodes(user)).thenCallRealMethod();
+
+        List<ClusterStateDto> states = new ArrayList<>();
+        for (int i = 1; i <= 25; i++) {
+            ClusterStateDto state = new ClusterStateDto();
+            String nodeId = String.format("node-%02d", i);
+            state.setUuid(nodeId);
+            state.setAgentName("host-" + i);
+            state.setStatus("running");
+            Component eng = new Component();
+            eng.setStatus("running");
+            eng.setServiceStatus("running");
+            state.setEngine(eng);
+            states.add(state);
+        }
+        ArgumentCaptor<Filter> filterCaptor = ArgumentCaptor.forClass(Filter.class);
+        when(clusterStateService.getAll(filterCaptor.capture())).thenAnswer(inv -> {
+            Filter f = inv.getArgument(0);
+            int limit = f.getLimit();
+            List<ClusterStateDto> slice = limit > 0 ? states.subList(0, Math.min(limit, states.size())) : states;
+            return new Page<>(states.size(), slice);
+        });
+
+        List<TaskDashboardVo.NodeOption> nodes = taskDashboardService.dashboardNodes(user);
+
+        assertEquals(0, filterCaptor.getValue().getSize());
+        assertEquals(0, filterCaptor.getValue().getLimit());
+        assertEquals(25, nodes.size());
+        assertTrue(nodes.stream().anyMatch(n -> "node-25".equals(n.getPhysicalNodeId())));
     }
 
     private TaskDto task(String name, String status, long delayTime) {

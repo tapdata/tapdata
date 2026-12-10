@@ -283,7 +283,7 @@ public class TaskController extends BaseController {
         );
         if (result != null) {
             if (objectAccessGuard != null) {
-                result.setNodeTotal(objectAccessGuard.countNodeTasksIfAuthorized(userDetail, where, null, null));
+                result.setNodeTotal(objectAccessGuard.countNodeTasksIfAuthorized(userDetail, filter.getWhere(), null, false));
             }
             taskService.appendHeartbeatTaskRunning(result.getItems());
             // 接收人摘要要逐组解析，列表轮询和引擎拉取都很频繁，只在显式请求这两个字段时计算

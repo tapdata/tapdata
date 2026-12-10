@@ -112,7 +112,6 @@ class ObjectAccessGuardTest {
         ObjectId modId = new ObjectId();
         ModulesDto dto = new ModulesDto();
         dto.setId(modId);
-        dto.setPrefix("api");
         dto.setApiVersion("v1");
         dto.setBasePath("orders");
         when(modulesService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of(dto));
@@ -201,5 +200,68 @@ class ObjectAccessGuardTest {
         Set<ObjectId> visible = guard.filterVisibleTaskIds(user, List.of(t));
         assertEquals(Set.of(taskId), visible);
         assertTrue(user.isFreeAuth(), "freeAuth must be restored after filterVisibleTaskIds");
+    }
+
+    @Test
+    void apiMonitorPathsMatchApiPathUtilAndPathsAndPathSetting() {
+        ObjectId apiId = new ObjectId();
+        com.tapdata.tm.module.dto.ModulesDto dto = new com.tapdata.tm.module.dto.ModulesDto();
+        dto.setId(apiId);
+        dto.setApiVersion("v1");
+        dto.setBasePath("orders");
+        dto.setPrefix("list");
+        com.tapdata.tm.module.entity.Path customPath = new com.tapdata.tm.module.entity.Path();
+        customPath.setPath("/custom/orders/summary");
+        dto.setPaths(List.of(customPath));
+        com.tapdata.tm.module.dto.PathSetting postSetting = new com.tapdata.tm.module.dto.PathSetting();
+        postSetting.setMethod("POST");
+        postSetting.setPath("/search");
+        dto.setPathSetting(List.of(postSetting));
+
+        org.mockito.ArgumentCaptor<Query> queryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+        when(modulesService.findAllDto(queryCaptor.capture(), eq(user))).thenReturn(List.of(dto));
+
+        Set<String> visible = guard.findAllVisibleApiIdentifiers(user);
+        org.bson.Document fieldsObj = queryCaptor.getValue().getFieldsObject();
+        assertTrue(fieldsObj.containsKey("paths"));
+        assertTrue(fieldsObj.containsKey("pathSetting"));
+
+        assertTrue(guard.matchesVisibleApi(null, "/api/v1/orders/list", visible));
+        assertTrue(guard.matchesVisibleApi(null, "/api/v1/orders/list/search", visible));
+        assertTrue(guard.matchesVisibleApi(null, "/api/v1/orders/list//search", visible));
+        assertTrue(guard.matchesVisibleApi(null, "/api/v1/orders/list/GET", visible));
+        assertTrue(guard.matchesVisibleApi(null, "/custom/orders/summary", visible));
+        assertFalse(guard.matchesVisibleApi(null, "/api/v1/secret/list", visible));
+
+        assertDoesNotThrow(() -> guard.requireApiMonitorView(user, "/api/v1/orders/list"));
+        assertDoesNotThrow(() -> guard.requireApiMonitorView(user, "/api/v1/orders/list/search"));
+        assertDoesNotThrow(() -> guard.requireApiMonitorView(user, "/custom/orders/summary"));
+        assertThrows(BizException.class, () -> guard.requireApiMonitorView(user, "/api/v1/secret/list"));
+    }
+
+    @Test
+    void countNodeTasksIfAuthorizedAppliesWhereShareCacheWhenArgIsNull() {
+        when(permissionService.checkCurrentUserHasPermission(
+                eq(DataPermissionEnumsName.V2_DASHBOARD), eq(user.getUserId()))).thenReturn(true);
+        org.mockito.ArgumentCaptor<Query> queryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+        when(taskService.count(queryCaptor.capture())).thenReturn(3L);
+
+        Where where = new Where();
+        where.put("agentId", "agent-1");
+        where.put("syncType", "migrate");
+        com.tapdata.tm.utils.TaskFilter.filter(where);
+
+        Long count = guard.countNodeTasksIfAuthorized(user, where, null, null);
+        assertEquals(3L, count);
+
+        org.bson.Document queryDoc = queryCaptor.getValue().getQueryObject();
+        assertTrue(queryDoc.containsKey("shareCache"), "count query must inherit shareCache filter from where");
+        Object shareCacheCond = queryDoc.get("shareCache");
+        assertTrue(shareCacheCond instanceof org.bson.Document doc && Boolean.TRUE.equals(doc.get("$ne")));
+
+        // Explicit boolean argument still overrides where.shareCache
+        guard.countNodeTasksIfAuthorized(user, where, null, true);
+        org.bson.Document explicitDoc = queryCaptor.getValue().getQueryObject();
+        assertEquals(Boolean.TRUE, explicitDoc.get("shareCache"));
     }
 }

@@ -698,7 +698,11 @@ public class TaskDashboardService {
     }
 
     private List<TaskDashboardVo.NodeOption> dashboardNodesFromClusterStates() {
-        Page<ClusterStateDto> page = clusterStateService.getAll(new Filter());
+        // Filter defaults to size=20; clear both size and limit so BaseRepository.filterToQuery fetches all nodes.
+        Filter filter = new Filter();
+        filter.setSize(0);
+        filter.setLimit(0);
+        Page<ClusterStateDto> page = clusterStateService.getAll(filter);
         List<ClusterStateDto> states = page == null || page.getItems() == null ? Collections.emptyList() : page.getItems();
         if (states.isEmpty()) {
             return new ArrayList<>();
