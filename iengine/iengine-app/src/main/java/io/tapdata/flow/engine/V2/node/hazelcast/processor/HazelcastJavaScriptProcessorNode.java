@@ -278,7 +278,7 @@ public class HazelcastJavaScriptProcessorNode extends HazelcastProcessorBaseNode
 
 		Map<String, Object> afterMapInRecord = TapEventUtil.getAfter(tapEvent);
 		if (MapUtils.isEmpty(afterMapInRecord) && MapUtils.isNotEmpty(TapEventUtil.getBefore(tapEvent))) {
-			afterMapInRecord = new HashMap<>();
+			afterMapInRecord = newRecordMap();
 			MapUtil.copyToNewMap(TapEventUtil.getBefore(tapEvent), afterMapInRecord);
 		}
 		String op = TapEventUtil.getOp(tapEvent);
@@ -289,7 +289,9 @@ public class HazelcastJavaScriptProcessorNode extends HazelcastProcessorBaseNode
 		AtomicReference<Object> scriptInvokeResult = new AtomicReference<>();
 		AtomicReference<Object> scriptInvokeBeforeResult = new AtomicReference<>();
 		if (!processorBaseContext.getTaskDto().isNormalTask()) {
-			Map<String, Object> finalRecord = afterMapInRecord;
+			Map<String, Object> finalRecord = (afterMapInRecord != null && !(afterMapInRecord instanceof LinkedHashMap))
+					? new LinkedHashMap<>(afterMapInRecord)
+					: afterMapInRecord;
 			CountDownLatch countDownLatch = new CountDownLatch(1);
 			AtomicReference<Throwable> errorAtomicRef = new AtomicReference<>();
 			Thread thread = new Thread(() -> {
@@ -349,7 +351,7 @@ public class HazelcastJavaScriptProcessorNode extends HazelcastProcessorBaseNode
 		} else if (scriptInvokeResult.get() instanceof List) {
 			Integer beforeIndex = 0;
 			for (Object o : (List) scriptInvokeResult.get()) {
-				Map<String, Object> recordMap = new HashMap<>();
+				Map<String, Object> recordMap = newRecordMap();
 				MapUtil.copyToNewMap((Map<String, Object>) o, recordMap);
 				TapdataEvent cloneTapdataEvent = (TapdataEvent) tapdataEvent.clone();
 				CpuMemoryCollector.listening(getNode().getId(), cloneTapdataEvent);
@@ -361,7 +363,7 @@ public class HazelcastJavaScriptProcessorNode extends HazelcastProcessorBaseNode
 				beforeIndex++;
 			}
 		} else {
-			Map<String, Object> recordMap = new HashMap<>();
+			Map<String, Object> recordMap = newRecordMap();
 			MapUtil.copyToNewMap((Map<String, Object>) scriptInvokeResult.get(), recordMap);
 			TapEvent returnTapEvent = getTapEvent(tapEvent, op, contextBefore);
 			CpuMemoryCollector.listening(getNode().getId(), returnTapEvent);
@@ -372,18 +374,28 @@ public class HazelcastJavaScriptProcessorNode extends HazelcastProcessorBaseNode
 		}
 	}
 
+	private boolean preserveFieldOrder() {
+		return processorBaseContext != null
+				&& processorBaseContext.getTaskDto() != null
+				&& !processorBaseContext.getTaskDto().isNormalTask();
+	}
+
+	private Map<String, Object> newRecordMap() {
+		return preserveFieldOrder() ? new LinkedHashMap<>() : new HashMap<>();
+	}
+
 	protected void flushBeforeIfNeed (Object processedBefore, TapEvent returnTapEvent, Integer index) {
 		if (null == processedBefore) return;
 		if (processedBefore instanceof List && null != index) {
 			if (index >= ((List<?>) processedBefore).size()) return;
 			Object beforeMap = ((List<?>) processedBefore).get(index);
 			if (beforeMap instanceof Map) {
-				Map<String, Object> recordMap = new HashMap<>();
+				Map<String, Object> recordMap = newRecordMap();
 				MapUtil.copyToNewMap((Map<String, Object>) beforeMap, recordMap);
 				TapEventUtil.setBefore(returnTapEvent, recordMap);
 			}
 		} else if (processedBefore instanceof Map) {
-			Map<String, Object> recordMap = new HashMap<>();
+			Map<String, Object> recordMap = newRecordMap();
 			MapUtil.copyToNewMap((Map<String, Object>) processedBefore, recordMap);
 			TapEventUtil.setBefore(returnTapEvent, recordMap);
 		}

@@ -72,4 +72,52 @@ class ScriptProcessNodeTest {
         table.add(new TapField(fieldName, "String"));
         return table;
     }
+
+    @Test
+    void singleTableJsDdlMergeReordersConfiguredNewFieldsToTail() throws Exception {
+        com.tapdata.tm.commons.dag.process.JsProcessorNode node = new com.tapdata.tm.commons.dag.process.JsProcessorNode();
+        node.setId("js-sync");
+        node.setName("JS");
+        node.setNewFieldOrder(java.util.Arrays.asList("cdc_create_time", "cdc_update_time", "is_delete"));
+        org.springframework.test.util.ReflectionTestUtils.setField(node, "trialRunUnavailable", true);
+
+        Schema prev = new Schema();
+        prev.setName("orders");
+        prev.setOriginalName("orders");
+        prev.setFields(new ArrayList<>(java.util.Arrays.asList(
+                fieldWithPos("id", "INT", 1),
+                fieldWithPos("amount", "DECIMAL", 2),
+                fieldWithPos("cdc_update_time", "DATETIME", 3),
+                fieldWithPos("is_delete", "INT", 4),
+                fieldWithPos("cdc_create_time", "DATETIME", 5))));
+        node.setOutputSchema(prev);
+
+        io.tapdata.entity.event.ddl.table.TapNewFieldEvent ddl =
+                new io.tapdata.entity.event.ddl.table.TapNewFieldEvent().field(new TapField("memo", "VARCHAR(64)"));
+        ddl.setTableId("orders");
+        node.fieldDdlEvent(ddl);
+
+        Schema input = new Schema();
+        input.setName("orders");
+        input.setOriginalName("orders");
+        input.setFields(new ArrayList<>(java.util.Arrays.asList(
+                fieldWithPos("id", "INT", 1),
+                fieldWithPos("amount", "DECIMAL", 2),
+                fieldWithPos("memo", "VARCHAR(64)", 3))));
+
+        Schema merged = node.mergeSchema(java.util.Collections.singletonList(input), null, null);
+        assertEquals(
+                java.util.Arrays.asList("id", "amount", "memo", "cdc_create_time", "cdc_update_time", "is_delete"),
+                merged.getFields().stream().map(Field::getFieldName).collect(java.util.stream.Collectors.toList()));
+        assertEquals(
+                java.util.Arrays.asList(1, 2, 3, 4, 5, 6),
+                merged.getFields().stream().map(Field::getColumnPosition).collect(java.util.stream.Collectors.toList()));
+    }
+
+    private Field fieldWithPos(String name, String dataType, int pos) {
+        Field f = field(name, dataType);
+        f.setOriginalFieldName(name);
+        f.setColumnPosition(pos);
+        return f;
+    }
 }

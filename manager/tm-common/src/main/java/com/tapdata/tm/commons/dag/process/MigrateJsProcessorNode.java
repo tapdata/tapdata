@@ -1,11 +1,14 @@
 package com.tapdata.tm.commons.dag.process;
 
+import com.tapdata.tm.commons.dag.EqField;
 import com.tapdata.tm.commons.dag.NodeEnum;
 import com.tapdata.tm.commons.dag.NodeType;
 import com.tapdata.tm.commons.dag.process.script.MigrateScriptProcessNode;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
+
+import java.util.List;
 
 /**
  * @Author: Zed
@@ -17,6 +20,9 @@ import lombok.extern.slf4j.Slf4j;
 @Setter
 @Slf4j
 public class MigrateJsProcessorNode extends MigrateScriptProcessNode {
+    @EqField
+    protected List<String> newFieldOrder;
+
     public MigrateJsProcessorNode(String type, NodeCatalog catalog) {
         super(type, catalog);
     }
