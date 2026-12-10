@@ -58,8 +58,14 @@ public class AgentAccessTokenIssuer {
         if (cached != null && cached.expiresAt - REFRESH_MARGIN_MILLIS > now) {
             return cached.token;
         }
-        synchronized (cache.computeIfAbsent(key, ignored -> new CachedToken())) {
-            CachedToken entry = cache.get(key);
+        /*
+         * Keep the entry computeIfAbsent returned: a concurrent invalidate may remove the key
+         * before a second lookup, and the old second lookup would then dereference null. The
+         * entry is still a safe monitor for this key; a token written to an entry that was
+         * invalidated meanwhile is simply dropped from the cache and re-issued on the next call.
+         */
+        CachedToken entry = cache.computeIfAbsent(key, ignored -> new CachedToken());
+        synchronized (entry) {
             if (entry.token != null && entry.expiresAt - REFRESH_MARGIN_MILLIS > now) {
                 return entry.token;
             }

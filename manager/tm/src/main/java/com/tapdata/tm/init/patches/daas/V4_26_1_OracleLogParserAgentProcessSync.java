@@ -84,6 +84,17 @@ public class V4_26_1_OracleLogParserAgentProcessSync extends AbsPatch {
     private static void ensureIndex(MongoTemplate mongoTemplate, String name, Document key,
                                     IndexOptions options) {
         var collection = mongoTemplate.getCollection(COLLECTION_NAME);
+        /*
+         * listIndexes on a namespace that does not exist yet fails with error 26, and this patch
+         * introduces the collection: on a fresh install and on the upgrade that adds it, no
+         * document exists when the patch runs. Creating the index directly also creates the
+         * collection, which is the only case where there is nothing to compare against.
+         */
+        if (!mongoTemplate.collectionExists(COLLECTION_NAME)) {
+            collection.createIndex(key, options);
+            log.info("Created unique index {} on new collection {}: {}", name, COLLECTION_NAME, key);
+            return;
+        }
         Document existing = collection.listIndexes().into(new ArrayList<>()).stream()
                 .filter(index -> name.equals(index.getString("name")))
                 .findFirst()

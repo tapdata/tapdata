@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 
 @Service
@@ -175,6 +176,15 @@ public class AgentProcessServiceImpl implements AgentProcessService {
     public void reportStatus(AgentProcessStatusDto request) {
         validateStatusRequest(request);
         AgentProcessEntity entity = resolveReportingEntity(request);
+        /*
+         * A report from a previous process must not update the current one: register() clears the
+         * runtime fields when the start time changes, and the next report is expected to carry
+         * the same start time.
+         */
+        if (!sameStartTime(entity.getStartTime(), request.getStartTime())) {
+            throw new IllegalArgumentException(
+                    "Agent process start time does not match the registered process");
+        }
         if (!AgentProcessStatus.valid(request.getStatus())) {
             throw new IllegalArgumentException("Unsupported agent process status");
         }
@@ -187,7 +197,7 @@ public class AgentProcessServiceImpl implements AgentProcessService {
         }
 
         entity.setPid(request.getPid());
-        entity.setStatus(request.getStatus());
+        entity.setStatus(request.getStatus().toUpperCase(Locale.ROOT));
         entity.setStatusReportTime(request.getStatusReportTime().getTime());
         entity.setCpuUsage(request.getCpuUsage());
         entity.setMemoryUsage(request.getMemoryUsage());
@@ -322,8 +332,9 @@ public class AgentProcessServiceImpl implements AgentProcessService {
 
         int page = queryDto.getPage() == null || queryDto.getPage() < 1 ? 1 : queryDto.getPage();
         int pageSize = queryDto.getPageSize() == null || queryDto.getPageSize() < 1 ? 20 : queryDto.getPageSize();
-        int from = Math.min((page - 1) * pageSize, all.size());
-        int to = Math.min(from + pageSize, all.size());
+        /* Compute the offset in long: (page - 1) * pageSize overflows int for large page numbers. */
+        int from = (int) Math.min(((long) page - 1) * pageSize, all.size());
+        int to = (int) Math.min((long) from + pageSize, all.size());
         return new Page<>(all.size(), all.subList(from, to));
     }
 

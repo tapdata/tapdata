@@ -49,7 +49,27 @@ class V4_26_1_OracleLogParserAgentProcessSyncTest {
         MongoTemplate mongoTemplate = mock(MongoTemplate.class);
         when(mongoTemplate.getCollection(V4_26_1_OracleLogParserAgentProcessSync.COLLECTION_NAME))
                 .thenReturn(mongoCollection);
+        when(mongoTemplate.collectionExists(V4_26_1_OracleLogParserAgentProcessSync.COLLECTION_NAME))
+                .thenReturn(true);
         return mongoTemplate;
+    }
+
+    @Test
+    void createsTheCollectionAndIndexWhenItDoesNotExistYet() {
+        MongoCollection<Document> mongoCollection = mock(MongoCollection.class);
+        MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.getCollection(V4_26_1_OracleLogParserAgentProcessSync.COLLECTION_NAME))
+                .thenReturn(mongoCollection);
+        when(mongoTemplate.collectionExists(V4_26_1_OracleLogParserAgentProcessSync.COLLECTION_NAME))
+                .thenReturn(false);
+
+        V4_26_1_OracleLogParserAgentProcessSync.createAgentProcessIndexes(mongoTemplate);
+
+        verify(mongoCollection).createIndex(
+                argThat((Document key) -> EXPECTED_KEY.equals(key)),
+                argThat((IndexOptions options) -> INDEX_NAME.equals(options.getName()) && options.isUnique()));
+        // listIndexes against a missing namespace fails with error 26, so it must not be called.
+        verify(mongoCollection, never()).listIndexes();
     }
 
     @Test

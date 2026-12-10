@@ -79,6 +79,28 @@ class ProxyProcessCommandServiceTest {
     }
 
     @Test
+    void executeShouldRejectHttpMethodsTheClientCannotSend() {
+        AgentProcessRepository agentProcessRepository = mock(AgentProcessRepository.class);
+        AgentProcessService agentProcessService = mock(AgentProcessService.class);
+        ProxyProcessHttpClient httpClient = mock(ProxyProcessHttpClient.class);
+        String proxyProcessId = new ObjectId().toHexString();
+        AgentProcessEntity agent = agent(proxyProcessId);
+        when(agentProcessRepository.findById(new ObjectId(proxyProcessId))).thenReturn(Optional.of(agent));
+        when(agentProcessService.effectiveStatus(agent)).thenReturn(AgentProcessStatus.RUNNING);
+        ProxyProcessCommandService service = new ProxyProcessCommandServiceImpl();
+        ReflectionTestUtils.setField(service, "agentProcessRepository", agentProcessRepository);
+        ReflectionTestUtils.setField(service, "agentProcessService", agentProcessService);
+        ReflectionTestUtils.setField(service, "httpClient", httpClient);
+        ProxyProcessHttpRequest request = new ProxyProcessHttpRequest();
+        request.setMethod("PATCH");
+        request.setPath("/api/db2-z/cdc/start");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> service.execute(proxyProcessId, "start", request));
+        verifyNoInteractions(httpClient);
+    }
+
+    @Test
     void executeShouldRejectOfflineOrFailedAgent() {
         AgentProcessRepository agentProcessRepository = mock(AgentProcessRepository.class);
         AgentProcessService agentProcessService = mock(AgentProcessService.class);

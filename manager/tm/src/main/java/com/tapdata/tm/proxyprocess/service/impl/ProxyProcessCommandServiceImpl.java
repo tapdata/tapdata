@@ -13,14 +13,26 @@ import com.tapdata.tm.proxyprocess.service.auth.AgentAccessTokenIssuer;
 import org.apache.commons.lang3.StringUtils;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpMethod;
 import org.springframework.stereotype.Service;
 import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 @Service
 public class ProxyProcessCommandServiceImpl implements ProxyProcessCommandService {
+    /**
+     * Methods the production client (SimpleClientHttpRequestFactory over HttpURLConnection) can
+     * send. PATCH and other extension methods are rejected here instead of failing later at
+     * execution time with a ProtocolException.
+     */
+    private static final Set<HttpMethod> FORWARDABLE_METHODS = Set.of(
+            HttpMethod.GET, HttpMethod.POST, HttpMethod.PUT, HttpMethod.DELETE,
+            HttpMethod.HEAD, HttpMethod.OPTIONS);
+
     @Autowired
     private AgentProcessRepository agentProcessRepository;
     @Autowired
@@ -107,10 +119,14 @@ public class ProxyProcessCommandServiceImpl implements ProxyProcessCommandServic
         if (uri.isAbsolute() || uri.getHost() != null) {
             throw new IllegalArgumentException("Proxy process path must not contain a host");
         }
+        HttpMethod method;
         try {
-            org.springframework.http.HttpMethod.valueOf(request.getMethod().toUpperCase());
+            method = HttpMethod.valueOf(request.getMethod().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Unsupported HTTP method");
+        }
+        if (!FORWARDABLE_METHODS.contains(method)) {
+            throw new IllegalArgumentException("Unsupported HTTP method: " + method.name());
         }
     }
 

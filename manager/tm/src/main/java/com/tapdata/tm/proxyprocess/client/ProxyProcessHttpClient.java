@@ -12,9 +12,10 @@ import org.springframework.web.client.DefaultResponseErrorHandler;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.stereotype.Component;
 
-import java.util.LinkedHashMap;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @Component
@@ -35,7 +36,7 @@ public class ProxyProcessHttpClient {
         headers.setBearerAuth(token);
         HttpEntity<Object> entity = new HttpEntity<>(request.getBody(), headers);
         ResponseEntity<String> response = restTemplate.exchange(
-                targetUrl, HttpMethod.valueOf(request.getMethod().toUpperCase()), entity, String.class);
+                targetUrl, HttpMethod.valueOf(request.getMethod().toUpperCase(Locale.ROOT)), entity, String.class);
 
         ProxyProcessCommandResult result = new ProxyProcessCommandResult();
         result.setStatusCode(response.getStatusCode().value());

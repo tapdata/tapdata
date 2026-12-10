@@ -256,6 +256,62 @@ class AgentProcessServiceImplTest {
         verify(repository).deleteById(new ObjectId(proxyProcessId));
     }
 
+    @Test
+    void statusReportShouldRejectAReportFromAnotherProcessStartTime() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        AgentProcessEntity existing = entity("agent-1");
+        existing.setStartTime(1000L);
+        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+        AgentProcessStatusDto report = statusReport();
+        report.setStartTime(new Date(2000));
+
+        assertThrows(IllegalArgumentException.class, () -> service.reportStatus(report));
+
+        verify(repository, never()).saveAgentProcess(any(AgentProcessEntity.class));
+    }
+
+    @Test
+    void statusReportShouldCanonicalizeTheStatus() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        AgentProcessEntity existing = entity("agent-1");
+        existing.setStartTime(1000L);
+        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+        AgentProcessStatusDto report = statusReport();
+        report.setStatus("running");
+
+        service.reportStatus(report);
+
+        assertEquals(AgentProcessStatus.RUNNING, existing.getStatus());
+    }
+
+    @Test
+    void listShouldReturnAnEmptyPageInsteadOfOverflowingTheOffset() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        when(repository.findAll(any(org.springframework.data.mongodb.core.query.Query.class)))
+                .thenReturn(List.of(entity("agent-1")));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+        AgentProcessQueryDto query = new AgentProcessQueryDto();
+        query.setPage(3_000_000);
+        query.setPageSize(1000);
+
+        Page<com.tapdata.tm.proxyprocess.dto.AgentProcessDto> result = service.list(query);
+
+        assertEquals(1, result.getTotal());
+        assertTrue(result.getItems().isEmpty());
+    }
+
+    private AgentProcessStatusDto statusReport() {
+        AgentProcessStatusDto report = new AgentProcessStatusDto();
+        report.setAgentId("agent-1");
+        report.setStartTime(new Date(1000));
+        report.setPid(1234L);
+        report.setStatus(AgentProcessStatus.RUNNING);
+        report.setStatusReportTime(new Date());
+        return report;
+    }
+
     private static UserDetail owner() {
         return new UserDetail(OWNER.toHexString(), OWNER.toHexString(),
                 "reader-caller", "", List.of());
