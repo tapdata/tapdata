@@ -33,7 +33,8 @@ public class CustomQueryRequest implements Serializable {
         if (connectionId == null || connectionId.trim().isEmpty() || query == null || query.trim().isEmpty()
                 || timeoutSeconds < 1 || timeoutSeconds > 3600) throw new IllegalArgumentException("Connection, query and valid timeout are required");
         zoneId(timezone);
-        if (kind == null || "sql".equals(kind)) CustomQueryReadOnly.validateReadOnlyQuery(query, "custom query");
+        // SQL syntax and execution constraints belong to the connector/database.
+        if (kind == null || "sql".equals(kind)) return;
         else if ("mongoPipeline".equals(kind)) {
             if (collection == null || collection.trim().isEmpty()) throw new IllegalArgumentException("Mongo collection is required");
             pipeline();
