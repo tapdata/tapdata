@@ -68,6 +68,13 @@ public class FieldProcessUtil {
 			.optionalEnd()
 			.toFormatter(Locale.ROOT)
 			.withResolverStyle(ResolverStyle.STRICT);
+	private static final DateTimeFormatter LEGACY_DATE_TIME_FORMAT = new DateTimeFormatterBuilder()
+			.appendPattern("uuuu-MM-dd HH:mm:ss")
+			.optionalStart()
+			.appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
+			.optionalEnd()
+			.toFormatter(Locale.ROOT)
+			.withResolverStyle(ResolverStyle.STRICT);
 
 	private FieldProcessUtil() {
 	}
@@ -859,18 +866,27 @@ public class FieldProcessUtil {
 		if (value == null) {
 			return null;
 		}
-		Date result;
 		try {
 			if (value instanceof String) {
-				result = AnyTimeToDateTime.withDateStr((String) value).toDate();
-			} else {
-				DateTime dateTime = AnyTimeToDateTime.toDateTime(value);
-				result = dateTime.toDate();
+				String text = ((String) value).trim();
+				if (!DATE_TEXT.matcher(text).matches()) {
+					try {
+						DateTime dateTime = new DateTime(LocalDateTime.parse(text, LEGACY_DATE_TIME_FORMAT));
+						// A MySQL datetime column has no time zone. Keep the source wall-clock
+						// value so the target does not shift it by the engine/target time zone.
+						dateTime.setTimeZone(TimeZone.getTimeZone("UTC"));
+						return dateTime;
+					} catch (DateTimeParseException ignored) {
+						// Fall back to the legacy date-only parsing for compatibility.
+					}
+				}
+				return AnyTimeToDateTime.withDateStr(text).toDate();
 			}
+			DateTime dateTime = AnyTimeToDateTime.toDateTime(value);
+			return dateTime.toDate();
 		} catch (Throwable e) {
 			return new DateTime(String.valueOf(value),  DateTime.DATE_TYPE);
 		}
-		return result;
 	}
 
 	protected static  <T> T convertNumber(Object value, Function<String, T> fn) {

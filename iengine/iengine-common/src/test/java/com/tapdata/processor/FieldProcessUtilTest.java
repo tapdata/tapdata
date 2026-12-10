@@ -37,6 +37,24 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 public class FieldProcessUtilTest {
+    @Test
+    @DisplayName("旧 Date 的完整日期时间字符串保留墙上时间")
+    void legacyDateKeepsWallClockTime() {
+        Object result = FieldProcessUtil.convert2Date("2026-12-08 12:00:00.000000");
+        DateTime value = assertInstanceOf(DateTime.class, result);
+        assertEquals(LocalDateTime.of(2026, 12, 8, 12, 0), value.toLocalDateTime());
+        assertEquals(TimeZone.getTimeZone("UTC"), value.getTimeZone());
+        assertEquals(0, value.getNano());
+    }
+
+    @Test
+    @DisplayName("旧 Date 的完整日期时间字符串保留小数秒")
+    void legacyDateKeepsFraction() {
+        Object result = FieldProcessUtil.convert2Date("2026-12-08 12:00:00.123456");
+        DateTime value = assertInstanceOf(DateTime.class, result);
+        assertEquals(LocalDateTime.of(2026, 12, 8, 12, 0, 0, 123_456_000), value.toLocalDateTime());
+    }
+
     @Nested
     class DateAndTimeOnly {
         @Test
