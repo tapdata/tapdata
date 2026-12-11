@@ -507,6 +507,14 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
         return super.isRunning();
     }
 
+    /**
+     * Whether this target node has entered close and must not advance checkpoints
+     * for writes that may have been skipped. Subclasses that track a close flag override this.
+     */
+    protected boolean isClosed() {
+        return false;
+    }
+
     @Override
     protected void doInitWithDisableNode(@NotNull Context context) throws TapCodeException {
         queueConsumerThreadPool.submitSync(() -> {
@@ -1372,7 +1380,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                 processShareLog(tapdataShareLogEvents);
             }
 
-            flushOffsetByTapdataEventForNoConcurrent(lastTapdataEvent);
+            if (!isClosed()) {
+                flushOffsetByTapdataEventForNoConcurrent(lastTapdataEvent);
+            }
             TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
             if (throttleRuntime != null) {
                 String targetNodeId = getNode() != null ? getNode().getId() : "";
@@ -1789,7 +1799,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             snapshotOrderController.finish(srcNode);
             snapshotOrderController.flush();
         }
-        flushOffsetByTapdataEventForNoConcurrent(new AtomicReference<>(tapdataEvent));
+        if (!isClosed()) {
+            flushOffsetByTapdataEventForNoConcurrent(new AtomicReference<>(tapdataEvent));
+        }
 
         String sourceTableName = tapdataEvent.getSourceTableName();
         executeAspect(new SnapshotWriteTableCompleteAspect()
