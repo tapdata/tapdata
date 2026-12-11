@@ -100,11 +100,18 @@ public class AgentProcessServiceImpl implements AgentProcessService {
              * another request in the meantime and must not be rolled back to this copy.
              */
             try {
-                repository.update(
-                        Query.query(Criteria.where("agentId").is(request.getAgentId())
-                                .and("agentType").is(request.getAgentType())),
-                        new Update().set("status", AgentProcessStatus.FAILED)
-                                .set("errorReason", refused.getMessage()));
+                /*
+                 * A null request has no registration to annotate: validateRegisterRequest has
+                 * already rejected it, and dereferencing it here would mask that refusal with a
+                 * NullPointerException.
+                 */
+                if (request != null) {
+                    repository.update(
+                            Query.query(Criteria.where("agentId").is(request.getAgentId())
+                                    .and("agentType").is(request.getAgentType())),
+                            new Update().set("status", AgentProcessStatus.FAILED)
+                                    .set("errorReason", refused.getMessage()));
+                }
             } catch (RuntimeException ignored) {
                 /* The refusal is the answer either way; failing to note it must not mask it. */
             }

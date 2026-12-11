@@ -28,10 +28,15 @@ public class OracleLogParserAgentProcessChangeListener
 
     private final MongoTemplate mongoTemplate;
     private final OracleLogParserAgentProcessProjectionService projectionService;
-    private volatile MessageListenerContainer container;
+    /*
+     * Guarded by this listener's monitor: start() and stop() are synchronized so the reference
+     * is safely published and the check-then-act in start() is atomic. A volatile reference
+     * alone would not make that sequence thread-safe.
+     */
+    private MessageListenerContainer container;
 
     @EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
-    public void start() {
+    public synchronized void start() {
         if (container != null && container.isRunning()) {
             return;
         }
@@ -95,7 +100,7 @@ public class OracleLogParserAgentProcessChangeListener
     }
 
     @PreDestroy
-    public void stop() {
+    public synchronized void stop() {
         ChangeStreamManager.stop(container);
     }
 }

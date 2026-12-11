@@ -45,6 +45,18 @@ class AgentProcessServiceImplTest {
     }
 
     @Test
+    void registerShouldKeepTheValidationErrorForANullRequest() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> service.register(null, owner()));
+
+        assertTrue(error.getMessage().contains("incomplete"));
+        verify(repository, never()).saveAgentProcess(any(AgentProcessEntity.class));
+    }
+
+    @Test
     void registerWithSameAgentAndStartTimeShouldKeepTheRegistration() {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
         AgentProcessEntity existing = entity("agent-1");
