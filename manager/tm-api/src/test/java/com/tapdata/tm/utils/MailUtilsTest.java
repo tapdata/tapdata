@@ -1,6 +1,5 @@
 package com.tapdata.tm.utils;
 
-import com.alibaba.fastjson.JSON;
 import com.tapdata.tm.Settings.constant.CategoryEnum;
 import com.tapdata.tm.Settings.constant.KeyEnum;
 import com.tapdata.tm.Settings.dto.MailAccountDto;
@@ -37,6 +36,7 @@ import java.lang.invoke.VarHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
@@ -454,9 +454,24 @@ class MailUtilsTest {
         @Test
         @DisplayName("test sendHtmlEmail method when host is blank")
         void test2(){
-            when(parms.getHost()).thenReturn("  ");
-            mailUtils.sendHtmlEmail(parms, adressees, title, content);
-            verify(log).error("mail account info empty, params:{}", JSON.toJSONString(parms));
+            String password = "synthetic-smtp-password";
+            MailAccountDto account = MailAccountDto.builder()
+                    .host(" ")
+                    .from("sender@example.test")
+                    .user("smtp-user")
+                    .pass(password)
+                    .build();
+
+            TestResponseDto result = MailUtils.sendHtmlEmail(account, adressees, title, content);
+
+            assertFalse(result.isResult());
+            assertEquals("Please check your configuration, mail account information cannot be empty.", result.getStack());
+            verify(log).error("mail account configuration is incomplete");
+            assertFalse(mockingDetails(log).getInvocations().stream()
+                    .flatMap(invocation -> Arrays.stream(invocation.getArguments()))
+                    .anyMatch(argument -> String.valueOf(argument).contains(password)));
+            assertEquals(password, account.getPass());
+            assertFalse(account.toString().contains(password));
         }
         @Test
         @DisplayName("test sendHtmlEmail method for proxy")
