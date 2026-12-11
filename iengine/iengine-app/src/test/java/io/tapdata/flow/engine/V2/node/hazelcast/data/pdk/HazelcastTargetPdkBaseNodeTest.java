@@ -1374,6 +1374,23 @@ class HazelcastTargetPdkBaseNodeTest extends BaseHazelcastNodeTest {
 			}
 		}
 
+		@Test
+		void closedNodeNeverFlushesNonConcurrentOffset() {
+			when(hazelcastTargetPdkBaseNode.isRunning()).thenReturn(true);
+			when(hazelcastTargetPdkBaseNode.isClosed()).thenReturn(true);
+			TapdataEvent event = new TapdataEvent();
+			event.setSyncStage(SyncStage.CDC);
+			event.setStreamOffset(new Object());
+			doAnswer(invocation -> {
+				((AtomicReference<TapdataEvent>) invocation.getArgument(2)).set(event);
+				return null;
+			}).when(hazelcastTargetPdkBaseNode).handleTapdataEvent(any(), any(), any(), any(), any(), any());
+
+			hazelcastTargetPdkBaseNode.handleTapdataEvents(Collections.singletonList(event));
+
+			verify(hazelcastTargetPdkBaseNode, never()).flushSyncProgressMap(any());
+		}
+
 		List<TapdataEvent> tapdataEvents;
 		JetJobStatusMonitor jobStatusMonitor = mock(JetJobStatusMonitor.class);
 		DataProcessorContext dataProcessorContext = mock(DataProcessorContext.class);

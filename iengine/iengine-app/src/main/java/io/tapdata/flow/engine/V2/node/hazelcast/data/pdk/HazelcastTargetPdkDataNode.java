@@ -155,7 +155,8 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		initDDLHandler();
 	}
 
-	private boolean isClosed() {
+	@Override
+	protected boolean isClosed() {
 		return null != closed && closed.get();
 	}
 
@@ -1234,7 +1235,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 									writeRunnable, TAG);
 						}
 				});
-                syncMetricCollector.log(tapRecordEvents);
+                if (!isClosed()) {
+                    syncMetricCollector.log(tapRecordEvents);
+                }
 			} finally {
 				if (pdkMethodInvoker != null) {
 					removePdkMethodInvoker(pdkMethodInvoker);
