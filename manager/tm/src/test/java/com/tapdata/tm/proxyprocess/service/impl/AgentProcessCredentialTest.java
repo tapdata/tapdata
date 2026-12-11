@@ -77,7 +77,8 @@ class AgentProcessCredentialTest {
 
     @Test
     void registerStoresReportedCredentialsAndCleansLegacyTMClient() {
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.empty());
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.empty());
         
         
 
@@ -98,7 +99,8 @@ class AgentProcessCredentialTest {
 
     @Test
     void partialCredentialReportIsRejected() {
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.empty());
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.empty());
 
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
                 () -> service.register(request("agent-1", CLIENT_ID, null), caller(OWNER_ID)));
@@ -110,7 +112,8 @@ class AgentProcessCredentialTest {
         AgentProcessEntity existing = new AgentProcessEntity();
         existing.setAgentId("agent-1");
         existing.setClientId("aaaaaaaaaaaaaaaaaaaaaaaa");
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.of(existing));
         /* Some other registration of this agent type already owns the client id. */
         when(repository.clientIdUsedByAnotherAgent("Db2 for z cdc reader", CLIENT_ID,
                 "agent-1")).thenReturn(true);
@@ -132,7 +135,8 @@ class AgentProcessCredentialTest {
         existing.setClientId(CLIENT_ID);
         existing.setStartTime(1000L);
         existing.setClientSecretHash("hash:" + SECRET);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.of(existing));
         when(repository.clientIdUsedByAnotherAgent("Db2 for z cdc reader", CLIENT_ID,
                 "agent-1")).thenReturn(false);
 
@@ -149,7 +153,8 @@ class AgentProcessCredentialTest {
         existing.setStartTime(1000L);
         /* Stored in the same shape the chain produces, so matches() sees no change. */
         existing.setClientSecretHash("hash:" + SECRET);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.of(existing));
 
         service.register(request("agent-1", CLIENT_ID, SECRET), caller(OWNER_ID));
 
@@ -162,7 +167,7 @@ class AgentProcessCredentialTest {
         existing.setClientId(CLIENT_ID);
         existing.setStartTime(1000L);
         existing.setUserId(OWNER_ID);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndStartTime("agent-1", 1000L)).thenReturn(Optional.of(existing));
 
         AgentProcessStatusDto status = new AgentProcessStatusDto();
         status.setAgentId("agent-1");

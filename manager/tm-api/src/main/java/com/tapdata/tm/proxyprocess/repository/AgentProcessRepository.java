@@ -34,6 +34,29 @@ public class AgentProcessRepository extends BaseRepository<AgentProcessEntity, O
         return findOne(Query.query(Criteria.where("agentId").is(agentId)));
     }
 
+    /**
+     * The registration of one agent type.
+     *
+     * <p>The same agent id may exist for two agent types (the unique index is
+     * {@code (agentId, agentType)}), so callers that own a registration must scope the lookup to
+     * the type they are working with instead of using {@link #findByAgentId(String)}.
+     */
+    public Optional<AgentProcessEntity> findByAgentIdAndAgentType(String agentId, String agentType) {
+        return findOne(Query.query(Criteria.where("agentId").is(agentId)
+                .and("agentType").is(agentType)));
+    }
+
+    /**
+     * The registration of the process identified by its start time.
+     *
+     * <p>Status reports carry the process start time and do not carry the agent type; the start
+     * time is part of the process identity recorded by {@code register}.
+     */
+    public Optional<AgentProcessEntity> findByAgentIdAndStartTime(String agentId, long startTime) {
+        return findOne(Query.query(Criteria.where("agentId").is(agentId)
+                .and("startTime").is(startTime)));
+    }
+
     public Optional<AgentProcessEntity> findById(ObjectId id) {
         return findOne(Query.query(Criteria.where("_id").is(id)));
     }

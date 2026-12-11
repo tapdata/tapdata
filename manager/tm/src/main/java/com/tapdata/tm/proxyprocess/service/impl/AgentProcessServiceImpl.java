@@ -67,7 +67,12 @@ public class AgentProcessServiceImpl implements AgentProcessService {
         AgentProcessEntity entity;
         try {
             validateRegisterRequest(request);
-            Optional<AgentProcessEntity> existingOptional = repository.findByAgentId(request.getAgentId());
+            /*
+             * Look the row up by both fields: the unique index is (agentId, agentType), so the
+             * same agent id may already exist for another type and must not be rewritten here.
+             */
+            Optional<AgentProcessEntity> existingOptional = repository.findByAgentIdAndAgentType(
+                    request.getAgentId(), request.getAgentType());
             entity = existingOptional.orElseGet(AgentProcessEntity::new);
             boolean sameProcess = sameStartTime(entity.getStartTime(), request.getStartTime());
             /*
@@ -183,15 +188,6 @@ public class AgentProcessServiceImpl implements AgentProcessService {
     public void reportStatus(AgentProcessStatusDto request) {
         validateStatusRequest(request);
         AgentProcessEntity entity = resolveReportingEntity(request);
-        /*
-         * A report from a previous process must not update the current one: register() clears the
-         * runtime fields when the start time changes, and the next report is expected to carry
-         * the same start time.
-         */
-        if (!sameStartTime(entity.getStartTime(), request.getStartTime())) {
-            throw new IllegalArgumentException(
-                    "Agent process start time does not match the registered process");
-        }
         if (!AgentProcessStatus.valid(request.getStatus())) {
             throw new IllegalArgumentException("Unsupported agent process status");
         }
@@ -213,14 +209,19 @@ public class AgentProcessServiceImpl implements AgentProcessService {
     }
 
     /**
-     * The Reader a status report belongs to, found by its agent id.
+     * The Reader a status report belongs to, found by its agent id and process start time.
      *
      * <p>Authentication is the framework's job: the endpoint sits behind the same login
      * resolution as every other TM route, so a report that reaches this method has already
-     * been authenticated. What remains here is the lookup the report needs.
+     * been authenticated. The start time is part of the process identity: register() records
+     * it, and a report from an older process must not resolve to the current registration.
+     * Looking the row up by both values keeps that check in the query, because the status
+     * report does not carry the agent type and an agent-id-only lookup could select another
+     * type's row.
      */
     private AgentProcessEntity resolveReportingEntity(AgentProcessStatusDto request) {
-        return repository.findByAgentId(request.getAgentId()).orElseThrow(
+        return repository.findByAgentIdAndStartTime(request.getAgentId(),
+                request.getStartTime().getTime()).orElseThrow(
                 () -> new IllegalArgumentException("Agent process is not registered"));
     }
 

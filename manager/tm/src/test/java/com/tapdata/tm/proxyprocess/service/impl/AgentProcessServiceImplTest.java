@@ -29,7 +29,8 @@ class AgentProcessServiceImplTest {
     @Test
     void registerShouldCreateProcess() {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.empty());
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.empty());
         when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
@@ -61,7 +62,8 @@ class AgentProcessServiceImplTest {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
         AgentProcessEntity existing = entity("agent-1");
         existing.setStartTime(1000L);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.of(existing));
         when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
@@ -83,7 +85,8 @@ class AgentProcessServiceImplTest {
         existing.setPid(11L);
         existing.setCpuUsage(20D);
         existing.setMemoryUsage(30D);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.of(existing));
         when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
@@ -103,7 +106,7 @@ class AgentProcessServiceImplTest {
         AgentProcessEntity existing = entity("agent-1");
         existing.setStartTime(1000L);
         existing.setUserId(OWNER.toHexString());
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndStartTime("agent-1", 1000L)).thenReturn(Optional.of(existing));
         when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
@@ -158,7 +161,7 @@ class AgentProcessServiceImplTest {
         AgentProcessEntity existing = entity("agent-1");
         existing.setStartTime(1000L);
         existing.setUserId(OWNER.toHexString());
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndStartTime("agent-1", 1000L)).thenReturn(Optional.of(existing));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
         AgentProcessStatusDto report = new AgentProcessStatusDto();
         report.setAgentId("agent-1");
@@ -176,7 +179,7 @@ class AgentProcessServiceImplTest {
         AgentProcessEntity[] persisted = new AgentProcessEntity[1];
         /* Empty before the registration, the saved record afterwards - the
          * report is matched by agent id like a real lookup would be. */
-        when(repository.findByAgentId("agent-1"))
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
                 .thenAnswer(invocation -> Optional.ofNullable(persisted[0]));
         when(repository.saveAgentProcess(any(AgentProcessEntity.class))).thenAnswer(invocation -> {
             persisted[0] = invocation.getArgument(0);
@@ -186,6 +189,8 @@ class AgentProcessServiceImplTest {
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
 
         AgentProcessRegisterResponseDto registration = service.register(registerRequest(), owner());
+        when(repository.findByAgentIdAndStartTime("agent-1", persisted[0].getStartTime()))
+                .thenReturn(Optional.of(persisted[0]));
         AgentProcessStatusDto report = new AgentProcessStatusDto();
         report.setAgentId("agent-1");
         report.setStartTime(new Date(persisted[0].getStartTime()));
@@ -273,7 +278,9 @@ class AgentProcessServiceImplTest {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
         AgentProcessEntity existing = entity("agent-1");
         existing.setStartTime(1000L);
+        /* The old agent-id-only lookup would find this row; the start-time lookup must not. */
         when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndStartTime("agent-1", 2000L)).thenReturn(Optional.empty());
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
         AgentProcessStatusDto report = statusReport();
         report.setStartTime(new Date(2000));
@@ -288,7 +295,7 @@ class AgentProcessServiceImplTest {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
         AgentProcessEntity existing = entity("agent-1");
         existing.setStartTime(1000L);
-        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(existing));
+        when(repository.findByAgentIdAndStartTime("agent-1", 1000L)).thenReturn(Optional.of(existing));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
         AgentProcessStatusDto report = statusReport();
         report.setStatus("running");
@@ -312,6 +319,26 @@ class AgentProcessServiceImplTest {
 
         assertEquals(1, result.getTotal());
         assertTrue(result.getItems().isEmpty());
+    }
+
+    @Test
+    void registerShouldOnlyReuseTheRowOfTheSameAgentType() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        AgentProcessEntity otherType = entity("agent-1");
+        otherType.setAgentType("OracleLogParser");
+        otherType.setStartTime(1000L);
+        /* The old agent-id-only lookup would return the other type's row and rewrite it. */
+        when(repository.findByAgentId("agent-1")).thenReturn(Optional.of(otherType));
+        when(repository.findByAgentIdAndAgentType("agent-1", "Db2 for z cdc reader"))
+                .thenReturn(Optional.empty());
+        when(repository.saveAgentProcess(any(AgentProcessEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+
+        service.register(registerRequest(), owner());
+
+        verify(repository).saveAgentProcess(any(AgentProcessEntity.class));
+        verify(repository, never()).saveAgentProcess(otherType);
     }
 
     private AgentProcessStatusDto statusReport() {
