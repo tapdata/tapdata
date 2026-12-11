@@ -310,4 +310,25 @@ class ObjectAccessGuardTest {
         BizException ex = assertThrows(BizException.class, () -> guard.requireTaskViewByRecordId(user, "rec-secret"));
         assertEquals("NotAuthorized", ex.getErrorCode());
     }
+
+    @Test
+    void canViewEngineViaTasksValidatesTaskAgentBinding() {
+        ObjectId allowedTaskId = new ObjectId();
+        org.mockito.ArgumentCaptor<Query> queryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+        when(taskService.count(queryCaptor.capture())).thenReturn(1L);
+
+        assertTrue(guard.canViewEngineViaTasks(user, "engine-bound", List.of(allowedTaskId.toHexString())));
+        org.bson.Document queryDoc = queryCaptor.getValue().getQueryObject();
+        assertEquals("engine-bound", queryDoc.get("agentId"));
+        assertEquals(new org.bson.Document("$in", List.of(allowedTaskId)), queryDoc.get("_id"));
+        assertEquals(new org.bson.Document("$ne", true), queryDoc.get("is_deleted"));
+
+        when(taskService.count(any(Query.class))).thenReturn(0L);
+        assertFalse(guard.canViewEngineViaTasks(user, "engine-other", List.of(allowedTaskId.toHexString())));
+        assertFalse(guard.canViewEngineViaTasks(user, "engine-bound", List.of()));
+        assertFalse(guard.canViewEngineViaTasks(user, "engine-bound", List.of("not-an-object-id")));
+        assertFalse(guard.canViewEngineViaTasks(user, " ", List.of(allowedTaskId.toHexString())));
+        assertFalse(guard.canViewEngineViaTasks(null, "engine-bound", List.of(allowedTaskId.toHexString())));
+        assertTrue(guard.canViewEngineViaTasks(admin, "engine-any", List.of(allowedTaskId.toHexString())));
+    }
 }

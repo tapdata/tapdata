@@ -219,6 +219,32 @@ public class ObjectAccessGuard {
         return true;
     }
 
+    /**
+     * 校验指定 engineId 是否绑定在同一请求中已通过 View 鉴权的任一未删除任务上，
+     * 供任务监控页对无 Dashboard/集群菜单权的最小权限角色放行绑定引擎指标。
+     */
+    public boolean canViewEngineViaTasks(UserDetail user, String engineId, Collection<String> authorizedTaskIds) {
+        if (user == null || StringUtils.isBlank(engineId) || CollectionUtils.isEmpty(authorizedTaskIds) || taskService == null) {
+            return false;
+        }
+        if (user.isRoot()) {
+            return true;
+        }
+        List<ObjectId> taskObjectIds = authorizedTaskIds.stream()
+                .filter(StringUtils::isNotBlank)
+                .map(MongoUtils::toObjectId)
+                .filter(Objects::nonNull)
+                .distinct()
+                .collect(Collectors.toList());
+        if (taskObjectIds.isEmpty()) {
+            return false;
+        }
+        Criteria criteria = Criteria.where("_id").in(taskObjectIds)
+                .and("agentId").is(engineId)
+                .and("is_deleted").ne(true);
+        return taskService.count(Query.query(criteria)) > 0;
+    }
+
     public void requireConnectionView(UserDetail user, String connectionId) {
         if (user == null) {
             throw new BizException(NOT_AUTHORIZED);

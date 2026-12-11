@@ -1604,7 +1604,7 @@ public class ModulesService extends BaseService<ModulesDto, ModulesEntity, Objec
 		));
 		pipeline.add(new Document("$unwind", new Document("path", "$modules")));
 		Where where = filter.getWhere();
-		Document match = new Document();
+		Document authMatch = new Document();
 		if (!userDetail.isRoot()) {
 			if (objectAccessGuard != null) {
 				List<ObjectId> visibleObjectIds = objectAccessGuard.findAllVisibleModuleIds(userDetail).stream()
@@ -1614,20 +1614,26 @@ public class ModulesService extends BaseService<ModulesDto, ModulesEntity, Objec
 				if (visibleObjectIds.isEmpty()) {
 					return Page.empty();
 				}
-				match.append("modules._id", new Document("$in", visibleObjectIds));
+				authMatch.append("modules._id", new Document("$in", visibleObjectIds));
 			} else {
-				match.append("modules.user_id", userDetail.getUserId());
+				authMatch.append("modules.user_id", userDetail.getUserId());
 			}
 		}
-		where.forEach((k, v) -> {
-			if ("clientId".equals(k)) {
-				match.append("clientIds", v);
-			} else {
-				match.append("modules." + k, v);
-			}
-		});
-		if (!match.isEmpty()) {
-			pipeline.add(new Document("$match", match));
+		if (!authMatch.isEmpty()) {
+			pipeline.add(new Document("$match", authMatch));
+		}
+		Document clientMatch = new Document();
+		if (where != null) {
+			where.forEach((k, v) -> {
+				if ("clientId".equals(k)) {
+					clientMatch.append("clientIds", v);
+				} else {
+					clientMatch.append("modules." + k, v);
+				}
+			});
+		}
+		if (!clientMatch.isEmpty()) {
+			pipeline.add(new Document("$match", clientMatch));
 		}
 		List<Document> itemPipeline = new ArrayList<>();
 		Object order = filter.getOrder();

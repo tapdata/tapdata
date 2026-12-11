@@ -164,4 +164,81 @@ public class MeasureControllerTest {
         assertEquals(2L, okResp.getData().getTotal());
         Assertions.assertFalse(sharedViewer.isFreeAuth(), "freeAuth must be restored after querySyncStatic");
     }
+
+    @Test
+    void testBatchAndQueryV2AllowBoundEngineForMinimalTaskViewerRegardlessOfOrder() throws Exception {
+        MeasureController controller = spy(new MeasureController());
+        UserDetail minimalViewer = new UserDetail("u-min", "cust-1", "u-min", "pwd", java.util.List.of());
+        doReturn(minimalViewer).when(controller).getLoginUser();
+
+        ObjectAccessGuard guard = mock(ObjectAccessGuard.class);
+        ModuleAccess moduleAccess = mock(ModuleAccess.class);
+        BatchService batchService = mock(BatchService.class);
+        MeasurementServiceV2 measurementService = mock(MeasurementServiceV2.class);
+        ReflectionTestUtils.setField(controller, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(controller, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(controller, "batchService", batchService);
+        ReflectionTestUtils.setField(controller, "measurementServiceV2", measurementService);
+
+        String allowedTaskId = "66616f30c7a14d46120ef0a1";
+        doNothing().when(guard).requireTaskView(minimalViewer, allowedTaskId);
+        when(moduleAccess.allowedAny(eq(minimalViewer), any(String[].class))).thenReturn(false);
+        when(guard.canViewEngineViaTasks(eq(minimalViewer), eq("engine-bound"), eq(java.util.Set.of(allowedTaskId))))
+                .thenReturn(true);
+        when(guard.canViewEngineViaTasks(eq(minimalViewer), eq("engine-other"), any())).thenReturn(false);
+        when(guard.canViewEngineViaTasks(eq(minimalViewer), eq("engine-bound"), eq(java.util.Set.of()))).thenReturn(false);
+
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getLocale()).thenReturn(Locale.CHINA);
+
+        // 1. Batch with agentData placed BEFORE task sample succeeds when engine is bound to authorized task
+        Map<String, Object> orderedSamples = new LinkedHashMap<>();
+        orderedSamples.put("agentData", Map.of("tags", Map.of("type", "engine", "engineId", "engine-bound")));
+        orderedSamples.put("totalData", Map.of("tags", Map.of("type", "task", "taskId", allowedTaskId)));
+        BatchRequestDto okBatch = new BatchRequestDto();
+        okBatch.put("samples", Map.of("uri", "/api/measurement/query/v2", "param", Map.of("samples", orderedSamples)));
+        Map<String, Object> expectedBatch = Map.of("samples", Map.of("code", "ok"));
+        when(batchService.batch(eq(okBatch), any())).thenReturn(expectedBatch);
+
+        ResponseMessage<Map<String, Object>> batchResp = controller.batch(okBatch, req);
+        assertEquals(expectedBatch, batchResp.getData());
+        verify(batchService).batch(eq(okBatch), any());
+
+        // 2. Batch probing an unbound engine alongside an authorized task must be rejected
+        Map<String, Object> badEngineSamples = new LinkedHashMap<>();
+        badEngineSamples.put("agentData", Map.of("tags", Map.of("type", "engine", "engineId", "engine-other")));
+        badEngineSamples.put("totalData", Map.of("tags", Map.of("type", "task", "taskId", allowedTaskId)));
+        BatchRequestDto badEngineBatch = new BatchRequestDto();
+        badEngineBatch.put("samples", Map.of("uri", "/api/measurement/query/v2", "param", Map.of("samples", badEngineSamples)));
+        BizException exUnbound = assertThrows(BizException.class, () -> controller.batch(badEngineBatch, req));
+        assertEquals("NotAuthorized", exUnbound.getErrorCode());
+
+        // 3. Standalone engineId batch without authorized task or overview/cluster menu must be rejected
+        BatchRequestDto standaloneEngineBatch = new BatchRequestDto();
+        standaloneEngineBatch.put("samples", Map.of(
+                "uri", "/api/measurement/query/v2",
+                "param", Map.of("samples", Map.of("agentData", Map.of("tags", Map.of("type", "engine", "engineId", "engine-bound"))))));
+        BizException exStandalone = assertThrows(BizException.class, () -> controller.batch(standaloneEngineBatch, req));
+        assertEquals("NotAuthorized", exStandalone.getErrorCode());
+
+        // 4. queryV2 mirrors the same two-phase rule
+        com.tapdata.tm.monitor.param.MeasurementQueryParam queryOk = new com.tapdata.tm.monitor.param.MeasurementQueryParam();
+        Map<String, com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample> qSamples = new LinkedHashMap<>();
+        com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample engineSample =
+                new com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample();
+        engineSample.setTags(Map.of("type", "engine", "engineId", "engine-bound"));
+        com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample taskSample =
+                new com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample();
+        taskSample.setTags(Map.of("type", "task", "taskId", allowedTaskId));
+        qSamples.put("agentData", engineSample);
+        qSamples.put("totalData", taskSample);
+        queryOk.setSamples(qSamples);
+        when(measurementService.getSamples(queryOk)).thenReturn(Map.of("ok", true));
+        assertEquals(Map.of("ok", true), controller.queryV2(queryOk, false).getData());
+
+        // 5. User with overview/cluster menu permission can still query standalone engineId directly
+        when(moduleAccess.allowedAny(eq(minimalViewer), any(String[].class))).thenReturn(true);
+        when(batchService.batch(eq(standaloneEngineBatch), any())).thenReturn(expectedBatch);
+        assertEquals(expectedBatch, controller.batch(standaloneEngineBatch, req).getData());
+    }
 }
