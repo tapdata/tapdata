@@ -32,6 +32,8 @@ import com.tapdata.tm.commons.schema.TransformerWsMessageResult;
 import com.tapdata.tm.commons.task.dto.CacheRebuildStatus;
 import com.tapdata.tm.commons.task.dto.MergeTableProperties;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime;
+import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.commons.util.NoPrimaryKeyVirtualField;
 import com.tapdata.tm.enums.SettingType;
@@ -1150,7 +1152,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                             .dataProcessorContext(dataProcessorContext));
             drainAndRun(tapEventQueue, targetBatch, targetBatchIntervalMs, TimeUnit.MILLISECONDS, this::processTargetEvents);
         } catch (Throwable e) {
-            if (isStoppedExactlyOnceWrite(e)) return;
+            if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return;
             executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
             Throwable throwableWrapper;
             Throwable tapCodeEx = CommonUtils.matchThrowable(e, TapCodeException.class);
@@ -1202,7 +1204,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 						}
 					}
 			), e -> {
-				if (isStoppedExactlyOnceWrite(e)) return true;
+				if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return true;
 				executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
 				Throwable matchThrowable = CommonUtils.matchThrowable(e, TapCodeException.class);
 				if (null == matchThrowable) {
@@ -1212,7 +1214,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 				return null != tapCodeException;
 			});
         } catch (Exception e) {
-            if (isStoppedExactlyOnceWrite(e)) return;
+            if (isStoppedExactlyOnceWrite(e) || isStoppedThrottleWrite(e)) return;
             executeAspect(WriteErrorAspect.class, () -> new WriteErrorAspect().dataProcessorContext(dataProcessorContext).error(e));
             Throwable matchThrowable = CommonUtils.matchThrowable(e, TapCodeException.class);
             if (null == matchThrowable) {
@@ -1371,6 +1373,11 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             }
 
             flushOffsetByTapdataEventForNoConcurrent(lastTapdataEvent);
+            TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
+            if (throttleRuntime != null) {
+                String targetNodeId = getNode() != null ? getNode().getId() : "";
+                throttleRuntime.onTargetEventsCompleted(targetNodeId, tapdataEvents);
+            }
         } catch (Throwable throwable) {
             Throwable matched = CommonUtils.matchThrowable(throwable, TapCodeException.class);
             if (null != matched) {
@@ -1655,6 +1662,47 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		return !isRunning() && ExactlyOnceWriteCancelledException.isCleanCancellation(error);
 	}
 
+	protected boolean isTargetStoppingForThrottleCancel() {
+		if (!isRunning()) {
+			return true;
+		}
+		if (!Thread.currentThread().isInterrupted()) {
+			return false;
+		}
+		TaskThrottleRuntime rt = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+		if (rt != null && (rt.isClosed() || rt.isFenced())) {
+			return true;
+		}
+		TaskDto currentTaskDto = dataProcessorContext != null ? dataProcessorContext.getTaskDto()
+				: (processorBaseContext != null ? processorBaseContext.getTaskDto() : null);
+		if (currentTaskDto != null) {
+			String status = currentTaskDto.getStatus();
+			if (TaskDto.STATUS_STOPPING.equals(status) || TaskDto.STATUS_STOP.equals(status)) {
+				return true;
+			}
+			if (currentTaskDto.getId() != null
+					&& TaskThrottleRuntimeRegistry.getInstance().isTaskStopping(currentTaskDto.getId().toHexString())) {
+				return true;
+			}
+		}
+		if (jetContext != null && jetContext.hazelcastInstance() != null) {
+			try {
+				var job = jetContext.hazelcastInstance().getJet().getJob(jetContext.jobId());
+				if (job != null && job.getStatus() != com.hazelcast.jet.core.JobStatus.RUNNING) {
+					return true;
+				}
+			} catch (Exception ignored) {
+				return false;
+			}
+		}
+		return false;
+	}
+
+	protected boolean isStoppedThrottleWrite(Throwable error) {
+		return isTargetStoppingForThrottleCancel()
+				&& TaskThrottleRuntime.ThrottleWriteCancelledException.isCleanCancellation(error);
+	}
+
     protected void handleTapdataAdjustMemoryEvent(TapdataAdjustMemoryEvent tapdataEvent) {
         try {
             int mode = tapdataEvent.getMode();
@@ -1852,9 +1900,23 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		String key = String.join("_", TaskGlobalVariable.SOURCE_INITIAL_COUNTER_KEY, getNode().getId());
         Object obj = taskGlobalVariable.get(key);
 		processConnectorAfterSnapshot();
-        if (obj instanceof AtomicInteger&& ((AtomicInteger) obj).decrementAndGet() == 0) {
-			allInitialCompleteNotify();
-		}
+        boolean allSourcesCompletedForTarget = true;
+        if (obj instanceof AtomicInteger counter) {
+            int remaining = counter.decrementAndGet();
+            if (remaining == 0) {
+                allInitialCompleteNotify();
+            } else if (remaining > 0) {
+                allSourcesCompletedForTarget = false;
+            }
+        }
+        if (allSourcesCompletedForTarget) {
+            TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+            if (throttleRuntime != null) {
+                Node<?> currentNode = getNode();
+                String targetNodeId = currentNode != null && currentNode.getId() != null ? currentNode.getId() : "";
+                throttleRuntime.onTargetInitialSyncCompleted(targetNodeId);
+            }
+        }
         executeAspect(new SnapshotWriteEndAspect().dataProcessorContext(dataProcessorContext));
         syncMetricCollector.snapshotCompleted();
 		if(dataProcessorContext.getTaskDto().getDag().isMergeTableDag()){
@@ -2213,6 +2275,10 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
         try {
 			SnapshotPayload snapshotPayload = createSnapshotPayload();
 			if (snapshotPayload == null) return true;
+			TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
+			if (throttleRuntime != null && !throttleRuntime.beforeCheckpointPersist()) {
+				return false;
+			}
 			AtomicBoolean needSave = new AtomicBoolean(true);
 			snapshotPayload.flushOffsetRequests.forEach(request -> sourceConnectorNodeMap.forEach((nodeId, node) -> {
 				if (!request.nodeIds.contains(nodeId)) return;
@@ -2226,6 +2292,12 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 			}));
 			TaskDto taskDto = dataProcessorContext.getTaskDto();
 			String collection = ConnectorConstant.TASK_COLLECTION + "/syncProgress/" + taskDto.getId();
+			if (throttleRuntime != null) {
+				if (!throttleRuntime.beforeCheckpointPersist()) {
+					return false;
+				}
+				collection = throttleRuntime.buildSyncProgressResource(collection, throttleRuntime.getAgentId());
+			}
 			try {
 				if (needSave.get()){
 					clientMongoOperator.insertOne(snapshotPayload.syncProgressJsonMap, collection);
@@ -2516,9 +2588,24 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             }), TAG);
             CommonUtils.ignoreAnyError(this::stopFlushOffsetExecutorAndSaveSnapshot, TAG);
             CommonUtils.ignoreAnyError(() -> syncMetricCollector.close(obsLogger), TAG);
+            CommonUtils.ignoreAnyError(() -> {
+                TaskThrottleRuntime throttleRuntime = resolveThrottleRuntime();
+                if (throttleRuntime != null) {
+                    String targetNodeId = getNode() != null ? getNode().getId() : "";
+                    throttleRuntime.getBackpressureSignal().clearTargetWaiting(targetNodeId);
+                }
+            }, TAG);
         } finally {
             super.doClose();
         }
+    }
+
+    protected boolean isInCdc() {
+        return inCdc;
+    }
+
+    private TaskThrottleRuntime resolveThrottleRuntime() {
+        return TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
     }
 
     protected boolean usePkAsUpdateConditions(Collection<String> updateConditions, Collection<String> pks) {

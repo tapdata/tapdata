@@ -16,6 +16,9 @@ import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.vo.SyncObjects;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.throttle.ThrottlePhase;
+import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime;
+import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry;
 import com.tapdata.tm.commons.util.ErrorUtil;
 import com.tapdata.tm.skiperrortable.vo.SkipErrorTableReportVo;
 import io.tapdata.ErrorCodeConfig;
@@ -77,6 +80,7 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -1156,93 +1160,111 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 							.dataProcessorContext(dataProcessorContext)
 							.start();
 				}, writeRecordFuncAspect -> {
+						final AtomicInteger committedChunkOffset = new AtomicInteger(0);
 						CommonUtils.AnyError writeRunnable = () -> {
 											if (isClosed()) {
 												return;
 											}
 
 											if (!assertConnectorNodeActive(connectorNode, pdkMethodInvoker)) return;
-											Consumer<WriteListResult<TapRecordEvent>> resultConsumer = (writeListResult) -> {
-												if (obsLogger.isDebugEnabled()) {
-													Map<TapRecordEvent, Throwable> errorMap = writeListResult.getErrorMap();
-													if (MapUtils.isNotEmpty(errorMap)) {
-														for (Map.Entry<TapRecordEvent, Throwable> tapRecordEventThrowableEntry : errorMap.entrySet()) {
-															String errorRecordMsg = tapRecordEventThrowableEntry.getValue().getMessage() + "\n - Error record: " + tapRecordEventThrowableEntry.getKey()
-																	+ "\n - Stack trace: " + Log4jUtil.getStackString(tapRecordEventThrowableEntry.getValue());
-															obsLogger.debug(errorRecordMsg);
-														}
+											TaskThrottleRuntime throttleRuntime = null;
+											String throttleTargetNodeId = "";
+											ThrottlePhase throttlePhase = null;
+											try {
+												throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+												if (throttleRuntime == null) {
+													writeTargetChunkWithAspects(
+															connectorNode, writeRecordFunction, currentWritePolicyService,
+															tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
+												} else if (Boolean.TRUE.equals(TARGET_THROTTLE_PRE_ADMITTED.get())) {
+													if (throttleRuntime.isFenced()) {
+														throw throttleRuntime.buildFencedException("Target write");
 													}
-												}
-
-												if (writeRecordFuncAspect != null)
-													AspectUtils.accept(writeRecordFuncAspect.state(WriteRecordFuncAspect.STATE_WRITING).getConsumers(), tapRecordEvents, writeListResult);
-												if (logger.isDebugEnabled()) {
-													logger.debug("Wrote {} of record events, {}", tapRecordEvents.size(), LoggerUtils.targetNodeMessage(connectorNode));
-												}
-											};
-
-											AspectUtils.executeAspect(SkipErrorDataAspect.class, () -> new SkipErrorDataAspect()
-													.dataProcessorContext(dataProcessorContext)
-													.tapTable(tapTable)
-													.tapRecordEvents(tapRecordEvents)
-													.pdkMethodInvoker(pdkMethodInvoker)
-													.writeOneFunction((subTapRecordEvents) -> {
-														writeRecordWithPolicyControl(
-																currentWritePolicyService,
-																connectorNode,
-																tapTable.getId(),
-																subTapRecordEvents,
-																writeRecords -> {
-																	writeRecordFunction.writeRecord(connectorNode.getConnectorContext(), writeRecords, tapTable, resultConsumer);
-																	return null;
-																}
-														);
-														return null;
-													}));
-											if (pdkMethodInvoker == null || !pdkMethodInvoker.isEnableSkipErrorEvent()) {
-												try {
-													writeRecordWithPolicyControl(
-															currentWritePolicyService,
-															connectorNode,
-															tapTable.getId(),
-															tapRecordEvents,
-															writeRecords -> {
-																writeRecordFunction.writeRecord(connectorNode.getConnectorContext(), tapRecordEvents, tapTable, resultConsumer);
-																return null;
+													try (TaskThrottleRuntime.ActiveWriterHandle writerHandle =
+															throttleRuntime.trackActiveTargetWriter(resolveThrottleTargetNodeId())) {
+														writeTargetChunkWithAspects(
+																connectorNode, writeRecordFunction, currentWritePolicyService,
+																tapTable, tapRecordEvents, pdkMethodInvoker, writeRecordFuncAspect);
+													}
+												} else {
+													int alreadyCommitted = committedChunkOffset.get();
+													if (alreadyCommitted >= tapRecordEvents.size()) {
+														return;
+													}
+													List<TapRecordEvent> remainingEvents = alreadyCommitted == 0
+															? tapRecordEvents
+															: new ArrayList<>(tapRecordEvents.subList(alreadyCommitted, tapRecordEvents.size()));
+													throttlePhase = resolveTargetThrottlePhase(firstEvent);
+													Node<?> currentNode = getNode();
+													String rawNodeId = currentNode != null ? currentNode.getId() : null;
+													throttleTargetNodeId = rawNodeId != null ? rawNodeId : "";
+													String targetEndpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, currentNode);
+													throttleRuntime.executeTargetWriteChunked(
+															throttleTargetNodeId,
+															targetEndpointId,
+															throttlePhase,
+															remainingEvents,
+															e -> (e instanceof TapRecordEvent rec && rec.getTableId() != null) ? rec.getTableId() : tapTable.getId(),
+															isRetry,
+															() -> !isRunning(),
+															chunk -> {
+																writeTargetChunkWithAspects(
+																		connectorNode, writeRecordFunction, currentWritePolicyService,
+																		tapTable, chunk, pdkMethodInvoker, writeRecordFuncAspect);
+																committedChunkOffset.addAndGet(chunk.size());
 															}
 													);
-												} catch (Exception e) {
-                                                    if (skipErrorTable.skipTable(tapTable.getAncestorsName(), e, () -> SkipErrorTableReportVo.create()
-                                                        .sourceTableName(tapTable.getAncestorsName())
-                                                        .targetTableName(tapTable.getName())
-                                                        .skipStage(Optional.ofNullable(firstEvent.getInfo())
-                                                            .map(m -> m.get(TapRecordEvent.INFO_KEY_SYNC_STAGE))
-                                                            .map(Object::toString)
-                                                            .orElse(null))
-                                                        .cdcDate(firstEvent.getTime())
-                                                        .errorCode(Optional.of(e)
-                                                            .map(ex -> (ex instanceof TapCodeException codeEx) ? codeEx.getCode() : null)
-                                                            .map(exCode -> {
-                                                                ErrorCodeEntity errorCodeEntity = ErrorCodeConfig.getInstance().getErrorCode(exCode);
-                                                                if (null == errorCodeEntity) {
-                                                                    return exCode;
-                                                                }
-                                                                return errorCodeEntity.fullErrorCode();
-                                                            }).orElse(null))
-                                                        .errorMessage(ErrorUtil.getStackString(e)))
-                                                    ) return;
+												}
+											} catch (TaskThrottleRuntime.ThrottleRunFencedException fencedEx) {
+												if (pdkMethodInvoker != null) {
+													pdkMethodInvoker.cancelRetry();
+												}
+												errorHandle(fencedEx, fencedEx.getMessage());
+												throw fencedEx;
+											} catch (TaskThrottleRuntime.ThrottleWriteCancelledException cancelledEx) {
+												if (pdkMethodInvoker != null) {
+													pdkMethodInvoker.cancelRetry();
+												}
+												throw cancelledEx;
+											} catch (Exception e) {
+												if (pdkMethodInvoker != null && pdkMethodInvoker.isEnableSkipErrorEvent()) {
+													throw e;
+												}
+                                                if (skipErrorTable.skipTable(tapTable.getAncestorsName(), e, () -> SkipErrorTableReportVo.create()
+                                                    .sourceTableName(tapTable.getAncestorsName())
+                                                    .targetTableName(tapTable.getName())
+                                                    .skipStage(Optional.ofNullable(firstEvent.getInfo())
+                                                        .map(m -> m.get(TapRecordEvent.INFO_KEY_SYNC_STAGE))
+                                                        .map(Object::toString)
+                                                        .orElse(null))
+                                                    .cdcDate(firstEvent.getTime())
+                                                    .errorCode(Optional.of(e)
+                                                        .map(ex -> (ex instanceof TapCodeException codeEx) ? codeEx.getCode() : null)
+                                                        .map(exCode -> {
+                                                            ErrorCodeEntity errorCodeEntity = ErrorCodeConfig.getInstance().getErrorCode(exCode);
+                                                            if (null == errorCodeEntity) {
+                                                                return exCode;
+                                                            }
+                                                            return errorCodeEntity.fullErrorCode();
+                                                        }).orElse(null))
+                                                    .errorMessage(ErrorUtil.getStackString(e)))
+                                                ) {
+                                                    if (throttleRuntime != null) {
+                                                        throttleRuntime.clearTargetWaiting(throttleTargetNodeId, throttlePhase);
+                                                    }
+                                                    return;
+                                                }
 
-													Throwable matched = CommonUtils.matchThrowable(e, TapCodeException.class);
-													if (null != matched) {
-														if (matched instanceof TapPdkBaseException) {
-															((TapPdkBaseException) matched).setTableName(tapTable.getId());
-														}else if(matched instanceof TapPdkRunnerUnknownException){
-															((TapPdkRunnerUnknownException) matched).setTableName(tapTable.getId());
-														}
-														throw matched;
-													}else {
-														throw new TapCodeException(TaskTargetProcessorExCode_15.WRITE_RECORD_COMMON_FAILED, String.format("Execute PDK method: %s, tableName: %s", PDKMethod.TARGET_WRITE_RECORD, tapTable.getId()), e);
+												Throwable matched = CommonUtils.matchThrowable(e, TapCodeException.class);
+												if (null != matched) {
+													if (matched instanceof TapPdkBaseException) {
+														((TapPdkBaseException) matched).setTableName(tapTable.getId());
+													}else if(matched instanceof TapPdkRunnerUnknownException){
+														((TapPdkRunnerUnknownException) matched).setTableName(tapTable.getId());
 													}
+													throw matched;
+												}else {
+													throw new TapCodeException(TaskTargetProcessorExCode_15.WRITE_RECORD_COMMON_FAILED, String.format("Execute PDK method: %s, tableName: %s", PDKMethod.TARGET_WRITE_RECORD, tapTable.getId()), e);
 												}
 											}
 										};
@@ -1262,6 +1284,91 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 			}
 		} else {
 			throw new TapCodeException(TaskTargetProcessorExCode_15.WRITE_RECORD_PDK_NONSUPPORT, String.format("PDK connector id: %s", connectorNode.getConnectorContext().getSpecification().getId()));
+		}
+	}
+
+	private static final ThreadLocal<Boolean> TARGET_THROTTLE_PRE_ADMITTED = new ThreadLocal<>();
+
+	protected ThrottlePhase resolveTargetThrottlePhase(TapRecordEvent event) {
+		Object stageObj = event == null ? null : event.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE);
+		if (stageObj != null) {
+			String stage = String.valueOf(stageObj).trim();
+			if ("CDC".equalsIgnoreCase(stage)) {
+				return ThrottlePhase.CDC;
+			}
+			if ("INITIAL_SYNC".equalsIgnoreCase(stage) || "FULL".equalsIgnoreCase(stage)) {
+				return ThrottlePhase.FULL;
+			}
+		}
+		return isInCdc() ? ThrottlePhase.CDC : ThrottlePhase.FULL;
+	}
+
+	private void writeTargetChunkWithAspects(
+			ConnectorNode connectorNode,
+			WriteRecordFunction writeRecordFunction,
+			WritePolicyService currentWritePolicyService,
+			TapTable tapTable,
+			List<TapRecordEvent> batchToWrite,
+			PDKMethodInvoker pdkMethodInvoker,
+			WriteRecordFuncAspect writeRecordFuncAspect) throws Exception {
+		Consumer<WriteListResult<TapRecordEvent>> resultConsumer = writeListResult -> {
+			if (obsLogger != null && obsLogger.isDebugEnabled() && writeListResult != null) {
+				Map<TapRecordEvent, Throwable> errorMap = writeListResult.getErrorMap();
+				if (MapUtils.isNotEmpty(errorMap)) {
+					for (Map.Entry<TapRecordEvent, Throwable> tapRecordEventThrowableEntry : errorMap.entrySet()) {
+						Throwable recordErr = tapRecordEventThrowableEntry.getValue();
+						String errMsg = recordErr != null ? recordErr.getMessage() : null;
+						String errorRecordMsg = errMsg + "\n - Error record: " + tapRecordEventThrowableEntry.getKey()
+								+ "\n - Stack trace: " + Log4jUtil.getStackString(recordErr);
+						obsLogger.debug(errorRecordMsg);
+					}
+				}
+			}
+			if (writeRecordFuncAspect != null) {
+				AspectUtils.accept(writeRecordFuncAspect.state(WriteRecordFuncAspect.STATE_WRITING).getConsumers(), batchToWrite, writeListResult);
+			}
+			if (logger.isDebugEnabled()) {
+				logger.debug("Wrote {} of record events, {}", batchToWrite.size(), LoggerUtils.targetNodeMessage(connectorNode));
+			}
+		};
+
+		AspectUtils.executeAspect(SkipErrorDataAspect.class, () -> new SkipErrorDataAspect()
+				.dataProcessorContext(dataProcessorContext)
+				.tapTable(tapTable)
+				.tapRecordEvents(batchToWrite)
+				.pdkMethodInvoker(pdkMethodInvoker)
+				.writeOneFunction(subTapRecordEvents -> {
+					writeRecordWithPolicyControl(
+							currentWritePolicyService,
+							connectorNode,
+							tapTable.getId(),
+							subTapRecordEvents,
+							writeRecords -> {
+								writeRecordFunction.writeRecord(connectorNode.getConnectorContext(), writeRecords, tapTable, resultConsumer);
+								return null;
+							}
+					);
+					return null;
+				}));
+		if (pdkMethodInvoker == null || !pdkMethodInvoker.isEnableSkipErrorEvent()) {
+			try {
+				writeRecordWithPolicyControl(
+						currentWritePolicyService,
+						connectorNode,
+						tapTable.getId(),
+						batchToWrite,
+						writeRecords -> {
+							writeRecordFunction.writeRecord(connectorNode.getConnectorContext(), writeRecords, tapTable, resultConsumer);
+							return null;
+						}
+				);
+			} catch (Exception ex) {
+				throw ex;
+			} catch (Error err) {
+				throw err;
+			} catch (Throwable t) {
+				throw new RuntimeException(t);
+			}
 		}
 	}
 
@@ -1408,42 +1515,119 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 				after.put(ExactlyOnceUtil.TIMESTAMP_COL_NAME, maxTs);
 				tapRecordEvents.add(insertRecordEvent(after, exactlyOnceTableName));
 			}
+			preAdmitExactlyOnceTargetWrite(tapEvents, pdkMethodInvoker);
 			PDKInvocationMonitor.invoke(connectorNode, PDKMethod.TARGET_WRITE_RECORD,
 					pdkMethodInvoker.runnable(() -> {
-								try {
-									transactionBegin();
-									ensureExactlyOnceWriteRunning();
-									processEvents(tapEvents,false);
-									ensureExactlyOnceWriteRunning();
-									writeRecordFunction.writeRecord(
-											connectorNode.getConnectorContext(),
-											tapRecordEvents,
-											dataProcessorContext.getTapTableMap().get(exactlyOnceTableName),
-											result -> {
-												Map<TapRecordEvent, Throwable> errorMap = result.getErrorMap();
-												if (MapUtils.isNotEmpty(errorMap)) {
-													Iterator<Map.Entry<TapRecordEvent, Throwable>> iterator = errorMap.entrySet().iterator();
-													Map.Entry<TapRecordEvent, Throwable> next = iterator.next();
-													throw new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, "First error cache record: " + next.getKey(), next.getValue());
-												}
-											});
-									ensureExactlyOnceWriteRunning();
-									transactionCommit();
-								} catch (Exception e) {
+								TaskThrottleRuntime activeRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+								TARGET_THROTTLE_PRE_ADMITTED.set(Boolean.TRUE);
+								try (TaskThrottleRuntime.ActiveWriterHandle writerHandle = activeRuntime != null
+										? activeRuntime.trackActiveTargetWriter(resolveThrottleTargetNodeId())
+										: null) {
+									if (activeRuntime != null && activeRuntime.isFenced()) {
+										TaskThrottleRuntime.ThrottleRunFencedException fencedEx =
+												activeRuntime.buildFencedException("Target write");
+										pdkMethodInvoker.cancelRetry();
+										errorHandle(fencedEx, fencedEx.getMessage());
+										throw fencedEx;
+									}
+									if (activeRuntime != null && activeRuntime.isClosed()) {
+										pdkMethodInvoker.cancelRetry();
+										throw new TaskThrottleRuntime.ThrottleWriteCancelledException(
+												"Target exactly-once transaction cancelled because throttle runtime is closing");
+									}
 									try {
-										transactionRollback();
-									} catch (Exception rollbackError) {
-										e.addSuppressed(rollbackError);
+										transactionBegin();
+										ensureExactlyOnceWriteRunning();
+										processEvents(tapEvents,false);
+										ensureExactlyOnceWriteRunning();
+										writeRecordFunction.writeRecord(
+												connectorNode.getConnectorContext(),
+												tapRecordEvents,
+												dataProcessorContext.getTapTableMap().get(exactlyOnceTableName),
+												result -> {
+													Map<TapRecordEvent, Throwable> errorMap = result.getErrorMap();
+													if (MapUtils.isNotEmpty(errorMap)) {
+														Iterator<Map.Entry<TapRecordEvent, Throwable>> iterator = errorMap.entrySet().iterator();
+														Map.Entry<TapRecordEvent, Throwable> next = iterator.next();
+														throw new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, "First error cache record: " + next.getKey(), next.getValue());
+													}
+												});
+										ensureExactlyOnceWriteRunning();
+										transactionCommit();
+									} catch (Exception e) {
+										try {
+											transactionRollback();
+										} catch (Exception rollbackError) {
+											e.addSuppressed(rollbackError);
+										}
+										if (e instanceof ExactlyOnceWriteCancelledException && e.getSuppressed().length == 0) {
+											throw e;
+										}
+										if (e instanceof TaskThrottleRuntime.ThrottleRunFencedException fencedEx) {
+											pdkMethodInvoker.cancelRetry();
+											errorHandle(fencedEx, fencedEx.getMessage());
+											throw fencedEx;
+										}
+										if (e instanceof TaskThrottleRuntime.ThrottleWriteCancelledException && e.getSuppressed().length == 0) {
+											pdkMethodInvoker.cancelRetry();
+											throw e;
+										}
+										throwTapCodeException(e, new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, e));
 									}
-									if (e instanceof ExactlyOnceWriteCancelledException && e.getSuppressed().length == 0) {
-										throw e;
-									}
-									throwTapCodeException(e, new TapCodeException(TapExactlyOnceWriteExCode_22.WRITE_CACHE_FAILED, e));
+								} finally {
+									TARGET_THROTTLE_PRE_ADMITTED.remove();
 								}
 							}
 					));
 		} finally {
 			removePdkMethodInvoker(pdkMethodInvoker);
+		}
+	}
+
+	private String resolveThrottleTargetNodeId() {
+		Node<?> currentNode = getNode();
+		String rawNodeId = currentNode != null ? currentNode.getId() : null;
+		return rawNodeId != null ? rawNodeId : "";
+	}
+
+	private void preAdmitExactlyOnceTargetWrite(List<TapEvent> tapEvents, PDKMethodInvoker pdkMethodInvoker) {
+		TaskThrottleRuntime throttleRuntime = TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+		if (throttleRuntime == null || tapEvents == null || tapEvents.isEmpty()) {
+			return;
+		}
+		List<TapRecordEvent> businessRecords = new ArrayList<>();
+		for (TapEvent event : tapEvents) {
+			if (event instanceof TapRecordEvent rec) {
+				businessRecords.add(rec);
+			}
+		}
+		if (businessRecords.isEmpty()) {
+			return;
+		}
+		ThrottlePhase phase = resolveTargetThrottlePhase(businessRecords.get(0));
+		Node<?> currentNode = getNode();
+		String rawNodeId = currentNode != null ? currentNode.getId() : null;
+		String targetNodeId = rawNodeId != null ? rawNodeId : "";
+		String targetEndpointId = TaskThrottleRuntimeRegistry.resolveEndpointId(dataProcessorContext, currentNode);
+		try {
+			throttleRuntime.admitTargetAtomicWriteBeforeTransaction(
+					targetNodeId,
+					targetEndpointId,
+					phase,
+					businessRecords,
+					e -> (e instanceof TapRecordEvent rec && rec.getTableId() != null) ? rec.getTableId() : "",
+					() -> !isRunning());
+		} catch (TaskThrottleRuntime.ThrottleRunFencedException fencedEx) {
+			if (pdkMethodInvoker != null) {
+				pdkMethodInvoker.cancelRetry();
+			}
+			errorHandle(fencedEx, fencedEx.getMessage());
+			throw fencedEx;
+		} catch (TaskThrottleRuntime.ThrottleWriteCancelledException cancelledEx) {
+			if (pdkMethodInvoker != null) {
+				pdkMethodInvoker.cancelRetry();
+			}
+			throw cancelledEx;
 		}
 	}
 

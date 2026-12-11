@@ -85,5 +85,51 @@ public class HazelcastSourcePartitionReadDataNodeTest extends BaseHazelcastNodeT
         verify(cdcDelay, times(1)).filterAndCalcDelay(any(), any());
     }
 
+    static class TestablePartitionReadDataNode extends HazelcastSourcePartitionReadDataNode {
+        TestablePartitionReadDataNode(com.tapdata.entity.task.context.DataProcessorContext dataProcessorContext) {
+            super(dataProcessorContext);
+        }
+
+        @Override
+        public boolean isRunning() {
+            return super.isRunning();
+        }
+    }
+
+    @DisplayName("fallback doSnapshot emits TapdataCompleteSnapshotEvent and notifies throttle only while running")
+    @Test
+    void testFallbackDoSnapshotCompletionNotification() {
+        List<String> tables = List.of("v4_part");
+        TestablePartitionReadDataNode fallbackNode = mock(TestablePartitionReadDataNode.class);
+        com.tapdata.entity.dataflow.SyncProgress syncProgress = new com.tapdata.entity.dataflow.SyncProgress();
+        ReflectionTestUtils.setField(fallbackNode, "dataProcessorContext", dataProcessorContext);
+        ReflectionTestUtils.setField(fallbackNode, "syncProgress", syncProgress);
+        ReflectionTestUtils.setField(fallbackNode, "obsLogger", mock(io.tapdata.observable.logging.ObsLogger.class));
+
+        io.tapdata.pdk.core.api.ConnectorNode connectorNode = mock(io.tapdata.pdk.core.api.ConnectorNode.class);
+        io.tapdata.pdk.apis.functions.ConnectorFunctions connectorFunctions = mock(io.tapdata.pdk.apis.functions.ConnectorFunctions.class);
+        when(connectorNode.getConnectorFunctions()).thenReturn(connectorFunctions);
+        when(connectorFunctions.getCountByPartitionFilterFunction()).thenReturn(null);
+        when(connectorFunctions.getGetReadPartitionsFunction()).thenReturn(null);
+        when(fallbackNode.getConnectorNode()).thenReturn(connectorNode);
+
+        PDKSourceContext sourceContext = mock(PDKSourceContext.class);
+        when(sourceContext.getPendingInitialSyncTables()).thenReturn(tables);
+        io.tapdata.async.master.JobContext jobContext = io.tapdata.async.master.JobContext.create(null).context(sourceContext);
+
+        when(fallbackNode.isRunning()).thenReturn(true);
+        ReflectionTestUtils.invokeMethod(fallbackNode, "handleBatchReadForTables", jobContext);
+        verify(fallbackNode, times(1)).doSnapshot(tables);
+        verify(fallbackNode, times(1)).enqueue(any(com.tapdata.entity.TapdataCompleteSnapshotEvent.class));
+        verify(fallbackNode, times(1)).notifyThrottleSourceInitialSyncCompleted();
+
+        clearInvocations(fallbackNode);
+        when(fallbackNode.getConnectorNode()).thenReturn(connectorNode);
+        when(fallbackNode.isRunning()).thenReturn(false);
+        ReflectionTestUtils.invokeMethod(fallbackNode, "handleBatchReadForTables", jobContext);
+        verify(fallbackNode, times(1)).doSnapshot(tables);
+        verify(fallbackNode, never()).enqueue(any(com.tapdata.entity.TapdataCompleteSnapshotEvent.class));
+        verify(fallbackNode, never()).notifyThrottleSourceInitialSyncCompleted();
+    }
 
 }
