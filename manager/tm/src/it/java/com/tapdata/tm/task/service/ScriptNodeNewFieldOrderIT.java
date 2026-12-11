@@ -281,6 +281,58 @@ class ScriptNodeNewFieldOrderIT {
                 Arrays.asList(1, 2, 3, 4, 5, 6));
     }
 
+    @Test
+    @DisplayName("PR Review 回归：删列后分区键 partitionSet 正确重映射，上游 pos=0 字段不被提到第 1 列")
+    void shouldPreservePartitionKeyAndZeroPosUpstreamFieldsThroughMigrateJsNode() throws Exception {
+        // 1) 源表带分区列 pt_date(pos=4)，JS 删除 c1(pos=2) 并新增 cdc_update_time/cdc_create_time
+        Schema partitionedSource = tableSchema("part_orders",
+                field("id", "INT", 1, true),
+                field("c1", "VARCHAR(32)", 2, false),
+                field("amount", "DECIMAL(10,2)", 3, false),
+                field("pt_date", "VARCHAR(16)", 4, false));
+        partitionedSource.setPartitionSet(new java.util.HashSet<>(Collections.singletonList(4)));
+
+        MigrateJsResultVo removeC1 = new MigrateJsResultVo("REMOVE", "c1", null, null);
+        List<MigrateJsResultVo> jsOps = Arrays.asList(
+                removeC1,
+                createOp("cdc_update_time", "DATETIME", 5),
+                createOp("cdc_create_time", "DATETIME", 6));
+
+        DAG partDag = buildMigrateDag("standard_migrate_js_processor", Collections.singletonList("part_orders"),
+                Arrays.asList("cdc_create_time", "cdc_update_time"), null);
+        DAGDataServiceImpl partStorage = migrateStorage(partDag, Collections.singletonList(partitionedSource), jsOps);
+        Map<String, ?> partErrors = partDag.transformSchema(null, partStorage, options(TaskDto.SYNC_TYPE_MIGRATE));
+        assertTrue(partErrors.isEmpty(), "删列分区表推演失败: " + partErrors);
+
+        Schema savedJs = findSaved(JS_NODE, "part_orders");
+        assertTableOrder(savedJs,
+                Arrays.asList("id", "amount", "pt_date", "cdc_create_time", "cdc_update_time"),
+                Arrays.asList(1, 2, 3, 4, 5));
+        assertEquals(Collections.singleton(3), savedJs.getPartitionSet());
+        TapTable pdkFromJs = PdkSchemaConvert.toPdk(savedJs);
+        assertTrue(Boolean.TRUE.equals(pdkFromJs.getNameFieldMap().get("pt_date").getPartitionKey()));
+        assertFalse(Boolean.TRUE.equals(pdkFromJs.getNameFieldMap().get("cdc_create_time").getPartitionKey()));
+
+        // 2) 上游节点在列表末尾追加 columnPosition=0 字段 add_date（模拟 MigrateAddDateFieldProcessorNode），不应被排到第 1 列
+        savedSchemas.clear();
+        Schema upstreamZeroPosSource = tableSchema("dated_orders",
+                field("id", "INT", 1, true),
+                field("amount", "DECIMAL(10,2)", 2, false),
+                field("add_date", "DATETIME", 0, false));
+        List<MigrateJsResultVo> createOps = Arrays.asList(
+                createOp("cdc_update_time", "DATETIME", 3),
+                createOp("cdc_create_time", "DATETIME", 4));
+        DAG zeroPosDag = buildMigrateDag("standard_migrate_js_processor", Collections.singletonList("dated_orders"),
+                Arrays.asList("cdc_create_time", "cdc_update_time"), null);
+        DAGDataServiceImpl zeroPosStorage = migrateStorage(zeroPosDag, Collections.singletonList(upstreamZeroPosSource), createOps);
+        Map<String, ?> zeroPosErrors = zeroPosDag.transformSchema(null, zeroPosStorage, options(TaskDto.SYNC_TYPE_MIGRATE));
+        assertTrue(zeroPosErrors.isEmpty(), "上游 pos=0 推演失败: " + zeroPosErrors);
+
+        assertTableOrder(findSaved(TARGET_NODE, "dated_orders"),
+                Arrays.asList("id", "amount", "add_date", "cdc_create_time", "cdc_update_time"),
+                Arrays.asList(1, 2, 3, 4, 5));
+    }
+
     private DAGDataServiceImpl migrateStorage(DAG dag, List<Schema> sources, List<MigrateJsResultVo> jsResult) {
         DAGDataServiceImpl storage = mock(DAGDataServiceImpl.class);
         TaskDto taskDto = taskDto(dag, TaskDto.SYNC_TYPE_MIGRATE);

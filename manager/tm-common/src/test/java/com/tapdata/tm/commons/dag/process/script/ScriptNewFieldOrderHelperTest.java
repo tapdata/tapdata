@@ -8,12 +8,15 @@ import com.tapdata.tm.commons.dag.process.script.py.MigratePyProcessNode;
 import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.Schema;
+import com.tapdata.tm.commons.util.PdkSchemaConvert;
+import io.tapdata.entity.schema.TapTable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -164,5 +167,62 @@ class ScriptNewFieldOrderHelperTest {
 
         assertNull(new PyProcessNode().getNewFieldOrder());
         assertNull(new MigratePyProcessNode().getNewFieldOrder());
+    }
+
+    @Test
+    @DisplayName("删列产生位置空洞并重编号后，Schema.partitionSet 正确重映射至原分区列的新位置")
+    void shouldRemapPartitionSetWhenColumnPositionsShiftAfterFieldRemoval() {
+        // 模拟源表原列位置 1,2,3,4（其中 pos=2 被 JS 删除，pos=4 的 pt_date 为分区列），JS 新增 2 列
+        Field id = field("id", "INT", 1, true);
+        Field name = field("name", "VARCHAR(64)", 3, false);
+        Field ptDate = field("pt_date", "VARCHAR(16)", 4, false);
+        Field updateTime = field("cdc_update_time", "DATETIME", 5, false);
+        Field createTime = field("cdc_create_time", "DATETIME", 6, false);
+
+        Schema output = schema(id, name, ptDate, updateTime, createTime);
+        output.setPartitionSet(new HashSet<>(Collections.singletonList(4)));
+
+        ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                output,
+                Arrays.asList("id", "deleted_col", "name", "pt_date"),
+                Arrays.asList("cdc_create_time", "cdc_update_time"));
+
+        assertEquals(Arrays.asList("id", "name", "pt_date", "cdc_create_time", "cdc_update_time"), names(output));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5), positions(output));
+        assertEquals(Collections.singleton(3), output.getPartitionSet(),
+                "pt_date 从 pos=4 压缩到 pos=3 后，partitionSet 必须重映射为 {3} 而非残留 {4}");
+
+        TapTable pdkTable = PdkSchemaConvert.toPdk(output);
+        assertTrue(Boolean.TRUE.equals(pdkTable.getNameFieldMap().get("pt_date").getPartitionKey()));
+        assertFalse(Boolean.TRUE.equals(pdkTable.getNameFieldMap().get("cdc_create_time").getPartitionKey()));
+        assertFalse(Boolean.TRUE.equals(pdkTable.getNameFieldMap().get("cdc_update_time").getPartitionKey()));
+    }
+
+    @Test
+    @DisplayName("上游处理节点追加的 columnPosition=0 或 null 字段保留在原位，不被排序提到第 1 列")
+    void shouldKeepZeroAndNullColumnPositionUpstreamFieldsInPlace() {
+        // 模拟 source(id=1, amount=2) -> MigrateAddDateFieldProcessorNode(add_date pos=0) -> JS(+extra_unlisted=3, +cdc_update=4, +cdc_create=5)
+        Field id = field("id", "INT", 1, true);
+        Field amount = field("amount", "DECIMAL(10,2)", 2, false);
+        Field addDate = field("add_date", "DATETIME", 0, false);
+        Field nullPosUpstream = field("upstream_null_pos", "VARCHAR(32)", null, false);
+        Field unlistedJs = field("extra_unlisted", "VARCHAR(32)", 3, false);
+        Field updateTime = field("cdc_update_time", "DATETIME", 4, false);
+        Field createTime = field("cdc_create_time", "DATETIME", 5, false);
+
+        // 同时验证正位置乱序（amount(2) 在 id(1) 前）恢复时，pos=0 与 null 仍保留在各自原槽位不动
+        Schema output = schema(amount, id, addDate, nullPosUpstream, unlistedJs, updateTime, createTime);
+        output.setPartitionSet(new HashSet<>(Collections.singletonList(2)));
+
+        ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                output,
+                Arrays.asList("id", "amount", "add_date", "upstream_null_pos"),
+                Arrays.asList("cdc_create_time", "cdc_update_time"));
+
+        assertEquals(
+                Arrays.asList("id", "amount", "add_date", "upstream_null_pos", "extra_unlisted", "cdc_create_time", "cdc_update_time"),
+                names(output));
+        assertEquals(Arrays.asList(1, 2, 3, 4, 5, 6, 7), positions(output));
+        assertEquals(Collections.singleton(2), output.getPartitionSet());
     }
 }

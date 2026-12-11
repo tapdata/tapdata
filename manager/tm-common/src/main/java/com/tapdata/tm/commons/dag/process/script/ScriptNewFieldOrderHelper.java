@@ -82,12 +82,22 @@ public final class ScriptNewFieldOrderHelper {
         Set<String> orderSet = new LinkedHashSet<>(normalizedOrder);
 
         List<Field> originalFields = new ArrayList<>(outputSchema.getFields());
-        boolean hasColumnPosition = originalFields.stream()
-                .anyMatch(f -> f != null && f.getColumnPosition() != null && f.getColumnPosition() > 0);
-        if (hasColumnPosition) {
-            originalFields.sort(Comparator.comparing(
-                    f -> f == null ? null : f.getColumnPosition(),
-                    Comparator.nullsLast(Comparator.naturalOrder())));
+        // 仅对具备正整数 columnPosition 的字段在其原有槽位内按位置升序排列；
+        // 上游处理节点（如 SchemaUtils.createField）生成的 columnPosition == 0 或 null 字段保留在原列表位置不动。
+        List<Integer> positiveIndices = new ArrayList<>();
+        List<Field> positiveFields = new ArrayList<>();
+        for (int i = 0; i < originalFields.size(); i++) {
+            Field f = originalFields.get(i);
+            if (f != null && f.getColumnPosition() != null && f.getColumnPosition() > 0) {
+                positiveIndices.add(i);
+                positiveFields.add(f);
+            }
+        }
+        if (positiveFields.size() > 1) {
+            positiveFields.sort(Comparator.comparing(Field::getColumnPosition));
+            for (int i = 0; i < positiveIndices.size(); i++) {
+                originalFields.set(positiveIndices.get(i), positiveFields.get(i));
+            }
         }
         List<Field> remaining = new ArrayList<>(originalFields.size());
         Map<String, Field> selectedByName = new LinkedHashMap<>();
@@ -118,11 +128,23 @@ public final class ScriptNewFieldOrderHelper {
             }
         }
 
+        Set<Integer> oldPartitionSet = outputSchema.getPartitionSet();
+        boolean hasPartitionSet = CollectionUtils.isNotEmpty(oldPartitionSet);
+        Set<Integer> remappedPartitionSet = hasPartitionSet ? new LinkedHashSet<>() : null;
+
         int pos = 1;
         for (Field field : reordered) {
             if (field != null) {
-                field.setColumnPosition(pos++);
+                Integer oldPos = field.getColumnPosition();
+                int newPos = pos++;
+                field.setColumnPosition(newPos);
+                if (hasPartitionSet && !field.isDeleted() && oldPos != null && oldPos > 0 && oldPartitionSet.contains(oldPos)) {
+                    remappedPartitionSet.add(newPos);
+                }
             }
+        }
+        if (hasPartitionSet) {
+            outputSchema.setPartitionSet(remappedPartitionSet);
         }
         outputSchema.setFields(reordered);
     }
