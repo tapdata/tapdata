@@ -83,10 +83,22 @@ public class ApiCallController extends BaseController {
                 filter.setWhere(where);
             }
             Object requestedAllPathId = where.get("allPathId");
-            if (requestedAllPathId instanceof String s) {
+            if (requestedAllPathId instanceof String s && org.apache.commons.lang3.StringUtils.isNotBlank(s)) {
                 if (!visibleModuleIds.contains(s)) {
                     return success(Page.empty());
                 }
+            } else if (requestedAllPathId instanceof java.util.Map<?, ?> reqMap
+                    && reqMap.get("$in") instanceof java.util.Collection<?> reqIds) {
+                List<String> allowed = reqIds.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(String::valueOf)
+                        .filter(visibleModuleIds::contains)
+                        .distinct()
+                        .toList();
+                if (allowed.isEmpty()) {
+                    return success(Page.empty());
+                }
+                where.put("allPathId", java.util.Map.of("$in", allowed));
             } else {
                 where.put("allPathId", java.util.Map.of("$in", visibleModuleIds));
             }

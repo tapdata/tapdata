@@ -1097,6 +1097,62 @@ class ApiCallServiceTest {
         }
     }
 
+    @Nested
+    @DisplayName("TAP-13390 allPathId filter and shared module findById")
+    class ApiCallPermissionFilterTest {
+
+        @Test
+        void findAppliesAllPathIdConstraintAndCombinesSafelyWithOrIdFilter() {
+            String visibleId = new ObjectId().toHexString();
+            String otherId = new ObjectId().toHexString();
+            Filter filter = parseFilter("{\"order\":\"createTime DESC\",\"limit\":20,\"skip\":0,\"where\":{\"or\":[{\"id\":{\"$regex\":\"" + otherId + "\"}}]}}");
+            filter.getWhere().put("allPathId", Map.of("$in", List.of(visibleId)));
+
+            org.mockito.ArgumentCaptor<Aggregation> aggCaptor = org.mockito.ArgumentCaptor.forClass(Aggregation.class);
+            when(mongoTemplate.aggregate(aggCaptor.capture(), anyString(), any(Class.class)))
+                    .thenReturn(new AggregationResults<>(List.of(Map.of("total", 0L)), new Document()));
+
+            Page<ApiCallDetailVo> page = apiCallService.find(filter);
+            assertEquals(0L, page.getTotal());
+
+            String aggJson = aggCaptor.getValue().toString();
+            assertTrue(aggJson.contains(visibleId), "aggregation $match must include visible allPathId constraint");
+            assertTrue(aggJson.contains(otherId), "aggregation $match must preserve user or-id filter without collision");
+        }
+
+        @Test
+        void findByIdUsesModulesDataPermissionContextForSharedViewer() {
+            com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+            when(helper.check(any(), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+            new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+
+            ObjectId moduleId = new ObjectId();
+            ApiCallEntity entity = new ApiCallEntity();
+            entity.setId(new ObjectId());
+            entity.setAllPathId(moduleId.toHexString());
+            entity.setReq_path("/api/v1/shared/orders");
+            entity.setSucceed(true);
+            when(mongoTemplate.findById("call-1", ApiCallEntity.class)).thenReturn(entity);
+
+            UserDetail sharedViewer = new UserDetail("shared-user", "cust-1", "shared-user", "pwd", List.of());
+            ModulesDto sharedModule = new ModulesDto();
+            sharedModule.setId(moduleId);
+            sharedModule.setName("Shared Orders API");
+            when(modulesService.findById(moduleId, sharedViewer)).thenReturn(sharedModule);
+
+            ApiCallDetailVo detail = apiCallService.findById("call-1", sharedViewer);
+            assertEquals("Shared Orders API", detail.getName());
+            assertEquals(moduleId.toHexString(), detail.getApiId());
+            assertEquals("/api/v1/shared/orders", detail.getApiPath());
+            verify(helper).check(
+                    org.mockito.ArgumentMatchers.eq(sharedViewer),
+                    org.mockito.ArgumentMatchers.eq(com.tapdata.tm.permissions.constants.DataPermissionMenuEnums.Modules),
+                    org.mockito.ArgumentMatchers.eq(com.tapdata.tm.permissions.constants.DataPermissionActionEnums.View),
+                    any(), any(), any(), any());
+        }
+    }
+
     public Filter parseFilter(String filterJson) {
         filterJson = BaseController.replaceLoopBack(filterJson);
         Filter filter = JsonUtil.parseJson(filterJson, Filter.class);

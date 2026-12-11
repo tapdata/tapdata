@@ -249,8 +249,27 @@ public class MeasureController extends BaseController {
                                                                      @RequestParam(required = false) Boolean skipErrorTable,
                                                                      @RequestParam(defaultValue = "1") Integer page,
                                                                      @RequestParam(defaultValue = "20") Integer size) {
-			UserDetail userDetail = getLoginUser();
-			return success(measurementServiceV2.querySyncStatic(new TableSyncStaticDto(taskRecordId, page, size,tableName, skipErrorTable), userDetail));
+        UserDetail userDetail = getLoginUser();
+        if (userDetail == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (!userDetail.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new BizException("NotAuthorized");
+            }
+            if (!objectAccessGuard.requireTaskViewByRecordId(userDetail, taskRecordId)) {
+                return success(new Page<>(0, java.util.Collections.emptyList()));
+            }
+        }
+        boolean wasFreeAuth = userDetail.isFreeAuth();
+        userDetail.setFreeAuth();
+        try {
+            return success(measurementServiceV2.querySyncStatic(new TableSyncStaticDto(taskRecordId, page, size, tableName, skipErrorTable), userDetail));
+        } finally {
+            if (!wasFreeAuth) {
+                userDetail.setAuth();
+            }
+        }
     }
 
     @Operation(summary = "表同步状态统计")

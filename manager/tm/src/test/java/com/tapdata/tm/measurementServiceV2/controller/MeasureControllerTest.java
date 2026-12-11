@@ -122,4 +122,46 @@ public class MeasureControllerTest {
         assertEquals(expected, resp.getData());
         verify(batchService).batch(eq(okReq), any());
     }
+
+    @Test
+    void testQuerySyncStaticChecksTaskRecordPermissionAndTemporarilyEnablesFreeAuth() {
+        MeasureController controller = spy(new MeasureController());
+        UserDetail sharedViewer = new UserDetail("u-shared", "cust-1", "u-shared", "pwd", java.util.List.of());
+        doReturn(sharedViewer).when(controller).getLoginUser();
+
+        ObjectAccessGuard guard = mock(ObjectAccessGuard.class);
+        MeasurementServiceV2 measurementService = mock(MeasurementServiceV2.class);
+        ReflectionTestUtils.setField(controller, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(controller, "measurementServiceV2", measurementService);
+
+        // 1. Unauthorized record rejected
+        doThrow(new BizException("NotAuthorized")).when(guard).requireTaskViewByRecordId(sharedViewer, "rec-secret");
+        BizException ex = assertThrows(BizException.class,
+                () -> controller.querySyncStatic("rec-secret", null, null, 1, 20));
+        assertEquals("NotAuthorized", ex.getErrorCode());
+        verify(measurementService, never()).querySyncStatic(any(), any());
+
+        // 2. Non-existent taskRecordId returns empty page without calling service
+        when(guard.requireTaskViewByRecordId(sharedViewer, "rec-missing")).thenReturn(false);
+        ResponseMessage<com.tapdata.tm.base.dto.Page<com.tapdata.tm.monitor.vo.TableSyncStaticVo>> missingResp =
+                controller.querySyncStatic("rec-missing", null, null, 1, 20);
+        assertEquals(0L, missingResp.getData().getTotal());
+        verify(measurementService, never()).querySyncStatic(any(), any());
+
+        // 3. Shared viewer authorized -> querySyncStatic sees freeAuth=true and controller restores auth afterwards
+        when(guard.requireTaskViewByRecordId(sharedViewer, "rec-shared")).thenReturn(true);
+        com.tapdata.tm.base.dto.Page<com.tapdata.tm.monitor.vo.TableSyncStaticVo> expectedPage =
+                new com.tapdata.tm.base.dto.Page<>(2L, java.util.List.of());
+        when(measurementService.querySyncStatic(any(), eq(sharedViewer))).thenAnswer(inv -> {
+            UserDetail ud = inv.getArgument(1);
+            Assertions.assertTrue(ud.isFreeAuth(), "freeAuth must be temporarily enabled after requireTaskViewByRecordId");
+            return expectedPage;
+        });
+
+        Assertions.assertFalse(sharedViewer.isFreeAuth());
+        ResponseMessage<com.tapdata.tm.base.dto.Page<com.tapdata.tm.monitor.vo.TableSyncStaticVo>> okResp =
+                controller.querySyncStatic("rec-shared", null, null, 1, 20);
+        assertEquals(2L, okResp.getData().getTotal());
+        Assertions.assertFalse(sharedViewer.isFreeAuth(), "freeAuth must be restored after querySyncStatic");
+    }
 }

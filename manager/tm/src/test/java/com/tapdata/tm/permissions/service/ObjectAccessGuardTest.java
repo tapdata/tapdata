@@ -264,4 +264,50 @@ class ObjectAccessGuardTest {
         org.bson.Document explicitDoc = queryCaptor.getValue().getQueryObject();
         assertEquals(Boolean.TRUE, explicitDoc.get("shareCache"));
     }
+
+    @Test
+    void requireTaskViewByRecordIdSupportsSharedViewerBlocksUnauthorizedAndHandlesMissing() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+
+        // Missing record returns false
+        when(taskService.findOne(any(Query.class))).thenReturn(null);
+        assertFalse(guard.requireTaskViewByRecordId(user, "missing-rec"));
+
+        // Shared viewer allowed via checkOfQuery
+        ObjectId sharedTaskId = new ObjectId();
+        TaskDto sharedTask = new TaskDto();
+        sharedTask.setId(sharedTaskId);
+        sharedTask.setUserId("owner-other");
+        sharedTask.setCustomId("cust-1");
+        sharedTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        sharedTask.setPermissionActions(Set.of("View"));
+        when(taskService.findOne(any(Query.class))).thenReturn(sharedTask);
+        when(taskService.dataPermissionFindById(eq(sharedTaskId), any(Field.class))).thenReturn(() -> sharedTask);
+        when(helper.checkOfQuery(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<TaskDto> sup = inv.getArgument(3);
+            TaskDto fetched = sup.get();
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> okSup = inv.getArgument(5);
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> failSup = inv.getArgument(6);
+            return fetched != null && fetched.getPermissionActions() != null && fetched.getPermissionActions().contains("View")
+                    ? okSup.get()
+                    : failSup.get();
+        });
+        assertTrue(guard.requireTaskViewByRecordId(user, "rec-shared"));
+
+        // Unauthorized non-owner rejected with NotAuthorized
+        ObjectId secretTaskId = new ObjectId();
+        TaskDto secretTask = new TaskDto();
+        secretTask.setId(secretTaskId);
+        secretTask.setUserId("owner-other");
+        secretTask.setCustomId("cust-1");
+        secretTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        when(taskService.findOne(any(Query.class))).thenReturn(secretTask);
+        when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
+        BizException ex = assertThrows(BizException.class, () -> guard.requireTaskViewByRecordId(user, "rec-secret"));
+        assertEquals("NotAuthorized", ex.getErrorCode());
+    }
 }

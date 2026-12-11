@@ -195,6 +195,30 @@ public class ObjectAccessGuard {
         return visible;
     }
 
+    /**
+     * 按 taskRecordId 定位任务并校验查看权限（兼容 owner 与角色共享 View 权用户）。
+     * 若 taskRecordId 对应任务不存在则返回 false，由调用方按空结果处理；无权则抛 NotAuthorized。
+     */
+    public boolean requireTaskViewByRecordId(UserDetail user, String taskRecordId) {
+        if (user == null) {
+            throw new BizException(NOT_AUTHORIZED);
+        }
+        if (user.isRoot() || StringUtils.isBlank(taskRecordId)) {
+            return true;
+        }
+        if (taskService == null) {
+            throw new BizException(NOT_AUTHORIZED);
+        }
+        Query q = Query.query(Criteria.where("taskRecordId").is(taskRecordId));
+        q.fields().include("_id");
+        TaskDto task = taskService.findOne(q);
+        if (task == null || task.getId() == null) {
+            return false;
+        }
+        requireTaskView(user, task.getId().toHexString());
+        return true;
+    }
+
     public void requireConnectionView(UserDetail user, String connectionId) {
         if (user == null) {
             throw new BizException(NOT_AUTHORIZED);
