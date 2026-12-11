@@ -243,6 +243,23 @@ class AgentProcessServiceImplTest {
     }
 
     @Test
+    void listShouldAcceptALowercaseStatusFilter() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        AgentProcessEntity running = entity("agent-running");
+        running.setStatus(AgentProcessStatus.RUNNING);
+        running.setStatusReportTime(System.currentTimeMillis());
+        when(repository.findAll(any(Query.class))).thenReturn(List.of(running));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+        AgentProcessQueryDto query = new AgentProcessQueryDto();
+        query.setStatus("running");
+
+        Page<com.tapdata.tm.proxyprocess.dto.AgentProcessDto> result = service.list(query);
+
+        assertEquals(1, result.getTotal());
+        assertEquals("agent-running", result.getItems().get(0).getAgentId());
+    }
+
+    @Test
     void listShouldFilterByProxyProcessId() {
         AgentProcessRepository repository = mock(AgentProcessRepository.class);
         String proxyProcessId = new ObjectId().toHexString();

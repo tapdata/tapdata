@@ -324,7 +324,9 @@ public class AgentProcessServiceImpl implements AgentProcessService {
          * ObjectId accepts upper-case hex while the DTO exposes the canonical lower-case form.
          */
         if (StringUtils.isNotBlank(queryDto.getStatus())) {
-            all.removeIf(item -> !queryDto.getStatus().equals(item.getStatus()));
+            /* reportStatus canonicalizes the stored status; accept the same casing on the filter. */
+            String status = queryDto.getStatus().toUpperCase(Locale.ROOT);
+            all.removeIf(item -> !status.equals(item.getStatus()));
         }
 
         String sortBy = StringUtils.defaultIfBlank(queryDto.getSortBy(), "lastRegisterTime");
