@@ -319,9 +319,10 @@ public class AgentProcessServiceImpl implements AgentProcessService {
                 ? repository.findOracleLogParserProjections(query)
                 : repository.findAll(query);
         entities.forEach(entity -> all.add(toDto(entity)));
-        if (StringUtils.isNotBlank(queryDto.getProxyProcessId())) {
-            all.removeIf(item -> !StringUtils.equals(queryDto.getProxyProcessId(), item.getProxyProcessId()));
-        }
+        /*
+         * proxyProcessId is already an _id criterion in the query above. Do not post-filter it:
+         * ObjectId accepts upper-case hex while the DTO exposes the canonical lower-case form.
+         */
         if (StringUtils.isNotBlank(queryDto.getStatus())) {
             all.removeIf(item -> !queryDto.getStatus().equals(item.getStatus()));
         }

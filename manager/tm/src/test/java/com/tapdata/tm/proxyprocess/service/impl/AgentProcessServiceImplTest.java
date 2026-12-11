@@ -12,6 +12,8 @@ import com.tapdata.tm.proxyprocess.service.auth.AgentCredentialService;
 import com.tapdata.tm.base.dto.Page;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.data.mongodb.core.query.Query;
 
 import java.util.Date;
 import java.util.List;
@@ -246,14 +248,32 @@ class AgentProcessServiceImplTest {
         String proxyProcessId = new ObjectId().toHexString();
         AgentProcessEntity target = entity("agent-target");
         target.setId(new ObjectId(proxyProcessId));
-        AgentProcessEntity other = entity("agent-other");
-        other.setId(new ObjectId());
-        when(repository.findAll(any(org.springframework.data.mongodb.core.query.Query.class)))
-                .thenReturn(List.of(target, other));
+        when(repository.findAll(any(Query.class))).thenReturn(List.of(target));
         AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
 
         AgentProcessQueryDto query = new AgentProcessQueryDto();
         query.setProxyProcessId(proxyProcessId);
+
+        Page<com.tapdata.tm.proxyprocess.dto.AgentProcessDto> result = service.list(query);
+
+        assertEquals(1, result.getTotal());
+        assertEquals("agent-target", result.getItems().get(0).getAgentId());
+        ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+        verify(repository).findAll(queryCaptor.capture());
+        assertEquals(new ObjectId(proxyProcessId), queryCaptor.getValue().getQueryObject().get("_id"));
+    }
+
+    @Test
+    void listShouldAcceptAnUppercaseProxyProcessId() {
+        AgentProcessRepository repository = mock(AgentProcessRepository.class);
+        String proxyProcessId = new ObjectId().toHexString();
+        AgentProcessEntity target = entity("agent-target");
+        target.setId(new ObjectId(proxyProcessId));
+        when(repository.findAll(any(Query.class))).thenReturn(List.of(target));
+        AgentProcessServiceImpl service = new AgentProcessServiceImpl(repository);
+
+        AgentProcessQueryDto query = new AgentProcessQueryDto();
+        query.setProxyProcessId(proxyProcessId.toUpperCase());
 
         Page<com.tapdata.tm.proxyprocess.dto.AgentProcessDto> result = service.list(query);
 
