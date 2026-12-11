@@ -464,18 +464,8 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 		Node<?> node = getNode();
 		List<FieldProcessorNode.Operation> operations = node instanceof FieldProcessorNode
 				? ((FieldProcessorNode) node).getOperations() : null;
-		boolean hasTemporalConversion = tapdataEvent.getTapEvent() instanceof TapRecordEvent
-				&& CollectionUtils.isNotEmpty(operations)
-				&& operations.stream().anyMatch(operation -> "CONVERT".equals(operation.getOp())
-						&& isTemporalConversionOperand(operation.getOperand()));
 		if (null == transformToTapValueResult || transformToTapValueResult.isEmpty()) {
-			if (!hasTemporalConversion) {
-				return;
-			}
-			transformToTapValueResult = TransformToTapValueResult.create()
-					.beforeTransformedToTapValueFieldNames(new HashSet<>())
-					.afterTransformedToTapValueFieldNames(new HashSet<>());
-			tapdataEvent.setTransformToTapValueResult(transformToTapValueResult);
+			return;
 		}
 		if (null != fieldRenameProcessorNode && null != capitalized) {
 			Set<String> beforeTransformedToTapValueFieldNames = transformToTapValueResult.getBeforeTransformedToTapValueFieldNames();

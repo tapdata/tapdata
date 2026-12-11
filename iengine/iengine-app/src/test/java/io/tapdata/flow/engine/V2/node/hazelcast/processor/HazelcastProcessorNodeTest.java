@@ -468,38 +468,40 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		}
 
 		@Test
-		@DisplayName("没有源 codec 标记时为 DateOnly/TimeOnly/旧 Date 输出创建 before/after 解码标记")
-		void addsTemporalConversionFieldsWhenSourceHasNoCodecMarkers() {
+		@DisplayName("CDC 更新事件没有源 codec 标记时保持默认全字段解码路径")
+		void doesNotCreatePartialCodecMarkersForCdcUpdateWithoutSourceResult() {
 			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
-			node.setOperations(List.of(conversion("date", "DateOnly"), conversion("time", "TimeOnly"), conversion("legacy", "Date")));
+			node.setOperations(List.of(conversion("date", "DateOnly")));
 			when(dataProcessorContext.getNode()).thenReturn((Node) node);
+			Map<String, Object> before = new HashMap<>();
+			before.put("date", new TapDateValue(new DateTime(LocalDateTime.of(2024, 2, 29, 0, 0))));
+			before.put("name", new TapDateTimeValue(new DateTime(LocalDateTime.of(2024, 2, 29, 9, 5, 1))));
+			Map<String, Object> after = new HashMap<>();
+			after.put("date", new TapDateValue(new DateTime(LocalDateTime.of(2024, 3, 1, 0, 0))));
+			after.put("name", new TapDateTimeValue(new DateTime(LocalDateTime.of(2024, 3, 1, 9, 5, 1))));
 			TapdataEvent tapdataEvent = new TapdataEvent();
-			tapdataEvent.setTapEvent(TapInsertRecordEvent.create());
+			tapdataEvent.setTapEvent(TapUpdateRecordEvent.create().before(before).after(after));
 
 			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
 
-			TransformToTapValueResult result = tapdataEvent.getTransformToTapValueResult();
-			assertNotNull(result);
-			Set<String> expected = Set.of("date", "time", "legacy");
-			assertEquals(expected, result.getBeforeTransformedToTapValueFieldNames());
-			assertEquals(expected, result.getAfterTransformedToTapValueFieldNames());
+			assertNull(tapdataEvent.getTransformToTapValueResult());
 		}
 
 		@Test
-		@DisplayName("没有源 codec 标记时仅旧 Date 转换也会创建 before/after 解码标记")
-		void addsLegacyDateConversionFieldWhenSourceHasNoCodecMarkers() {
+		@DisplayName("源 codec 结果为空时不将其改成只含转换字段的部分解码列表")
+		void keepsEmptySourceResultForTemporalConversion() {
 			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
-			node.setOperations(List.of(conversion("legacy", "Date")));
+			node.setOperations(List.of(conversion("date", "DateOnly")));
 			when(dataProcessorContext.getNode()).thenReturn((Node) node);
 			TapdataEvent tapdataEvent = new TapdataEvent();
-			tapdataEvent.setTapEvent(TapInsertRecordEvent.create());
+			tapdataEvent.setTapEvent(TapUpdateRecordEvent.create());
+			TransformToTapValueResult sourceResult = TransformToTapValueResult.create();
+			tapdataEvent.setTransformToTapValueResult(sourceResult);
 
 			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
 
-			TransformToTapValueResult result = tapdataEvent.getTransformToTapValueResult();
-			assertNotNull(result);
-			assertEquals(Set.of("legacy"), result.getBeforeTransformedToTapValueFieldNames());
-			assertEquals(Set.of("legacy"), result.getAfterTransformedToTapValueFieldNames());
+			assertSame(sourceResult, tapdataEvent.getTransformToTapValueResult());
+			assertTrue(sourceResult.isEmpty());
 		}
 
 		@Test
