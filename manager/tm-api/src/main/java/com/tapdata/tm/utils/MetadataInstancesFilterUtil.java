@@ -42,6 +42,12 @@ public class MetadataInstancesFilterUtil {
         return realMetadata;
     }
 
+    /** Source model fields used by expression, key, view and partition selection. */
+    public static String[] tableSelectionProjection() {
+        return new String[]{"original_name", "meta_type", "name", "fields.primaryKey", "indices.unique",
+                "partitionInfo", "partitionMasterTableId"};
+    }
+
     public static boolean isExpressionSelection(DatabaseNode sourceNode) {
         return "expression".equals(sourceNode.getMigrateTableSelectType());
     }

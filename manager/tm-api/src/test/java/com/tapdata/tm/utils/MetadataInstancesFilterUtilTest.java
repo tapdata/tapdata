@@ -72,6 +72,8 @@ public class MetadataInstancesFilterUtilTest {
                 node.setSyncSourcePartitionTableEnable(partition);
                 Assertions.assertEquals(MetadataInstancesFilterUtil.getSelectedOriginalNames(full, node),
                         MetadataInstancesFilterUtil.getSelectedOriginalNames(projected, node), mode.name() + "/" + partition);
+                Assertions.assertEquals(MetadataInstancesFilterUtil.countFilteredOriginalNames(full, node),
+                        MetadataInstancesFilterUtil.countFilteredOriginalNames(projected, node), mode.name() + "/" + partition);
             }
         }
     }

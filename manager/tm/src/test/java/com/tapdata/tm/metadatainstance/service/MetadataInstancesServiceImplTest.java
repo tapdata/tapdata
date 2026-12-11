@@ -3,11 +3,13 @@ package com.tapdata.tm.metadatainstance.service;
 import cn.hutool.core.bean.BeanUtil;
 import com.google.common.collect.Lists;
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.client.MongoClient;
 import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.Where;
 import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
@@ -87,6 +89,7 @@ import org.mockito.Mockito;
 import org.mockito.internal.verification.Times;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import org.springframework.data.mongodb.core.aggregation.Aggregation;
 import org.springframework.data.mongodb.core.aggregation.AggregationResults;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -96,6 +99,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Pattern;
 
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.junit.jupiter.api.Assertions.*;
@@ -1259,29 +1263,70 @@ public class MetadataInstancesServiceImplTest {
 
 	@Nested
 	class FindSourceSchemaBySourceIdTest {
-		private String sourceId;
-		private List<String> tableNames;
-		private String fields;
-
 		@Test
-		@DisplayName("test findSourceSchemaBySourceId method when tableName is empty and fields is null")
-		void test1() {
-			sourceId = "111";
-			tableNames = new ArrayList<>();
-			fields = "test";
-			metadataInstancesService.findSourceSchemaBySourceId(sourceId, tableNames, userDetail, fields);
-			verify(metadataInstancesService).findAllDto(any(Query.class), any(UserDetail.class));
+		void requestedFieldsReachRepository() {
+			metadataInstancesService.findSourceSchemaBySourceId("source-1", List.of("orders"), userDetail, "test_field");
+
+			Query query = captureSourceQuery();
+			assertEquals(new Document("test_field", 1), query.getFieldsObject());
+			assertEquals(new Document("$in", List.of("orders")), query.getQueryObject().get("original_name"));
 		}
 
 		@Test
-		@DisplayName("test findSourceSchemaBySourceId method normal")
-		void test2() {
-			sourceId = "111";
-			tableNames = new ArrayList<>();
-			tableNames.add("test");
-			fields = "test_field";
-			metadataInstancesService.findSourceSchemaBySourceId(sourceId, tableNames, userDetail, fields);
-			verify(metadataInstancesService).findAllDto(any(Query.class), any(UserDetail.class));
+		void omittedFieldsKeepFullModel() {
+			metadataInstancesService.findSourceSchemaBySourceId("source-1", List.of(), userDetail);
+
+			Query query = captureSourceQuery();
+			assertTrue(query.getFieldsObject().isEmpty());
+			assertFalse(query.getQueryObject().containsKey("original_name"));
+		}
+
+		@Test
+		void caseInsensitiveLookupPassesProjectionAndMatchesLiteralName() {
+			metadataInstancesService.findSourceSchemaBySourceIdIgnoreCase(
+					"source-1", List.of("Orders.v2"), userDetail, "fields", "source._id");
+
+			Query query = captureSourceQuery();
+			assertEquals(new Document("fields", 1).append("source._id", 1), query.getFieldsObject());
+			Document names = query.getQueryObject().get("original_name", Document.class);
+			Pattern pattern = names.getList("$in", Pattern.class).get(0);
+			assertTrue(pattern.matcher("orders.V2").matches());
+			assertFalse(pattern.matcher("orders-v2").matches());
+		}
+
+		@Test
+		void projectedLookupKeepsTenantAndUserCriteriaAtMongoTemplate() {
+			Object previousFactory = ReflectionTestUtils.getField(BaseRepository.class, "repositoryFactory");
+			ReflectionTestUtils.setField(BaseRepository.class, "repositoryFactory", null);
+			try {
+				MongoClient client = mock(MongoClient.class);
+				MongoTemplate mongo = spy(new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, "test")));
+				MetadataInstancesServiceImpl service = new MetadataInstancesServiceImpl(new MetadataInstancesRepository(mongo));
+				when(userDetail.getCustomerId()).thenReturn("tenant-1");
+				when(userDetail.getUserId()).thenReturn("user-1");
+				doReturn(List.of()).when(mongo).find(any(Query.class), eq(MetadataInstancesEntity.class), anyString());
+
+				service.findSourceSchemaBySourceId("source-1", List.of("orders"), userDetail);
+				service.findSourceSchemaBySourceId("source-1", List.of("orders"), userDetail, "fields", "source._id");
+
+				ArgumentCaptor<Query> queries = ArgumentCaptor.forClass(Query.class);
+				verify(mongo, times(2)).find(queries.capture(), eq(MetadataInstancesEntity.class), anyString());
+				Query full = queries.getAllValues().get(0);
+				Query projected = queries.getAllValues().get(1);
+				assertEquals(full.getQueryObject(), projected.getQueryObject());
+				assertEquals("tenant-1", projected.getQueryObject().get("customId"));
+				assertEquals("user-1", projected.getQueryObject().get("user_id"));
+				assertTrue(full.getFieldsObject().isEmpty());
+				assertEquals(new Document("fields", 1).append("source._id", 1), projected.getFieldsObject());
+			} finally {
+				ReflectionTestUtils.setField(BaseRepository.class, "repositoryFactory", previousFactory);
+			}
+		}
+
+		private Query captureSourceQuery() {
+			ArgumentCaptor<Query> captor = ArgumentCaptor.forClass(Query.class);
+			verify(metadataInstancesRepository).findAll(captor.capture(), same(userDetail));
+			return captor.getValue();
 		}
 	}
 
