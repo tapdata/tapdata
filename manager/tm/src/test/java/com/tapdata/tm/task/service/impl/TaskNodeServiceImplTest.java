@@ -160,7 +160,7 @@ class TaskNodeServiceImplTest {
             MetadataInstancesDto metadataInstancesDto2 = new MetadataInstancesDto();
             metadataInstancesDto2.setOriginalName("test2");
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemasForStart(any(), any(), any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(2,result.size());
         }
@@ -176,7 +176,7 @@ class TaskNodeServiceImplTest {
             MetadataInstancesDto metadataInstancesDto2 = new MetadataInstancesDto();
             metadataInstancesDto2.setOriginalName("test2");
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemasForStart(any(), any(), any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(0,result.size());
         }
@@ -200,7 +200,7 @@ class TaskNodeServiceImplTest {
             metadataInstancesDto2.setOriginalName("test2");
             metadataInstancesDto2.setFields(Arrays.asList(field2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemasForStart(any(), any(), any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(1,result.size());
         }
@@ -230,7 +230,7 @@ class TaskNodeServiceImplTest {
             index2.setUnique(false);
             metadataInstancesDto2.setIndices(Arrays.asList(index2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemasForStart(any(), any(), any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(1,result.size());
         }
@@ -253,7 +253,7 @@ class TaskNodeServiceImplTest {
             metadataInstancesDto2.setOriginalName("test2");
             metadataInstancesDto2.setFields(Arrays.asList(field2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemasForStart(any(), any(), any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(2,result.size());
         }
