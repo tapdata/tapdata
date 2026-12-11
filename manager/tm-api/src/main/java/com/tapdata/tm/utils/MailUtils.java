@@ -1,7 +1,6 @@
 package com.tapdata.tm.utils;
 
 
-import com.alibaba.fastjson.JSON;
 import com.tapdata.tm.Settings.constant.CategoryEnum;
 import com.tapdata.tm.Settings.constant.KeyEnum;
 import com.tapdata.tm.Settings.dto.MailAccountDto;
@@ -454,7 +453,7 @@ public class MailUtils {
 
         boolean flag = true;
         if (StringUtils.isAnyBlank(parms.getHost(), parms.getFrom(),parms.getUser(), parms.getPass()) || CollectionUtils.isEmpty(adressees)) {
-            log.error("mail account info empty, params:{}", JSON.toJSONString(parms));
+            log.error("mail account configuration is incomplete");
             return new TestResponseDto(false,"Please check your configuration, mail account information cannot be empty.");
         } else {
             title = addTitlePrefix(title);
