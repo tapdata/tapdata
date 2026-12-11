@@ -1,5 +1,6 @@
 package com.tapdata.tm.metadatainstance.service;
 
+import com.tapdata.tm.config.security.SimpleGrantedAuthority;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
 import com.tapdata.tm.metadatainstance.repository.MetadataInstancesRepository;
@@ -14,7 +15,6 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.convert.MongoConverter;
 import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
 import org.springframework.data.mongodb.core.query.Query;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
 import java.util.List;
 
@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
@@ -45,7 +46,7 @@ class MetadataSourceProjectionIT {
         MongoMappingContext mappingContext = new MongoMappingContext();
         mappingContext.afterPropertiesSet();
         when(mongo.getConverter()).thenReturn(converter);
-        when(converter.getMappingContext()).thenReturn(mappingContext);
+        doReturn(mappingContext).when(converter).getMappingContext();
         MetadataInstancesService service = new MetadataInstancesServiceImpl(new MetadataInstancesRepository(mongo));
         List<SimpleGrantedAuthority> roles = mode == UserMode.ADMIN
                 ? List.of(new SimpleGrantedAuthority("ADMIN")) : List.of();
