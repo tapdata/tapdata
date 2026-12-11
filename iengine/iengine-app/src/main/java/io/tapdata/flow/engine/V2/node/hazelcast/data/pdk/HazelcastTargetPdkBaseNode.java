@@ -437,6 +437,14 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
         return super.isRunning();
     }
 
+    /**
+     * Whether this target node has entered close and must not advance checkpoints
+     * for writes that may have been skipped. Subclasses that track a close flag override this.
+     */
+    protected boolean isClosed() {
+        return false;
+    }
+
     @Override
     protected void doInitWithDisableNode(@NotNull Context context) throws TapCodeException {
         queueConsumerThreadPool.submitSync(() -> {
@@ -1299,7 +1307,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                 processShareLog(tapdataShareLogEvents);
             }
 
-            flushOffsetByTapdataEventForNoConcurrent(lastTapdataEvent);
+            if (!isClosed()) {
+                flushOffsetByTapdataEventForNoConcurrent(lastTapdataEvent);
+            }
         } catch (Throwable throwable) {
             Throwable matched = CommonUtils.matchThrowable(throwable, TapCodeException.class);
             if (null != matched) {
@@ -1627,7 +1637,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             snapshotOrderController.finish(srcNode);
             snapshotOrderController.flush();
         }
-        flushOffsetByTapdataEventForNoConcurrent(new AtomicReference<>(tapdataEvent));
+        if (!isClosed()) {
+            flushOffsetByTapdataEventForNoConcurrent(new AtomicReference<>(tapdataEvent));
+        }
 
         String sourceTableName = tapdataEvent.getSourceTableName();
         executeAspect(new SnapshotWriteTableCompleteAspect()
@@ -2321,9 +2333,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                 }, TAG);
             }
 			CommonUtils.ignoreAnyError(() -> exactlyOnceCache.close(), TAG);
-            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.initialPartitionConcurrentProcessor).ifPresent(PartitionConcurrentProcessor::forceStop), TAG);
-            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.cdcPartitionConcurrentProcessor).ifPresent(PartitionConcurrentProcessor::forceStop), TAG);
-            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.queueConsumerThreadPool).ifPresent(ExecutorService::shutdownNow), TAG);
+            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.initialPartitionConcurrentProcessor).ifPresent(processor -> processor.stopAndAwaitRunningTasks(60L, TimeUnit.SECONDS)), TAG);
+            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.cdcPartitionConcurrentProcessor).ifPresent(processor -> processor.stopAndAwaitRunningTasks(60L, TimeUnit.SECONDS)), TAG);
+            CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.queueConsumerThreadPool).ifPresent(executorService -> ExecutorUtil.shutdown(executorService, 60L, TimeUnit.SECONDS)), TAG);
             CommonUtils.ignoreAnyError(() -> Optional.ofNullable(this.dynamicAdjustQueueLock).ifPresent(l -> {
                 synchronized (l) {
                     l.notifyAll();
