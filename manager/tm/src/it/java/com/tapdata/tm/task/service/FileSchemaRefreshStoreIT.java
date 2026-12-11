@@ -1,0 +1,219 @@
+package com.tapdata.tm.task.service;
+
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.schema.Field;
+import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.task.entity.TaskCollectionObj;
+import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.data.mongodb.core.MongoTemplate;
+
+import java.time.Instant;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.data.mongodb.core.query.Criteria.where;
+import static org.springframework.data.mongodb.core.query.Query.query;
+import static org.springframework.data.mongodb.core.query.Update.update;
+
+@Timeout(30)
+@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
+class FileSchemaRefreshStoreIT {
+    private MongoClient client;
+    private MongoTemplate mongo;
+    private FileSchemaRefreshStore store;
+
+    @BeforeEach
+    void setUp() {
+        client = MongoClients.create(System.getProperty("audit.it.mongoUri"));
+        mongo = new MongoTemplate(client, "file_model_refresh_" + UUID.randomUUID().toString().replace("-", ""));
+        store = new FileSchemaRefreshStore(mongo);
+    }
+
+    @AfterEach
+    void tearDown() {
+        mongo.getDb().drop();
+        client.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"xlsx", "csv"})
+    void simultaneousRequestsWithTheSameConnectionAndModelKeepTheirOwnFields(String extension) throws Exception {
+        TaskDto first = task();
+        TaskDto second = task();
+        TableNode firstNode = node("A." + extension);
+        TableNode secondNode = node("B." + extension);
+        Operation firstOperation = pending(first, firstNode);
+        Operation secondOperation = pending(second, secondNode);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var barrier = new CyclicBarrier(2);
+            var a = pool.submit(() -> {
+                barrier.await();
+                refresh(firstOperation, "1001", "first_only");
+                return null;
+            });
+            var b = pool.submit(() -> {
+                barrier.await();
+                refresh(secondOperation, "1001", "second_only");
+                return null;
+            });
+            a.get();
+            b.get();
+        } finally {
+            pool.shutdownNow();
+        }
+
+        FileSchemaRefreshStore reopened = new FileSchemaRefreshStore(mongo);
+        assertThat(reopened.findByTransform(first.getId(), "1001").getId()).isEqualTo(firstOperation.getId());
+        assertThat(reopened.findByTransform(second.getId(), "1001").getId()).isEqualTo(secondOperation.getId());
+        assertThat(reopened.published(first.getId(), firstNode).getModel().getFields().get(0).getFieldName()).isEqualTo("first_only");
+        assertThat(reopened.published(second.getId(), secondNode).getModel().getFields().get(0).getFieldName()).isEqualTo("second_only");
+        assertThat(reopened.published(first.getId(), secondNode)).isNull();
+        assertThat(fields(first.getId())).isEqualTo("first_only");
+        assertThat(fields(second.getId())).isEqualTo("second_only");
+    }
+
+    @Test
+    void oldAutosaveResultCannotCompleteOrOverwriteTheRefresh() {
+        TaskDto task = task();
+        TableNode node = node("A.xlsx");
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        Operation refresh = pending(task, node);
+        assertThat(store.begin(refresh, "1002", model("fresh"))).isTrue();
+        refresh.setTransformId("1002");
+
+        store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "wrong"));
+        assertThat(store.find(refresh.getId()).getState()).isEqualTo("RUNNING");
+        assertThat(fields(task.getId())).isEqualTo("old");
+        assertThat(store.beginOrdinaryTransform(task, "1003")).isFalse();
+
+        assertThat(store.publish(refresh, () -> {
+            setFields(task.getId(), "fresh");
+            return model("fresh");
+        })).isTrue();
+        store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "wrong"));
+        assertThat(fields(task.getId())).isEqualTo("fresh");
+        assertThat(store.find(refresh.getId()).getState()).isEqualTo("SUCCEEDED");
+        refresh(pending(task, node), "1003", "newer");
+        assertThat(fields(task.getId())).isEqualTo("newer");
+        assertThat(store.find(refresh.getId()).getPublishedModel().getFields().get(0).getFieldName()).isEqualTo("fresh");
+    }
+
+    @Test
+    void ordinaryTransformPublishesOnlyForItsSavedEditVersion() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "saved"));
+        assertThat(fields(task.getId())).isEqualTo("saved");
+
+        task.setTransformUuid("1001");
+        assertThat(store.beginOrdinaryTransform(task, "1002")).isTrue();
+        mongo.updateFirst(query(where("_id").is(task.getId())), update("editVersion", "edit-2"),
+                TaskCollectionObj.class);
+        store.publishOrdinary(task.getId(), "1002", () -> setFields(task.getId(), "wrong"));
+        assertThat(fields(task.getId())).isEqualTo("saved");
+    }
+
+    @Test
+    void failedDiscoveryEmptyModelAndFailedPublicationKeepPersistedFields() {
+        TaskDto task = task();
+        TableNode node = node("A.xlsx");
+        refresh(pending(task, node), "1001", "published");
+        for (String reason : List.of("DISCOVERY_FAILED", "EMPTY_MODEL")) {
+            Operation operation = pending(task, node);
+            store.stopDiscovery(operation, "FAILED", reason);
+            assertThat(store.find(operation.getId()).getErrorCode()).isEqualTo(reason);
+            assertThat(fields(task.getId())).isEqualTo("published");
+        }
+
+        Operation operation = pending(task, node);
+        assertThat(store.begin(operation, "1002", model("wrong"))).isTrue();
+        operation.setTransformId("1002");
+        assertThatThrownBy(() -> store.publish(operation, () -> {
+            setFields(task.getId(), "wrong");
+            throw new IllegalStateException("controlled publication failure");
+        })).isInstanceOf(IllegalStateException.class);
+        store.stop(operation, "FAILED", "TRANSFORM_FAILED");
+
+        FileSchemaRefreshStore reopened = new FileSchemaRefreshStore(mongo);
+        assertThat(reopened.find(operation.getId()).getState()).isEqualTo("FAILED");
+        assertThat(reopened.published(task.getId(), node).getModel().getFields().get(0).getFieldName()).isEqualTo("published");
+        assertThat(fields(task.getId())).isEqualTo("published");
+    }
+
+    private void refresh(Operation operation, String transformId, String field) {
+        assertThat(store.begin(operation, transformId, model(field))).isTrue();
+        operation.setTransformId(transformId);
+        assertThat(store.publish(operation, () -> {
+            setFields(operation.getTaskId(), field);
+            return model(field);
+        })).isTrue();
+    }
+
+    private TaskDto task() {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setEditVersion("edit-1");
+        mongo.insert(new Document("_id", task.getId()).append("editVersion", "edit-1"),
+                mongo.getCollectionName(TaskCollectionObj.class));
+        mongo.insert(new Document("_id", task.getId()).append("field", "old"), "TestNodeModel");
+        return task;
+    }
+
+    private void setFields(ObjectId taskId, String value) {
+        mongo.updateFirst(query(where("_id").is(taskId)), update("field", value), "TestNodeModel");
+    }
+
+    private String fields(ObjectId id) {
+        return mongo.findById(id, Document.class, "TestNodeModel").getString("field");
+    }
+
+    private static TableNode node(String file) {
+        TableNode node = new TableNode();
+        node.setId("source");
+        node.setConnectionId("connection");
+        node.setTableName("same_model");
+        node.setNodeConfig(Map.of("includePattern", file));
+        return node;
+    }
+
+    private static MetadataInstancesDto model(String name) {
+        MetadataInstancesDto model = new MetadataInstancesDto();
+        model.setName("same_model");
+        Field field = new Field();
+        field.setFieldName(name);
+        model.setFields(List.of(field));
+        return model;
+    }
+
+    private Operation pending(TaskDto task, TableNode node) {
+        Operation operation = new Operation();
+        operation.setId(UUID.randomUUID().toString());
+        operation.setTaskId(task.getId());
+        operation.setNodeId(node.getId());
+        operation.setRequestId(operation.getId());
+        operation.setEditVersion(task.getEditVersion());
+        operation.setInputFingerprint(FileSchemaRefreshStore.inputFingerprint(node));
+        operation.setState("PENDING");
+        operation.setDeadline(Date.from(Instant.now().plusSeconds(60)));
+        return store.insert(operation);
+    }
+}
