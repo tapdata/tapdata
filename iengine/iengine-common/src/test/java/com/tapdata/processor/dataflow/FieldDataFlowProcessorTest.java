@@ -1,8 +1,10 @@
 package com.tapdata.processor.dataflow;
 
+import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.entity.FieldProcess;
 import com.tapdata.entity.FieldScript;
 import com.tapdata.entity.MessageEntity;
+import com.tapdata.entity.dataflow.Stage;
 import com.tapdata.processor.ScriptUtil;
 import com.tapdata.processor.constant.JSEngineEnum;
 import lombok.SneakyThrows;
@@ -11,6 +13,8 @@ import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.internal.verification.Times;
@@ -22,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.*;
 
 public class FieldDataFlowProcessorTest {
@@ -30,6 +35,36 @@ public class FieldDataFlowProcessorTest {
     void beforeEach(){
         fieldDataFlowProcessor = mock(FieldDataFlowProcessor.class);
     }
+
+    @ParameterizedTest
+    @CsvSource({
+            "2023-02-29, 23:59:59, false, true",
+            "2024-02-29, 24:00:00, false, true",
+            "2024-02-29, 23:59:59, false, false",
+            "2024-02-29, 23:59:59, true, true"
+    })
+    void propagatesIllegalDatesFromFieldConversions(String date, String time, boolean inputFlag, boolean outputFlag) throws Exception {
+        FieldProcess dateConversion = new FieldProcess();
+        dateConversion.setField("date");
+        dateConversion.setOp("CONVERT");
+        dateConversion.setOperand("DateOnly");
+        FieldProcess timeConversion = new FieldProcess();
+        timeConversion.setField("time");
+        timeConversion.setOp("CONVERT");
+        timeConversion.setOperand("TimeOnly");
+        Stage stage = new Stage();
+        stage.setOperations(new ArrayList<>(List.of(dateConversion, timeConversion)));
+        FieldDataFlowProcessor processor = new FieldDataFlowProcessor();
+        processor.initialize(mock(ProcessorContext.class), stage);
+        MessageEntity message = new MessageEntity();
+        message.setOp(ConnectorConstant.MESSAGE_OPERATION_UPDATE);
+        message.setBefore(new HashMap<>(Map.of("date", date)));
+        message.setAfter(new HashMap<>(Map.of("time", time)));
+        message.setContainsIllegalDate(inputFlag);
+
+        assertEquals(outputFlag, processor.process(message).isContainsIllegalDate());
+    }
+
     @Nested
     class processTest{
         private MessageEntity message;
