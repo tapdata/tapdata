@@ -464,7 +464,9 @@ public class HazelcastProcessorNode extends HazelcastProcessorBaseNode {
 		Node<?> node = getNode();
 		List<FieldProcessorNode.Operation> operations = node instanceof FieldProcessorNode
 				? ((FieldProcessorNode) node).getOperations() : null;
-		if (null == transformToTapValueResult || transformToTapValueResult.isEmpty()) {
+		if (null == transformToTapValueResult) {
+			// 上游没有 codec 结果时保持 CDC 的全字段解码路径；空结果不能直接返回，
+			// 否则本节点 CONVERT 出的 DateOnly/TimeOnly 不会登记到目标解码集合。
 			return;
 		}
 		if (null != fieldRenameProcessorNode && null != capitalized) {

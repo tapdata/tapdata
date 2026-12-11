@@ -488,10 +488,41 @@ class HazelcastProcessorNodeTest extends BaseTaskTest {
 		}
 
 		@Test
-		@DisplayName("源 codec 结果为空时不将其改成只含转换字段的部分解码列表")
-		void keepsEmptySourceResultForTemporalConversion() {
+		@DisplayName("源 codec 结果为空时登记 temporal CONVERT 字段，目标仍解码转换值")
+		void registersTemporalConversionInEmptySourceResult() {
 			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
 			node.setOperations(List.of(conversion("date", "DateOnly")));
+			when(dataProcessorContext.getNode()).thenReturn((Node) node);
+			TapInsertRecordEvent insert = TapInsertRecordEvent.create().after(new LinkedHashMap<>(Map.of(
+					"date", new TapDateValue(new DateTime(LocalDateTime.of(2026, 12, 8, 0, 0))),
+					"name", "value")));
+			TapdataEvent tapdataEvent = new TapdataEvent();
+			tapdataEvent.setTapEvent(insert);
+			TransformToTapValueResult sourceResult = TransformToTapValueResult.create();
+			tapdataEvent.setTransformToTapValueResult(sourceResult);
+
+			hazelcastProcessorNode.handleTransformToTapValueResult(tapdataEvent);
+
+			assertSame(sourceResult, tapdataEvent.getTransformToTapValueResult());
+			assertEquals(Set.of("date"), sourceResult.getBeforeTransformedToTapValueFieldNames());
+			assertEquals(Set.of("date"), sourceResult.getAfterTransformedToTapValueFieldNames());
+			TapTable table = new TapTable("table");
+			table.add(new TapField("date", "date").tapType(new TapDate()));
+			TapCodecsRegistry registry = TapCodecsRegistry.create()
+					.registerFromTapValue(TapDateValue.class, value -> value.getValue().toLocalDateTime().toLocalDate());
+			TapCodecsFilterManagerSchemaEnforced codecs = new TapCodecsFilterManagerSchemaEnforced(registry);
+			Map<String, Object> after = insert.getAfter();
+			codecs.transformFromTapValueMap(after, table.getNameFieldMap(), table.getNameFieldMap(),
+					sourceResult.getAfterTransformedToTapValueFieldNames());
+			assertInstanceOf(java.time.LocalDate.class, after.get("date"));
+			assertEquals("value", after.get("name"));
+		}
+
+		@Test
+		@DisplayName("源 codec 结果为空且没有 temporal CONVERT 时保持原结果")
+		void keepsEmptySourceResultWithoutTemporalConversion() {
+			FieldModTypeProcessorNode node = new FieldModTypeProcessorNode();
+			node.setOperations(List.of(conversion("name", "String")));
 			when(dataProcessorContext.getNode()).thenReturn((Node) node);
 			TapdataEvent tapdataEvent = new TapdataEvent();
 			tapdataEvent.setTapEvent(TapUpdateRecordEvent.create());
