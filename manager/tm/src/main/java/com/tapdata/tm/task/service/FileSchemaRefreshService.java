@@ -1,0 +1,226 @@
+package com.tapdata.tm.task.service;
+
+import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.schema.bean.SourceDto;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.config.component.ProductComponent;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
+import com.tapdata.tm.worker.dto.WorkerExpireDto;
+import com.tapdata.tm.worker.service.WorkerService;
+import io.tapdata.entity.utils.InstanceFactory;
+import io.tapdata.modules.api.net.service.EngineMessageExecutionService;
+import io.tapdata.pdk.apis.entity.message.ServiceCaller;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+
+@Service
+@Slf4j
+public class FileSchemaRefreshService {
+    private final FileSchemaRefreshStore store;
+    private final TransformSchemaService transforms;
+    private final TaskService tasks;
+    private final ProductComponent product;
+    private final WorkerService workers;
+
+    public FileSchemaRefreshService(FileSchemaRefreshStore store, TransformSchemaService transforms,
+                                    TaskService tasks, ProductComponent product, WorkerService workers) {
+        this.store = store;
+        this.transforms = transforms;
+        this.tasks = tasks;
+        this.product = product;
+        this.workers = workers;
+    }
+
+    public static final class RefreshRequestException extends ResponseStatusException {
+        public RefreshRequestException(HttpStatus status, String errorCode) {
+            super(status, errorCode);
+        }
+    }
+
+    public record Request(String requestId, String expectedEditVersion) {}
+
+    public record Result(String requestId, String operationId, String statusUrl, String status,
+                         String transformId, String modelVersion, String errorCode) {}
+
+    public record PublishedModel(String operationId, String modelVersion, MetadataInstancesDto model) {}
+
+    public record Discovery(String operationId, String taskId, String nodeId, MetadataInstancesDto model) {}
+
+    public Result start(TaskDto task, String nodeId, Request request, UserDetail user) {
+        if (request == null || StringUtils.isBlank(request.requestId()) || request.requestId().length() > 128
+                || StringUtils.isBlank(request.expectedEditVersion())) {
+            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "INVALID_REFRESH_REQUEST");
+        }
+        String key = task.getId().toHexString() + ":" + nodeId.length() + ":" + nodeId + request.requestId();
+        String id = UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)).toString();
+        Operation existing = store.find(id);
+        if (existing != null) {
+            return replay(existing, request);
+        }
+        if (!request.expectedEditVersion().equals(task.getEditVersion())) {
+            throw new RefreshRequestException(HttpStatus.CONFLICT, "TASK_VERSION_CHANGED");
+        }
+        TableNode node = checkedNode(task, nodeId);
+        if (StringUtils.isBlank(node.getTableName()) || StringUtils.isBlank(node.getConnectionId())) {
+            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_MODEL_NOT_CONFIGURED");
+        }
+
+        Operation operation = new Operation();
+        operation.setId(id);
+        operation.setTaskId(task.getId());
+        operation.setNodeId(nodeId);
+        operation.setRequestId(request.requestId());
+        operation.setEditVersion(request.expectedEditVersion());
+        operation.setInputFingerprint(FileSchemaRefreshStore.inputFingerprint(node));
+        operation.setState("PENDING");
+        operation.setDeadline(Date.from(Instant.now().plusSeconds(90)));
+        try {
+            store.insert(operation);
+        } catch (DuplicateKeyException duplicate) {
+            return replay(store.find(id), request);
+        }
+
+        try {
+            requestDiscovery(operation, node, user);
+        } catch (RuntimeException rejected) {
+            log.warn("File model discovery dispatch failed for operation {}", id, rejected);
+            store.stop(operation, "FAILED", "DISCOVERY_FAILED");
+        }
+        return result(store.find(id));
+    }
+
+    public Result status(TaskDto task, String nodeId, String operationId) {
+        return result(store.expire(findOperation(task, nodeId, operationId)));
+    }
+
+    public PublishedModel publishedModel(TaskDto task, String nodeId, String operationId) {
+        Operation operation = findOperation(task, nodeId, operationId);
+        if (!"SUCCEEDED".equals(operation.getState()) || operation.getPublishedModel() == null) {
+            throw new RefreshRequestException(HttpStatus.CONFLICT, "REFRESH_MODEL_UNAVAILABLE");
+        }
+        MetadataInstancesDto model = operation.getPublishedModel();
+        MetadataInstancesDto.sortField(model.getFields());
+        return new PublishedModel(operation.getId(), operation.getTransformId(), model);
+    }
+
+    private Operation findOperation(TaskDto task, String nodeId, String operationId) {
+        Operation operation = store.find(operationId);
+        if (operation == null || !task.getId().equals(operation.getTaskId()) || !nodeId.equals(operation.getNodeId())) {
+            throw new RefreshRequestException(HttpStatus.NOT_FOUND, "FILE_REFRESH_NOT_FOUND");
+        }
+        return operation;
+    }
+
+    private Result replay(Operation operation, Request request) {
+        if (!request.expectedEditVersion().equals(operation.getEditVersion())) {
+            throw new RefreshRequestException(HttpStatus.CONFLICT, "REFRESH_REQUEST_REUSED");
+        }
+        return result(store.expire(operation));
+    }
+
+    private static Result result(Operation operation) {
+        String url = UriComponentsBuilder.newInstance().pathSegment("api", "task", operation.getTaskId().toHexString(),
+                "nodes", operation.getNodeId(), "file-schema-refresh", operation.getId()).build().encode().toUriString();
+        String version = "SUCCEEDED".equals(operation.getState()) ? operation.getTransformId() : null;
+        return new Result(operation.getRequestId(), operation.getId(), url, operation.getState(),
+                operation.getTransformId(), version, operation.getErrorCode());
+    }
+
+    private static TableNode checkedNode(TaskDto task, String nodeId) {
+        Node<?> node = task.getDag() == null ? null : task.getDag().getNode(nodeId);
+        if (!TransformSchemaService.fileSource(node)
+                || task.getDag().getSourceNodes().stream().noneMatch(source -> nodeId.equals(source.getId()))) {
+            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_SOURCE_NODE_REQUIRED");
+        }
+        return (TableNode) node;
+    }
+
+    private void requestDiscovery(Operation operation, TableNode node, UserDetail user) {
+        Map<String, Object> config = node.getNodeConfig() == null ? new HashMap<>() : new HashMap<>(node.getNodeConfig());
+        config.put("file", "file");
+        config.put("nodeId", node.getId());
+        ServiceCaller request = ServiceCaller.create(operation.getId()).className("DiscoverSchemaService")
+                .method("discoverFileModel").args(new Object[]{operation.getId(), operation.getTaskId().toHexString(),
+                        node.getId(), node.getConnectionId(), node.getTableName(), config});
+        request.setReturnClass(String.class.getName());
+        if (product.isCloud()) {
+            request.subscribeIds("userId_" + user.getUserId());
+            WorkerExpireDto worker = workers.getShareWorker(user);
+            if (worker != null) {
+                request.orSubscribeIdSets(Set.of("userId_" + worker.getShareTmUserId()));
+            }
+        }
+        EngineMessageExecutionService execution = InstanceFactory.instance(EngineMessageExecutionService.class, true);
+        if (execution == null) {
+            throw new IllegalStateException("Engine execution service is unavailable");
+        }
+        try {
+            execution.call(request, (payload, error) -> discovered(operation, user, payload, error));
+        } catch (Exception error) {
+            throw new IllegalStateException("File model discovery dispatch failed", error);
+        }
+    }
+
+    void discovered(Operation operation, UserDetail user, Object payload, Throwable error) {
+        Operation current = store.expire(store.find(operation.getId()));
+        if (current == null || !"PENDING".equals(current.getState())) {
+            return;
+        }
+        if (error != null || !(payload instanceof String json)) {
+            store.stopDiscovery(current, "FAILED", "DISCOVERY_FAILED");
+            return;
+        }
+        Discovery response = JsonUtil.parseJsonUseJackson(json, Discovery.class);
+        if (response == null || !Objects.equals(response.operationId(), current.getId())
+                || !Objects.equals(response.taskId(), current.getTaskId().toHexString())
+                || !Objects.equals(response.nodeId(), current.getNodeId())) {
+            store.stopDiscovery(current, "FAILED", "DISCOVERY_RESULT_MISMATCH");
+            return;
+        }
+        MetadataInstancesDto model = response.model();
+        if (model == null || model.getFields() == null || model.getFields().isEmpty()) {
+            store.stopDiscovery(current, "FAILED", "EMPTY_MODEL");
+            return;
+        }
+        try {
+            TaskDto task = tasks.checkExistById(current.getTaskId(), user);
+            if (!Objects.equals(task.getEditVersion(), current.getEditVersion())) {
+                store.stopDiscovery(current, "SUPERSEDED", "TASK_VERSION_CHANGED");
+                return;
+            }
+            TableNode node = checkedNode(task, current.getNodeId());
+            if (!Objects.equals(FileSchemaRefreshStore.inputFingerprint(node), current.getInputFingerprint())) {
+                store.stopDiscovery(current, "SUPERSEDED", "TASK_VERSION_CHANGED");
+                return;
+            }
+            SourceDto source = new SourceDto();
+            source.set_id(node.getConnectionId());
+            model.setSource(source);
+            model.setNodeId(node.getId());
+            model.setTaskId(current.getTaskId().toHexString());
+            current.setModel(model);
+            transforms.transformRefreshedFileModel(task, current, user);
+        } catch (RuntimeException failure) {
+            log.warn("File model transformation failed for operation {}", current.getId(), failure);
+            store.stop(current, "FAILED", "TRANSFORM_FAILED");
+        }
+    }
+}

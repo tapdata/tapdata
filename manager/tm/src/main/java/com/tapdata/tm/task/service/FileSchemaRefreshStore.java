@@ -1,0 +1,210 @@
+package com.tapdata.tm.task.service;
+
+import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.task.entity.TaskCollectionObj;
+import lombok.Data;
+import org.bson.types.ObjectId;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.MongoTransactionManager;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.mapping.Document;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.util.Date;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import java.util.function.Supplier;
+
+import static org.springframework.data.mongodb.core.query.Criteria.where;
+
+@Component
+public class FileSchemaRefreshStore {
+    private static final String FENCE = "fileModelRefreshOperation";
+    private static final String DEADLINE = "fileModelRefreshDeadline";
+    private static final String TRANSFORM_ID = "transformUuid";
+    private static final String ORDINARY_EDIT_VERSION = "fileModelOrdinaryEditVersion";
+    private final MongoTemplate mongo;
+    private final TransactionTemplate transaction;
+
+    public FileSchemaRefreshStore(MongoTemplate mongo) {
+        this.mongo = mongo;
+        this.transaction = new TransactionTemplate(new MongoTransactionManager(mongo.getMongoDatabaseFactory()));
+    }
+
+    @Data
+    @Document("FileSchemaRefreshOperation")
+    public static class Operation {
+        @Id
+        private String id;
+        private ObjectId taskId;
+        private String nodeId;
+        private String requestId;
+        private String editVersion;
+        private String inputFingerprint;
+        private String state;
+        private String transformId;
+        private String errorCode;
+        private Date deadline;
+        private MetadataInstancesDto model;
+        private MetadataInstancesDto publishedModel;
+    }
+
+    public Operation insert(Operation operation) {
+        return mongo.insert(operation);
+    }
+
+    public Operation find(String id) {
+        return mongo.findById(id, Operation.class);
+    }
+
+    public Operation findByTransform(ObjectId taskId, String transformId) {
+        if (transformId == null) {
+            return null;
+        }
+        return mongo.findOne(Query.query(where("taskId").is(taskId).and("transformId").is(transformId)), Operation.class);
+    }
+
+    public Operation published(ObjectId taskId, TableNode node) {
+        return mongo.findOne(Query.query(where("taskId").is(taskId).and("nodeId").is(node.getId())
+                        .and("inputFingerprint").is(inputFingerprint(node)).and("state").is("SUCCEEDED"))
+                .with(Sort.by(Sort.Direction.DESC, "transformId")), Operation.class);
+    }
+
+    public static String inputFingerprint(TableNode node) {
+        Map<String, Object> config = node.getNodeConfig() == null ? Map.of() : new TreeMap<>(node.getNodeConfig());
+        String json = JsonUtil.toJsonUseJackson(new Object[]{node.getConnectionId(), node.getTableName(), config});
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public boolean begin(Operation operation, String transformId, MetadataInstancesDto model) {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
+            Date now = new Date();
+            if (mongo.updateFirst(Query.query(where("_id").is(operation.getId()).and("state").is("PENDING")
+                            .and("deadline").gt(now)),
+                    new Update().set("state", "RUNNING").set("transformId", transformId).set("model", model),
+                    Operation.class).getMatchedCount() != 1) {
+                return false;
+            }
+            if (mongo.updateFirst(Query.query(new Criteria().andOperator(
+                            where("_id").is(operation.getTaskId()).and("editVersion").is(operation.getEditVersion()),
+                            olderTransform(transformId), inactiveFence(now))),
+                    new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
+                            .set(TRANSFORM_ID, transformId),
+                    TaskCollectionObj.class).getMatchedCount() != 1) {
+                status.setRollbackOnly();
+                return false;
+            }
+            return true;
+        }));
+    }
+
+    public boolean beginOrdinaryTransform(TaskDto task, String transformId) {
+        return mongo.updateFirst(Query.query(new Criteria().andOperator(
+                        where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+                                .and(TRANSFORM_ID).is(task.getTransformUuid()),
+                        olderTransform(transformId), inactiveFence(new Date()))),
+                new Update().set(TRANSFORM_ID, transformId).set(ORDINARY_EDIT_VERSION, task.getEditVersion())
+                        .set("transformed", false),
+                TaskCollectionObj.class).getMatchedCount() == 1;
+    }
+
+    public void publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
+        transaction.executeWithoutResult(status -> {
+            // A real write locks the task row for the transaction before any model writes.
+            if (mongo.updateFirst(Query.query(new Criteria().andOperator(
+                            where("_id").is(taskId).and(TRANSFORM_ID).is(transformId),
+                            inactiveFence(new Date()),
+                            sameOrdinaryEditVersion())),
+                    new Update().inc("fileModelPublishFence", 1), TaskCollectionObj.class).getMatchedCount() == 1) {
+                publication.run();
+            }
+        });
+    }
+
+    public boolean publish(Operation operation, Supplier<MetadataInstancesDto> publication) {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
+            if (mongo.updateFirst(Query.query(where("_id").is(operation.getTaskId())
+                            .and(FENCE).is(operation.getId()).and(DEADLINE).gt(new Date())
+                            .and("editVersion").is(operation.getEditVersion())
+                            .and(TRANSFORM_ID).is(operation.getTransformId())),
+                    new Update().inc("fileModelPublishFence", 1), TaskCollectionObj.class).getMatchedCount() != 1) {
+                return false;
+            }
+            MetadataInstancesDto publishedModel = Objects.requireNonNull(publication.get());
+            if (mongo.updateFirst(Query.query(where("_id").is(operation.getId()).and("state").is("RUNNING")),
+                    new Update().set("state", "SUCCEEDED").set("publishedModel", publishedModel),
+                    Operation.class).getMatchedCount() != 1) {
+                status.setRollbackOnly();
+                return false;
+            }
+            clearFence(operation);
+            return true;
+        }));
+    }
+
+    public Operation expire(Operation operation) {
+        if (operation != null && ("PENDING".equals(operation.getState()) || "RUNNING".equals(operation.getState()))
+                && !operation.getDeadline().toInstant().isAfter(Instant.now())) {
+            stop(operation, "FAILED", "REFRESH_TIMEOUT");
+            return find(operation.getId());
+        }
+        return operation;
+    }
+
+    public void stop(Operation operation, String state, String errorCode) {
+        transaction.executeWithoutResult(status -> {
+            if (change(operation, "PENDING", state, errorCode) || change(operation, "RUNNING", state, errorCode)) {
+                clearFence(operation);
+            }
+        });
+    }
+
+    public void stopDiscovery(Operation operation, String state, String errorCode) {
+        change(operation, "PENDING", state, errorCode);
+    }
+
+    private boolean change(Operation operation, String before, String after, String errorCode) {
+        Update update = new Update().set("state", after).set("errorCode", errorCode);
+        if (!Objects.equals(after, "SUCCEEDED")) {
+            update.unset("model");
+        }
+        return mongo.updateFirst(Query.query(where("_id").is(operation.getId()).and("state").is(before)),
+                update, Operation.class).getMatchedCount() == 1;
+    }
+
+    private void clearFence(Operation operation) {
+        mongo.updateFirst(Query.query(where("_id").is(operation.getTaskId()).and(FENCE).is(operation.getId())),
+                new Update().unset(FENCE).unset(DEADLINE), TaskCollectionObj.class);
+    }
+
+    private static Criteria sameOrdinaryEditVersion() {
+        return Criteria.expr(() -> new org.bson.Document("$eq", List.of("$editVersion", "$" + ORDINARY_EDIT_VERSION)));
+    }
+
+    private static Criteria olderTransform(String transformId) {
+        return new Criteria().orOperator(where(TRANSFORM_ID).is(null), where(TRANSFORM_ID).lt(transformId));
+    }
+
+    private static Criteria inactiveFence(Date now) {
+        return new Criteria().orOperator(where(FENCE).is(null), where(DEADLINE).lte(now));
+    }
+}

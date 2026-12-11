@@ -673,7 +673,17 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return null;
         }
-        return saveGetUpdateResult(taskDto, user);
+        UpdateResult updateResult = saveGetUpdateResult(taskDto, user);
+        if (updateResult != null && updateResult.getMatchedCount() == 1) {
+            transformSavedFileTask(taskDto, user);
+        }
+        return updateResult;
+    }
+
+    private void transformSavedFileTask(TaskDto task, UserDetail user) {
+        if (TransformSchemaService.hasFileSource(task.getDag())) {
+            transformSchemaAsyncService.transformSavedFileTask(task.getId(), task.getEditVersion(), user);
+        }
     }
 
     protected TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask) {
@@ -734,7 +744,7 @@ public class TaskServiceImpl extends TaskService{
         //校验dag
         DAG dag = taskDto.getDag();
         int dagHash = 0;
-        if (dag != null) {
+        if (dag != null && !TransformSchemaService.hasFileSource(dag)) {
             if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
                 if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
                     transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
@@ -943,7 +953,9 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return result;
         }
-        return save(taskDto, user);
+        TaskDto saved = save(taskDto, user);
+        transformSavedFileTask(taskDto, user);
+        return saved;
     }
 
     protected void buildLdpNewTables(TaskDto taskDto, TaskDto oldTaskDto) {
