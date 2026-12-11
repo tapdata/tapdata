@@ -9,6 +9,8 @@ import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
+import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.commons.util.PdkSchemaConvert;
 import io.tapdata.Runnable.LoadSchemaRunner;
 import io.tapdata.entity.error.CoreException;
 import io.tapdata.entity.mapping.DefaultExpressionMatchingMap;
@@ -55,6 +57,40 @@ public class DiscoverSchemaService {
 		ClientMongoOperator clientMongoOperator = BeanUtil.getBean(ClientMongoOperator.class);
 		LoadSchemaRunner loadSchemaRunner = new LoadSchemaRunner(connections, clientMongoOperator, 0, nodeConfig);
 		loadSchemaRunner.run();
+	}
+
+	public String discoverFileModel(String operationId, String taskId, String nodeId, String connectionId,
+	                                String modelName, Map<String, Object> nodeConfig) {
+		ClientMongoOperator mongo = BeanUtil.getBean(ClientMongoOperator.class);
+		String associateId = "FileModel_" + UUID.randomUUID();
+		ConnectionNode connectionNode = null;
+		try {
+			connectionNode = ConnectionNodeUtil.createConnectionNode(mongo, connectionId, associateId, nodeConfig);
+			PDKInvocationMonitor.invoke(connectionNode, PDKMethod.INIT, connectionNode::connectorInit, "Init PDK", TAG);
+			List<MetadataInstancesDto> models = new ArrayList<>();
+			LoadSchemaRunner.pdkDiscoverSchema(connectionNode, List.of(modelName), table -> {
+				if (table != null && (modelName.equals(table.getId()) || modelName.equals(table.getName()))) {
+					MetadataInstancesDto metadata = PdkSchemaConvert.fromPdk(table);
+					if (CollectionUtils.isNotEmpty(metadata.getFields())) {
+						models.add(metadata);
+					}
+				}
+			});
+			Map<String, Object> result = new HashMap<>();
+			result.put("operationId", operationId);
+			result.put("taskId", taskId);
+			result.put("nodeId", nodeId);
+			result.put("model", models.size() == 1 ? models.get(0) : null);
+			return JsonUtil.toJsonUseJackson(result);
+		} finally {
+			try {
+				if (connectionNode != null) {
+					PDKInvocationMonitor.invoke(connectionNode, PDKMethod.STOP, connectionNode::connectorStop, "Stop PDK", TAG);
+				}
+			} finally {
+				PDKIntegration.releaseAssociateId(associateId);
+			}
+		}
 	}
 
 	public MetadataInstancesDto discoverSpecifySchema(String connectionId, String tableName) {

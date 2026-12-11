@@ -21,6 +21,7 @@ import com.tapdata.tm.commons.task.dto.alarm.ReceiverBatchMode;
 import com.tapdata.tm.task.constant.SyncType;
 import io.swagger.annotations.ApiParam;
 import org.springframework.core.io.InputStreamResource;
+import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 
 import com.tapdata.tm.base.controller.BaseController;
@@ -105,6 +106,7 @@ import java.util.stream.Stream;
 @Setter(onMethod_ = {@Autowired})
 public class TaskController extends BaseController {
     private TaskService taskService;
+    private FileSchemaRefreshService fileSchemaRefreshService;
     private MessageService messageService;
     private TransformSchemaAsyncService transformSchemaAsyncService;
     private TransformSchemaService transformSchemaService;
@@ -1696,6 +1698,47 @@ public class TaskController extends BaseController {
         LocalDateTime workerLocalTime = TimeTransFormationUtil.formatDateTime(workerDate);
         List<String> range = TimeTransFormationUtil.calculatedTimeRange(workerLocalTime,queryOperator,offsetHours);
         return success(range);
+    }
+
+    @ExceptionHandler(FileSchemaRefreshService.RefreshRequestException.class)
+    public ResponseEntity<ResponseMessage<Void>> fileSchemaRefreshRequestError(
+            FileSchemaRefreshService.RefreshRequestException error) {
+        return ResponseEntity.status(error.getStatusCode()).body(failed(error.getReason(), error.getReason()));
+    }
+
+    @PostMapping("/{id}/nodes/{nodeId}/file-schema-refresh")
+    public ResponseEntity<ResponseMessage<FileSchemaRefreshService.Result>> startFileSchemaRefresh(
+            HttpServletRequest request, @PathVariable String id, @PathVariable String nodeId,
+            @RequestBody FileSchemaRefreshService.Request body) {
+        UserDetail user = getLoginUser();
+        ObjectId taskId = MongoUtils.toObjectId(id);
+        TaskDto task = dataPermissionCheckOfId(request, user, taskId, DataPermissionActionEnums.Edit,
+                () -> taskService.findById(taskId, new Field()));
+        return ResponseEntity.accepted().body(success(fileSchemaRefreshService.start(task, nodeId, body, user)));
+    }
+
+    @GetMapping("/{id}/nodes/{nodeId}/file-schema-refresh/{operationId}")
+    public ResponseEntity<ResponseMessage<FileSchemaRefreshService.Result>> fileSchemaRefreshStatus(
+            HttpServletRequest request, @PathVariable String id, @PathVariable String nodeId,
+            @PathVariable String operationId) {
+        UserDetail user = getLoginUser();
+        ObjectId taskId = MongoUtils.toObjectId(id);
+        TaskDto task = dataPermissionCheckOfId(request, user, taskId, DataPermissionActionEnums.View,
+                () -> taskService.findById(taskId, new Field()));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(success(fileSchemaRefreshService.status(task, nodeId, operationId)));
+    }
+
+    @GetMapping("/{id}/nodes/{nodeId}/file-schema-refresh/{operationId}/model")
+    public ResponseEntity<ResponseMessage<FileSchemaRefreshService.PublishedModel>> fileSchemaRefreshModel(
+            HttpServletRequest request, @PathVariable String id, @PathVariable String nodeId,
+            @PathVariable String operationId) {
+        UserDetail user = getLoginUser();
+        ObjectId taskId = MongoUtils.toObjectId(id);
+        TaskDto task = dataPermissionCheckOfId(request, user, taskId, DataPermissionActionEnums.View,
+                () -> taskService.findById(taskId, new Field()));
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(success(fileSchemaRefreshService.publishedModel(task, nodeId, operationId)));
     }
 
     @Operation(summary = "Refresh task schemas")

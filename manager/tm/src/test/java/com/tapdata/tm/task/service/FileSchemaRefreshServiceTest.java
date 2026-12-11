@@ -1,0 +1,133 @@
+package com.tapdata.tm.task.service;
+
+import com.tapdata.tm.commons.schema.Field;
+import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.task.service.FileSchemaRefreshService.Discovery;
+import com.tapdata.tm.task.service.FileSchemaRefreshService.RefreshRequestException;
+import com.tapdata.tm.task.service.FileSchemaRefreshService.Request;
+import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+
+import java.util.Collections;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class FileSchemaRefreshServiceTest {
+    private final FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+    private final TransformSchemaService transforms = mock(TransformSchemaService.class);
+    private final TaskService tasks = mock(TaskService.class);
+    private final FileSchemaRefreshService service = new FileSchemaRefreshService(store, transforms, tasks, null, null);
+    private final UserDetail user = mock(UserDetail.class);
+    private final TaskDto task = new TaskDto();
+    private final Operation operation = new Operation();
+
+    @BeforeEach
+    void prepare() {
+        task.setId(new ObjectId());
+        task.setEditVersion("version-1");
+        operation.setId(UUID.randomUUID().toString());
+        operation.setTaskId(task.getId());
+        operation.setNodeId("node-a");
+        operation.setRequestId("request-a");
+        operation.setState("PENDING");
+        when(store.find(operation.getId())).thenReturn(operation);
+    }
+
+    @Test
+    void staleVersionReturnsConflictBeforeDiscovery() {
+        assertThatThrownBy(() -> service.start(task, "node-a", new Request("new-request", "version-0"), user))
+                .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                    assertThat(error.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(error.getReason()).isEqualTo("TASK_VERSION_CHANGED");
+                });
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
+    void replayReturnsOriginalStateEvenAfterTaskChanges() {
+        operation.setEditVersion("version-0");
+        operation.setState("SUCCEEDED");
+        operation.setTransformId("1796952000450");
+        when(store.find(anyString())).thenReturn(operation);
+        when(store.expire(operation)).thenReturn(operation);
+
+        assertThat(service.start(task, "node-a", new Request("request-a", "version-0"), user))
+                .satisfies(result -> {
+                    assertThat(result.operationId()).isEqualTo(operation.getId());
+                    assertThat(result.status()).isEqualTo("SUCCEEDED");
+                    assertThat(result.modelVersion()).isEqualTo(operation.getTransformId());
+                    assertThat(result.statusUrl()).endsWith("/file-schema-refresh/" + operation.getId());
+                });
+        assertThatThrownBy(() -> service.start(task, "node-a", new Request("request-a", "version-1"), user))
+                .isInstanceOfSatisfying(RefreshRequestException.class,
+                        error -> assertThat(error.getReason()).isEqualTo("REFRESH_REQUEST_REUSED"));
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
+    void mismatchedDiscoveryNeverReachesTransform() {
+        when(store.expire(operation)).thenReturn(operation);
+        String result = JsonUtil.toJsonUseJackson(new Discovery(operation.getId(), new ObjectId().toHexString(),
+                operation.getNodeId(), null));
+        service.discovered(operation, user, result, null);
+        verify(store).stopDiscovery(operation, "FAILED", "DISCOVERY_RESULT_MISMATCH");
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
+    void emptyDiscoveryNeverReachesTransform() {
+        when(store.expire(operation)).thenReturn(operation);
+        String result = JsonUtil.toJsonUseJackson(new Discovery(operation.getId(), task.getId().toHexString(),
+                operation.getNodeId(), new MetadataInstancesDto()));
+        service.discovered(operation, user, result, null);
+        verify(store).stopDiscovery(operation, "FAILED", "EMPTY_MODEL");
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
+    void exactReadReturnsPublishedModelForThisTaskAndNode() {
+        operation.setState("SUCCEEDED");
+        operation.setTransformId("1796952000450");
+        MetadataInstancesDto published = new MetadataInstancesDto();
+        published.setFields(Collections.emptyList());
+        operation.setPublishedModel(published);
+
+        assertThat(service.publishedModel(task, "node-a", operation.getId())).satisfies(result -> {
+            assertThat(result.operationId()).isEqualTo(operation.getId());
+            assertThat(result.modelVersion()).isEqualTo(operation.getTransformId());
+            assertThat(result.model()).isSameAs(published);
+        });
+        assertThatThrownBy(() -> service.publishedModel(task, "node-b", operation.getId()))
+                .isInstanceOfSatisfying(RefreshRequestException.class,
+                        error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+    }
+
+    @Test
+    void discoveryCallbackWithClearedConfigurationSupersedesOperation() {
+        when(store.expire(operation)).thenReturn(operation);
+        when(tasks.checkExistById(task.getId(), user)).thenReturn(task);
+        operation.setEditVersion("version-0");
+        MetadataInstancesDto model = new MetadataInstancesDto();
+        model.setFields(Collections.singletonList(new Field()));
+        String result = JsonUtil.toJsonUseJackson(new Discovery(operation.getId(), task.getId().toHexString(),
+                "node-a", model));
+
+        service.discovered(operation, user, result, null);
+
+        verify(store).stopDiscovery(operation, "SUPERSEDED", "TASK_VERSION_CHANGED");
+        verifyNoInteractions(transforms);
+    }
+}
