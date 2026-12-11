@@ -97,11 +97,14 @@ class ClusterAndNodeTaskAccessIT {
     private MonitoringLogsService monitoringLogsService;
     private MeasurementServiceV2 measurementServiceV2;
     private com.tapdata.tm.monitor.service.BatchService batchService;
+    private org.springframework.data.mongodb.core.MongoTemplate apiCallMongoTemplate;
     private TaskRecordService taskRecordService;
     private ApiMetricsRawMergeService apiMetricsRawMergeService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
     private ObjectId secretTaskId;
     private ObjectId allowedTaskId;
+    private ObjectId visibleModuleId;
+    private ObjectId secretModuleId;
     private ObjectId secretConnId;
 
     @BeforeEach
@@ -109,6 +112,19 @@ class ClusterAndNodeTaskAccessIT {
         com.tapdata.tm.permissions.IDataPermissionHelper dpHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
         when(dpHelper.check(any(), any(), any(), any(), any(), any(), any()))
                 .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+        when(dpHelper.checkOfQuery(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            UserDetail ud = inv.getArgument(0);
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<TaskDto> sup = inv.getArgument(3);
+            TaskDto dto = sup.get();
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> okSup = inv.getArgument(5);
+            @SuppressWarnings("unchecked")
+            java.util.function.Supplier<Boolean> failSup = inv.getArgument(6);
+            boolean canView = dto != null && (java.util.Objects.equals(ud.getUserId(), dto.getUserId())
+                    || (dto.getPermissionActions() != null && dto.getPermissionActions().contains("View")));
+            return canView ? okSup.get() : failSup.get();
+        });
         new com.tapdata.tm.permissions.DataPermissionHelper(dpHelper);
 
         UserDetail viewer = new UserDetail(VIEWER, "cust-1", VIEWER, "pwd", List.of());
@@ -145,6 +161,8 @@ class ClusterAndNodeTaskAccessIT {
 
         secretTaskId = new ObjectId();
         allowedTaskId = new ObjectId();
+        visibleModuleId = new ObjectId();
+        secretModuleId = new ObjectId();
         secretConnId = new ObjectId();
         taskService = mock(TaskService.class);
         TaskDto secretTask = new TaskDto();
@@ -155,22 +173,42 @@ class ClusterAndNodeTaskAccessIT {
         when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
         TaskDto allowedTask = new TaskDto();
         allowedTask.setId(allowedTaskId);
-        allowedTask.setUserId(VIEWER);
+        allowedTask.setUserId(OTHER_OWNER);
         allowedTask.setCustomId("cust-1");
         allowedTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        allowedTask.setPermissionActions(Set.of("View"));
         when(taskService.dataPermissionFindById(eq(allowedTaskId), any(Field.class))).thenReturn(() -> allowedTask);
+        when(taskService.findOne(any(Query.class))).thenAnswer(inv -> {
+            Query q = inv.getArgument(0);
+            Object recId = q.getQueryObject().get("taskRecordId");
+            if ("rec-allowed".equals(recId)) {
+                return allowedTask;
+            }
+            if ("rec-secret".equals(recId)) {
+                return secretTask;
+            }
+            return null;
+        });
         when(taskService.find(any(Filter.class), eq(viewer))).thenReturn(Page.page(List.of(new TaskDto()), 1));
         when(taskService.find(any(Filter.class), eq(noPerm))).thenReturn(Page.empty());
         when(taskService.count(any(Query.class))).thenReturn(12L);
 
         com.tapdata.tm.modules.service.ModulesService modulesService = mock(com.tapdata.tm.modules.service.ModulesService.class);
         com.tapdata.tm.module.dto.ModulesDto visibleModule = new com.tapdata.tm.module.dto.ModulesDto();
-        visibleModule.setId(new ObjectId());
+        visibleModule.setId(visibleModuleId);
+        visibleModule.setName("Orders List API");
         visibleModule.setApiVersion("v1");
         visibleModule.setBasePath("orders");
         visibleModule.setPrefix("list");
         when(modulesService.findAllDto(any(Query.class), eq(viewer))).thenReturn(List.of(visibleModule));
         when(modulesService.findAllDto(any(Query.class), eq(noPerm))).thenReturn(List.of());
+        when(modulesService.findById(visibleModuleId)).thenReturn(visibleModule);
+        when(modulesService.findById(visibleModuleId, viewer)).thenReturn(visibleModule);
+        com.tapdata.tm.module.dto.ModulesDto secretModule = new com.tapdata.tm.module.dto.ModulesDto();
+        secretModule.setId(secretModuleId);
+        secretModule.setName("Secret API");
+        when(modulesService.findById(secretModuleId)).thenReturn(secretModule);
+        when(modulesService.findById(secretModuleId, viewer)).thenReturn(null);
 
         ObjectAccessGuard guard = new ObjectAccessGuard();
         guard.setModuleAccess(moduleAccess);
@@ -279,6 +317,33 @@ class ClusterAndNodeTaskAccessIT {
         ReflectionTestUtils.setField(apiMonitorController, "objectAccessGuard", guard);
         ReflectionTestUtils.setField(apiMonitorController, "loginUserResolver", resolver);
 
+        apiCallMongoTemplate = mock(org.springframework.data.mongodb.core.MongoTemplate.class);
+        com.tapdata.tm.apiCalls.entity.ApiCallEntity sharedCall = new com.tapdata.tm.apiCalls.entity.ApiCallEntity();
+        sharedCall.setId(new ObjectId());
+        sharedCall.setAllPathId(visibleModuleId.toHexString());
+        sharedCall.setReq_path("/api/v1/orders/list");
+        sharedCall.setSucceed(true);
+        com.tapdata.tm.apiCalls.entity.ApiCallEntity secretCall = new com.tapdata.tm.apiCalls.entity.ApiCallEntity();
+        secretCall.setId(new ObjectId());
+        secretCall.setAllPathId(secretModuleId.toHexString());
+        secretCall.setReq_path("/api/v1/secret/list");
+        secretCall.setSucceed(true);
+        when(apiCallMongoTemplate.findById("call-visible", com.tapdata.tm.apiCalls.entity.ApiCallEntity.class)).thenReturn(sharedCall);
+        when(apiCallMongoTemplate.findById("call-secret", com.tapdata.tm.apiCalls.entity.ApiCallEntity.class)).thenReturn(secretCall);
+        when(apiCallMongoTemplate.aggregate(any(org.springframework.data.mongodb.core.aggregation.Aggregation.class), any(String.class), any(Class.class)))
+                .thenReturn(new org.springframework.data.mongodb.core.aggregation.AggregationResults<>(List.of(java.util.Map.of("total", 0L)), new org.bson.Document()));
+        com.tapdata.tm.apiCalls.service.ApiCallService apiCallService = new com.tapdata.tm.apiCalls.service.ApiCallService();
+        ReflectionTestUtils.setField(apiCallService, "mongoOperations", apiCallMongoTemplate);
+        ReflectionTestUtils.setField(apiCallService, "modulesService", modulesService);
+        ReflectionTestUtils.setField(apiCallService, "ruleService", mock(com.tapdata.tm.system.api.service.TextEncryptionRuleService.class));
+        com.tapdata.tm.apiCalls.controller.ApiCallController apiCallController = new com.tapdata.tm.apiCalls.controller.ApiCallController();
+        ReflectionTestUtils.setField(apiCallController, "apiCallService", apiCallService);
+        ReflectionTestUtils.setField(apiCallController, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(apiCallController, "loginUserResolver", resolver);
+
+        when(measurementServiceV2.querySyncStatic(any(), eq(viewer)))
+                .thenReturn(new Page<>(1L, List.of()));
+
         LocaleConfig localeConfig = new LocaleConfig();
         ReflectionTestUtils.setField(localeConfig, "loginUserInterceptor", new LoginUserInterceptor(resolver));
         List<HandlerInterceptor> interceptors = new ArrayList<>();
@@ -293,7 +358,7 @@ class ClusterAndNodeTaskAccessIT {
         mvc = MockMvcBuilders.standaloneSetup(
                         clusterController, workerController, apiWorkerController, agentGroupController,
                         rebalanceController, taskController, dsController, logsController,
-                        measureController, apiMonitorController)
+                        measureController, apiMonitorController, apiCallController)
                 .setControllerAdvice(new ExceptionHandler())
                 .addInterceptors(interceptors.toArray(new HandlerInterceptor[0]))
                 .build();
@@ -445,6 +510,31 @@ class ClusterAndNodeTaskAccessIT {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value("ok"));
         mvc.perform(get("/api/monitor/api/detail").header("user_id", VIEWER).param("apiId", "/api/v1/secret/list"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // ApiCalls 列表必须向聚合 $match 下推可见 allPathId，详情对共享/可见模块放行、无权拒绝
+        org.mockito.ArgumentCaptor<org.springframework.data.mongodb.core.aggregation.Aggregation> aggCaptor =
+                org.mockito.ArgumentCaptor.forClass(org.springframework.data.mongodb.core.aggregation.Aggregation.class);
+        mvc.perform(get("/api/ApiCalls").header("user_id", VIEWER).param("filter", "{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        verify(apiCallMongoTemplate).aggregate(aggCaptor.capture(), any(String.class), any(Class.class));
+        org.junit.jupiter.api.Assertions.assertTrue(aggCaptor.getValue().toString().contains(visibleModuleId.toHexString()));
+
+        mvc.perform(get("/api/ApiCalls/call-visible").header("user_id", VIEWER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"))
+                .andExpect(jsonPath("$.data.name").value("Orders List API"))
+                .andExpect(jsonPath("$.data.apiId").value(visibleModuleId.toHexString()));
+        mvc.perform(get("/api/ApiCalls/call-secret").header("user_id", VIEWER))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // full_statistics 对有权任务放行（支持共享 View 用户），对无权 taskRecordId 拒绝
+        mvc.perform(get("/api/measurement/full_statistics").header("user_id", VIEWER).param("taskRecordId", "rec-allowed"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"))
+                .andExpect(jsonPath("$.data.total").value(1));
+        mvc.perform(get("/api/measurement/full_statistics").header("user_id", VIEWER).param("taskRecordId", "rec-secret"))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
     }
 }
