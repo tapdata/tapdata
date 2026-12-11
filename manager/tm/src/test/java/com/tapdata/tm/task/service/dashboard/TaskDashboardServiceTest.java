@@ -1,6 +1,8 @@
 package com.tapdata.tm.task.service.dashboard;
 
 import com.tapdata.tm.apiServer.enums.TimeGranularity;
+import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.base.exception.BizException;
@@ -13,6 +15,8 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import com.tapdata.tm.monitor.vo.TaskMetricsTrendVo;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.chart.ChartViewService;
 import com.tapdata.tm.task.vo.TaskDashboardVo;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiRequestTrend;
@@ -61,22 +65,31 @@ class TaskDashboardServiceTest {
     private MeasurementServiceV2 measurementServiceV2;
     private DataSourceService dataSourceService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
+    private ModuleAccess moduleAccess;
     private UserDetail user;
 
     @BeforeEach
     void init() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        when(helper.check(any(), any(), any(), any(), any(), any(), any()))
+                .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
         taskDashboardService = mock(TaskDashboardService.class);
         chartViewService = mock(ChartViewService.class);
         measurementServiceV2 = mock(MeasurementServiceV2.class);
         dataSourceService = mock(DataSourceService.class);
         apiMetricsChartQuery = mock(ApiMetricsChartQuery.class);
+        moduleAccess = mock(ModuleAccess.class);
         user = mock(UserDetail.class);
 
         ReflectionTestUtils.setField(taskDashboardService, "chartViewService", chartViewService);
         ReflectionTestUtils.setField(taskDashboardService, "measurementServiceV2", measurementServiceV2);
         ReflectionTestUtils.setField(taskDashboardService, "dataSourceService", dataSourceService);
         ReflectionTestUtils.setField(taskDashboardService, "apiMetricsChartQuery", apiMetricsChartQuery);
+        ReflectionTestUtils.setField(taskDashboardService, "moduleAccess", moduleAccess);
         ReflectionTestUtils.setField(taskDashboardService, "clock", Clock.fixed(Instant.ofEpochSecond(720_000_000L), ZoneOffset.UTC));
+        when(moduleAccess.allowed(any(), eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(true);
+        when(moduleAccess.allData(any(), eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(false);
 
         when(taskDashboardService.dashboard(any(UserDetail.class), any(), any(), any(), any())).thenCallRealMethod();
         when(taskDashboardService.dashboard(any(UserDetail.class), any(), any(), any(), any(), any(), any(), any(), any())).thenCallRealMethod();
@@ -521,6 +534,42 @@ class TaskDashboardServiceTest {
         assertEquals(5, result.getTops().getTopThroughputTasks().size());
         assertEquals(0L, result.getSummary().getApiRequests().getTotal());
         assertEquals(0, result.getSummary().getConnectedDbs().getItems().size());
+    }
+
+    @Test
+    void testDashboardNodesClearsDefaultFilterSizeAndLoadsMoreThan20Nodes() {
+        ClusterStateService clusterStateService = mock(ClusterStateService.class);
+        ReflectionTestUtils.setField(taskDashboardService, "clusterStateService", clusterStateService);
+        when(moduleAccess.allData(user, DataPermissionEnumsName.V2_DASHBOARD)).thenReturn(true);
+        when(taskDashboardService.dashboardNodes(user)).thenCallRealMethod();
+
+        List<ClusterStateDto> states = new ArrayList<>();
+        for (int i = 1; i <= 25; i++) {
+            ClusterStateDto state = new ClusterStateDto();
+            String nodeId = String.format("node-%02d", i);
+            state.setUuid(nodeId);
+            state.setAgentName("host-" + i);
+            state.setStatus("running");
+            Component eng = new Component();
+            eng.setStatus("running");
+            eng.setServiceStatus("running");
+            state.setEngine(eng);
+            states.add(state);
+        }
+        ArgumentCaptor<Filter> filterCaptor = ArgumentCaptor.forClass(Filter.class);
+        when(clusterStateService.getAll(filterCaptor.capture())).thenAnswer(inv -> {
+            Filter f = inv.getArgument(0);
+            int limit = f.getLimit();
+            List<ClusterStateDto> slice = limit > 0 ? states.subList(0, Math.min(limit, states.size())) : states;
+            return new Page<>(states.size(), slice);
+        });
+
+        List<TaskDashboardVo.NodeOption> nodes = taskDashboardService.dashboardNodes(user);
+
+        assertEquals(0, filterCaptor.getValue().getSize());
+        assertEquals(0, filterCaptor.getValue().getLimit());
+        assertEquals(25, nodes.size());
+        assertTrue(nodes.stream().anyMatch(n -> "node-25".equals(n.getPhysicalNodeId())));
     }
 
     private TaskDto task(String name, String status, long delayTime) {

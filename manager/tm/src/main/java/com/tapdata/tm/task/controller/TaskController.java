@@ -133,6 +133,8 @@ public class TaskController extends BaseController {
     private GroupInfoService groupInfoService;
     private AlarmService alarmService;
     private AlarmReceiverAccess alarmReceiverAccess;
+    @Autowired(required = false)
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 
 		private <T> T dataPermissionUnAuth(DataPermissionActionEnums actionEnums, List<DataPermissionActionEnums> need) {
 			throw dataPermissionException(actionEnums, need);
@@ -172,7 +174,9 @@ public class TaskController extends BaseController {
 			Supplier<T> supplier,
 			Supplier<T> unAuthSupplier
 		) {
-			id = Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString())).map(MongoUtils::toObjectId).orElse(id);
+			if (request != null) {
+				id = Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString())).map(MongoUtils::toObjectId).orElse(id);
+			}
 			return DataPermissionHelper.checkOfQuery(
 				userDetail,
 				DataPermissionDataTypeEnums.Task,
@@ -282,26 +286,11 @@ public class TaskController extends BaseController {
             filter.setLimit(10000);
         }
 
-        UserDetail userDetail;
+        UserDetail userDetail = getLoginUser();
         Where where = filter.getWhere();
         if (where == null) {
             where = new Where();
             filter.setWhere(where);
-        }
-        if (where.get("id") instanceof Map && ((Map) where.get("id")).containsKey("$in")) {
-            userDetail = getLoginUser();
-        } else if (where.containsKey("_id") || where.containsKey("id")) {
-            Object objectId = where.containsKey("_id") ? where.get("_id") : where.get("id");
-            String taskId = objectId instanceof Map
-                    ? ((Map) objectId).get("$oid").toString()
-                    : objectId.toString();
-            TaskDto taskDto = taskService.findById(MongoUtils.toObjectId(taskId));
-            if (taskDto == null) {
-                return success(new Page<>());
-            }
-            userDetail = userService.loadUserById(MongoUtils.toObjectId(taskDto.getUserId()));
-        } else {
-            userDetail = getLoginUser();
         }
         if (taskThrottleTelemetryAndRankingService != null
                 && !taskThrottleTelemetryAndRankingService.applyThrottleStatusWhere(where)) {
@@ -313,6 +302,9 @@ public class TaskController extends BaseController {
             userDetail, filter, DataPermissionActionEnums.View, () -> taskService.find(finalFilter, userDetail)
         );
         if (result != null) {
+            if (objectAccessGuard != null) {
+                result.setNodeTotal(objectAccessGuard.countNodeTasksIfAuthorized(userDetail, filter.getWhere(), null, false));
+            }
             taskService.appendHeartbeatTaskRunning(result.getItems());
             // 接收人摘要要逐组解析，列表轮询和引擎拉取都很频繁，只在显式请求这两个字段时计算
             if (!isAgentReq() && requestsAlarmReceiverSummary(filter.getFields())) {
@@ -543,7 +535,12 @@ public class TaskController extends BaseController {
         @RequestParam(value = "fields", required = false) String fieldsJson
     ) {
         Field fields = parseField(fieldsJson);
-        TaskDetailVo taskDetailVo = taskService.findTaskDetailById(id, fields, getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireTaskView(userDetail, id);
+        }
+        TaskDetailVo taskDetailVo = dataPermissionCheckOfId(null, userDetail, MongoUtils.toObjectId(id), DataPermissionActionEnums.View,
+                () -> taskService.findTaskDetailById(id, fields, userDetail));
         if (taskDetailVo != null) {
             taskDetailVo.setHeartbeatTaskRunning(taskService.getHeartbeatTaskRunningByTaskId(id));
         }
@@ -561,7 +558,9 @@ public class TaskController extends BaseController {
     public ResponseMessage<TaskDto> findEditDataById(@PathVariable("id") String id,
                                                      @RequestParam(value = "fields", required = false) String fieldsJson) {
         Field fields = parseField(fieldsJson);
-        TaskDto taskDto = taskService.findById(MongoUtils.toObjectId(id), fields, getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        TaskDto taskDto = dataPermissionCheckOfId(null, userDetail, MongoUtils.toObjectId(id), DataPermissionActionEnums.View,
+                () -> taskService.findById(MongoUtils.toObjectId(id), fields, userDetail));
 //        if (taskDto != null) {
 //            if (taskDto.getTemp() != null) {
 //                taskDto.setDag(taskDto.getTemp());
@@ -646,7 +645,11 @@ public class TaskController extends BaseController {
         if (where == null) {
             where = new Where();
         }
-        long count = taskService.count(where, getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        Filter filter = new Filter(where);
+        Where finalWhere = where;
+        long count = DataPermissionMenuEnums.checkAndSetFilter(
+                userDetail, filter, DataPermissionActionEnums.View, () -> taskService.count(finalWhere, userDetail));
         HashMap<String, Long> countValue = new HashMap<>();
         countValue.put("count", count);
         return success(countValue);
@@ -674,7 +677,10 @@ public class TaskController extends BaseController {
         if (deleted == null) {
             where.put("is_deleted", false);
         }
-        return success(taskService.findOne(filter, getLoginUser()));
+        UserDetail userDetail = getLoginUser();
+        Filter finalFilter = filter;
+        return success(DataPermissionMenuEnums.checkAndSetFilter(
+                userDetail, finalFilter, DataPermissionActionEnums.View, () -> taskService.findOne(finalFilter, userDetail)));
     }
 
     /**
@@ -767,6 +773,7 @@ public class TaskController extends BaseController {
 
     @GetMapping("view/sync/overview/{taskId}")
     public ResponseMessage<FullSyncVO> syncOverview(@PathVariable("taskId") String taskId) {
+        requireTaskDetailView(taskId);
         return success(snapshotEdgeProgressService.syncOverview(taskId));
     }
 
@@ -774,7 +781,17 @@ public class TaskController extends BaseController {
     public ResponseMessage<Page<TableStatus>> syncTableView(@PathVariable("taskId") String subTaskId,
                                                             @RequestParam(value = "skip", required = false, defaultValue = "0") Long skip,
                                                             @RequestParam(value = "limit", required = false, defaultValue = "20") Integer limit) {
+        requireTaskDetailView(subTaskId);
         return success(snapshotEdgeProgressService.syncTableView(subTaskId, skip, limit));
+    }
+
+    private void requireTaskDetailView(String taskId) {
+        UserDetail userDetail = getLoginUser();
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireTaskView(userDetail, taskId);
+        } else if (userDetail == null || !userDetail.isRoot()) {
+            dataPermissionCheckOfId(null, userDetail, MongoUtils.toObjectId(taskId), DataPermissionActionEnums.View, () -> Boolean.TRUE);
+        }
     }
 
 //    @GetMapping("view/increase/{taskId}")
@@ -1575,6 +1592,7 @@ public class TaskController extends BaseController {
     public ResponseMessage<Page<TaskRecordListVo>> records(@PathVariable(value = "id") String taskId,
                                                            @RequestParam(defaultValue = "1") Integer page,
                                                            @RequestParam(defaultValue = "20") Integer size) {
+        requireTaskDetailView(taskId);
         return success(taskRecordService.queryRecords(new TaskRecordDto(taskId, page, size)));
     }
 

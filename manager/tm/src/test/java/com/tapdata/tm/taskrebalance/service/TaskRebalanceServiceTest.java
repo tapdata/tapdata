@@ -56,7 +56,6 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -211,16 +210,17 @@ class TaskRebalanceServiceTest {
     void readApisRequireViewPermission() {
         TestContext context = new TestContext();
         context.user.setFreeAuth(false);
+        when(context.permissionService.checkCurrentUserHasPermission(anyString(), eq(context.user.getUserId()))).thenReturn(false);
         TaskRebalanceService service = spy(context.service);
         doReturn(0L).when(service).count(any(Query.class), eq(context.user));
 
-        try (MockedStatic<DataPermissionHelper> mocked = mockStatic(DataPermissionHelper.class)) {
-            mockPermissionCheck(mocked);
+        BizException denied = assertThrows(BizException.class, () -> service.hasActive(context.user));
+        assertEquals("insufficient.permissions", denied.getErrorCode());
 
-            service.hasActive(context.user);
-
-            verifyPermissionCheck(mocked, context.user, DataPermissionActionEnums.View);
-        }
+        when(context.permissionService.checkCurrentUserHasPermission("v2_task_rebalance", context.user.getUserId())).thenReturn(true);
+        service.hasActive(context.user);
+        verify(context.permissionService, org.mockito.Mockito.atLeastOnce())
+                .checkCurrentUserHasPermission("v2_task_rebalance", context.user.getUserId());
     }
 
     @Test
@@ -228,16 +228,18 @@ class TaskRebalanceServiceTest {
     void operationApisRequireEditPermission() {
         TestContext context = new TestContext();
         context.user.setFreeAuth(false);
+        when(context.permissionService.checkCurrentUserHasPermission(anyString(), eq(context.user.getUserId()))).thenReturn(false);
+        when(context.permissionService.checkCurrentUserHasPermission("v2_task_rebalance", context.user.getUserId())).thenReturn(true);
 
-        try (MockedStatic<DataPermissionHelper> mocked = mockStatic(DataPermissionHelper.class)) {
-            mockPermissionCheck(mocked);
+        BizException denied = assertThrows(BizException.class,
+                () -> context.service.createAndExecute(null, context.user));
+        assertEquals("insufficient.permissions", denied.getErrorCode());
 
-            BizException exception = assertThrows(BizException.class,
-                    () -> context.service.createAndExecute(null, context.user));
+        when(context.permissionService.checkCurrentUserHasPermission("v2_task_rebalance_Edit", context.user.getUserId())).thenReturn(true);
+        BizException exception = assertThrows(BizException.class,
+                () -> context.service.createAndExecute(null, context.user));
 
-            assertEquals("task.rebalance.noTask", exception.getErrorCode());
-            verifyPermissionCheck(mocked, context.user, DataPermissionActionEnums.Edit);
-        }
+        assertEquals("task.rebalance.noTask", exception.getErrorCode());
     }
 
     @Test
@@ -448,6 +450,7 @@ class TaskRebalanceServiceTest {
         private final SettingsService settingsService = mock(SettingsService.class);
         private final DBLockConfiguration dbLockConfiguration = mock(DBLockConfiguration.class);
         private final TaskRebalanceRuleService ruleService = mock(TaskRebalanceRuleService.class);
+        private final com.tapdata.tm.Permission.service.PermissionService permissionService = mock(com.tapdata.tm.Permission.service.PermissionService.class);
         private final TaskRebalanceService service = new TaskRebalanceService(
                 repository,
                 jobService,
@@ -462,6 +465,8 @@ class TaskRebalanceServiceTest {
 
         private TestContext() {
             user.setFreeAuth(true);
+            ReflectionTestUtils.setField(service, "permissionService", permissionService);
+            when(permissionService.checkCurrentUserHasPermission(anyString(), anyString())).thenReturn(true);
             new SettingUtil(settingsService);
             when(settingsService.getByCategoryAndKey(any(String.class), any(String.class))).thenReturn("30");
             when(dbLockConfiguration.getOwner()).thenReturn(executeOwner);

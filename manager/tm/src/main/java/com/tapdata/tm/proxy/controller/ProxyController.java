@@ -88,6 +88,15 @@ public class ProxyController extends BaseController {
 
 	@Bean
 	private MessageEntityService messageEntityService;
+	@org.springframework.beans.factory.annotation.Autowired
+	private com.tapdata.tm.permissions.service.ModuleAccess moduleAccess;
+
+	private void requireClusterOperationAccess() {
+		if (moduleAccess == null) {
+			throw new BizException("NotAuthorized");
+		}
+		moduleAccess.require(getLoginUser(), com.tapdata.tm.permissions.constants.DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION);
+	}
 
     /**
 	 * @return
@@ -555,6 +564,7 @@ public class ProxyController extends BaseController {
 			fileName = processId + "_connectors_memory_" + UUID.randomUUID().toString() + ".json";
 		}
 		UserDetail userDetail = getLoginUser();
+		requireClusterOperationAccess();
 		List<String> keysList = new ArrayList<>();
 		keysList.add("TapConnectorManager");
 		response.setContentType("application/octet-stream");
@@ -590,6 +600,7 @@ public class ProxyController extends BaseController {
             @RequestParam(name = "associateIds", required = false) String associateIds,
             @PathVariable(name = "fileName",required = false) String fileName,
             @RequestParam(name = "pid", required = false) String processId, HttpServletRequest request, HttpServletResponse response) throws IOException {
+        requireClusterOperationAccess();
         //if(token == null || !token.equals(TOKEN)) {
         //    response.sendError(SC_UNAUTHORIZED);
         //    return;

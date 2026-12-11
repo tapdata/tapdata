@@ -16,6 +16,8 @@ import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.modules.service.ModulesService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2Impl;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.res.CpuMemoryService;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.chart.ChartViewService;
@@ -124,6 +126,10 @@ class SystemTrendsAssemblyIT {
                     context.getBeanFactory().registerSingleton("chartViewService", chartViewService);
                     context.getBeanFactory().registerSingleton("dataSourceService", dataSourceService);
                     context.getBeanFactory().registerSingleton("clusterStateService", clusterStateService);
+                    ModuleAccess moduleAccess = mock(ModuleAccess.class);
+                    when(moduleAccess.allowed(any(), org.mockito.ArgumentMatchers.eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(true);
+                    when(moduleAccess.allData(any(), org.mockito.ArgumentMatchers.eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(false);
+                    context.getBeanFactory().registerSingleton("moduleAccess", moduleAccess);
                     context.getBeanFactory().registerSingleton("clock",
                             Clock.fixed(Instant.ofEpochMilli(minuteStart + 120_000L), ZoneOffset.UTC));
                     context.register(MeasurementServiceV2Impl.class, ApiMetricsRawService.class,

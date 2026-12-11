@@ -1,6 +1,8 @@
 package com.tapdata.tm.task.service.dashboard;
 
 import com.tapdata.tm.apiServer.enums.TimeGranularity;
+import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.Node;
@@ -15,6 +17,10 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import com.tapdata.tm.monitor.vo.TaskMetricsTrendVo;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.chart.ChartViewService;
 import com.tapdata.tm.task.vo.TaskDashboardVo;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiRequestTrend;
@@ -52,6 +58,7 @@ public class TaskDashboardService {
     private static final int DEFAULT_TOP_LIMIT = 5;
     private static final int CONNECTED_DB_LIMIT = 3;
     private static final long MAX_TREND_RANGE_SECONDS = 7L * 24L * 60L * 60L;
+    public static final String RESTRICTED_TASK_NAME = "受限任务";
 
     enum DashboardType {
         ALL("all"),
@@ -110,6 +117,7 @@ public class TaskDashboardService {
     private DataSourceService dataSourceService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
     private ClusterStateService clusterStateService;
+    private ModuleAccess moduleAccess;
     private Clock clock = Clock.systemUTC();
 
     @Autowired(required = false)
@@ -125,11 +133,13 @@ public class TaskDashboardService {
 
     public TaskDashboardVo dashboard(UserDetail user, String type, Long step, String dashboardType, Integer top,
                                      String physicalNodeId, Long startAt, Long endAt, Integer trendSchemaVersion) {
+        requireDashboardAccess(user);
+        boolean fullScope = isFullPlatformScope(user);
         DashboardQuery dashboardQuery = normalize(type, step, dashboardType, top, physicalNodeId, startAt, endAt, trendSchemaVersion);
         DashboardType dt = dashboardQuery.dashboardTypeEnum;
         TaskDashboardVo result = initResult(dashboardQuery);
         TaskDashboardVo.NodeOption selectedNode = dashboardQuery.version2 && StringUtils.isNotBlank(physicalNodeId)
-                ? findAuthorizedNode(user, dashboardQuery.physicalNodeId)
+                ? findAuthorizedNode(user, dashboardQuery.physicalNodeId, fullScope)
                 : null;
 
         boolean needTaskList = dt.needActiveTasks() || dt.needTops() || dt.needThroughput();
@@ -137,7 +147,9 @@ public class TaskDashboardService {
         boolean needTaskTrend = dt.needThroughput();
 
         List<TaskDto> tasks = needTaskList
-                ? Optional.ofNullable(chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new)
+                ? Optional.ofNullable(fullScope
+                        ? chartViewService.getAllDashboardTaskDtos()
+                        : chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new)
                 : new ArrayList<>();
 
         // 查询系统连接 ID（MDM/FDM），用于过滤系统任务
@@ -190,7 +202,7 @@ public class TaskDashboardService {
             }
         }
         if (dt.needConnectedDbs()) {
-            fillConnectedDbs(result.getSummary().getConnectedDbs(), user);
+            fillConnectedDbs(result.getSummary().getConnectedDbs(), user, fullScope);
         }
         if (dt.needApiRequests()) {
             if (dashboardQuery.version2) {
@@ -200,10 +212,34 @@ public class TaskDashboardService {
             }
         }
         if (dt.needTops()) {
-            fillTops(result.getTops(), runningTasks, latestSamples, dashboardQuery.top);
+            Set<String> visibleTaskIds = resolveVisibleTaskIds(user, fullScope);
+            fillTops(result.getTops(), runningTasks, latestSamples, dashboardQuery.top, visibleTaskIds);
         }
 
         return result;
+    }
+
+    private void requireDashboardAccess(UserDetail user) {
+        if (moduleAccess == null) {
+            throw new BizException("NotAuthorized");
+        }
+        moduleAccess.require(user, DataPermissionEnumsName.V2_DASHBOARD);
+    }
+
+    private boolean isFullPlatformScope(UserDetail user) {
+        return moduleAccess != null && moduleAccess.allData(user, DataPermissionEnumsName.V2_DASHBOARD);
+    }
+
+    private Set<String> resolveVisibleTaskIds(UserDetail user, boolean fullScope) {
+        if (!fullScope || (user != null && user.isRoot())) {
+            return null;
+        }
+        List<TaskDto> visibleTasks = Optional.ofNullable(chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new);
+        return visibleTasks.stream()
+                .map(TaskDto::getId)
+                .filter(Objects::nonNull)
+                .map(Object::toString)
+                .collect(Collectors.toSet());
     }
 
 
@@ -327,15 +363,21 @@ public class TaskDashboardService {
         trend.setHasUnattributedData(trendVo.isHasUnattributedData());
     }
 
-    private void fillConnectedDbs(TaskDashboardVo.ConnectedDbs connectedDbs, UserDetail user) {
+    private void fillConnectedDbs(TaskDashboardVo.ConnectedDbs connectedDbs, UserDetail user, boolean fullScope) {
         Query query = Query.query(Criteria.where("is_deleted").ne(true));
         query.fields().include("_id", "name", "tableCount");
-        List<DataSourceConnectionDto> connections = new ArrayList<>(Optional.ofNullable(dataSourceService.findAllDto(query, user)).orElseGet(ArrayList::new));
-        connections.sort(Comparator
+        List<DataSourceConnectionDto> visibleConnections = new ArrayList<>(Optional.ofNullable(
+                DataPermissionMenuEnums.Connections.checkAndSetFilter(user, DataPermissionActionEnums.View,
+                        () -> dataSourceService.findAllDto(query, user))
+        ).orElseGet(ArrayList::new));
+        visibleConnections.sort(Comparator
                 .comparingLong((DataSourceConnectionDto dto) -> Optional.ofNullable(dto.getTableCount()).orElse(0L)).reversed()
                 .thenComparing(dto -> StringUtils.defaultString(dto.getName())));
-        connectedDbs.setTotal(connections.size());
-        connectedDbs.setItems(connections.stream().map(dto -> {
+        int totalCount = fullScope
+                ? (int) dataSourceService.count(Query.query(Criteria.where("is_deleted").ne(true)))
+                : visibleConnections.size();
+        connectedDbs.setTotal(totalCount);
+        connectedDbs.setItems(visibleConnections.stream().map(dto -> {
             TaskDashboardVo.DbItem item = new TaskDashboardVo.DbItem();
             item.setId(Optional.ofNullable(dto.getId()).map(Object::toString).orElse(null));
             item.setName(dto.getName());
@@ -464,9 +506,10 @@ public class TaskDashboardService {
         return timeline;
     }
 
-    private void fillTops(TaskDashboardVo.Tops tops, List<TaskDto> runningTasks, Map<String, Sample> latestSamples, int topLimit) {
+    private void fillTops(TaskDashboardVo.Tops tops, List<TaskDto> runningTasks, Map<String, Sample> latestSamples,
+                          int topLimit, Set<String> visibleTaskIds) {
         List<TaskDashboardVo.TaskRankItem> items = runningTasks.stream()
-                .map(task -> rankItem(task, latestSamples.get(task.getId().toHexString())))
+                .map(task -> rankItem(task, latestSamples.get(task.getId().toHexString()), visibleTaskIds))
                 .filter(Objects::nonNull)
                 .collect(Collectors.toList());
 
@@ -483,13 +526,23 @@ public class TaskDashboardService {
                 .collect(Collectors.toList()));
     }
 
-    private TaskDashboardVo.TaskRankItem rankItem(TaskDto task, Sample sample) {
+    private TaskDashboardVo.TaskRankItem rankItem(TaskDto task, Sample sample, Set<String> visibleTaskIds) {
         if (sample == null) {
             return null;
         }
+        String taskId = task.getId().toHexString();
+        boolean restricted = visibleTaskIds != null && !visibleTaskIds.contains(taskId);
         TaskDashboardVo.TaskRankItem item = new TaskDashboardVo.TaskRankItem();
-        item.setTaskId(task.getId().toHexString());
-        item.setTaskName(task.getName());
+        item.setRestricted(restricted);
+        if (restricted) {
+            item.setTaskId(null);
+            item.setSyncType(null);
+            item.setTaskName(RESTRICTED_TASK_NAME);
+        } else {
+            item.setTaskId(taskId);
+            item.setSyncType(task.getSyncType());
+            item.setTaskName(task.getName());
+        }
         item.setLatency(Optional.ofNullable(lagValue(sample)).orElse(0L));
         item.setThroughput(Optional.ofNullable(outputQpsValue(sample)).orElse(0D));
         return item;
@@ -584,6 +637,16 @@ public class TaskDashboardService {
     }
 
     private TaskDashboardVo.NodeOption findAuthorizedNode(UserDetail user, String physicalNodeId) {
+        return findAuthorizedNode(user, physicalNodeId, false);
+    }
+
+    private TaskDashboardVo.NodeOption findAuthorizedNode(UserDetail user, String physicalNodeId, boolean fullScope) {
+        if (fullScope) {
+            return dashboardNodesFromClusterStates().stream()
+                    .filter(node -> physicalNodeId.equals(node.getPhysicalNodeId()))
+                    .findFirst()
+                    .orElseThrow(() -> new BizException("server.not.exists"));
+        }
         Query query = Query.query(new Criteria().orOperator(
                 Criteria.where("uuid").is(physicalNodeId),
                 Criteria.where("systemInfo.uuid").is(physicalNodeId)));
@@ -615,6 +678,10 @@ public class TaskDashboardService {
     }
 
     public List<TaskDashboardVo.NodeOption> dashboardNodes(UserDetail user) {
+        requireDashboardAccess(user);
+        if (isFullPlatformScope(user)) {
+            return dashboardNodesFromClusterStates();
+        }
         Map<String, String> processStatuses = new HashMap<>();
         List<AccessNodeInfo> accessNodes = clusterStateService.findAccessNodeInfo(user);
         if (CollectionUtils.isEmpty(accessNodes)) {
@@ -628,6 +695,73 @@ public class TaskDashboardService {
         Query query = Query.query(Criteria.where("systemInfo.process_id").in(processStatuses.keySet()));
         query.fields().include("uuid", "agentName", "systemInfo", "engine", "apiServer");
         return buildNodeOptions(clusterStateService.findAll(query), processStatuses);
+    }
+
+    private List<TaskDashboardVo.NodeOption> dashboardNodesFromClusterStates() {
+        // Filter defaults to size=20; clear both size and limit so BaseRepository.filterToQuery fetches all nodes.
+        Filter filter = new Filter();
+        filter.setSize(0);
+        filter.setLimit(0);
+        Page<ClusterStateDto> page = clusterStateService.getAll(filter);
+        List<ClusterStateDto> states = page == null || page.getItems() == null ? Collections.emptyList() : page.getItems();
+        if (states.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Map<String, TaskDashboardVo.NodeOption> optionsByNodeId = new HashMap<>();
+        for (ClusterStateDto state : states) {
+            if (state == null) {
+                continue;
+            }
+            String physicalId = Optional.ofNullable(state.getUuid())
+                    .filter(StringUtils::isNotBlank)
+                    .orElseGet(() -> Optional.ofNullable(state.getSystemInfo()).map(info -> info.getUuid()).orElse(null));
+            if (StringUtils.isBlank(physicalId)) {
+                continue;
+            }
+            boolean running = isClusterStateRunning(state);
+            String host = Optional.ofNullable(state.getAgentName())
+                    .filter(StringUtils::isNotBlank)
+                    .orElseGet(() -> Optional.ofNullable(state.getSystemInfo())
+                            .map(info -> info.getHostname())
+                            .filter(StringUtils::isNotBlank)
+                            .orElse("Node"));
+            String suffix = physicalId.substring(Math.max(0, physicalId.length() - 6));
+            TaskDashboardVo.NodeOption option = optionsByNodeId.computeIfAbsent(physicalId, id -> {
+                TaskDashboardVo.NodeOption newOption = new TaskDashboardVo.NodeOption();
+                newOption.setPhysicalNodeId(id);
+                newOption.setLabel(host + " (" + suffix + ")");
+                newOption.setStatus(running ? "running" : "offline");
+                return newOption;
+            });
+            option.setEngineDeployed(option.isEngineDeployed() || isComponentDeployed(state.getEngine()));
+            option.setApiServerDeployed(option.isApiServerDeployed() || isComponentDeployed(state.getApiServer()));
+            if (running) {
+                option.setStatus("running");
+            }
+        }
+        return optionsByNodeId.values().stream()
+                .sorted(Comparator.comparing(TaskDashboardVo.NodeOption::getLabel, String.CASE_INSENSITIVE_ORDER))
+                .collect(Collectors.toList());
+    }
+
+    private boolean isClusterStateRunning(ClusterStateDto state) {
+        boolean hasServiceStatus = hasServiceStatus(state.getEngine())
+                || hasServiceStatus(state.getApiServer())
+                || hasServiceStatus(state.getManagement());
+        if (hasServiceStatus) {
+            return isComponentServiceRunning(state.getEngine())
+                    || isComponentServiceRunning(state.getApiServer())
+                    || isComponentServiceRunning(state.getManagement());
+        }
+        return "running".equalsIgnoreCase(state.getStatus());
+    }
+
+    private boolean hasServiceStatus(Component component) {
+        return component != null && StringUtils.isNotBlank(component.getServiceStatus());
+    }
+
+    private boolean isComponentServiceRunning(Component component) {
+        return component != null && "running".equalsIgnoreCase(component.getServiceStatus());
     }
 
     private List<TaskDashboardVo.NodeOption> buildNodeOptions(List<ClusterStateDto> states,

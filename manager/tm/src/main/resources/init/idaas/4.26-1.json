@@ -1,0 +1,56 @@
+[
+  {
+    "update": "Permission",
+    "updates": [
+      {
+        "q": {
+          "name": "v2_cluster-management_operation"
+        },
+        "u": {
+          "$set": {
+            "parentId": "v2_cluster-management_menu",
+            "description": "集群管理-操作",
+            "name": "v2_cluster-management_operation",
+            "need_permission": true,
+            "order": 1,
+            "resources": [
+              {
+                "type": "button",
+                "code": "v2_cluster-management_operation"
+              }
+            ],
+            "status": "enable",
+            "type": "write",
+            "version": "v2"
+          }
+        },
+        "upsert": true
+      }
+    ]
+  },
+  {
+    "update": "RoleMapping",
+    "updates": [
+      {
+        "q": {
+          "principalId": "v2_cluster-management_operation",
+          "principalType": "PERMISSION",
+          "roleId": {
+            "$oid": "5b9a0a383fcba02649524bf1"
+          }
+        },
+        "u": {
+          "$set": {
+            "principalId": "v2_cluster-management_operation",
+            "principalType": "PERMISSION",
+            "roleId": {
+              "$oid": "5b9a0a383fcba02649524bf1"
+            },
+            "self_only": false
+          }
+        },
+        "upsert": true
+      }
+    ]
+  }
+]

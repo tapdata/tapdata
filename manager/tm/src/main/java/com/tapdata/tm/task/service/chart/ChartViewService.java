@@ -35,10 +35,28 @@ public class ChartViewService {
     private MeasurementServiceV2 measurementServiceV2;
 
     public List<TaskDto> getViewTaskDtoByUser(UserDetail user) {
-        return DataPermissionMenuEnums.MigrateTack.checkAndSetFilter(user, DataPermissionActionEnums.View, () -> getViewTaskDto(user));
+        if (user != null && user.isRoot()) {
+            return getViewTaskDto(user);
+        }
+        List<TaskDto> migrateTasks = Optional.ofNullable(
+                DataPermissionMenuEnums.MigrateTack.checkAndSetFilter(user, DataPermissionActionEnums.View,
+                        () -> getViewTaskDtoBySyncType(user, TaskDto.SYNC_TYPE_MIGRATE))
+        ).orElseGet(ArrayList::new);
+        List<TaskDto> syncTasks = Optional.ofNullable(
+                DataPermissionMenuEnums.SyncTack.checkAndSetFilter(user, DataPermissionActionEnums.View,
+                        () -> getViewTaskDtoBySyncType(user, TaskDto.SYNC_TYPE_SYNC))
+        ).orElseGet(ArrayList::new);
+        List<TaskDto> merged = new ArrayList<>(migrateTasks.size() + syncTasks.size());
+        merged.addAll(migrateTasks);
+        merged.addAll(syncTasks);
+        return merged;
     }
 
-    protected List<TaskDto> getViewTaskDto(UserDetail user) {
+    public List<TaskDto> getAllDashboardTaskDtos() {
+        return Optional.ofNullable(taskService.findAll(buildDashboardTaskQuery())).orElseGet(ArrayList::new);
+    }
+
+    protected static Query buildDashboardTaskQuery() {
         Criteria criteria = new Criteria()
                 .and(TaskServiceImpl.IS_DELETED).ne(true)
                 .and(TaskServiceImpl.SYNC_TYPE).in(TaskDto.SYNC_TYPE_MIGRATE, TaskDto.SYNC_TYPE_SYNC)
@@ -46,7 +64,22 @@ public class ChartViewService {
                 //共享缓存的任务设计的有点问题
                 .and("shareCache").ne(true);
         Query query = Query.query(criteria);
-        query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name","dag");
+        query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name", "dag");
+        return query;
+    }
+
+    protected List<TaskDto> getViewTaskDto(UserDetail user) {
+        return taskService.findAllDto(buildDashboardTaskQuery(), user);
+    }
+
+    protected List<TaskDto> getViewTaskDtoBySyncType(UserDetail user, String syncType) {
+        Criteria criteria = new Criteria()
+                .and(TaskServiceImpl.IS_DELETED).ne(true)
+                .and(TaskServiceImpl.SYNC_TYPE).is(syncType)
+                .and(TaskServiceImpl.STATUS).nin(TaskDto.STATUS_DELETING, TaskDto.STATUS_DELETE_FAILED)
+                .and("shareCache").ne(true);
+        Query query = Query.query(criteria);
+        query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name", "dag");
         return taskService.findAllDto(query, user);
     }
 

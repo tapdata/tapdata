@@ -38,7 +38,9 @@ class AgentGroupControllerTest {
         agentGroupService = mock(AgentGroupService.class);
         ReflectionTestUtils.setField(agentGroupController, "agentGroupService", agentGroupService);
 
-        when(agentGroupController.getLoginUser()).thenReturn(mock(UserDetail.class));
+        UserDetail userDetail = mock(UserDetail.class);
+        when(userDetail.isRoot()).thenReturn(true);
+        when(agentGroupController.getLoginUser()).thenReturn(userDetail);
         when(agentGroupController.parseFilter(anyString())).thenReturn(mock(Filter.class));
     }
 

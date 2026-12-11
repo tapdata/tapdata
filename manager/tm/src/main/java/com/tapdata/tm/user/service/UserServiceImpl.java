@@ -25,6 +25,7 @@ import com.tapdata.tm.config.security.SimpleGrantedAuthority;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.customer.dto.CustomerDto;
 import com.tapdata.tm.customer.service.CustomerService;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.role.dto.RoleDto;
 import com.tapdata.tm.role.service.RoleService;
 import com.tapdata.tm.roleMapping.dto.PrincipleType;
@@ -90,8 +91,13 @@ public class UserServiceImpl extends UserService{
     /**
      * 权限过滤关键字：包含这些关键字的子权限不会被自动添加，需要用户手动指定。
      * ack_close：告警事件关闭属于独立处置权限，勾选告警事件查看时不能默认授予。
+     * v2_cluster-management_operation：集群管理操作属于独立写权限，勾选集群查看时不能默认授予。
+     * v2_task_rebalance_Edit：任务均衡编辑属于独立写权限，勾选任务均衡查看时不能默认授予。
      */
-    private static final List<String> EXCLUDED_PERMISSION_KEYWORDS = List.of("import", "export", "all_data", "copy", "creation", "ack_close");
+    private static final List<String> EXCLUDED_PERMISSION_KEYWORDS = List.of(
+            "import", "export", "all_data", "copy", "creation", "ack_close",
+            DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION,
+            DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT);
     private static final Set<String> SELF_UPDATE_FIELDS = Set.of(
             "notification",
             "guideData",
@@ -1007,7 +1013,9 @@ public class UserServiceImpl extends UserService{
 			"v2_project_management",
 			"v2_project_import_and_export",
 			// 告警事件是带独立关闭按钮的页面权限，单独取消关闭权限时不能连带删除页面权限
-			"v2_alarm_event"
+			"v2_alarm_event",
+			// 任务均衡是带独立编辑按钮的页面权限，单独取消编辑权限时不能连带删除页面权限
+			DataPermissionEnumsName.V2_TASK_REBALANCE
 		);
 
     @Override

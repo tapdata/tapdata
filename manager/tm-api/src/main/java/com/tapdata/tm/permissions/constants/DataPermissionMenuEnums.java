@@ -68,13 +68,13 @@ public enum DataPermissionMenuEnums {
 	}
 
 	public static <T> T checkAndSetFilter(UserDetail userDetail, Filter filter, DataPermissionActionEnums actionEnums, Supplier<T> supplier) {
-		return Optional.ofNullable(filter.getWhere())
-			.map(o -> (String) o.get("syncType"))
+		return Optional.ofNullable(filter)
+			.map(Filter::getWhere)
+			.map(o -> o.get("syncType"))
+			.filter(String.class::isInstance)
+			.map(String.class::cast)
 			.map(DataPermissionMenuEnums::ofTaskSyncType)
-			.map(menuEnums -> {
-				return DataPermissionHelper.check(userDetail, menuEnums, actionEnums, menuEnums.dataType, null, supplier, supplier);
-//				syncType.checkAndSetFilter(userDetail, actionEnums, supplier)
-			})
+			.map(menuEnums -> DataPermissionHelper.check(userDetail, menuEnums, actionEnums, menuEnums.dataType, null, supplier, supplier))
 			.orElseGet(supplier);
 	}
 

@@ -32,6 +32,7 @@ import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.dataflow.dto.DataFlowDto;
 import com.tapdata.tm.permissions.DataPermissionHelper;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
 import com.tapdata.tm.dataflow.service.DataFlowService;
 import com.tapdata.tm.inspect.dto.InspectDto;
 import com.tapdata.tm.scheduleTasks.dto.ScheduleTasksDto;
@@ -122,6 +123,8 @@ public class WorkerServiceImpl extends WorkerService{
     private SettingsService settingsService;
     @Autowired
     private ScheduleTasksService scheduleTasksService;
+    @Autowired(required = false)
+    private ObjectAccessGuard objectAccessGuard;
     @Autowired
     private TaskService taskService;
     @Autowired
@@ -342,20 +345,21 @@ public class WorkerServiceImpl extends WorkerService{
 
         Map<String, WorkerProcessInfoDto> result = new HashMap<>();
         List<WorkerDto> workers = findAll(Query.query(Criteria.where("workerType").is("connector").and("process_id").in(ids)));
+        boolean isCloud = settingsService != null && settingsService.isCloud();
 
         workers.forEach(worker -> {
-
-            // Align with TaskServiceImpl.findDataCopyList: ADMIN / data-permission users
-            // see all running tasks on this engine; others stay scoped to user_id.
             Criteria criteria = Criteria.where("agentId").is(worker.getProcessId())
                     .and("is_deleted").ne(true)
                     .and(STATUS).in(TaskDto.STATUS_RUNNING, TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN);
             Query query = Query.query(criteria);
-            if (!userDetail.isRoot() && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
+            if (isCloud && userDetail != null && !userDetail.isRoot()
+                    && !DataPermissionHelper.setFilterConditions(true, query, userDetail)) {
                 query.addCriteria(Criteria.where(USER_ID).is(userDetail.getUserId()));
             }
-            query.fields().include("id", "name", "syncType");
-            List<TaskDto> tasks = taskService.findAll(query);
+            query.fields().include("id", "name", "syncType", "shareCache", "user_id", "customId");
+            List<TaskDto> tasks = Optional.ofNullable(taskService.findAll(query)).orElseGet(ArrayList::new);
+
+            List<TaskDto> visibleTasks = filterVisibleWorkerTasks(tasks, userDetail, isCloud);
 
             query = Query.query(Criteria.where("systemInfo.process_id").is(worker.getProcessId()));
             query.with(Sort.by(Sort.Order.desc("lastUpdAt"))).limit(1);
@@ -364,9 +368,11 @@ public class WorkerServiceImpl extends WorkerService{
 
             WorkerProcessInfoDto workerProcessInfo = new WorkerProcessInfoDto();
             workerProcessInfo.setRunningNum(tasks.size());
-            Map<String, Long> groupBySyncType = tasks.stream().collect(Collectors.groupingBy(ParentTaskDto::getSyncType, Collectors.counting()));
+            Map<String, Long> groupBySyncType = tasks.stream()
+                    .filter(t -> t.getSyncType() != null)
+                    .collect(Collectors.groupingBy(ParentTaskDto::getSyncType, Collectors.counting()));
             workerProcessInfo.setRunningTaskNum(groupBySyncType);
-            workerProcessInfo.setDataFlows(tasks.stream().map(task -> {
+            workerProcessInfo.setDataFlows(visibleTasks.stream().map(task -> {
                 DataFlowDto dataFlow = new DataFlowDto();
                 dataFlow.setId(task.getId());
                 dataFlow.setName(task.getName());
@@ -378,6 +384,22 @@ public class WorkerServiceImpl extends WorkerService{
         });
 
         return result;
+    }
+
+    private List<TaskDto> filterVisibleWorkerTasks(List<TaskDto> tasks, UserDetail userDetail, boolean isCloud) {
+        if (tasks.isEmpty() || isCloud || (userDetail != null && userDetail.isRoot())) {
+            return tasks;
+        }
+        if (userDetail == null) {
+            return Collections.emptyList();
+        }
+        if (objectAccessGuard != null) {
+            java.util.Set<ObjectId> visibleIds = objectAccessGuard.filterVisibleTaskIds(userDetail, tasks);
+            return tasks.stream().filter(t -> t.getId() != null && visibleIds.contains(t.getId())).collect(Collectors.toList());
+        }
+        return tasks.stream()
+                .filter(t -> Objects.equals(userDetail.getUserId(), t.getUserId()))
+                .collect(Collectors.toList());
     }
 
     /**

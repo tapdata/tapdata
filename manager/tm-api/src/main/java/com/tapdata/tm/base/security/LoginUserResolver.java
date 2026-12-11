@@ -35,20 +35,28 @@ public class LoginUserResolver {
 	 */
 	public static final String USER_ACTIVITY_HEADER = "X-User-Activity";
 
-	private static final Set<String> FREE_AUTH_PATTERNS = Set.of(
+	private static final Set<String> GET_FREE_AUTH_PATTERNS = Set.of(
 			"/api/Javascript_functions/**",
 			"/api/customNode/**",
 			"/api/clusterStates/**",
 			"/api/Workers/**"
 	);
 
+	private static final Set<String> PATCH_FREE_AUTH_PATTERNS = Set.of(
+			"/api/Javascript_functions/**",
+			"/api/customNode/**"
+	);
+
 	private static final Map<String, Set<String>> authWhiteListMap = Map.of(
-			"GET", FREE_AUTH_PATTERNS,
-			"PATCH", FREE_AUTH_PATTERNS
+			"GET", GET_FREE_AUTH_PATTERNS,
+			"PATCH", PATCH_FREE_AUTH_PATTERNS
 	);
 
 	private static final Map<String, Set<String>> authWhitoutListMap = Map.of(
-			"GET", Set.of("/api/clusterStates/findAccessNodeInfo")
+			"GET", Set.of(
+					"/api/clusterStates/findAccessNodeInfo",
+					"/api/Workers/getProcessInfo"
+			)
 	);
 
 	@Autowired

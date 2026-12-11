@@ -249,8 +249,8 @@ public class ApiServerController extends BaseController {
     @GetMapping(value = "/download/{id}")
     @Audited(value = AuditAction.API_CLIENT_VIEW_SECRET, summary = "'download api server config ' + #id")
     public void downloadFile(@PathVariable("id") String id, HttpServletResponse response) {
-        Query query = Query.query(Criteria.where("id").is(id));
-        ApiServerDto apiServerDto = apiServerService.findOne(query);
+        ApiServerDto apiServerDto = dataPermissionCheckOfId(null, getLoginUser(), id, DataPermissionActionEnums.View,
+                () -> apiServerService.findOne(Query.query(Criteria.where("id").is(id))));
 
 //        String metadataInstanceStr = JsonUtil.toJson(metadataInstance);
         Map data = new HashMap();

@@ -172,6 +172,8 @@ public class ModulesService extends BaseService<ModulesDto, ModulesEntity, Objec
 	private ApplicationService applicationService;
 	private DataSourceService dataSourceService;
 	private MetadataInstancesService metadataInstancesService;
+	@Autowired(required = false)
+	private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 	/** TAP-12057 · P3-1：API 列表页导入这条腿也要落地服务型索引。 */
 	private com.tapdata.tm.servingindex.ServingIndexLandingService servingIndexLandingService;
 	private FileService fileService;
@@ -1534,7 +1536,17 @@ public class ModulesService extends BaseService<ModulesDto, ModulesEntity, Objec
 
 		Query query = new Query();
 		if (!userDetail.isRoot()) {
-			query.addCriteria(Criteria.where("user_id").is(userDetail.getUserId()));
+			if (objectAccessGuard != null) {
+				List<String> visibleModuleIds = objectAccessGuard.findAllVisibleModuleIds(userDetail);
+				if (CollectionUtils.isEmpty(visibleModuleIds)) {
+					rankListsVo.setTotal(0L);
+					rankListsVo.setItems(new ArrayList<>());
+					return rankListsVo;
+				}
+				query.addCriteria(Criteria.where("moduleId").in(visibleModuleIds));
+			} else {
+				query.addCriteria(Criteria.where("user_id").is(userDetail.getUserId()));
+			}
 		}
 		Long total = apiCallStatsService.count(query);
 		query.fields().include("moduleId", type);
@@ -1592,19 +1604,36 @@ public class ModulesService extends BaseService<ModulesDto, ModulesEntity, Objec
 		));
 		pipeline.add(new Document("$unwind", new Document("path", "$modules")));
 		Where where = filter.getWhere();
-		Document match = new Document();
+		Document authMatch = new Document();
 		if (!userDetail.isRoot()) {
-			match.append("modules.user_id", userDetail.getUserId());
-		}
-		where.forEach((k, v) -> {
-			if ("clientId".equals(k)) {
-				match.append("clientIds", v);
+			if (objectAccessGuard != null) {
+				List<ObjectId> visibleObjectIds = objectAccessGuard.findAllVisibleModuleIds(userDetail).stream()
+						.map(MongoUtils::toObjectId)
+						.filter(Objects::nonNull)
+						.collect(Collectors.toList());
+				if (visibleObjectIds.isEmpty()) {
+					return Page.empty();
+				}
+				authMatch.append("modules._id", new Document("$in", visibleObjectIds));
 			} else {
-				match.append("modules." + k, v);
+				authMatch.append("modules.user_id", userDetail.getUserId());
 			}
-		});
-		if (!match.isEmpty()) {
-			pipeline.add(new Document("$match", match));
+		}
+		if (!authMatch.isEmpty()) {
+			pipeline.add(new Document("$match", authMatch));
+		}
+		Document clientMatch = new Document();
+		if (where != null) {
+			where.forEach((k, v) -> {
+				if ("clientId".equals(k)) {
+					clientMatch.append("clientIds", v);
+				} else {
+					clientMatch.append("modules." + k, v);
+				}
+			});
+		}
+		if (!clientMatch.isEmpty()) {
+			pipeline.add(new Document("$match", clientMatch));
 		}
 		List<Document> itemPipeline = new ArrayList<>();
 		Object order = filter.getOrder();

@@ -28,6 +28,8 @@ import com.tapdata.tm.module.dto.Param;
 import com.tapdata.tm.module.entity.Path;
 import com.tapdata.tm.modules.entity.ModulesEntity;
 import com.tapdata.tm.modules.service.ModulesService;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.system.api.dto.TextEncryptionRuleDto;
 import com.tapdata.tm.system.api.service.TextEncryptionRuleService;
 import com.tapdata.tm.system.api.utils.TextEncryptionUtil;
@@ -127,7 +129,7 @@ public class ApiCallService {
                 .orElse(null);
         ModulesDto modulesDto = null;
         if (apiId != null) {
-            modulesDto = modulesService.findById(apiId, loginUser);
+            modulesDto = findVisibleModuleById(apiId, loginUser);
             if (null != modulesDto) {
                 apiCallDetailVo.setName(modulesDto.getName());
                 Optional.of(apiCallEntity)
@@ -270,20 +272,64 @@ public class ApiCallService {
         }
     }
 
+    protected ModulesDto findVisibleModuleById(ObjectId apiId, UserDetail loginUser) {
+        if (loginUser == null || loginUser.isRoot()) {
+            return modulesService.findById(apiId, loginUser);
+        }
+        return DataPermissionMenuEnums.Modules.checkAndSetFilter(
+                loginUser,
+                DataPermissionActionEnums.View,
+                () -> modulesService.findById(apiId, loginUser)
+        );
+    }
+
+    protected Criteria buildAllPathIdCriteria(Where where) {
+        if (where == null) {
+            return null;
+        }
+        Object allPathId = where.get(Tag.ALL_PATH_ID);
+        if (allPathId instanceof String s && StringUtils.isNotBlank(s)) {
+            return Criteria.where(Tag.ALL_PATH_ID).is(s);
+        }
+        if (allPathId instanceof java.util.Collection<?> col) {
+            List<String> ids = col.stream()
+                    .filter(Objects::nonNull)
+                    .map(String::valueOf)
+                    .filter(StringUtils::isNotBlank)
+                    .distinct()
+                    .toList();
+            return Criteria.where(Tag.ALL_PATH_ID).in(ids);
+        }
+        if (allPathId instanceof Map<?, ?> map && map.get("$in") instanceof java.util.Collection<?> col) {
+            List<String> ids = col.stream()
+                    .filter(Objects::nonNull)
+                    .map(String::valueOf)
+                    .filter(StringUtils::isNotBlank)
+                    .distinct()
+                    .toList();
+            return Criteria.where(Tag.ALL_PATH_ID).in(ids);
+        }
+        return null;
+    }
+
     public Page<ApiCallDetailVo> find(Filter filter) {
-        final Where where = filter.getWhere();
+        final Where where = filter.getWhere() == null ? new Where() : filter.getWhere();
         final Object clientId = where.get(Tag.CLIENT_ID);
         final String order = (String) ((filter.getOrder() == null) ? "createTime DESC" : filter.getOrder());
 
         //filter by method
         final Criteria criteria = genericFilterCriteria(filter);
         startFilterApiNameOrId(filter, criteria);
+        final Criteria allPathIdCriteria = buildAllPathIdCriteria(where);
+        final Criteria matchCriteria = allPathIdCriteria == null
+                ? criteria
+                : new Criteria().andOperator(criteria, allPathIdCriteria);
         AggregationOperation countStage = Aggregation.count().as("total");
         Set<String> clientIds = new HashSet<>();
         if (null != clientId && StringUtils.isNotBlank(String.valueOf(clientId).trim())) {
             clientIds.add(String.valueOf(clientId).trim());
         }
-        AggregationOperation matchStage = Aggregation.match(criteria);
+        AggregationOperation matchStage = Aggregation.match(matchCriteria);
         Aggregation countAggregation = Aggregation.newAggregation(
                 matchStage,
                 countStage

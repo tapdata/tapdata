@@ -78,6 +78,8 @@ public class MetadataInstancesController extends BaseController {
     private InspectService inspectService;
     private MetaMigrateService metaMigrateService;
     private MetadataInstancesCompareService metadataInstancesCompareService;
+    @Autowired(required = false)
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 
     /**
      * 新增元数据
@@ -488,12 +490,18 @@ public class MetadataInstancesController extends BaseController {
 
     @GetMapping("tables")
     public ResponseMessage<List<String>> tables(String connectionId, @RequestParam(value = "sourceType", defaultValue = "SOURCE") String sourceType) {
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireConnectionView(getLoginUser(), connectionId);
+        }
         return success(metadataInstancesService.tables(connectionId, sourceType));
     }
 
 
     @GetMapping("tablesValue")
     public ResponseMessage<List<Map<String, String>>> tablesValue(String connectionId, @RequestParam(value = "sourceType", defaultValue = "SOURCE") String sourceType) {
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireConnectionView(getLoginUser(), connectionId);
+        }
         return success(metadataInstancesService.tableValues(connectionId, sourceType));
     }
 
@@ -506,6 +514,9 @@ public class MetadataInstancesController extends BaseController {
             , @RequestParam(value = "skip", required = false, defaultValue = "0") Integer skip // 偏移量，默认：0
             , @RequestParam(value = "limit", required = false, defaultValue = "20") Integer limit // 页大小，默认：20（小于1为不分页）
     ) {
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireConnectionView(getLoginUser(), connectionId);
+        }
         // keyword 和 regex 只能有一个生效或都不生效
         if (null == regex || regex.isEmpty()) {
             if (null != keyword && !keyword.isEmpty()) {
@@ -527,6 +538,9 @@ public class MetadataInstancesController extends BaseController {
             , @RequestParam(value = "limit", required = false, defaultValue = "20") Integer limit // 页大小，默认：20（小于1为不分页）
             , @RequestParam(value = "syncPartitionTableEnable", required = false, defaultValue = "true") Boolean syncPartitionTableEnable
     ) {
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireConnectionView(getLoginUser(), connectionId);
+        }
         // keyword 和 regex 只能有一个生效或都不生效
         if (null == regex || regex.isEmpty()) {
             if (null != keyword && !keyword.isEmpty()) {

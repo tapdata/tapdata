@@ -7,16 +7,16 @@ import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.base.service.BaseService;
 import com.tapdata.tm.Settings.constant.SettingsEnum;
+import com.tapdata.tm.Permission.service.PermissionService;
 import com.tapdata.tm.Settings.service.SettingsService;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.dblock.DBLockConfiguration;
-import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
-import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
-import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.taskrebalance.constant.TaskRebalanceJobStatus;
 import com.tapdata.tm.taskrebalance.constant.TaskRebalanceStatus;
@@ -86,6 +86,10 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
     private final DBLockConfiguration dbLockConfiguration;
     private final TaskRebalanceRuleService ruleService;
     private final AgentGroupService agentGroupService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ModuleAccess moduleAccess;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private PermissionService permissionService;
 
     public TaskRebalanceService(@NonNull TaskRebalanceRepository repository,
                                 TaskRebalanceJobService jobService,
@@ -113,7 +117,7 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
 
     public TaskRebalancePreviewVo preview(UserDetail userDetail) {
         assertRebalanceEnabled();
-        assertRebalancePermission(userDetail, DataPermissionActionEnums.View);
+        assertRebalancePermission(userDetail, DataPermissionActionEnums.Edit);
         List<Worker> onlineWorkers = findAvailableAgents();
         if (CollectionUtils.isEmpty(onlineWorkers) || onlineWorkers.size() < 2) {
             TaskRebalancePreviewVo preview = new TaskRebalancePreviewVo();
@@ -473,19 +477,32 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
     }
 
     private void assertRebalancePermission(UserDetail userDetail, DataPermissionActionEnums action) {
-        if (userDetail.isRoot() || userDetail.isFreeAuth()) {
+        if (userDetail == null) {
+            throw new BizException("insufficient.permissions", "task.rebalance." + action.name().toLowerCase(), "task.rebalance." + action.name().toLowerCase());
+        }
+        if (userDetail.isRoot()) {
             return;
         }
-        DataPermissionHelper.check(
-                userDetail,
-                DataPermissionMenuEnums.TaskRebalance,
-                action,
-                DataPermissionDataTypeEnums.Task,
-                null,
-                () -> true,
-                () -> {
-                    throw new BizException("insufficient.permissions", "task.rebalance." + action.name().toLowerCase(), "task.rebalance." + action.name().toLowerCase());
-                });
+        boolean allowed;
+        if (action == DataPermissionActionEnums.Edit) {
+            allowed = hasPermission(userDetail, DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT);
+        } else {
+            allowed = hasPermission(userDetail, DataPermissionEnumsName.V2_TASK_REBALANCE)
+                    || hasPermission(userDetail, DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT);
+        }
+        if (!allowed) {
+            throw new BizException("insufficient.permissions", "task.rebalance." + action.name().toLowerCase(), "task.rebalance." + action.name().toLowerCase());
+        }
+    }
+
+    private boolean hasPermission(UserDetail userDetail, String permissionName) {
+        if (moduleAccess != null) {
+            return moduleAccess.allowed(userDetail, permissionName);
+        }
+        if (permissionService != null) {
+            return Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(permissionName, userDetail.getUserId()));
+        }
+        return false;
     }
 
     /**

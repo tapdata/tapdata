@@ -129,4 +129,56 @@ class DataPermissionMenuEnumsTest {
         Assertions.assertEquals("v2_user_management_menu_all_data_Delete", DataPermissionMenuEnums.UserManagement.getAllDataPermissionName("Delete"));
         Assertions.assertEquals(DataPermissionDataTypeEnums.User, DataPermissionMenuEnums.UserManagement.getDataType());
     }
+
+    @Test
+    void testCheckAndSetFilterHandlesNonStringSyncTypeAndNullFilter() {
+        com.tapdata.tm.config.security.UserDetail user =
+                new com.tapdata.tm.config.security.UserDetail("u1", "c1", "u1", "pwd", java.util.List.of());
+        com.tapdata.tm.permissions.IDataPermissionHelper helper =
+                org.mockito.Mockito.mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        org.mockito.Mockito.when(helper.check(
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any(),
+                        org.mockito.ArgumentMatchers.any()))
+                .thenReturn(99L);
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+
+        // Non-string operator map ($in / $ne) must not throw ClassCastException and should fall back to supplier
+        com.tapdata.tm.base.dto.Where inWhere = new com.tapdata.tm.base.dto.Where();
+        inWhere.put("syncType", java.util.Map.of("$in", java.util.List.of(TaskDto.SYNC_TYPE_MIGRATE, TaskDto.SYNC_TYPE_SYNC)));
+        Long inResult = DataPermissionMenuEnums.checkAndSetFilter(
+                user, new com.tapdata.tm.base.dto.Filter(inWhere), DataPermissionActionEnums.View, () -> 7L);
+        Assertions.assertEquals(7L, inResult);
+
+        com.tapdata.tm.base.dto.Where neWhere = new com.tapdata.tm.base.dto.Where();
+        neWhere.put("syncType", java.util.Map.of("$ne", TaskDto.SYNC_TYPE_LOG_COLLECTOR));
+        Long neResult = DataPermissionMenuEnums.checkAndSetFilter(
+                user, new com.tapdata.tm.base.dto.Filter(neWhere), DataPermissionActionEnums.View, () -> 5L);
+        Assertions.assertEquals(5L, neResult);
+
+        // Null filter must not throw NullPointerException
+        Long nullFilterResult = DataPermissionMenuEnums.checkAndSetFilter(
+                user, null, DataPermissionActionEnums.View, () -> 3L);
+        Assertions.assertEquals(3L, nullFilterResult);
+        org.mockito.Mockito.verifyNoInteractions(helper);
+
+        // Valid string syncType routes through DataPermissionHelper.check
+        com.tapdata.tm.base.dto.Where strWhere = new com.tapdata.tm.base.dto.Where();
+        strWhere.put("syncType", TaskDto.SYNC_TYPE_MIGRATE);
+        Long strResult = DataPermissionMenuEnums.checkAndSetFilter(
+                user, new com.tapdata.tm.base.dto.Filter(strWhere), DataPermissionActionEnums.View, () -> 1L);
+        Assertions.assertEquals(99L, strResult);
+        org.mockito.Mockito.verify(helper).check(
+                org.mockito.ArgumentMatchers.eq(user),
+                org.mockito.ArgumentMatchers.eq(DataPermissionMenuEnums.MigrateTack),
+                org.mockito.ArgumentMatchers.eq(DataPermissionActionEnums.View),
+                org.mockito.ArgumentMatchers.eq(DataPermissionDataTypeEnums.Task),
+                org.mockito.ArgumentMatchers.isNull(),
+                org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any());
+    }
 }
