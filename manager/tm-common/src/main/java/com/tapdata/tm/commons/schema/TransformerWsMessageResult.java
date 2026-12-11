@@ -27,6 +27,7 @@ public class TransformerWsMessageResult {
     @JsonDeserialize( using = DagDeserialize.class)
     private DAG dag;
     private String transformUuid;
+    private List<String> transformedFileNodes;
     private Boolean isLastBatch = true;
     private String agentId;
 }

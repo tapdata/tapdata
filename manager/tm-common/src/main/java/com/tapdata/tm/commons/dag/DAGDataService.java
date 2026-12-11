@@ -27,6 +27,14 @@ public interface DAGDataService {
      */
     public Schema loadSchema(String ownerId, ObjectId dataSourceId, String tableName);
 
+    default boolean rejectPartialSchema() {
+        return false;
+    }
+
+    default Schema loadTableNodeSchema(String nodeId, String ownerId, ObjectId dataSourceId, String tableName) {
+        return loadSchema(ownerId, dataSourceId, tableName);
+    }
+
     /**
      * 根据数据源ID加载模型，可以指定包含的表名称或者不包含的表名称
      * 当同时指定 includes 和 excludes 时，取两者交集

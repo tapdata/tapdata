@@ -48,6 +48,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -57,6 +59,9 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
     private static Logger logger = LoggerFactory.getLogger(DAGDataServiceImpl.class);
 
     private final Map<String, MetadataInstancesDto> metadataMap;
+    private Map<String, MetadataInstancesDto> fileModelsByNode = Collections.emptyMap();
+    private boolean rejectPartialSchema;
+    private final Set<String> consumedFileModels = ConcurrentHashMap.newKeySet();
     protected final Map<String, DataSourceConnectionDto> dataSourceMap;
     protected final Map<String, DataSourceDefinitionDto> definitionDtoMap;
 
@@ -81,6 +86,10 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     public DAGDataServiceImpl(TransformerWsMessageDto transformerWsMessageDto) {
         this.metadataMap = new HashMap<>();
+        this.rejectPartialSchema = transformerWsMessageDto.isRejectPartialSchema();
+        if (transformerWsMessageDto.getFileModelsByNode() != null) {
+            this.fileModelsByNode = transformerWsMessageDto.getFileModelsByNode();
+        }
         for (MetadataInstancesDto metadataInstancesDto : transformerWsMessageDto.getMetadataInstancesDtoList()) {
             setMetaDataMap(metadataInstancesDto);
         }
@@ -149,6 +158,34 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
         // 修改后的字段类型保存在schema里面
         processFieldFromDB(metadataInstances, schema);
         return schema;
+    }
+
+
+    @Override
+    public boolean rejectPartialSchema() {
+        return rejectPartialSchema;
+    }
+
+    public List<String> transformedFileNodes() {
+        return Stream.concat(batchInsertMetaDataList.stream(), batchMetadataUpdateMap.values().stream())
+                .filter(model -> model.getNodeId() != null && consumedFileModels.contains(model.getNodeId()))
+                .filter(model -> CollectionUtils.isNotEmpty(model.getFields()))
+                .map(MetadataInstancesDto::getNodeId)
+                .distinct()
+                .toList();
+    }
+
+    @Override
+    public Schema loadTableNodeSchema(String nodeId, String ownerId, ObjectId dataSourceId, String tableName) {
+        MetadataInstancesDto scopedModel = fileModelsByNode.get(nodeId);
+        if (scopedModel != null) {
+            Schema schema = convertToSchema(scopedModel);
+            if (schema != null && CollectionUtils.isNotEmpty(schema.getFields())) {
+                consumedFileModels.add(nodeId);
+            }
+            return schema;
+        }
+        return loadSchema(ownerId, dataSourceId, tableName);
     }
 
     @Override

@@ -242,6 +242,7 @@ public class DAGDataEngineServiceImpl extends DAGDataServiceImpl {
         wsMessageResult.setTransformSchema(transformSchema);
         wsMessageResult.setTaskId(taskDto.getId().toHexString());
         wsMessageResult.setTransformUuid(uuid);
+        wsMessageResult.setTransformedFileNodes(transformedFileNodes());
         if (taskDto.getDag() != null) {
             List<Node> nodes = taskDto.getDag().getNodes();
             if (CollectionUtils.isNotEmpty(nodes)) {

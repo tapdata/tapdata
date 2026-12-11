@@ -179,6 +179,9 @@ public abstract class Node<S> extends Element{
                 schema = loadSchema(options);
                 log.info("load schema complete");
             } catch (Exception e) {
+                if (service != null && service.rejectPartialSchema()) {
+                    throw e;
+                }
                 log.error("Load schema failed.", e);
             }
         }
@@ -274,6 +277,9 @@ public abstract class Node<S> extends Element{
                     }
                     service.upsertTransformTemp(this.listener.getSchemaTransformResult(nodeId), taskId, nodeId, tableSize(), sourceQualifiedNames, version);
                 } catch (Exception e) {
+                    if (service != null && service.rejectPartialSchema()) {
+                        throw e;
+                    }
                     log.error("Save schema failed.", e);
                 }
             } else {

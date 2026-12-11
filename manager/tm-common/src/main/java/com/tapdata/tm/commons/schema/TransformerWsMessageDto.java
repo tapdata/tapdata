@@ -24,4 +24,17 @@ public class TransformerWsMessageDto {
     private Map<String, MetadataTransformerDto> transformerDtoMap;
     private String type;
     private Map<String, List<String>> tableNodeSameMetadataInstances;
+
+    // Scoped inputs are serialized with the transform, including transforms dispatched to an engine.
+    private Map<String, MetadataInstancesDto> fileModelsByNode;
+    private boolean rejectPartialSchema;
+
+    public TransformerWsMessageDto(TaskDto taskDto, DAG.Options options, List<MetadataInstancesDto> metadataInstancesDtoList,
+                                   Map<String, DataSourceConnectionDto> dataSourceMap,
+                                   Map<String, DataSourceDefinitionDto> definitionDtoMap, String userId, String userName,
+                                   Map<String, MetadataTransformerDto> transformerDtoMap, String type,
+                                   Map<String, List<String>> tableNodeSameMetadataInstances) {
+        this(taskDto, options, metadataInstancesDtoList, dataSourceMap, definitionDtoMap, userId, userName,
+                transformerDtoMap, type, tableNodeSameMetadataInstances, null, false);
+    }
 }
