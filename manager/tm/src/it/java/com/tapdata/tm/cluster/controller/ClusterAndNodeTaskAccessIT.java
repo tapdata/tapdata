@@ -191,7 +191,21 @@ class ClusterAndNodeTaskAccessIT {
         });
         when(taskService.find(any(Filter.class), eq(viewer))).thenReturn(Page.page(List.of(new TaskDto()), 1));
         when(taskService.find(any(Filter.class), eq(noPerm))).thenReturn(Page.empty());
-        when(taskService.count(any(Query.class))).thenReturn(12L);
+        when(taskService.count(any(com.tapdata.tm.base.dto.Where.class), any(UserDetail.class))).thenReturn(4L);
+        when(taskService.findOne(any(Filter.class), any(UserDetail.class))).thenReturn(allowedTask);
+        when(taskService.count(any(Query.class))).thenAnswer(inv -> {
+            Query q = inv.getArgument(0);
+            org.bson.Document queryObj = q.getQueryObject();
+            if (queryObj.containsKey("_id")) {
+                Object agentId = queryObj.get("agentId");
+                Object idCond = queryObj.get("_id");
+                boolean matchesAllowed = idCond instanceof org.bson.Document doc
+                        && doc.get("$in") instanceof java.util.Collection<?> ids
+                        && ids.contains(allowedTaskId);
+                return (matchesAllowed && "engine-bound".equals(agentId)) ? 1L : 0L;
+            }
+            return 12L;
+        });
 
         com.tapdata.tm.modules.service.ModulesService modulesService = mock(com.tapdata.tm.modules.service.ModulesService.class);
         com.tapdata.tm.module.dto.ModulesDto visibleModule = new com.tapdata.tm.module.dto.ModulesDto();
@@ -535,6 +549,57 @@ class ClusterAndNodeTaskAccessIT {
                 .andExpect(jsonPath("$.code").value("ok"))
                 .andExpect(jsonPath("$.data.total").value(1));
         mvc.perform(get("/api/measurement/full_statistics").header("user_id", VIEWER).param("taskRecordId", "rec-secret"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+    }
+
+    @Test
+    @DisplayName("TAP-13390：支持任务监控页最小权限角色查询绑定引擎指标，且 count/findOne 兼容非字符串 syncType 操作符")
+    void should_allow_bound_engine_metrics_for_minimal_task_viewer_and_handle_operator_sync_type() throws Exception {
+        // 1. Task/count 和 Task/findOne 传入操作符对象 syncType（$in / $ne）不得抛出 ClassCastException(500)
+        mvc.perform(get("/api/Task/count")
+                        .header("user_id", NO_PERM)
+                        .param("where", "{\"syncType\":{\"$in\":[\"migrate\",\"sync\"]}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"))
+                .andExpect(jsonPath("$.data.count").value(4));
+        mvc.perform(get("/api/Task/findOne")
+                        .header("user_id", NO_PERM)
+                        .param("filter", "{\"where\":{\"syncType\":{\"$ne\":\"logCollector\"}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        // 2. 最小权限任务查看者（NO_PERM，无 v2_dashboard/v2_cluster-management_menu）对有权任务 + 绑定引擎 agentData 放行（即使 agentData 在前）
+        when(batchService.batch(any(), any())).thenReturn(java.util.Map.of("samples", java.util.Map.of("code", "ok")));
+        when(measurementServiceV2.getSamples(any())).thenReturn(java.util.Map.of("ok", true));
+
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"samples\":{\"uri\":\"/api/measurement/query/v2\",\"param\":{\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-bound\"}},\"totalData\":{\"tags\":{\"type\":\"task\",\"taskId\":\"" + allowedTaskId.toHexString() + "\"}}}}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(post("/api/measurement/query/v2")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-bound\"}},\"totalData\":{\"tags\":{\"type\":\"task\",\"taskId\":\"" + allowedTaskId.toHexString() + "\"}}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+
+        // 3. 同一最小权限用户探测未绑定引擎或单独查询 engineId 仍被严格拒绝
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"samples\":{\"uri\":\"/api/measurement/query/v2\",\"param\":{\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-other\"}},\"totalData\":{\"tags\":{\"type\":\"task\",\"taskId\":\"" + allowedTaskId.toHexString() + "\"}}}}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"samples\":{\"uri\":\"/api/measurement/query/v2\",\"param\":{\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-bound\"}}}}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(post("/api/measurement/query/v2")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-bound\"}}}}"))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
     }
 }
