@@ -96,6 +96,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.regex.Pattern;
 
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.junit.jupiter.api.Assertions.*;
@@ -1259,29 +1260,39 @@ public class MetadataInstancesServiceImplTest {
 
 	@Nested
 	class FindSourceSchemaBySourceIdTest {
-		private String sourceId;
-		private List<String> tableNames;
-		private String fields;
-
 		@Test
-		@DisplayName("test findSourceSchemaBySourceId method when tableName is empty and fields is null")
-		void test1() {
-			sourceId = "111";
-			tableNames = new ArrayList<>();
-			fields = "test";
-			metadataInstancesService.findSourceSchemaBySourceId(sourceId, tableNames, userDetail, fields);
-			verify(metadataInstancesService).findAllDto(any(Query.class), any(UserDetail.class));
+		void keepsFullDocumentWhenNoFieldsAreRequested() {
+			metadataInstancesService.findSourceSchemaBySourceId("111", List.of(), userDetail);
+
+			ArgumentCaptor<Query> query = ArgumentCaptor.forClass(Query.class);
+			verify(metadataInstancesService).findAllDto(query.capture(), eq(userDetail));
+			assertTrue(query.getValue().getFieldsObject().isEmpty());
+			assertFalse(query.getValue().getQueryObject().containsKey("original_name"));
 		}
 
 		@Test
-		@DisplayName("test findSourceSchemaBySourceId method normal")
-		void test2() {
-			sourceId = "111";
-			tableNames = new ArrayList<>();
-			tableNames.add("test");
-			fields = "test_field";
-			metadataInstancesService.findSourceSchemaBySourceId(sourceId, tableNames, userDetail, fields);
-			verify(metadataInstancesService).findAllDto(any(Query.class), any(UserDetail.class));
+		void projectsRequestedFieldsWhenFilteringByTableName() {
+			metadataInstancesService.findSourceSchemaBySourceId("111", List.of("test"), userDetail, "test_field");
+
+			ArgumentCaptor<Query> query = ArgumentCaptor.forClass(Query.class);
+			verify(metadataInstancesService).findAllDto(query.capture(), eq(userDetail));
+			assertEquals(new Document("test_field", 1), query.getValue().getFieldsObject());
+			assertEquals(new Document("$in", List.of("test")), query.getValue().getQueryObject().get("original_name"));
+		}
+
+		@Test
+		void projectsFullSchemaAndMatchesLiteralTableNameIgnoringCase() {
+			metadataInstancesService.findSourceSchemaBySourceIdIgnoreCase("111", List.of("A.B"), userDetail,
+					"original_name", "fields", "qualified_name", "name", "source._id", "last_updated");
+
+			ArgumentCaptor<Query> query = ArgumentCaptor.forClass(Query.class);
+			verify(metadataInstancesService).findAllDto(query.capture(), eq(userDetail));
+			assertEquals(new Document("original_name", 1).append("fields", 1).append("qualified_name", 1)
+					.append("name", 1).append("source._id", 1).append("last_updated", 1), query.getValue().getFieldsObject());
+			Document tableFilter = query.getValue().getQueryObject().get("original_name", Document.class);
+			Pattern pattern = tableFilter.getList("$in", Pattern.class).get(0);
+			assertTrue(pattern.matcher("a.b").matches());
+			assertFalse(pattern.matcher("axb").matches());
 		}
 	}
 

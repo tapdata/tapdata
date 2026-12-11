@@ -837,10 +837,10 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
         if (fields != null && fields.length > 0) {
             query.fields().include(fields);
         }
-        return findAllDto(Query.query(criteria), userDetail);
+        return findAllDto(query, userDetail);
     }
 
-    /** Lightweight source metadata for startup validation; retains all table-selection inputs. */
+    @Override
     public List<MetadataInstancesDto> findSourceSchemasForStart(String sourceId, List<String> tableNames, UserDetail user) {
         Criteria criteria = Criteria.where(META_TYPE).in(Lists.of(TABLE, COLLECTION, "view", MetaType.mongo_view.name()))
                 .and(IS_DELETED).ne(true).and(SOURCE_ID).is(sourceId)
@@ -872,7 +872,7 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
         if (fields != null && fields.length > 0) {
             query.fields().include(fields);
         }
-        return findAllDto(Query.query(criteria), userDetail);
+        return findAllDto(query, userDetail);
     }
 
     public List<MetadataInstancesDto> findBySourceIdAndTableNameList(String sourceId, List<String> tableNames, UserDetail userDetail, String taskId) {

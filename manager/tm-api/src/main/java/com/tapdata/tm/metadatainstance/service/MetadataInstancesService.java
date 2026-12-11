@@ -83,6 +83,9 @@ public abstract class MetadataInstancesService extends BaseService<MetadataInsta
 
     public abstract List<MetadataInstancesDto> findSourceSchemaBySourceId(String sourceId, List<String> tableNames, UserDetail userDetail, String... fields);
 
+    /** Lightweight source metadata that retains all inputs for table selection. */
+    public abstract List<MetadataInstancesDto> findSourceSchemasForStart(String sourceId, List<String> tableNames, UserDetail userDetail);
+
     public abstract List<MetadataInstancesDto> findSourceSchemaBySourceIdIgnoreCase(String sourceId, List<String> tableNames, UserDetail userDetail, String... fields);
 
     public abstract List<MetadataInstancesDto> findBySourceIdAndTableNameList(String sourceId, List<String> tableNames, UserDetail userDetail, String taskId);
