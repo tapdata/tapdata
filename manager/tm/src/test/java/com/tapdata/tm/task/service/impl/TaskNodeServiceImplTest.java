@@ -160,9 +160,13 @@ class TaskNodeServiceImplTest {
             MetadataInstancesDto metadataInstancesDto2 = new MetadataInstancesDto();
             metadataInstancesDto2.setOriginalName("test2");
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
-            List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
-            Assertions.assertEquals(2,result.size());
+            UserDetail user = mock(UserDetail.class);
+            when(metadataInstancesService.findSourceSchemaBySourceId(null, null, user,
+                    "original_name", "meta_type", "name", "fields.primaryKey", "indices.unique",
+                    "partitionInfo", "partitionMasterTableId"))
+                    .thenReturn(Arrays.asList(metadataInstancesDto1, metadataInstancesDto2, metadataInstancesDto3));
+            List<String> result = taskNodeService.getMigrateTableNames(databaseNode, user);
+            Assertions.assertEquals(List.of("test1", "test2"), result);
         }
 
         @Test
@@ -176,7 +180,7 @@ class TaskNodeServiceImplTest {
             MetadataInstancesDto metadataInstancesDto2 = new MetadataInstancesDto();
             metadataInstancesDto2.setOriginalName("test2");
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemaBySourceId(any(), any(), any(), any(String[].class))).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(0,result.size());
         }
@@ -200,7 +204,7 @@ class TaskNodeServiceImplTest {
             metadataInstancesDto2.setOriginalName("test2");
             metadataInstancesDto2.setFields(Arrays.asList(field2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemaBySourceId(any(), any(), any(), any(String[].class))).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(1,result.size());
         }
@@ -230,7 +234,7 @@ class TaskNodeServiceImplTest {
             index2.setUnique(false);
             metadataInstancesDto2.setIndices(Arrays.asList(index2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemaBySourceId(any(), any(), any(), any(String[].class))).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(1,result.size());
         }
@@ -253,7 +257,7 @@ class TaskNodeServiceImplTest {
             metadataInstancesDto2.setOriginalName("test2");
             metadataInstancesDto2.setFields(Arrays.asList(field2));
             MetadataInstancesDto metadataInstancesDto3 = new MetadataInstancesDto();
-            when(metadataInstancesService.findSourceSchemaBySourceId(any(),any(),any(),any())).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
+            when(metadataInstancesService.findSourceSchemaBySourceId(any(), any(), any(), any(String[].class))).thenReturn(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3));
             List<String> result = taskNodeService.getMigrateTableNames(databaseNode,mock(UserDetail.class));
             Assertions.assertEquals(2,result.size());
         }

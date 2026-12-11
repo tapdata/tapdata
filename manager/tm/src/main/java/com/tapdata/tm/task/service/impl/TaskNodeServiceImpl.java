@@ -363,7 +363,8 @@ public class TaskNodeServiceImpl implements TaskNodeService {
 
     protected List<String> getMigrateTableNames(DatabaseNode sourceNode, UserDetail userDetail){
         List<MetadataInstancesDto> metaInstances = MetadataInstancesFilterUtil.isExpressionSelection(sourceNode)
-                ? metadataInstancesService.findSourceSchemaBySourceId(sourceNode.getConnectionId(), null, userDetail, "original_name")
+                ? metadataInstancesService.findSourceSchemaBySourceId(sourceNode.getConnectionId(), null, userDetail,
+                        MetadataInstancesFilterUtil.tableSelectionProjection())
                 : Collections.emptyList();
         return MetadataInstancesFilterUtil.getSelectedOriginalNames(metaInstances, sourceNode);
     }

@@ -42,7 +42,8 @@ public class ModelProcessStrategyImpl implements DagLogStrategy {
             }
             DatabaseNode sourceNode = databaseNodes.getFirst();
             if ("expression".equals(sourceNode.getMigrateTableSelectType())) {
-                List<MetadataInstancesDto> metaInstances = metadataInstancesService.findSourceSchemaBySourceId(sourceNode.getConnectionId(), null, userDetail, "original_name");
+                List<MetadataInstancesDto> metaInstances = metadataInstancesService.findSourceSchemaBySourceId(sourceNode.getConnectionId(), null, userDetail,
+                        MetadataInstancesFilterUtil.tableSelectionProjection());
                 if (CollectionUtils.isNotEmpty(metaInstances)) {
                     total = MetadataInstancesFilterUtil.countFilteredOriginalNames(metaInstances,sourceNode);
                 }
