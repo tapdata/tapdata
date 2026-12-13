@@ -66,6 +66,46 @@ public class MigrateScriptProcessNodeTest {
             TapField tapField = nameFieldMap.get(tapFieldName);
             assertNotNull(tapField);
             assertEquals(dataType, tapField.getDataType());
+            assertEquals(1, tapField.getPos());
+        }
+
+        @Test
+        @DisplayName("多表共享 createMap 时逐表独立克隆并按各自表末尾重算 pos，不覆盖源表已有同名字段")
+        void testAddCrateTapFieldClonesPerTableAndComputesTailPositions() {
+            Map<String, TapField> createMap = new LinkedHashMap<>();
+            // 模拟抽样表仅 2 列时产出的新增列 pos = 3, 4, 5
+            createMap.put("cdc_create_time", new TapField("cdc_create_time", "DATETIME").pos(3));
+            createMap.put("cdc_update_time", new TapField("cdc_update_time", "DATETIME").pos(4));
+            createMap.put("is_delete", new TapField("is_delete", "INT").pos(5));
+
+            // 表 A：5 列（比抽样表宽，原实现会导致新增列 pos=3,4,5 直接插队到第 3-5 列）
+            TapTable tableA = new TapTable("table_a", "table_a");
+            for (int i = 1; i <= 5; i++) {
+                tableA.add(new TapField("col_" + i, "VARCHAR(32)").pos(i));
+            }
+            // 表 B：源表已含 is_delete 在第 2 列
+            TapTable tableB = new TapTable("table_b", "table_b");
+            tableB.add(new TapField("id", "INT").pos(1));
+            tableB.add(new TapField("is_delete", "TINYINT").pos(2));
+            tableB.add(new TapField("name", "VARCHAR(32)").pos(3));
+
+            migrateScriptProcessNode.addCrateTapField(createMap, tableA);
+            migrateScriptProcessNode.addCrateTapField(createMap, tableB);
+
+            assertEquals(6, tableA.getNameFieldMap().get("cdc_create_time").getPos());
+            assertEquals(7, tableA.getNameFieldMap().get("cdc_update_time").getPos());
+            assertEquals(8, tableA.getNameFieldMap().get("is_delete").getPos());
+
+            // 表 B 原有 is_delete 保持原位置与类型，新增两列落在末尾 4, 5
+            assertEquals(2, tableB.getNameFieldMap().get("is_delete").getPos());
+            assertEquals("TINYINT", tableB.getNameFieldMap().get("is_delete").getDataType());
+            assertEquals(4, tableB.getNameFieldMap().get("cdc_create_time").getPos());
+            assertEquals(5, tableB.getNameFieldMap().get("cdc_update_time").getPos());
+
+            // 确认不同表不共享同一个 TapField 实例
+            assertNotSame(
+                    tableA.getNameFieldMap().get("cdc_create_time"),
+                    tableB.getNameFieldMap().get("cdc_create_time"));
         }
     }
 
@@ -405,6 +445,36 @@ public class MigrateScriptProcessNodeTest {
             assertEquals(Arrays.asList("k", "is_delete"), fieldNames(result.get(1)));
             node.fieldDdlEvent(new io.tapdata.entity.event.ddl.table.TapCreateTableEvent());
             assertSame(otherInput, node.mergeSchema(inputs(otherInput), Collections.emptyList(), null).get(0));
+        }
+
+        @Test
+        @DisplayName("U13 配置 newFieldOrder 后，增量加列 DDL 推演仍将清单新增列按顺序保持在表末尾")
+        void testAddColumnDdlKeepsConfiguredNewFieldOrderAtTail() throws Exception {
+            MigrateJsProcessorNode jsNode = new MigrateJsProcessorNode();
+            jsNode.setId("js-node");
+            jsNode.setName("标准JS");
+            jsNode.setNewFieldOrder(Arrays.asList("cdc_create_time", "cdc_update_time", "is_delete"));
+            ReflectionTestUtils.setField(jsNode, "jsResultUnavailable", true);
+
+            // 上次输出中 JS 新增列是乱序的
+            Schema prev = schema(
+                    field("id", "INT"),
+                    field("name", "VARCHAR(20)"),
+                    jsField("cdc_update_time", "DATETIME"),
+                    jsField("is_delete", "INT"),
+                    jsField("cdc_create_time", "DATETIME"));
+            jsNode.setOutputSchema(Collections.singletonList(prev));
+
+            jsNode.fieldDdlEvent(table(new TapNewFieldEvent().field(new TapField("col1", "VARCHAR(20)"))));
+            Schema inputAfterDdl = schema(field("id", "INT"), field("name", "VARCHAR(20)"), field("col1", "VARCHAR(20)"));
+            List<Schema> merged = jsNode.mergeSchema(inputs(inputAfterDdl), Collections.emptyList(), null);
+
+            assertEquals(
+                    Arrays.asList("id", "name", "col1", "cdc_create_time", "cdc_update_time", "is_delete"),
+                    fieldNames(merged.get(0)));
+            assertEquals(
+                    Arrays.asList(1, 2, 3, 4, 5, 6),
+                    merged.get(0).getFields().stream().map(Field::getColumnPosition).collect(Collectors.toList()));
         }
     }
 }

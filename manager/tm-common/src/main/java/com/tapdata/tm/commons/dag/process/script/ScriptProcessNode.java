@@ -127,6 +127,10 @@ public class ScriptProcessNode extends ProcessorNode {
         return saved;
     }
 
+    protected List<String> getNewFieldOrder() {
+        return null;
+    }
+
     protected Schema mergeWithPreviousOutput(Schema inputSchema, TapDDLEvent ddlEvent) {
         if (!ScriptDdlSchemaMerger.isDdlTable(inputSchema, ddlEvent)) {
             log.warn("Script node {}({}) can not match ddl table {}, use input schema", getId(), getName(), ddlEvent.getTableId());
@@ -140,6 +144,11 @@ public class ScriptProcessNode extends ProcessorNode {
         if (null == merged) {
             log.warn("Script node {}({}) can not apply ddl {} on previous output, use input schema",
                     getId(), getName(), ddlEvent.getClass().getSimpleName());
+        } else {
+            ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                    merged,
+                    ScriptNewFieldOrderHelper.collectActiveInputFieldNames(inputSchema),
+                    getNewFieldOrder());
         }
         return merged;
     }
@@ -284,6 +293,10 @@ public class ScriptProcessNode extends ProcessorNode {
             }
         }
         analyseFields(schema, tapTable);
+        ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                schema,
+                ScriptNewFieldOrderHelper.collectActiveInputFieldNames(inputSchema),
+                getNewFieldOrder());
         return schema;
     }
 
