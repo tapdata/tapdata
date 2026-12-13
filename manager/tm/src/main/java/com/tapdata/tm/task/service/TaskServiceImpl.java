@@ -88,6 +88,7 @@ import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
 import com.tapdata.tm.commons.dag.vo.SyncObjects;
 import com.tapdata.tm.commons.dag.vo.TestRunDto;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageType;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.task.constant.NotifyEnum;
 import com.tapdata.tm.alarm.service.AlarmReceiverAccess;
@@ -641,8 +642,9 @@ public class TaskServiceImpl extends TaskService{
                         MergeTableProperties.autoFillingArray(mergeProperty, false);
                     }
                 }
-            } else if (node instanceof CacheNode) {
-                task.setType(ParentTaskDto.TYPE_CDC);
+            } else if (node instanceof CacheNode cacheNode) {
+                task.setType(cacheNode.getCacheKeyRevision() == null
+                        ? ParentTaskDto.TYPE_CDC : ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
                 TaskDto.SyncPoint syncPoint = new TaskDto.SyncPoint();
                 syncPoint.setPointType("current");
                 List<Node> sources = dag.getSources();
@@ -719,6 +721,8 @@ public class TaskServiceImpl extends TaskService{
                 }
             }
         }
+
+        updateShareCacheKeyRevision(taskDto, oldTaskDto);
 
         //改名不能重复
         if (StringUtils.isNotBlank(taskDto.getName()) && !taskDto.getName().equals(oldTaskDto.getName())) {
@@ -1006,6 +1010,46 @@ public class TaskServiceImpl extends TaskService{
         return save(taskDto, user);
     }
 
+
+    void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
+        if (!Boolean.TRUE.equals(task.getShareCache())
+                || !(getCacheNode(task) instanceof CacheNode current)
+                || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
+            return;
+        }
+        if (Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
+                && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
+            current.setCacheKeyRevision(previous.getCacheKeyRevision());
+            return;
+        }
+
+        ExternalStorageDto storage = resolveShareCacheStorage(current.getExternalStorageId());
+        if (storage == null || !ExternalStorageType.mongodb.name().equals(storage.getType())) {
+            current.setCacheKeyRevision(null);
+            return;
+        }
+        current.setCacheKeyRevision(new ObjectId().toHexString());
+        // A new physical key space must start from a snapshot rather than resume an old CDC offset.
+        Map<String, Object> attrs = new HashMap<>(Optional.ofNullable(task.getAttrs()).orElseGet(Collections::emptyMap));
+        attrs.remove(SYNC_PROGRESS);
+        attrs.remove("SNAPSHOT_ORDER_LIST");
+        task.setAttrs(attrs);
+        task.setSnapshotDoneAt(null);
+        task.setCurrentEventTimestamp(null);
+    }
+
+    private ExternalStorageDto resolveShareCacheStorage(String storageId) {
+        ExternalStorageDto storage = StringUtils.isBlank(storageId)
+                ? null : externalStorageService.findNotCheckById(storageId);
+        if (storage == null) {
+            storage = externalStorageService.findOne(Query.query(Criteria.where("defaultStorage").is(true)));
+        }
+        if (storage == null) {
+            storage = externalStorageService.findOne(
+                    Query.query(Criteria.where("name").is("Tapdata MongoDB External Storage")));
+        }
+        return storage;
+    }
 
     public TaskDto updateShareCacheTask(
             String id,

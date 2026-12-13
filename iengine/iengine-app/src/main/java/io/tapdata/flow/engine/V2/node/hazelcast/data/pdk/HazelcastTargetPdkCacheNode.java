@@ -42,6 +42,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 
 	private final String cacheName;
 	private final String referenceId;
+	private final String cacheKeyRevision;
 
 	private DataFlowCacheConfig dataFlowCacheConfig;
 
@@ -57,6 +58,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 		}
 		this.referenceId = referenceId(node);
 		ExternalStorageDto externalStorage = ExternalStorageUtil.getExternalStorage(node);
+		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(node, externalStorage);
 		this.dataMap = new DocumentIMap<>(HazelcastUtil.getInstance(), referenceId, CacheUtil.CACHE_NAME_PREFIX + this.cacheName, externalStorage);
 	}
 
@@ -136,7 +138,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 		if (null == cacheKeyValues) {
 			throw new RuntimeException("Cache key not in row data: " + cacheKeys);
 		}
-		return CacheUtil.cacheKey(cacheKeyValues);
+		return CacheUtil.externalStorageKey(cacheKeyRevision, CacheUtil.cacheKey(cacheKeyValues));
 	}
 
 	@Override

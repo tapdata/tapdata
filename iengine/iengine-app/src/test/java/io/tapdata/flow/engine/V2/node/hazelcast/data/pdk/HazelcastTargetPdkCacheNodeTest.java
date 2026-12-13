@@ -1,16 +1,30 @@
 package io.tapdata.flow.engine.V2.node.hazelcast.data.pdk;
 
+import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.map.IMap;
+import com.tapdata.cache.CacheInvalidationService;
+import com.tapdata.cache.CacheUtil;
+import com.tapdata.cache.external.ExternalStorageCacheGetter;
+import com.tapdata.cache.external.ExternalStorageCacheStore;
+import com.tapdata.constant.HazelcastUtil;
 import com.tapdata.entity.dataflow.DataFlowCacheConfig;
+import com.tapdata.mongo.ClientMongoOperator;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
 import io.tapdata.construct.constructImpl.ConstructIMap;
+import io.tapdata.construct.constructImpl.DocumentIMap;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
+import io.tapdata.flow.engine.V2.util.ExternalStorageUtil;
+import java.util.*;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 
-import java.util.*;
-
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class HazelcastTargetPdkCacheNodeTest{
@@ -50,5 +64,98 @@ class HazelcastTargetPdkCacheNodeTest{
         Map<String, Map<String, Object>> recordMap = new HashMap<>();
         recordMap.put("value1-", cacheFieldRow);
         verify(dataMap, times(1)).insert("value1-", recordMap);
+    }
+
+    private static final String NAME = "develop-key-restart-probe";
+    private static final String MAP_NAME = CacheUtil.CACHE_NAME_PREFIX + NAME;
+
+    @Test
+    void changedKeyCannotReadRetainedRowsFromAnEarlierRevision() throws Throwable {
+        var hazelcast = mock(HazelcastInstance.class);
+        @SuppressWarnings("unchecked")
+        IMap<String, Object> map = mock(IMap.class);
+        Map<String, Object> records = new HashMap<>();
+        when(hazelcast.<String, Object>getMap(MAP_NAME)).thenReturn(map);
+        when(map.getName()).thenReturn(MAP_NAME);
+        when(map.get(anyString())).thenAnswer(call -> records.get(call.getArgument(0)));
+        when(map.containsKey(anyString())).thenAnswer(call -> records.containsKey(call.getArgument(0)));
+        when(map.put(anyString(), any())).thenAnswer(call -> records.put(call.getArgument(0), call.getArgument(1)));
+        when(map.remove(anyString())).thenAnswer(call -> records.remove(call.getArgument(0)));
+
+        var invalidation = mock(CacheInvalidationService.class);
+        try (MockedStatic<ExternalStorageUtil> external = mockStatic(ExternalStorageUtil.class);
+             MockedStatic<HazelcastUtil> hazelcastUtil = mockStatic(HazelcastUtil.class)) {
+            var storage = new ExternalStorageDto();
+            storage.setType("mongodb");
+            external.when(() -> ExternalStorageUtil.getExternalStorage(any(CacheNode.class))).thenReturn(storage);
+            hazelcastUtil.when(HazelcastUtil::getCacheInvalidationService).thenReturn(invalidation);
+
+            var first = writer(hazelcast, "id", null);
+            var insert = new TapInsertRecordEvent();
+            insert.setAfter(row(62001, "alpha"));
+            first.processEvents(List.of(insert));
+            assertEquals("alpha", getter(hazelcast, "id", null).getAndSetCache(NAME, false, 62001).get("payload"));
+
+            var second = writer(hazelcast, "payload", "revision-2");
+            second.processEvents(List.of(insert));
+            String obsoleteKey = CacheUtil.externalStorageKey("revision-2", CacheUtil.cacheKey("alpha"));
+            assertTrue(records.containsKey(obsoleteKey));
+            clearInvocations(invalidation);
+            var update = new TapUpdateRecordEvent();
+            update.setBefore(row(62001, "alpha"));
+            update.setAfter(row(62001, "bravo"));
+            second.processEvents(List.of(update));
+
+            var reader = getter(hazelcast, "payload", "revision-2");
+            assertTrue(records.containsKey(CacheUtil.cacheKey(62001)), "the legacy data is still stored");
+            assertNull(reader.getAndSetCache(NAME, false, 62001));
+            assertNull(reader.getAndSetCache(NAME, false, "alpha"));
+            assertEquals(62001, reader.getAndSetCache(NAME, false, "bravo").get("id"));
+            assertEquals(1, reader.getAndSetCacheArray(NAME, false, "bravo").size());
+            verify(invalidation).publishInvalidation(MAP_NAME, obsoleteKey);
+            verify(invalidation).publishInvalidation(MAP_NAME,
+                    CacheUtil.externalStorageKey("revision-2", CacheUtil.cacheKey("bravo")));
+
+            assertEquals(62001, getter(hazelcast, "payload", "revision-2")
+                    .getAndSetCache(NAME, false, "bravo").get("id"));
+            assertNull(getter(hazelcast, "id", "revision-3").getAndSetCache(NAME, false, 62001));
+
+            var store = new ExternalStorageCacheStore(config("payload", "revision-2"), hazelcast);
+            store.cacheRow(NAME, CacheUtil.cacheKey("delta"), List.of(row(62002, "delta")));
+            assertEquals(62002, reader.getAndSetCache(NAME, false, "delta").get("id"));
+            store.removeByKey(NAME, CacheUtil.cacheKey("delta"), CacheUtil.cacheKey(62002));
+            assertNull(reader.getAndSetCache(NAME, false, "delta"));
+        }
+    }
+
+    private static ExternalStorageCacheGetter getter(HazelcastInstance hazelcast, String key, String revision) {
+        var config = config(key, revision);
+        var store = new ExternalStorageCacheStore(config, hazelcast);
+        return new ExternalStorageCacheGetter(store, config, mock(ClientMongoOperator.class), hazelcast);
+    }
+
+    private static HazelcastTargetPdkCacheNode writer(HazelcastInstance hazelcast, String key, String revision)
+            throws Exception {
+        var node = mock(HazelcastTargetPdkCacheNode.class);
+        ReflectionTestUtils.setField(node, "dataFlowCacheConfig", config(key, revision));
+        ReflectionTestUtils.setField(node, "cacheKeyRevision", revision);
+        ReflectionTestUtils.setField(node, "dataMap",
+                new DocumentIMap<>(hazelcast, "probe-" + key, MAP_NAME));
+        doCallRealMethod().when(node).processEvents(anyList());
+        return node;
+    }
+
+    private static DataFlowCacheConfig config(String key, String revision) {
+        var config = new DataFlowCacheConfig(key, NAME, "all", 1000L, 500L, 1000L,
+                Set.of("id", "payload"), null, null, "probe", null, List.of("id"));
+        var cacheNode = new CacheNode();
+        cacheNode.setCacheKeys(key);
+        cacheNode.setCacheKeyRevision(revision);
+        config.setCacheNode(cacheNode);
+        return config;
+    }
+
+    private static Map<String, Object> row(int id, String payload) {
+        return new HashMap<>(Map.of("id", id, "payload", payload));
     }
 }

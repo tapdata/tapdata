@@ -22,11 +22,13 @@ public class ExternalStorageCacheStore implements ICacheStore {
 	private final String referenceId;
 	private final ConstructIMap<Map<String, Map<String, Object>>> dataMap;
 	private final DataFlowCacheConfig cacheConfig;
+	private final String cacheKeyRevision;
 
 
 	public ExternalStorageCacheStore(DataFlowCacheConfig config, HazelcastInstance hazelcastInstance) {
 		this.cacheConfig = config;
 		ExternalStorageDto externalStorage = ExternalStorageUtil.getExternalStorage(config.getCacheNode());
+		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), externalStorage);
 		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = new DocumentIMap<>(hazelcastInstance, referenceId, CacheUtil.CACHE_NAME_PREFIX + config.getCacheName(), externalStorage);
 	}
@@ -35,14 +37,15 @@ public class ExternalStorageCacheStore implements ICacheStore {
 		this.cacheConfig = config;
 		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = dataMap;
+		this.cacheKeyRevision = null;
 	}
 
 	@Override
 	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows) throws Throwable {
-
+		String storageKey = CacheUtil.externalStorageKey(cacheKeyRevision, key);
 		Map<String, Map<String, Object>> recordMap;
-		if (dataMap.exists(key)) {
-			recordMap = dataMap.find(key);
+		if (dataMap.exists(storageKey)) {
+			recordMap = dataMap.find(storageKey);
 		} else {
 			recordMap = new HashMap<>(rows.size());
 		}
@@ -50,13 +53,13 @@ public class ExternalStorageCacheStore implements ICacheStore {
 			recordMap.put(CacheUtil.getPk(cacheConfig.getPrimaryKeys(), row), row);
 		}
 		if (MapUtils.isNotEmpty(recordMap)) {
-			dataMap.insert(key, recordMap);
+			dataMap.insert(storageKey, recordMap);
 		}
 	}
 
 	@Override
 	public void removeByKey(String cacheName, String cacheKey, String pkKey) throws Throwable {
-		CacheUtil.removeRecord(dataMap, cacheKey, pkKey);
+		CacheUtil.removeRecord(dataMap, CacheUtil.externalStorageKey(cacheKeyRevision, cacheKey), pkKey);
 	}
 
 	@Override
