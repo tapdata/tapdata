@@ -1677,6 +1677,7 @@ public class TaskController extends BaseController {
         return ResponseEntity.status(error.getStatusCode()).body(failed(error.getReason(), error.getReason()));
     }
 
+    @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id", summary = "'refresh file schema'")
     @PostMapping("/{id}/nodes/{nodeId}/file-schema-refresh")
     public ResponseEntity<ResponseMessage<FileSchemaRefreshService.Result>> startFileSchemaRefresh(
             HttpServletRequest request, @PathVariable String id, @PathVariable String nodeId,
