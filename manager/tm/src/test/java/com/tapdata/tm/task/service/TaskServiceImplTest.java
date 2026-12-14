@@ -2291,6 +2291,7 @@ class TaskServiceImplTest {
                 assertEquals(taskDto,actual);
                 assertEquals("live-cache - Copy", cacheNode.getCacheName());
                 assertNull(cacheNode.getCacheKeyRevision());
+                verify(taskDto).setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
             }
         }
     }

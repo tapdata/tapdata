@@ -8,7 +8,8 @@ import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Sorts;
-import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Updates;
 import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
@@ -17,6 +18,7 @@ import org.bson.Document;
 
 import org.bson.types.ObjectId;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -133,8 +135,12 @@ public class CacheInvalidationService {
     }
     
     public void publishCacheKeyRevision(String cacheName, String revision) {
-        mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).updateOne(
-                Filters.eq("_id", cacheName), Updates.set("revision", revision), new UpdateOptions().upsert(true));
+        Document accepted = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).findOneAndUpdate(
+                Filters.eq("_id", cacheName), Updates.max("revision", revision),
+                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
+        if (accepted == null || !revision.equals(accepted.getString("revision"))) {
+            throw new IllegalStateException("Cannot start with a superseded cache revision: " + cacheName);
+        }
         applyCacheKeyRevision(cacheName, revision);
     }
 
@@ -163,6 +169,9 @@ public class CacheInvalidationService {
                 return;
             }
             String generation = KEY_REVISION_PREFIX + revision;
+            if (current != null && current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0) {
+                return;
+            }
             if (!generation.equals(current)) {
                 generations.put(cacheName, generation);
             }
@@ -173,8 +182,26 @@ public class CacheInvalidationService {
     }
 
     public void publishSnapshotInvalidations(String mapName, Collection<String> keys) {
-        if (keys.isEmpty()) return;
-        publishInvalidationDocument(new Document("mapName", mapName).append("keys", new ArrayList<>(keys)));
+        final int maxBatchBytes = 1024 * 1024;
+        List<String> batch = new ArrayList<>();
+        int batchBytes = 0;
+        for (String key : keys) {
+            int keyBytes = key.getBytes(StandardCharsets.UTF_8).length + 32;
+            if (keyBytes > maxBatchBytes) {
+                publishInvalidationDocument(new Document("mapName", mapName).append("evictAll", true));
+                return;
+            }
+            if (batchBytes + keyBytes > maxBatchBytes) {
+                publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch));
+                batch = new ArrayList<>();
+                batchBytes = 0;
+            }
+            batch.add(key);
+            batchBytes += keyBytes;
+        }
+        if (!batch.isEmpty()) {
+            publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch));
+        }
     }
 
     /**
@@ -251,6 +278,8 @@ public class CacheInvalidationService {
 
                     if (key != null) {
                         evictCache(mapName, key);
+                    } else if (Boolean.TRUE.equals(inv.getBoolean("evictAll"))) {
+                        hazelcastInstance.getMap(mapName).evictAll();
                     } else {
                         List<String> keys = inv.getList("keys", String.class);
                         if (keys == null) continue;

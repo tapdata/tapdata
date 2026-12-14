@@ -644,8 +644,9 @@ public class TaskServiceImpl extends TaskService{
                     }
                 }
             } else if (node instanceof CacheNode cacheNode) {
-                task.setType(cacheNode.getCacheKeyRevision() == null
-                        ? ParentTaskDto.TYPE_CDC : ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+                task.setType(cacheNode.getCacheKeyRevision() != null
+                        || ParentTaskDto.TYPE_INITIAL_SYNC_CDC.equals(task.getType())
+                        ? ParentTaskDto.TYPE_INITIAL_SYNC_CDC : ParentTaskDto.TYPE_CDC);
                 TaskDto.SyncPoint syncPoint = new TaskDto.SyncPoint();
                 syncPoint.setPointType("current");
                 List<Node> sources = dag.getSources();
@@ -1031,10 +1032,12 @@ public class TaskServiceImpl extends TaskService{
             return;
         }
         boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
+                && Objects.equals(current.getFields(), previous.getFields())
                 && Objects.equals(current.getCacheName(), previous.getCacheName())
                 && sameShareCacheSource(task, previousTask);
         if (sameKeySpace && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
             current.setCacheKeyRevision(previous.getCacheKeyRevision());
+            task.setType(previousTask.getType());
             return;
         }
 
@@ -1047,8 +1050,14 @@ public class TaskServiceImpl extends TaskService{
             ExternalStorageDto previousStorage = resolveShareCacheStorage(previous.getExternalStorageId());
             if (previousStorage != null && storage.getId() != null && storage.getId().equals(previousStorage.getId())) {
                 current.setCacheKeyRevision(previous.getCacheKeyRevision());
+                task.setType(previousTask.getType());
                 return;
             }
+        }
+        if (previousTask.getStatus() != null
+                && (!TaskOpStatusEnum.to_start_status.v().contains(previousTask.getStatus())
+                || TaskDto.STATUS_WAIT_START.equals(previousTask.getStatus()))) {
+            throw new BizException("Task.StartStatusInvalid");
         }
         current.setCacheKeyRevision(new ObjectId().toHexString());
         // A new physical key space must start from a snapshot rather than resume an old CDC offset.
@@ -1071,21 +1080,25 @@ public class TaskServiceImpl extends TaskService{
     }
 
     private static boolean sameShareCacheSource(TaskDto current, TaskDto previous) {
-        TableNode currentSource = shareCacheSource(current);
-        TableNode previousSource = shareCacheSource(previous);
-        if (currentSource == null || previousSource == null) {
-            return currentSource == previousSource;
+        List<Node> currentSources = shareCacheSources(current);
+        List<Node> previousSources = shareCacheSources(previous);
+        if (currentSources.size() != previousSources.size()) {
+            return false;
         }
-        return Objects.equals(currentSource.getConnectionId(), previousSource.getConnectionId())
-                && Objects.equals(currentSource.getTableName(), previousSource.getTableName());
+        for (int index = 0; index < currentSources.size(); index++) {
+            if (!(currentSources.get(index) instanceof TableNode currentSource)
+                    || !(previousSources.get(index) instanceof TableNode previousSource)
+                    || !Objects.equals(currentSource.getConnectionId(), previousSource.getConnectionId())
+                    || !Objects.equals(currentSource.getTableName(), previousSource.getTableName())) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    private static TableNode shareCacheSource(TaskDto task) {
+    private static List<Node> shareCacheSources(TaskDto task) {
         DAG dag = task.getDag();
-        if (dag == null || CollectionUtils.isEmpty(dag.getSources())) {
-            return null;
-        }
-        return dag.getSources().get(0) instanceof TableNode tableNode ? tableNode : null;
+        return dag == null ? Collections.emptyList() : dag.getSources();
     }
 
     private static void resetCopiedCache(TaskDto task) {
@@ -1103,6 +1116,7 @@ public class TaskServiceImpl extends TaskService{
             }
         }
         if (hasCache) {
+            task.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
             clearShareCacheProgress(task);
             task.setSnapshotDoneAt(null);
             task.setCurrentEventTimestamp(null);
@@ -1130,6 +1144,9 @@ public class TaskServiceImpl extends TaskService{
             boolean canStart
     ) {
         TaskDto taskDto = findById(MongoUtils.toObjectId(id));
+        if (canStart && !TaskOpStatusEnum.to_start_status.v().contains(taskDto.getStatus())) {
+            throw new BizException("Task.StartStatusInvalid");
+        }
         parseCacheToTaskDto(saveShareCacheParam, taskDto);
 
         updateById(taskDto, user);

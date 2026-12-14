@@ -5,6 +5,7 @@ import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 import com.mongodb.client.*;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
@@ -71,8 +72,10 @@ class CacheInvalidationServiceTest {
             consumerGenerations.put("cache", "active:old");
             service = new CacheInvalidationService(writer, mongoClient, "testDB", "writer");
             var consumer = new CacheInvalidationService(reader, mongoClient, "testDB", "reader");
+            when(mongoCollection.findOneAndUpdate(any(Bson.class), any(Bson.class), any(FindOneAndUpdateOptions.class)))
+                    .thenReturn(new Document("revision", "new"));
             service.publishCacheKeyRevision("cache", "new");
-            verify(mongoCollection).updateOne(any(Bson.class), any(Bson.class), any(com.mongodb.client.model.UpdateOptions.class));
+            assertThrows(IllegalStateException.class, () -> service.publishCacheKeyRevision("cache", "old"));
             assertEquals("key-revision:new", publisherGenerations.get("cache"));
             assertEquals("active:old", consumerGenerations.get("cache"));
             consumer.refreshCacheKeyRevisions();
@@ -81,6 +84,18 @@ class CacheInvalidationServiceTest {
             if (reader != null) reader.shutdown();
             writer.shutdown();
         }
+    }
+
+    @Test
+    void snapshotInvalidationsAreSplitBeforeTheyGrowTooLarge() {
+        service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
+        String key = "键".repeat(200_000);
+        service.publishSnapshotInvalidations("cache-map", List.of(key + "1", key + "2", key + "3"));
+
+        var documents = org.mockito.ArgumentCaptor.forClass(Document.class);
+        verify(mongoCollection, times(3)).insertOne(documents.capture());
+        assertEquals(List.of(List.of(key + "1"), List.of(key + "2"), List.of(key + "3")),
+                documents.getAllValues().stream().map(doc -> doc.getList("keys", String.class)).toList());
     }
 
     private static HazelcastInstance newIsolatedCluster() {

@@ -100,6 +100,11 @@ class ShareCacheKeyRevisionTest {
         when(currentDag.getSources()).thenReturn(List.of(currentSource));
         oldTask.setDag(previousDag);
         editedTask.setDag(currentDag);
+        oldTask.setStatus(TaskDto.STATUS_RUNNING);
+        assertThrows(RuntimeException.class, () -> service.updateShareCacheKeyRevision(editedTask, oldTask));
+        assertEquals(revision, current.getCacheKeyRevision());
+        assertTrue(editedTask.getAttrs().containsKey("syncProgress"));
+        oldTask.setStatus(TaskDto.STATUS_STOP);
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         String sourceRevision = current.getCacheKeyRevision();
         assertNotEquals(revision, sourceRevision);
