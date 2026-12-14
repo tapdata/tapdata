@@ -15,6 +15,7 @@ import io.tapdata.construct.constructImpl.ConstructIMap;
 import io.tapdata.construct.constructImpl.DocumentIMap;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.flow.engine.V2.util.ExternalStorageUtil;
 import java.util.*;
@@ -97,9 +98,14 @@ class HazelcastTargetPdkCacheNodeTest{
             assertEquals("alpha", getter(hazelcast, "id", null).getAndSetCache(NAME, false, 62001).get("payload"));
 
             var second = writer(hazelcast, "payload", "revision-2");
-            second.processEvents(List.of(insert));
+            var snapshotInsert = new TapInsertRecordEvent();
+            snapshotInsert.setAfter(row(62001, "alpha"));
+            snapshotInsert.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+            second.processEvents(List.of(snapshotInsert, snapshotInsert));
             String obsoleteKey = CacheUtil.externalStorageKey("revision-2", CacheUtil.cacheKey("alpha"));
             assertTrue(records.containsKey(obsoleteKey));
+            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(obsoleteKey));
+            verify(invalidation, never()).publishInvalidation(MAP_NAME, obsoleteKey);
             clearInvocations(invalidation);
             var update = new TapUpdateRecordEvent();
             update.setBefore(row(62001, "alpha"));

@@ -1,6 +1,8 @@
 package com.tapdata.tm.task.service;
 
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.externalStorage.service.ExternalStorageService;
@@ -15,6 +17,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -85,12 +88,30 @@ class ShareCacheKeyRevisionTest {
         assertEquals(400L, unchangedUpdate.get("$set", Document.class).get("currentEventTimestamp"));
         assertEquals(Map.of("source", 400L), unchangedUpdate.get("$set", Document.class).get("nodeCurrentEventTimestamp"));
 
+        var previousDag = mock(DAG.class);
+        var currentDag = mock(DAG.class);
+        var previousSource = new TableNode();
+        previousSource.setConnectionId("source-connection");
+        previousSource.setTableName("original-table");
+        var currentSource = new TableNode();
+        currentSource.setConnectionId("source-connection");
+        currentSource.setTableName("replacement-table");
+        when(previousDag.getSources()).thenReturn(List.of(previousSource));
+        when(currentDag.getSources()).thenReturn(List.of(currentSource));
+        oldTask.setDag(previousDag);
+        editedTask.setDag(currentDag);
+        service.updateShareCacheKeyRevision(editedTask, oldTask);
+        String sourceRevision = current.getCacheKeyRevision();
+        assertNotEquals(revision, sourceRevision);
+        assertFalse(editedTask.getAttrs().containsKey("syncProgress"));
+
+        currentSource.setTableName("original-table");
         current.setCacheName("renamed-cache");
         current.setExternalStorageId("legacy-id");
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         verify(storageService, never()).findNotCheckById("legacy-id");
         assertNotEquals("revision-1", current.getCacheKeyRevision());
-        assertNotEquals(revision, current.getCacheKeyRevision());
+        assertNotEquals(sourceRevision, current.getCacheKeyRevision());
         assertFalse(editedTask.getAttrs().containsKey("syncProgress"));
     }
 

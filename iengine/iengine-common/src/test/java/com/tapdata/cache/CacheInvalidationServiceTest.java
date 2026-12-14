@@ -50,6 +50,33 @@ class CacheInvalidationServiceTest {
         }
     }
 
+    @Test
+    void revisionPublicationReachesAnIndependentClusterOnPoll() {
+        HazelcastInstance consumerCluster = mock(HazelcastInstance.class);
+        IMap<String, String> publisherGenerations = mock(IMap.class);
+        IMap<String, String> consumerGenerations = mock(IMap.class);
+        String mapName = CacheUtil.CACHE_NAME_PREFIX + "generation";
+        when(hazelcastInstance.<String, String>getMap(mapName)).thenReturn(publisherGenerations);
+        when(consumerCluster.<String, String>getMap(mapName)).thenReturn(consumerGenerations);
+        when(publisherGenerations.tryLock("cache")).thenReturn(true);
+        when(consumerGenerations.tryLock("cache")).thenReturn(true);
+        FindIterable<Document> revisionQuery = mock(FindIterable.class);
+        MongoCursor<Document> cursor = mock(MongoCursor.class);
+        when(mongoCollection.find()).thenReturn(revisionQuery);
+        when(revisionQuery.iterator()).thenReturn(cursor);
+        when(cursor.hasNext()).thenReturn(true, false);
+        when(cursor.next()).thenReturn(new Document("_id", "cache").append("revision", "new"));
+
+        service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
+        var consumer = new CacheInvalidationService(consumerCluster, mongoClient, "testDB", "reader");
+        service.publishCacheKeyRevision("cache", "new");
+        verify(mongoCollection).updateOne(any(Bson.class), any(Bson.class), any(com.mongodb.client.model.UpdateOptions.class));
+        verify(publisherGenerations).put("cache", "key-revision:new");
+        verify(consumerGenerations, never()).put(anyString(), anyString());
+        consumer.refreshCacheKeyRevisions();
+        verify(consumerGenerations).put("cache", "key-revision:new");
+    }
+
     @Nested
     @DisplayName("Constructor Tests")
     class ConstructorTests {

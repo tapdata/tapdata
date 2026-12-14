@@ -8,6 +8,8 @@ import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Sorts;
+import com.mongodb.client.model.UpdateOptions;
+import com.mongodb.client.model.Updates;
 import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -29,6 +31,8 @@ public class CacheInvalidationService {
     
     private static final Logger logger = LogManager.getLogger(CacheInvalidationService.class);
     private static final String COLLECTION_NAME = "CacheInvalidations";
+    static final String KEY_REVISION_PREFIX = "key-revision:";
+    private static final String REVISION_COLLECTION = "CacheKeyRevisions";
     private static final int CHECK_INTERVAL_SECONDS = 5; // 每 5 秒检查一次
     private static final int BATCH_SIZE = 1000; // 每次最多处理 1000 条
     
@@ -37,6 +41,7 @@ public class CacheInvalidationService {
     private final String databaseName;
     private final String localNodeId;
     private final ScheduledExecutorService scheduler;
+    private final Map<String, String> observedRevisions = new ConcurrentHashMap<>();
     // 以 _id (ObjectId) 作为游标, 避免基于客户端时间戳带来的边界重复读取与跨节点时钟漂移导致的事件丢失
     private final AtomicReference<ObjectId> lastSeenId = new AtomicReference<>();
 
@@ -94,7 +99,10 @@ public class CacheInvalidationService {
         running = true;
         lastSeenId.compareAndSet(null, findCurrentMaxId());
         scheduler.scheduleAtFixedRate(
-            this::checkAndEvictCache,
+            () -> {
+                refreshCacheKeyRevisions();
+                checkAndEvictCache();
+            },
             0,
             CHECK_INTERVAL_SECONDS,
             TimeUnit.SECONDS
@@ -124,6 +132,51 @@ public class CacheInvalidationService {
         logger.info("Cache invalidation service stopped");
     }
     
+    public void publishCacheKeyRevision(String cacheName, String revision) {
+        mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).updateOne(
+                Filters.eq("_id", cacheName), Updates.set("revision", revision), new UpdateOptions().upsert(true));
+        applyCacheKeyRevision(cacheName, revision);
+    }
+
+    void refreshCacheKeyRevisions() {
+        try (var revisions = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).find().iterator()) {
+            while (revisions.hasNext()) {
+                Document revision = revisions.next();
+                applyCacheKeyRevision(revision.getString("_id"), revision.getString("revision"));
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to refresh shared cache key revisions", e);
+        }
+    }
+
+    private void applyCacheKeyRevision(String cacheName, String revision) {
+        if (revision == null || revision.equals(observedRevisions.get(cacheName))) {
+            return;
+        }
+        IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
+        if (!generations.tryLock(cacheName)) {
+            return;
+        }
+        try {
+            String current = generations.get(cacheName);
+            if (current != null && current.startsWith("destroying:")) {
+                return;
+            }
+            String generation = KEY_REVISION_PREFIX + revision;
+            if (!generation.equals(current)) {
+                generations.put(cacheName, generation);
+            }
+            observedRevisions.put(cacheName, revision);
+        } finally {
+            generations.unlock(cacheName);
+        }
+    }
+
+    public void publishSnapshotInvalidations(String mapName, Collection<String> keys) {
+        if (keys.isEmpty()) return;
+        publishInvalidationDocument(new Document("mapName", mapName).append("keys", new ArrayList<>(keys)));
+    }
+
     /**
      * 发布缓存失效事件
      * 
@@ -131,11 +184,12 @@ public class CacheInvalidationService {
      * @param key 失效的 key
      */
     public void publishInvalidation(String mapName, String key) {
+        publishInvalidationDocument(new Document("mapName", mapName).append("key", key));
+    }
+
+    private void publishInvalidationDocument(Document invalidation) {
         try {
-            Document invalidation = new Document()
-                .append("mapName", mapName)
-                .append("key", key)
-                .append("nodeId", localNodeId)
+            invalidation.append("nodeId", localNodeId)
                 .append("timestamp", System.currentTimeMillis())
                 .append("ttl", new Date(System.currentTimeMillis() + 60000)); // 1 分钟后自动删除
             
@@ -143,9 +197,9 @@ public class CacheInvalidationService {
                 .getCollection(COLLECTION_NAME)
                 .insertOne(invalidation);
             
-            logger.debug("Published cache invalidation: map={}, key={}", mapName, key);
+            logger.debug("Published cache invalidation: map={}", invalidation.getString("mapName"));
         } catch (Exception e) {
-            logger.error("Failed to publish cache invalidation: map={}, key={}", mapName, key, e);
+            logger.error("Failed to publish cache invalidation: map={}", invalidation.getString("mapName"), e);
         }
     }
     
@@ -187,7 +241,7 @@ public class CacheInvalidationService {
                     String key = inv.getString("key");
                     String docNodeId = inv.getString("nodeId");
 
-                    if (mapName == null || key == null) {
+                    if (mapName == null) {
                         continue;
                     }
                     // 跳过本节点自己发布的事件, 避免 publisher 把刚写入的本地缓存项再次驱逐
@@ -195,7 +249,13 @@ public class CacheInvalidationService {
                         continue;
                     }
 
-                    evictCache(mapName, key);
+                    if (key != null) {
+                        evictCache(mapName, key);
+                    } else {
+                        List<String> keys = inv.getList("keys", String.class);
+                        if (keys == null) continue;
+                        keys.forEach(snapshotKey -> evictCache(mapName, snapshotKey));
+                    }
                     processedInBatch++;
                 }
 

@@ -2272,6 +2272,10 @@ class TaskServiceImplTest {
                 when(renameProcessorNode.getId()).thenReturn("333");
                 when(dag.getNodes()).thenReturn(nodes);
                 when(taskDto.getDag()).thenReturn(dag);
+                var taskName = new java.util.concurrent.atomic.AtomicReference<>("live-cache");
+                when(taskDto.getName()).thenAnswer(invocation -> taskName.get());
+                doAnswer(invocation -> { taskName.set(invocation.getArgument(0)); return null; })
+                        .when(taskDto).setName(anyString());
                 List<TaskDto.SyncPoint> syncPoints = new ArrayList<>();
                 syncPoints.add(mock(TaskDto.SyncPoint.class));
                 when(taskDto.getSyncPoints()).thenReturn(syncPoints);
@@ -2285,7 +2289,7 @@ class TaskServiceImplTest {
                 doCallRealMethod().when(taskService).copy(id,user);
                 TaskDto actual = taskService.copy(id, user);
                 assertEquals(taskDto,actual);
-                assertEquals("cache-copy-" + cacheNode.getId(), cacheNode.getCacheName());
+                assertEquals("live-cache - Copy", cacheNode.getCacheName());
                 assertNull(cacheNode.getCacheKeyRevision());
             }
         }

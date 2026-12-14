@@ -18,6 +18,7 @@ import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.event.dml.TapUpdateRecordEvent;
 import io.tapdata.error.ShareCacheExCode_20;
 import io.tapdata.error.TapEventException;
@@ -34,6 +35,8 @@ import org.jetbrains.annotations.NotNull;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Map;
 
 public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
@@ -66,10 +69,28 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 	protected void doInit(@NotNull Context context) throws TapCodeException {
 		super.doInit(context);
 		ICacheService cacheService = this.dataProcessorContext.getCacheService();
+		CacheInvalidationService invalidation = HazelcastUtil.getCacheInvalidationService();
+		if (cacheKeyRevision != null && invalidation != null) {
+			invalidation.publishCacheKeyRevision(cacheName, cacheKeyRevision);
+		}
 		this.dataFlowCacheConfig = cacheService.getConfig(cacheName);
 	}
 
 	void processEvents(List<TapEvent> tapEvents) {
+		Set<String> snapshotKeys = new LinkedHashSet<>();
+		try {
+			processEvents(tapEvents, snapshotKeys);
+		} finally {
+			if (!snapshotKeys.isEmpty()) {
+				CacheInvalidationService service = HazelcastUtil.getCacheInvalidationService();
+				if (service != null) {
+					service.publishSnapshotInvalidations(dataMap.getName(), snapshotKeys);
+				}
+			}
+		}
+	}
+
+	private void processEvents(List<TapEvent> tapEvents, Set<String> snapshotKeys) {
 		for (TapEvent tapEvent : tapEvents) {
 			try {
 				Map<String, Object> before = TapEventUtil.getBefore(tapEvent);
@@ -84,7 +105,11 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 				String afterPk = CacheUtil.getPk(dataFlowCacheConfig.getPrimaryKeys(), after);
 				Map<String, Object> cacheFieldRow = CacheUtil.cacheFieldRow(after, dataFlowCacheConfig.getFields());
 				if (tapEvent instanceof TapUpdateRecordEvent || tapEvent instanceof TapInsertRecordEvent) {
-					CacheUtil.removeRecord(dataMap, beforeCacheKey, beforePk);
+					boolean snapshotInsert = cacheKeyRevision != null && tapEvent instanceof TapInsertRecordEvent
+							&& "INITIAL_SYNC".equals(tapEvent.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE));
+					if (!snapshotInsert) {
+						CacheUtil.removeRecord(dataMap, beforeCacheKey, beforePk);
+					}
 					Map<String, Map<String, Object>> recordMap;
 					if (dataMap.exists(afterCacheKey)) {
 						recordMap = dataMap.find(afterCacheKey);
@@ -94,9 +119,13 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 					recordMap.put(afterPk, cacheFieldRow);
 					dataMap.insert(afterCacheKey, recordMap);
 
-					publishCacheInvalidation(beforeCacheKey);
-					if (!beforeCacheKey.equals(afterCacheKey)) {
-						publishCacheInvalidation(afterCacheKey);
+					if (snapshotInsert) {
+						snapshotKeys.add(afterCacheKey);
+					} else {
+						publishCacheInvalidation(beforeCacheKey);
+						if (!beforeCacheKey.equals(afterCacheKey)) {
+							publishCacheInvalidation(afterCacheKey);
+						}
 					}
 				} else if (tapEvent instanceof TapDeleteRecordEvent) {
 					CacheUtil.removeRecord(dataMap, beforeCacheKey, beforePk);

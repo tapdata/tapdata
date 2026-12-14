@@ -610,6 +610,11 @@ public abstract class AbstractCacheService implements ICacheService {
 
 	@Override
 	public DataFlowCacheConfig getConfig(String cacheName) {
+		String generation = sharedCacheGeneration(cacheName);
+		if (generation != null && generation.startsWith(CacheInvalidationService.KEY_REVISION_PREFIX)
+				&& !generation.equals(cacheStoreGenerationMap.get(cacheName))) {
+			invalidateLocalCacheGeneration(cacheName, generation);
+		}
 		CacheConfigEntry cached = cacheConfigMap.getIfPresent(cacheName);
 		if (cached != null && configIsFresh(cached)) {
 			return cached.config;
