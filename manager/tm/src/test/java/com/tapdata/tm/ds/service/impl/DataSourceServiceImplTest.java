@@ -1,6 +1,7 @@
 package com.tapdata.tm.ds.service.impl;
 
 import com.mongodb.client.result.UpdateResult;
+import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.commons.util.PdkSchemaConvert;
 import com.tapdata.tm.utils.MetadataUtil;
 import io.tapdata.entity.conversion.TableFieldTypesGenerator;
@@ -2524,6 +2525,61 @@ class DataSourceServiceImplTest {
             assertEquals("stored-passphrase", entity.getValue().getConfig().get("sslPass"));
             assertEquals("stored-key-password", entity.getValue().getConfig().get("sslKeyPassword"));
             assertEquals("public-cert", entity.getValue().getConfig().get("sslCert"));
+        }
+
+        @ParameterizedTest
+        @CsvSource({"true, ", "false, ", "true, ******", "true, ''", "true, replacement"})
+        void preservesOrUpdatesTopLevelOnlySslCredentialsOnReplace(boolean includeConfig, String submitted) {
+            oldConnection.setSslKey("stored-key");
+            oldConnection.setSslPass("stored-passphrase");
+            updateDto.setSslKey(submitted);
+            updateDto.setSslPass(submitted);
+            if (includeConfig) {
+                updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert")));
+                doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            }
+            doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            DataSourceEntity saved = new DataSourceEntity();
+            when(dataSourceRepository.replaceById(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenReturn(saved);
+
+            dataSourceService.updateCheck(user, updateDto);
+            dataSourceService.replaceById(updateDto.getId(), updateDto, user);
+
+            ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceById(any(Query.class), entity.capture(), eq(user));
+            boolean keepStored = submitted == null || "******".equals(submitted);
+            assertEquals(keepStored ? "stored-key" : submitted, entity.getValue().getSslKey());
+            assertEquals(keepStored ? "stored-passphrase" : submitted, entity.getValue().getSslPass());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void keepsSslPassphrasesOnAccessCodePatch(boolean includeNull) {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+            oldConnection.setSslPass("stored-passphrase");
+            oldConnection.setConfig(Map.of("sslKey", "stored-key", "sslPass", "stored-passphrase",
+                    "sslKeyPassword", "stored-key-password"));
+            updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert")));
+            if (includeNull) {
+                updateDto.getConfig().put("sslPass", null);
+                updateDto.getConfig().put("sslKeyPassword", null);
+            }
+            doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId());
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            when(dataSourceRepository.buildUpdateSet(any(), eq(user))).thenReturn(mock(Update.class));
+            doNothing().when(dataSourceService).updateAfter(user, oldConnection, null, null);
+
+            dataSourceService.update(user, updateDto, false);
+
+            ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).buildUpdateSet(entity.capture(), eq(user));
+            assertEquals("stored-passphrase", entity.getValue().getConfig().get("sslPass"));
+            assertEquals("stored-key-password", entity.getValue().getConfig().get("sslKeyPassword"));
+            assertEquals("stored-passphrase", entity.getValue().getSslPass());
         }
 
         @Test

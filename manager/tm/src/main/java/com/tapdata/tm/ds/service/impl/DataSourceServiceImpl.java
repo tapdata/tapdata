@@ -127,9 +127,9 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.group;
@@ -650,16 +650,8 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         Map<String, Object> config = updateDto.getConfig();
         if (config != null) {
-            boolean accessCodeSession = isAccessCodeSession(user);
-            restoreSslSecrets(config, connectionDto.getConfig(),
-                    accessCodeSession ? List.of(SSL_KEY_CONFIG_PATH) : SSL_SECRET_CONFIG_PATHS);
+            restoreSslSecrets(config, connectionDto.getConfig(), SSL_SECRET_CONFIG_PATHS);
             generatePasswordTag(updateDto, user);
-            if (connectionDto.getSslKey() != null && config.containsKey(SSL_KEY_CONFIG_PATH)) {
-                updateDto.setSslKey(Objects.toString(config.get(SSL_KEY_CONFIG_PATH), ""));
-            }
-            if (!accessCodeSession && connectionDto.getSslPass() != null && config.containsKey(SSL_PASSPHRASE_CONFIG_PATH)) {
-                updateDto.setSslPass(Objects.toString(config.get(SSL_PASSPHRASE_CONFIG_PATH), ""));
-            }
             if (CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
                 updateDto.getPasswordTag().forEach(v -> {
                     Object password = config.get(v);
@@ -685,6 +677,9 @@ public class DataSourceServiceImpl extends DataSourceService{
                 }
             }
         }
+
+        updateDto.setSslKey(restoreSslMirror(config, SSL_KEY_CONFIG_PATH, updateDto.getSslKey(), connectionDto.getSslKey()));
+        updateDto.setSslPass(restoreSslMirror(config, SSL_PASSPHRASE_CONFIG_PATH, updateDto.getSslPass(), connectionDto.getSslPass()));
 
 //        校验数据源定义的，暂时可以先不管
 //        if (updateDto.getConfig() != null) {
@@ -755,6 +750,13 @@ public class DataSourceServiceImpl extends DataSourceService{
         return result;
     }
 
+
+    private static String restoreSslMirror(Map<String, Object> config, String path, String submitted, String stored) {
+        if (stored != null && config != null && config.containsKey(path)) {
+            return Objects.toString(config.get(path), "");
+        }
+        return submitted == null || SSL_KEY_MASK.equals(submitted) ? stored : submitted;
+    }
 
     private void checkUser(UserDetail user, String id) {
         Where where = Where.where("_id", toObjectId(id));
