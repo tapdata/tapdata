@@ -1,5 +1,8 @@
 package com.tapdata.tm.ws.handler;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.base.dto.Field;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
@@ -27,9 +30,11 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.slf4j.LoggerFactory;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
@@ -230,6 +235,50 @@ public class TestConnectionHandlerTest {
             }
             assertEquals(submitted, ((Map<?, ?>) data.get("config")).get("sslKey"));
             assertEquals("******", ((Map<?, ?>) data.get("config")).get("sslPass"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void doesNotLogSslKeyFromTheWebSocketContext(boolean agentAvailable) throws Exception {
+            ObjectId userId = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(userId)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            if (agentAvailable) {
+                agent.setProcessId("test-agent");
+            }
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
+                    .thenReturn(agent);
+
+            String sslKey = "synthetic-key-from-upload";
+            messageInfo.setData(new HashMap<>(Map.of("database_type", "mysql",
+                    "config", Map.of("sslKey", sslKey),
+                    "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name())));
+            WebSocketContext realContext = new WebSocketContext("ws-test-session", "browser", userId.toHexString(), messageInfo);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+
+            Logger logger = (Logger) LoggerFactory.getLogger(TestConnectionHandler.class);
+            ListAppender<ILoggingEvent> logs = new ListAppender<>();
+            logs.start();
+            logger.addAppender(logs);
+            try {
+                handler.handleMessage(realContext);
+
+                ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+                verify(messageQueueService).sendMessage(message.capture());
+                assertEquals(agentAvailable ? "test-agent" : "browser", message.getValue().getReceiver());
+                if (agentAvailable) {
+                    Map<?, ?> outgoing = (Map<?, ?>) message.getValue().getData();
+                    assertEquals(sslKey, ((Map<?, ?>) outgoing.get("config")).get("sslKey"));
+                }
+                Assertions.assertTrue(logs.list.stream().anyMatch(event ->
+                        event.getFormattedMessage().startsWith(agentAvailable ? "Handler message start" : "Receiver is blank")));
+                Assertions.assertFalse(logs.list.stream().anyMatch(event -> event.getFormattedMessage().contains(sslKey)));
+            } finally {
+                logger.detachAppender(logs);
+                logs.stop();
+            }
         }
 
         @Test

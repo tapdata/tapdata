@@ -215,7 +215,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 
 		String agentId = receiver.get();
 		if(StringUtils.isBlank(agentId)){
-			log.warn("Receiver is blank,context: {}", JsonUtil.toJson(context));
+			log.warn("Receiver is blank, sessionId: {}", context.getSessionId());
 			data.put("status", "error");
 			data.put("msg", "Worker not found, receiver is blank");
 		}
@@ -292,7 +292,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 					data.remove("plain_password");
 				}
 
-				log.info("Handler message start,context: {}", JsonUtil.toJson(context));
+				log.info("Handler message start, sessionId: {}, receiver: {}", context.getSessionId(), receiver);
 				sendMessage(receiver, context);
 				log.info("Handler message end,sessionId: {}", context.getSessionId());
 			}

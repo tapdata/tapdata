@@ -103,13 +103,13 @@ public class DataSourceController extends BaseController {
     @PostMapping
     @Audited(value = AuditAction.DATASOURCE_CREATE, objectId = "#result?.id", objectName = "#connection.name")
     public ResponseMessage<DataSourceConnectionDto> add(@RequestBody DataSourceConnectionDto connection, @RequestParam(name = "id", required = false) String id) {
+        UserDetail user = getLoginUser();
         if (StringUtils.isNotBlank(id)) {
             connection.setId(new ObjectId(id));
-            return success(dataSourceService.addWithSpecifiedId(connection, getLoginUser()));
-        } else {
-            connection.setId(null);
-            return success(dataSourceService.add(connection, getLoginUser()));
+            return success(maskSslSecrets(dataSourceService.addWithSpecifiedId(connection, user), user));
         }
+        connection.setId(null);
+        return success(maskSslSecrets(dataSourceService.add(connection, user), user));
     }
 
     /**
@@ -311,7 +311,8 @@ public class DataSourceController extends BaseController {
     @PutMapping
     @Audited(value = AuditAction.DATASOURCE_UPDATE, objectId = "#dataSource.id", objectName = "#dataSource.name")
     public ResponseMessage<DataSourceConnectionDto> put(@RequestBody DataSourceConnectionDto dataSource) {
-        return success(dataSourceService.replaceOrInsert(dataSource, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(maskSslSecrets(dataSourceService.replaceOrInsert(dataSource, user), user));
     }
 
 
@@ -549,7 +550,7 @@ public class DataSourceController extends BaseController {
         DataSourceConnectionDto connectionDto = dataPermissionCheckOfId(request, userDetail, objectId, DataPermissionActionEnums.View, () -> {
             return dataSourceService.copy(userDetail, id, request.getRequestURI());
         });
-        return success(connectionDto);
+        return success(maskSslSecrets(connectionDto, userDetail));
     }
 
     private <T> T dataPermissionUnAuth(DataPermissionActionEnums action) {
@@ -652,7 +653,8 @@ public class DataSourceController extends BaseController {
     @PostMapping("upsertWithWhere")
     public ResponseMessage<DataSourceConnectionDto> upsertByWhere(@RequestParam("where") String whereJson, @RequestBody DataSourceConnectionDto dataSource) {
         Where where = parseWhere(whereJson);
-        return success(dataSourceService.upsertByWhere(where, dataSource, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(maskSslSecrets(dataSourceService.upsertByWhere(where, dataSource, user), user));
     }
 
 
