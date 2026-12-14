@@ -70,8 +70,9 @@ import java.util.*;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
 /**
@@ -127,7 +128,7 @@ public class DataSourceController extends BaseController {
 					DataSourceEntity.STATUS_TESTING.equals(updateDto.getStatus()) || "loading".equals(updateDto.getLoadFieldsStatus()) // 界面连接测试和加载模型不修改时间
 				));
 			});
-        return success(maskSslKey(resultDto));
+        return success(maskSslSecrets(resultDto, userDetail));
     }
 
     /**
@@ -154,7 +155,7 @@ public class DataSourceController extends BaseController {
                 }
                 return updated;
 			});
-			return success(maskSslKey(resultDto));
+			return success(maskSslSecrets(resultDto, userDetail));
 		}
 
     @PostMapping("agent-settings-conflicts")
@@ -213,18 +214,23 @@ public class DataSourceController extends BaseController {
             }
         }
 
+        UserDetail caller = getLoginUser();
         UserDetail userDetail;
         if (filter.getWhere().containsKey("_id") && filter.getWhere().get("_id") instanceof String) {
             DataSourceConnectionDto connectionDto = dataSourceService.findById(toObjectId(filter.getWhere().get("_id").toString()), "userId");
             Assert.notNull(connectionDto, "connection is null");
             userDetail = userService.loadUserById(MongoUtils.toObjectId(connectionDto.getUserId()));
         } else {
-            userDetail = getLoginUser();
+            userDetail = caller;
         }
 
-			final NoSchemaFilter finalFilter = filter;
-			final Boolean finalNoSchema = noSchema;
-			return success(DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View, () -> dataSourceService.list(finalFilter, finalNoSchema, userDetail)));
+        NoSchemaFilter finalFilter = filter;
+        boolean finalNoSchema = noSchema;
+        Page<DataSourceConnectionDto> result = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View,
+                () -> dataSourceService.list(finalFilter, finalNoSchema, userDetail));
+        maskSslSecrets(result.getItems(), caller);
+        return success(result);
     }
 
     @Operation(summary = "Find all connection <id:name>")
@@ -257,10 +263,11 @@ public class DataSourceController extends BaseController {
             where.put("createType", createTypeMap);
         }
 
-        //隐藏密码
-        List<DataSourceConnectionDto> dataSourceConnectionDtoList = dataSourceService.findAll(filter.getWhere(), getLoginUser());
+        UserDetail user = getLoginUser();
+        List<DataSourceConnectionDto> dataSourceConnectionDtoList = dataSourceService.findAll(filter.getWhere(), user);
+        maskSslSecrets(dataSourceConnectionDtoList, user);
         List<AllDataSourceConnectionVo> allDataSourceConnectionVoList = BeanUtil.deepCloneList(dataSourceConnectionDtoList, AllDataSourceConnectionVo.class);
-        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, getLoginUser());
+        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, user);
         return success(allDataSourceConnectionVoList);
     }
 
@@ -288,7 +295,10 @@ public class DataSourceController extends BaseController {
             where.put("createType", createTypeMap);
         }
 
-        return success(dataSourceService.listAll(filter, getLoginUser()));
+        UserDetail user = getLoginUser();
+        List<DataSourceConnectionDto> connections = dataSourceService.listAll(filter, user);
+        maskSslSecrets(connections, user);
+        return success(connections);
     }
 
     /**
@@ -348,21 +358,31 @@ public class DataSourceController extends BaseController {
 			DataSourceConnectionDto connectionDto = DataPermissionMenuEnums.Connections.checkAndSetFilter(
 				userDetail,
 				DataPermissionActionEnums.View,
-				() -> dataSourceService.getById(toObjectId(id), fields, no, getLoginUser())
+				() -> dataSourceService.getById(toObjectId(id), fields, no, userDetail)
 			);
-			return success(maskSslKey(connectionDto));
+			return success(maskSslSecrets(connectionDto, userDetail));
 		}
 
-    private static DataSourceConnectionDto maskSslKey(DataSourceConnectionDto connection) {
-        if (connection != null) {
+    private static DataSourceConnectionDto maskSslSecrets(DataSourceConnectionDto connection, UserDetail user) {
+        // TM marks access-code sessions after token validation. A request header cannot grant raw-key access.
+        if (connection != null && !isAccessCodeSession(user)) {
             connection.setSslKey(null);
-            if (connection.getConfig() != null) {
-                // Keep a value in the required upload field so the existing key can be reused.
-                connection.getConfig().computeIfPresent(SSL_KEY_CONFIG_PATH, (field, value) ->
-                        value instanceof String key && key.isBlank() ? value : SSL_KEY_MASK);
+            connection.setSslPass(null);
+            Map<String, Object> config = connection.getConfig();
+            if (config != null) {
+                for (String field : SSL_SECRET_CONFIG_PATHS) {
+                    config.computeIfPresent(field, (path, value) ->
+                            value instanceof String secret && secret.isBlank() ? value : SSL_KEY_MASK);
+                }
             }
         }
         return connection;
+    }
+
+    private static void maskSslSecrets(List<DataSourceConnectionDto> connections, UserDetail user) {
+        if (connections != null) {
+            connections.forEach(connection -> maskSslSecrets(connection, user));
+        }
     }
 
     /**
@@ -378,9 +398,9 @@ public class DataSourceController extends BaseController {
         UserDetail user = getLoginUser();
         Boolean submit = dataSource.getSubmit();
         dataSourceService.updateCheck(user, dataSource);
-        DataSourceConnectionDto connectionDto = dataSourceService.replaceById(toObjectId(id), dataSource, getLoginUser());
+        DataSourceConnectionDto connectionDto = dataSourceService.replaceById(toObjectId(id), dataSource, user);
         dataSourceService.updateAfter(user, connectionDto, submit);
-        return success(connectionDto);
+        return success(maskSslSecrets(connectionDto, user));
     }
 
 
@@ -399,7 +419,7 @@ public class DataSourceController extends BaseController {
         dataSourceService.updateCheck(user, dataSource);
         DataSourceConnectionDto connectionDto = dataSourceService.replaceById(toObjectId(id), dataSource, user);
         dataSourceService.updateAfter(user, connectionDto, submit);
-        return success(connectionDto);
+        return success(maskSslSecrets(connectionDto, user));
     }
 
 
@@ -448,7 +468,8 @@ public class DataSourceController extends BaseController {
     public ResponseMessage<DataSourceConnectionDto> customQuery(@PathVariable("id") String id,
                                                                 @RequestParam(value = "tableName", required = false) String tableName,
                                                                 @RequestParam(value = "schema", required = false) Boolean schema) {
-        return success(dataSourceService.customQuery(toObjectId(id), tableName, schema, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(maskSslSecrets(dataSourceService.customQuery(toObjectId(id), tableName, schema, user), user));
     }
 
 
@@ -509,7 +530,8 @@ public class DataSourceController extends BaseController {
             noSchema = (schema == null);
         }
 
-        return success(dataSourceService.findOne(filter, getLoginUser(), noSchema));
+        UserDetail user = getLoginUser();
+        return success(maskSslSecrets(dataSourceService.findOne(filter, user, noSchema), user));
     }
 
     /**

@@ -53,8 +53,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
 @WebSocketMessageHandler(type = MessageType.TEST_CONNECTION)
@@ -343,7 +344,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 
 	private void sendToAgent(String receiver, WebSocketContext context, UserDetail userDetail) {
 		Map<String, Object> data = context.getMessageInfo().getData();
-		if (data.get("config") instanceof Map<?, ?> config && SSL_KEY_MASK.equals(config.get(SSL_KEY_CONFIG_PATH))) {
+		if (data.get("config") instanceof Map<?, ?> config
+				&& SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)))) {
 			String id = MapUtils.getAsString(data, "id");
 			Field field = new Field();
 			field.put("config", 1);
@@ -351,14 +353,15 @@ public class TestConnectionHandler implements WebSocketHandler {
 			DataSourceConnectionDto saved = StringUtils.isBlank(id) ? null
 					: DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View,
 							() -> dataSourceService.findById(toObjectId(id), field, userDetail));
-			Object key = saved == null || saved.getConfig() == null ? null : saved.getConfig().get(SSL_KEY_CONFIG_PATH);
-			if (key == null) {
-				sendMessage(context.getSender(), context, testConnectErrorData(String.valueOf(id), "Stored SSL private key is unavailable"));
+			Map<String, Object> storedConfig = saved == null ? null : saved.getConfig();
+			if (storedConfig == null || SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
+					path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null)) {
+				sendMessage(context.getSender(), context, testConnectErrorData(String.valueOf(id), "Stored SSL credential is unavailable"));
 				return;
 			}
 			// Only the agent payload needs the stored key. Keep it out of the original message.
 			Map<Object, Object> agentConfig = new LinkedHashMap<>(config);
-			agentConfig.put(SSL_KEY_CONFIG_PATH, key);
+			restoreSslSecrets(agentConfig, storedConfig, SSL_SECRET_CONFIG_PATHS);
 			Map<String, Object> agentData = new LinkedHashMap<>(data);
 			agentData.put("config", agentConfig);
 			sendMessage(receiver, context, agentData);
