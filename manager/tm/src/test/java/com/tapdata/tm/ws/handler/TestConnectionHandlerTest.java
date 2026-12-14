@@ -258,6 +258,10 @@ public class TestConnectionHandlerTest {
             Map<String, Object> data = new HashMap<>(Map.of(
                     "id", targetId, "editTest", editTest, "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
                     "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            if (validId) {
+                data.put("sslKey", "******");
+                data.put("sslPass", "******");
+            }
             messageInfo.setData(data);
             WebSocketContext edit = new WebSocketContext("session", "browser", id.toHexString(), messageInfo);
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
@@ -283,12 +287,41 @@ public class TestConnectionHandlerTest {
                 assertEquals("agent", message.getValue().getReceiver());
                 assertEquals("synthetic-legacy-key", payload.get("sslKey"));
                 assertEquals("synthetic-legacy-passphrase", payload.get("sslPass"));
-                Assertions.assertNull(data.get("sslKey"));
+                assertEquals("******", data.get("sslKey"));
             } else {
                 assertEquals("browser", message.getValue().getReceiver());
                 assertEquals("testConnectionResult", payload.get("type"));
                 Assertions.assertFalse(payload.containsKey("sslKey"));
             }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void testsWithoutSslMarkersDoNotLookUpSavedSslCredentials(boolean savedId) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
+                    .thenReturn(agent);
+
+            Object submittedId = savedId ? id.toHexString() : Map.of("temporary", 1);
+            messageInfo.setData(new HashMap<>(Map.of("id", submittedId, "database_type", "mongodb",
+                    "database_uri", "mongodb://localhost/test", "config", Map.of("uri", "mongodb://localhost/test"),
+                    "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name())));
+            WebSocketContext request = new WebSocketContext("session", "browser", id.toHexString(), messageInfo);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                handler.handleMessage(request);
+                permissions.verifyNoInteractions();
+            }
+            verify(dataSourceService, never()).findById(any(ObjectId.class), any(Field.class), eq(user));
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            assertEquals("agent", message.getValue().getReceiver());
+            assertEquals(savedId ? submittedId : null, ((Map<?, ?>) message.getValue().getData()).get("id"));
         }
 
         @ParameterizedTest

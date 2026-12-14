@@ -1,5 +1,6 @@
 package com.tapdata.tm.ds.repository;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.base.dto.Where;
 import com.tapdata.tm.base.reporitory.BaseRepository;
@@ -228,19 +229,13 @@ public class DataSourceRepository extends BaseRepository<DataSourceEntity, Objec
     public void encryptConfig(DataSourceEntity entity) {
         //AES256Util.Aes256Encode()
         if (entity != null && entity.getConfig() != null) {
-            String configData;
             try {
-                configData = JsonUtil.toJsonUseJackson(entity.getConfig());
-            } catch (Exception e) {
-                throw new RuntimeException("Parse config map to json string failed: " + entity.getConfig(), e);
+                String configData = JsonUtil.toJsonUseJacksonOrThrow(entity.getConfig());
+                entity.setEncryptConfig(DSConfigUtil.encrypt(configData));
+            } catch (JsonProcessingException | RuntimeException e) {
+                throw new IllegalStateException("Encrypt connection config failed, connectionId: "
+                        + entity.getId() + ", errorType: " + e.getClass().getSimpleName());
             }
-            String encodeCompressEncryptData;
-            try {
-                encodeCompressEncryptData = DSConfigUtil.encrypt(configData);
-            } catch (Exception e) {
-                throw new RuntimeException("Encrypt config failed: " + configData, e);
-            }
-            entity.setEncryptConfig(encodeCompressEncryptData);
             entity.setConfig(null);
         }
     }
