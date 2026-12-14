@@ -18,6 +18,7 @@ import com.tapdata.tm.messagequeue.MessageQueue;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
 import com.tapdata.tm.ws.dto.WebSocketResult;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
+import com.tapdata.tm.ws.enums.MessageType;
 import java.io.IOException;
 import java.util.Date;
 
@@ -110,7 +111,8 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 
 	private static String describeForLog(MessageQueueDto message) {
 		if (message.getData() instanceof Map<?, ?> data
-				&& (containsSslCredentials(data)
+				&& (MessageType.TEST_CONNECTION.getType().equals(data.get("type"))
+				|| containsSslCredentials(data)
 				|| (data.get("config") instanceof Map<?, ?> config && containsSslCredentials(config)))) {
 			return "type=" + message.getType() + ", sender=" + message.getSender() + ", receiver=" + message.getReceiver();
 		}
