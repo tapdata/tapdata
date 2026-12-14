@@ -30,6 +30,8 @@ import java.io.IOException;
 import java.util.*;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
 
 /**
  * 资源处理器接口
@@ -470,7 +472,7 @@ public interface ResourceHandler {
         Set<String> paths = new HashSet<>();
         paths.add(PRIVATE_KEY_CONFIG_PATH);
         paths.add(RAW_REDO_KEY_PASSWORD_CONFIG_PATH);
-        paths.add(SSL_KEY_CONFIG_PATH);
+        paths.addAll(SSL_SECRET_CONFIG_PATHS);
         Map<String, String> pathToApiKey = buildConfigPathToApiKeyMap(definition);
         for (Map.Entry<String, String> entry : pathToApiKey.entrySet()) {
             if (SENSITIVE_API_KEYS.contains(entry.getValue())) {
@@ -481,20 +483,13 @@ public interface ResourceHandler {
     }
 
     /**
-     * 顶层凭据镜像字段：{@link #SENSITIVE_API_KEYS} 那一批 secret 在 {@code config} **之外**的第二处存放点。
-     *
-     * 连接实体、以及 {@code MetadataInstances.source}（连接的整份拷贝）都各有一份，字段名完全相同。
-     * 这不是「扩敏感字段集合」（[ADR-0034] 明确不改 {@code SENSITIVE_API_KEYS} 的成员），
-     * 而是把**既有的那一组 secret** 应用到之前被漏掉的载体上 —— 只抹 config 的话，
-     * 导出包里照样躺着明文 uri/password。
-     *
-     * {@code plain_password} / {@code database_password_1} 是同一个口令的别名；
-     * {@code database_name} / {@code database_type} 等不是凭据，不动。其他证书材料（{@code sslPass} 等）
-     * 属 ADR 划出的「扩敏感字段集合是另一件事」，不在此列。
+     * 连接实体及 metadata.source 中位于 config 之外的凭据镜像，用于脱敏导出和回导保留。
+     * 公开证书和非凭据字段照常导出。
      */
     List<String> MIRRORED_SECRET_FIELDS = List.of(
             "database_host", "database_username", "database_port",
-            "database_uri", "database_password", "plain_password", "database_password_1", SSL_KEY_CONFIG_PATH);
+            "database_uri", "database_password", "plain_password", "database_password_1",
+            SSL_KEY_CONFIG_PATH, SSL_PASSPHRASE_CONFIG_PATH);
 
     /** 抹掉连接实体上的顶层凭据镜像（导出侧）。 */
     static void maskMirroredSecretFields(DataSourceEntity conn) {
@@ -509,6 +504,7 @@ public interface ResourceHandler {
         conn.setPlain_password(null);
         conn.setDatabase_password_1(null);
         conn.setSslKey(null);
+        conn.setSslPass(null);
     }
 
     /** 抹掉 metadata 里那份连接拷贝上的顶层凭据镜像（导出侧）。 */
@@ -525,6 +521,7 @@ public interface ResourceHandler {
         source.setPlain_password(null);
         source.setDatabase_password_1(null);
         source.setSslKey(null);
+        source.setSslPass(null);
     }
 
     private static void maskSensitiveConfigFields(DataSourceEntity conn,
@@ -1320,13 +1317,10 @@ public interface ResourceHandler {
                 existing.getDatabase_password_1(), incoming::setDatabase_password_1, preserved);
 
         Map<String, Object> config = incoming.getConfig();
-        Object incomingSslKey = config == null ? null : config.get(SSL_KEY_CONFIG_PATH);
-        if (isPresent(existing.getSslKey()) && !isPresent(incoming.getSslKey())
-                && incomingSslKey instanceof String key && isPresent(key)) {
-            incoming.setSslKey(key);
-        }
-        restoreMirroredField(SSL_KEY_CONFIG_PATH, incoming.getSslKey(), existing.getSslKey(),
+        restoreSslMirror(SSL_KEY_CONFIG_PATH, config, incoming.getSslKey(), existing.getSslKey(),
                 incoming::setSslKey, preserved);
+        restoreSslMirror(SSL_PASSPHRASE_CONFIG_PATH, config, incoming.getSslPass(), existing.getSslPass(),
+                incoming::setSslPass, preserved);
 
         Map<String, Object> existingConfig = existing.getConfig();
         if (MapUtils.isEmpty(existingConfig)) {
@@ -1345,11 +1339,21 @@ public interface ResourceHandler {
                 continue;
             }
             setNestedValue(config, path, existingValue);
-            if (!SSL_KEY_CONFIG_PATH.equals(path) || !preserved.contains(path)) {
+            if (!SSL_SECRET_CONFIG_PATHS.contains(path) || !preserved.contains(path)) {
                 preserved.add(path);
             }
         }
         return preserved;
+    }
+
+    private static void restoreSslMirror(String path, Map<String, Object> config, String incoming, String existing,
+            java.util.function.Consumer<String> setter, List<String> preserved) {
+        Object submitted = config == null ? null : config.get(path);
+        if (isPresent(existing) && !isPresent(incoming) && submitted instanceof String value && isPresent(value)) {
+            setter.accept(value);
+            return;
+        }
+        restoreMirroredField(path, incoming, existing, setter, preserved);
     }
 
     /** 空字符串与 null 同等对待：脱敏既可能删键，也可能留下空串。 */

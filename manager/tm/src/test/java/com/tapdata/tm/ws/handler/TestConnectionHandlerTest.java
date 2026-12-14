@@ -45,6 +45,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.*;
 
 public class TestConnectionHandlerTest {
+    private static final String SAVED_CONNECTION_ID = "64a000000000000000000001";
     private TestConnectionHandler testConnectionHandler;
     private WebSocketContext context;
     private MessageInfo messageInfo;
@@ -128,7 +129,7 @@ public class TestConnectionHandlerTest {
             Map config = new LinkedHashMap();
             config.put("uri","mongodb://root:******@localhost/test");
             config.put("id","111111");
-            data.put("id","111");
+            data.put("id", SAVED_CONNECTION_ID);
             data.put("name","mongo");
             data.put("config",config);
             data.put("database_type","MongoDB");
@@ -137,7 +138,7 @@ public class TestConnectionHandlerTest {
             Map dataSourceConfig = new HashMap();
             dataSourceConfig.put("uri","mongodb://root:123456@localhost/test");
             dataSourceConnectionDto.setConfig(dataSourceConfig);
-            when(dataSourceService.findById(toObjectId("111"))).thenReturn(dataSourceConnectionDto);
+            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(dataSourceConnectionDto);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
             testConnectionHandler.handleMessage(context);
             Map config1 = (Map)data.get("config");
@@ -157,7 +158,7 @@ public class TestConnectionHandlerTest {
             Map<String, Object> config = new LinkedHashMap<>();
             config.put("rawRedoClientKeyPassword", submitted);
             Map<String, Object> data = new HashMap<>();
-            data.put("id", "111");
+            data.put("id", SAVED_CONNECTION_ID);
             data.put("database_type", "Oracle");
             data.put("editTest", editTest);
             data.put("config", config);
@@ -165,7 +166,7 @@ public class TestConnectionHandlerTest {
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
             stored.setPasswordTag(Set.of("rawRedoClientKeyPassword"));
             stored.setConfig(Map.of("rawRedoClientKeyPassword", "saved-value"));
-            when(dataSourceService.findById(toObjectId("111"))).thenReturn(stored);
+            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(stored);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
 
             testConnectionHandler.handleMessage(context);
@@ -238,6 +239,58 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
+        @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+        void editTestRestoresOnlyAuthorizedLegacySslMirrors(boolean validId, boolean allowed) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
+                    .thenReturn(agent);
+
+            String targetId = validId ? id.toHexString() : "temporary-connection";
+            Map<String, Object> config = new HashMap<>(Map.of("uri", "mongodb://localhost/test"));
+            if (!validId) {
+                config.put("sslKey", "******");
+            }
+            Map<String, Object> data = new HashMap<>(Map.of(
+                    "id", targetId, "editTest", true, "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
+                    "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            messageInfo.setData(data);
+            WebSocketContext edit = new WebSocketContext("session", "browser", id.toHexString(), messageInfo);
+            DataSourceConnectionDto stored = new DataSourceConnectionDto();
+            stored.setSslKey("synthetic-legacy-key");
+            stored.setSslPass("synthetic-legacy-passphrase");
+            when(dataSourceService.findById(eq(id), any(Field.class), eq(user))).thenReturn(allowed ? stored : null);
+            when(dataSourceService.findById(isNull(), any(Field.class), eq(user)))
+                    .thenThrow(new IllegalArgumentException("Id must not be null"));
+
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
+                        eq(DataPermissionActionEnums.View), any(), isNull(), any(), any()))
+                        .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+                handler.handleMessage(edit);
+            }
+
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            Map<?, ?> payload = (Map<?, ?>) message.getValue().getData();
+            if (validId && allowed) {
+                assertEquals("agent", message.getValue().getReceiver());
+                assertEquals("synthetic-legacy-key", payload.get("sslKey"));
+                assertEquals("synthetic-legacy-passphrase", payload.get("sslPass"));
+                Assertions.assertNull(data.get("sslKey"));
+            } else {
+                assertEquals("browser", message.getValue().getReceiver());
+                assertEquals("testConnectionResult", payload.get("type"));
+                Assertions.assertFalse(payload.containsKey("sslKey"));
+            }
+        }
+
+        @ParameterizedTest
         @ValueSource(booleans = {true, false})
         void doesNotLogSslKeyFromTheWebSocketContext(boolean agentAvailable) throws Exception {
             ObjectId userId = new ObjectId();
@@ -293,7 +346,7 @@ public class TestConnectionHandlerTest {
             config.put("port",3306);
             config.put("database","test");
             config.put("username","root");
-            data.put("id","111");
+            data.put("id", SAVED_CONNECTION_ID);
             data.put("name","mongo");
             data.put("config",config);
             messageInfo.setData(data);
@@ -307,7 +360,7 @@ public class TestConnectionHandlerTest {
             Map dataSourceConfig = new HashMap();
             dataSourceConfig.put("otherToken", "123456");
             dataSourceConnectionDto.setConfig(dataSourceConfig);
-            when(dataSourceService.findById(toObjectId("111"))).thenReturn(dataSourceConnectionDto);
+            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(dataSourceConnectionDto);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
             testConnectionHandler.handleMessage(context);
             Map config1 = (Map)data.get("config");
