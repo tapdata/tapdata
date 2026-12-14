@@ -52,7 +52,6 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 	private ProcessorContext context;
 
 	private List<FieldProcess> fieldProcesses;
-	private boolean convertsToDateOrTimeOnly;
 	private boolean requiresOutputTimeSchema;
 	private final Function<String, Map<String, TapField>> outputFieldsForTable;
 
@@ -94,7 +93,7 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 
 		this.fieldProcesses = stage.getOperations();
 		this.cloneFieldProcesses = stage.getField_process();
-		this.convertsToDateOrTimeOnly = CollectionUtils.isNotEmpty(fieldProcesses)
+		boolean convertsToDateOrTimeOnly = CollectionUtils.isNotEmpty(fieldProcesses)
 				&& fieldProcesses.stream().anyMatch(FieldProcessUtil::isPureTemporalConversion);
 		this.requiresOutputTimeSchema = outputFieldsForTable != null && convertsToDateOrTimeOnly
 				&& fieldProcesses.stream().anyMatch(operation ->
@@ -206,8 +205,7 @@ public class FieldDataFlowProcessor implements DataFlowProcessor {
 					message.setBefore(record);
 				}
 			}
-			if (convertsToDateOrTimeOnly && !message.isContainsIllegalDate()
-					&& (beforeContainsIllegalTemporal || afterContainsIllegalTemporal)) {
+			if (!message.isContainsIllegalDate() && (beforeContainsIllegalTemporal || afterContainsIllegalTemporal)) {
 				message.setContainsIllegalDate(true);
 			}
 		} else if (OperationType.CREATE_INDEX.getOp().equalsIgnoreCase(messageOp)) {

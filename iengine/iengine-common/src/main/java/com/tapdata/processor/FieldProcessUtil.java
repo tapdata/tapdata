@@ -68,13 +68,8 @@ public class FieldProcessUtil {
 			.optionalEnd()
 			.toFormatter(Locale.ROOT)
 			.withResolverStyle(ResolverStyle.STRICT);
-	private static final DateTimeFormatter LEGACY_DATE_TIME_FORMAT = new DateTimeFormatterBuilder()
-			.appendPattern("uuuu-MM-dd HH:mm:ss")
-			.optionalStart()
-			.appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
-			.optionalEnd()
-			.toFormatter(Locale.ROOT)
-			.withResolverStyle(ResolverStyle.STRICT);
+	private static final Pattern DATE_TIME_WITHOUT_OFFSET = Pattern.compile(
+			DATE_TEXT.pattern() + "[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
 
 	private FieldProcessUtil() {
 	}
@@ -441,7 +436,8 @@ public class FieldProcessUtil {
 			} else {
 				MapUtilV2.putValueInMap(data, field, afterConvertValue);
 			}
-			return temporalType != null && containsIllegalTemporalValue(afterConvertValue);
+			return (temporalType != null || "Date".equalsIgnoreCase(newDataType))
+					&& containsIllegalTemporalValue(afterConvertValue);
 		}
 		return false;
 	}
@@ -866,26 +862,39 @@ public class FieldProcessUtil {
 		if (value == null) {
 			return null;
 		}
+		if (value instanceof String text) {
+			String trimmed = text.trim();
+			if (hasDateTimePrefix(trimmed)) {
+				return convertLegacyDateTimeText(trimmed);
+			}
+		}
 		try {
-			if (value instanceof String) {
-				String text = ((String) value).trim();
-				if (!DATE_TEXT.matcher(text).matches()) {
-					try {
-						DateTime dateTime = new DateTime(LocalDateTime.parse(text, LEGACY_DATE_TIME_FORMAT));
-						// A MySQL datetime column has no time zone. Keep the source wall-clock
-						// value so the target does not shift it by the engine/target time zone.
-						dateTime.setTimeZone(TimeZone.getTimeZone("UTC"));
-						return dateTime;
-					} catch (DateTimeParseException ignored) {
-						// Fall back to the legacy date-only parsing for compatibility.
-					}
-				}
-				return AnyTimeToDateTime.withDateStr(text).toDate();
+			if (value instanceof String text) {
+				return AnyTimeToDateTime.withDateStr(text.trim()).toDate();
 			}
 			DateTime dateTime = AnyTimeToDateTime.toDateTime(value);
 			return dateTime.toDate();
 		} catch (Throwable e) {
 			return new DateTime(String.valueOf(value),  DateTime.DATE_TYPE);
+		}
+	}
+
+	private static DateTime convertLegacyDateTimeText(String text) {
+		try {
+			ParsedDateTime parsed = parseDateTimeText(text);
+			DateTime dateTime = parsed.toDateTime();
+			if (parsed.offset == null) {
+				// Preserve the wall-clock behavior already used for MySQL datetime text.
+				dateTime.setTimeZone(TimeZone.getTimeZone("UTC"));
+			}
+			return dateTime;
+		} catch (DateTimeParseException e) {
+			if (DATE_TIME_WITHOUT_OFFSET.matcher(text).matches()) {
+				// The framework's illegal datetime constructor expects hyphen-separated components.
+				String components = text.replace('T', '-').replace(' ', '-').replace(':', '-').replace('.', '-');
+				return new DateTime(components, DateTime.DATETIME_TYPE);
+			}
+			throw new FieldProcessRuntimeException("Invalid DateTime text", e);
 		}
 	}
 

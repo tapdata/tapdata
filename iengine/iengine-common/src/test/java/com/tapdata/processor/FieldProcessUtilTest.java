@@ -2,6 +2,7 @@ package com.tapdata.processor;
 
 import com.tapdata.entity.FieldProcess;
 import com.tapdata.processor.error.FieldProcessException;
+import com.tapdata.processor.error.FieldProcessRuntimeException;
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
 import io.tapdata.entity.schema.TapField;
@@ -15,6 +16,7 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.mockito.internal.verification.Times;
 
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -53,6 +55,35 @@ public class FieldProcessUtilTest {
         Object result = FieldProcessUtil.convert2Date("2026-12-08 12:00:00.123456");
         DateTime value = assertInstanceOf(DateTime.class, result);
         assertEquals(LocalDateTime.of(2026, 12, 8, 12, 0, 0, 123_456_000), value.toLocalDateTime());
+    }
+
+    @Test
+    void legacyDateKeepsIsoWallClockTime() {
+        DateTime value = assertInstanceOf(DateTime.class,
+                FieldProcessUtil.convert2Date("2024-02-29T12:00:00.123456789"));
+        assertEquals(LocalDateTime.of(2024, 2, 29, 12, 0, 0, 123_456_789), value.toLocalDateTime());
+        assertEquals(TimeZone.getTimeZone("UTC"), value.getTimeZone());
+    }
+
+    @Test
+    void legacyDateKeepsIsoOffsetAndInstant() {
+        DateTime value = assertInstanceOf(DateTime.class,
+                FieldProcessUtil.convert2Date("2024-02-29T01:00:00.123456789+08:00"));
+        assertEquals(Instant.parse("2024-02-28T17:00:00.123456789Z"), value.toInstant());
+        assertEquals(TimeZone.getTimeZone("GMT+08:00"), value.getTimeZone());
+    }
+
+    @Test
+    void legacyDateStillAcceptsDateWithoutTime() {
+        Date value = assertInstanceOf(Date.class, FieldProcessUtil.convert2Date("2024-02-29"));
+        assertEquals(LocalDate.of(2024, 2, 29).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant(),
+                value.toInstant());
+    }
+
+    @Test
+    void legacyDateRejectsMalformedDateTimeInsteadOfTruncatingIt() {
+        assertThrows(FieldProcessRuntimeException.class,
+                () -> FieldProcessUtil.convert2Date("2024-02-29T12:00:00garbage"));
     }
 
     @Nested

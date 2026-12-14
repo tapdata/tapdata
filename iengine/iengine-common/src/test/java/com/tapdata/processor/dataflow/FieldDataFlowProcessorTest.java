@@ -7,6 +7,7 @@ import com.tapdata.entity.MessageEntity;
 import com.tapdata.entity.dataflow.Stage;
 import com.tapdata.processor.ScriptUtil;
 import com.tapdata.processor.constant.JSEngineEnum;
+import io.tapdata.entity.schema.value.DateTime;
 import lombok.SneakyThrows;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -27,6 +28,8 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.*;
 
 public class FieldDataFlowProcessorTest {
@@ -63,6 +66,28 @@ public class FieldDataFlowProcessorTest {
         message.setContainsIllegalDate(inputFlag);
 
         assertEquals(outputFlag, processor.process(message).isContainsIllegalDate());
+    }
+
+    @Test
+    void marksIllegalLegacyDateTimeAndKeepsItsTime() throws Exception {
+        FieldProcess conversion = new FieldProcess();
+        conversion.setField("date");
+        conversion.setOp("CONVERT");
+        conversion.setOperand("Date");
+        Stage stage = new Stage();
+        stage.setOperations(new ArrayList<>(List.of(conversion)));
+        FieldDataFlowProcessor processor = new FieldDataFlowProcessor();
+        processor.initialize(mock(ProcessorContext.class), stage);
+        MessageEntity message = new MessageEntity();
+        message.setOp(ConnectorConstant.MESSAGE_OPERATION_INSERT);
+        message.setAfter(new HashMap<>(Map.of("date", "2023-02-29T12:01:02.123456")));
+
+        MessageEntity result = processor.process(message);
+
+        DateTime date = assertInstanceOf(DateTime.class, result.getAfter().get("date"));
+        assertTrue(date.isContainsIllegal());
+        assertEquals("2023-02-29 12:01:02.123456", date.getIllegalDate());
+        assertTrue(result.isContainsIllegalDate());
     }
 
     @Nested
