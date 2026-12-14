@@ -134,8 +134,8 @@ class DataSourceControllerTest {
                 default -> throw new AssertionError(operation);
             };
 
-            assertNull(response.getSslKey());
-            assertNull(response.getSslPass());
+            assertEquals("******", response.getSslKey());
+            assertEquals("******", response.getSslPass());
             if ("COPY".equals(operation)) {
                 assertNull(response.getConfig());
             } else {

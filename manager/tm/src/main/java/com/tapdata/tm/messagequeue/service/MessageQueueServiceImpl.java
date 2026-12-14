@@ -18,7 +18,6 @@ import com.tapdata.tm.messagequeue.MessageQueue;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
 import com.tapdata.tm.ws.dto.WebSocketResult;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
-import com.tapdata.tm.ws.enums.MessageType;
 import java.io.IOException;
 import java.util.Date;
 
@@ -27,8 +26,6 @@ import org.bson.types.ObjectId;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
-
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
 
 @Service
 @Slf4j
@@ -66,13 +63,13 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 			try {
 				WebSocketManager.sendMessage(receive, messageInfo, returnCallback);
 			} catch (Exception e) {
-				log.error("Send message to WebSocket client failed, receive {}, message: {}", receive, messageInfo, e);
+				log.error("Send message to WebSocket client failed, receive {}, errorType {}", receive, e.getClass().getSimpleName());
 				if (returnCallback != null) {
 					returnCallback.error("PushMessageFailed", e.getMessage());
 				}
 			}
 		} else if (StringUtils.isNotBlank(receive)) {
-			log.info("WebSocket client not found, save message data to queue, receive: {}, message: {}", receive, messageInfo);
+			log.info("WebSocket client not found, save message data to queue, receive: {}", receive);
 			MessageQueueDto messageQueueDto = new MessageQueueDto();
 			messageQueueDto.setReceiver(receive);
 			messageQueueDto.setType("v1");
@@ -92,13 +89,14 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 			try {
 				WebSocketManager.sendMessage(messageDto.getReceiver(), JsonUtil.toJsonUseJackson(messageDto));
 			} catch (Exception e) {
-				log.error("WebSocket handle message failed,message: {}", e.getMessage(), e);
+				log.error("WebSocket handle message failed, messageQueue: {}, errorType: {}", logMessage, e.getClass().getSimpleName());
 				try {
-					WebSocketManager.sendMessage(messageDto.getSender(), WebSocketResult.fail(String.format("WebSocket handle message failed,message: %s", e.getMessage())));
-				} catch (IOException ignored) {
-					log.error("WebSocket send message failed,message: {}", e.getMessage(), e);
+					WebSocketManager.sendMessage(messageDto.getSender(), WebSocketResult.fail("WebSocket handle message failed"));
+				} catch (IOException notificationFailure) {
+					log.error("WebSocket send failure notification failed, sender: {}, errorType: {}",
+							messageDto.getSender(), notificationFailure.getClass().getSimpleName());
 				}
-				throw new BizException(e);
+				throw new BizException("SystemError");
 			}
 		} else if (StringUtils.isNotBlank(messageDto.getReceiver())){
 			log.info("SessionId not found, save message data to db, messageQueue: {}", logMessage);
@@ -110,17 +108,7 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 	}
 
 	private static String describeForLog(MessageQueueDto message) {
-		if (message.getData() instanceof Map<?, ?> data
-				&& (MessageType.TEST_CONNECTION.getType().equals(data.get("type"))
-				|| containsSslCredentials(data)
-				|| (data.get("config") instanceof Map<?, ?> config && containsSslCredentials(config)))) {
-			return "type=" + message.getType() + ", sender=" + message.getSender() + ", receiver=" + message.getReceiver();
-		}
-		return JsonUtil.toJson(message);
-	}
-
-	private static boolean containsSslCredentials(Map<?, ?> fields) {
-		return SSL_SECRET_CONFIG_PATHS.stream().anyMatch(fields::containsKey);
+		return "type=" + message.getType() + ", sender=" + message.getSender() + ", receiver=" + message.getReceiver();
 	}
 
 	public void sendPipeMessage(Map<String, Object> map, String sender, String receiver) {

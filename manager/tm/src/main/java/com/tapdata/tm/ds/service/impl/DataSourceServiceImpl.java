@@ -125,6 +125,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
@@ -211,6 +213,8 @@ public class DataSourceServiceImpl extends DataSourceService{
     private BatchUpChecker batchUpChecker;
     @Autowired
     private ConnectionPoolInfoRepository connectionPoolInfoRepository;
+
+    private static final Pattern MONGO_URI_USER_INFO = Pattern.compile("^mongodb(?:\\+srv)?://[^:@/?#]+:([^@/?#]*)@");
 
     public DataSourceServiceImpl(@NonNull DataSourceRepository repository) {
         super(repository);
@@ -654,6 +658,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         Map<String, Object> config = updateDto.getConfig();
         if (config != null) {
             Map<String, Object> storedConfig = connectionDto.getConfig();
+            synchronizeSubmittedSslMirrors(config, updateDto, connectionDto);
             restoreSslSecrets(config, storedConfig, SSL_SECRET_CONFIG_PATHS);
             generatePasswordTag(updateDto, user);
             if (storedConfig != null && CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
@@ -667,19 +672,7 @@ public class DataSourceServiceImpl extends DataSourceService{
                 });
             }
 
-            if (updateDto.getDatabase_type().toLowerCase(Locale.ROOT).contains("mongo") && config.get("uri") != null) {
-                String uri1 = (String) config.get("uri");
-                if (StringUtils.isNotBlank(uri1) && uri1.contains("******")) {
-                    ConnectionString uri2 = new ConnectionString((String) connectionDto.getConfig().get("uri"));
-                    if (uri2.getPassword() != null) {
-                        String password1 = new String(uri2.getPassword());
-                        uri1 = uri1.replace("******", password1);
-                        config.put("uri", uri1);
-                    } else {
-                        config.put("uri", connectionDto.getConfig().get("uri"));
-                    }
-                }
-            }
+            restoreMongoConfigUri(config, storedConfig);
         }
 
         restoreSslMirrors(updateDto, connectionDto);
@@ -780,9 +773,12 @@ public class DataSourceServiceImpl extends DataSourceService{
             dto.setConfig(existing.getConfig());
         } else {
             Map<String, Object> config = new LinkedHashMap<>(submitted);
+            synchronizeSubmittedSslMirrors(config, dto, existing);
             restoreSslSecrets(config, existing.getConfig(), SSL_SECRET_CONFIG_PATHS);
+            restoreMongoConfigUri(config, existing.getConfig());
             dto.setConfig(config);
         }
+        dto.setDatabase_uri(restoreMaskedMongoUri(dto.getDatabase_uri(), existing.getDatabase_uri()));
         restoreSslMirrors(dto, existing);
 
         DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
@@ -803,12 +799,100 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private static void requireUnmaskedSslCredentials(DataSourceConnectionDto connection) {
-        Map<String, Object> config = connection.getConfig();
-        if (SSL_KEY_MASK.equals(connection.getSslKey()) || SSL_KEY_MASK.equals(connection.getSslPass())
-                || (config != null
-                    && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path))))) {
+        requireUnmaskedSslValues(connection.getSslKey(), connection.getSslPass(), connection.getConfig());
+    }
+
+    private static void requireUnmaskedSslValues(Object key, Object passphrase, Map<?, ?> config) {
+        if (SSL_KEY_MASK.equals(key) || SSL_KEY_MASK.equals(passphrase)
+                || (config != null && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path))))) {
             throw new BizException("Datasource.SslCredentialRequired");
         }
+    }
+
+    @Override
+    public DataSourceConnectionDto upsertByWhere(Where where, DataSourceConnectionDto dto, UserDetail user) {
+        if (!isAccessCodeSession(user)) {
+            requireUnmaskedSslCredentials(dto);
+            requireUnmaskedMongoUris(dto.getDatabase_uri(), dto.getConfig());
+        }
+        return super.upsertByWhere(where, dto, user);
+    }
+
+    private static void requireUnmaskedConnectionUpdate(Document update, UserDetail user) {
+        if (update == null || isAccessCodeSession(user)) {
+            return;
+        }
+        for (String operator : List.of("$set", "$setOnInsert")) {
+            if (update.get(operator) instanceof Map<?, ?> fields) {
+                Map<?, ?> config = fields.get("config") instanceof Map<?, ?> nested ? nested : null;
+                requireUnmaskedSslValues(fields.get(SSL_KEY_CONFIG_PATH), fields.get(SSL_PASSPHRASE_CONFIG_PATH), config);
+                if (SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(fields.get("config." + path)))) {
+                    throw new BizException("Datasource.SslCredentialRequired");
+                }
+                requireUnmaskedMongoUris(fields.get("database_uri"), config);
+                requireUnmaskedMongoUris(fields.get("config.uri"), null);
+            }
+        }
+    }
+
+    private static void requireUnmaskedMongoUris(Object databaseUri, Map<?, ?> config) {
+        if (isMaskedMongoUri(databaseUri) || (config != null && isMaskedMongoUri(config.get("uri")))) {
+            throw new BizException("Datasource.IllegalUserNameOrPasswd");
+        }
+    }
+
+    private static boolean isMaskedMongoUri(Object value) {
+        if (!(value instanceof String uri)) {
+            return false;
+        }
+        Matcher matcher = MONGO_URI_USER_INFO.matcher(uri);
+        return matcher.find() && isMongoUriPasswordMask(matcher.group(1));
+    }
+
+    private static boolean isMongoUriPasswordMask(String value) {
+        return SSL_KEY_MASK.equals(value) || UriRootConvertUtils.mongoHiddenPwd.equals(value);
+    }
+
+    private static String restoreMaskedMongoUri(String submitted, String stored) {
+        if (submitted == null) {
+            return null;
+        }
+        Matcher submittedPassword = MONGO_URI_USER_INFO.matcher(submitted);
+        if (!submittedPassword.find() || !isMongoUriPasswordMask(submittedPassword.group(1))) {
+            return submitted;
+        }
+        Matcher oldPassword = MONGO_URI_USER_INFO.matcher(StringUtils.defaultString(stored));
+        if (!oldPassword.find() || isMongoUriPasswordMask(oldPassword.group(1))) {
+            throw new BizException("Datasource.IllegalUserNameOrPasswd");
+        }
+
+        return submitted.substring(0, submittedPassword.start(1)) + oldPassword.group(1)
+                + submitted.substring(submittedPassword.end(1));
+    }
+
+    private static void restoreMongoConfigUri(Map<String, Object> config, Map<String, Object> storedConfig) {
+        if (config.get("uri") instanceof String submittedUri && isMaskedMongoUri(submittedUri)) {
+            Object old = storedConfig == null ? null : storedConfig.get("uri");
+            config.put("uri", restoreMaskedMongoUri(submittedUri, old instanceof String uri ? uri : null));
+        }
+    }
+
+    private static void synchronizeSubmittedSslMirrors(Map<String, Object> config,
+                                                       DataSourceConnectionDto submitted, DataSourceConnectionDto stored) {
+        synchronizeSubmittedSslMirror(config, stored.getConfig(), SSL_KEY_CONFIG_PATH, submitted.getSslKey(), stored.getSslKey());
+        synchronizeSubmittedSslMirror(config, stored.getConfig(), SSL_PASSPHRASE_CONFIG_PATH, submitted.getSslPass(), stored.getSslPass());
+    }
+
+    private static void synchronizeSubmittedSslMirror(Map<String, Object> config, Map<String, Object> storedConfig,
+                                                       String path, String submitted, String stored) {
+        if (isExplicitSslMirrorChange(submitted, stored)
+                && (config.containsKey(path) || (storedConfig != null && storedConfig.containsKey(path)))) {
+            config.put(path, submitted);
+        }
+    }
+
+    private static boolean isExplicitSslMirrorChange(String submitted, String stored) {
+        return submitted != null && !SSL_KEY_MASK.equals(submitted) && !Objects.equals(submitted, stored);
     }
 
     private static void restoreSslMirrors(DataSourceConnectionDto submitted, DataSourceConnectionDto stored) {
@@ -818,7 +902,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private static String restoreSslMirror(Map<String, Object> config, String path, String submitted, String stored) {
-        if (submitted != null && !SSL_KEY_MASK.equals(submitted) && !Objects.equals(submitted, stored)) {
+        if (isExplicitSslMirrorChange(submitted, stored)) {
             return submitted;
         }
         if (stored != null && config != null && config.containsKey(path)) {
@@ -1067,7 +1151,7 @@ public class DataSourceServiceImpl extends DataSourceService{
                         connectionString = new ConnectionString(uri);
                     }
                 } catch (Exception e) {
-                    log.error("Parse connection string failed ({}) {}", uri, e.getMessage());
+                    log.error("Parse MongoDB connection string failed, connectionId = {}", item.getId());
                 }
 
                 if (connectionString != null) {
@@ -1767,7 +1851,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     public long upsertByWhere(Where where, Document update, DataSourceConnectionDto connectionDto, UserDetail user) {
-
+        requireUnmaskedConnectionUpdate(update, user);
 
         Boolean submit = null;
         if (where != null && where.get("_id") != null) {
@@ -1933,6 +2017,7 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     @Override
     public long refreshModel(Where where, Document update, DataSourceConnectionDto connectionDto, UserDetail user) {
+        requireUnmaskedConnectionUpdate(update, user);
         Boolean submit = null;
         if (where == null || where.get("_id") == null) {
             return 0L;

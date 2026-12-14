@@ -13,6 +13,7 @@ import io.tapdata.entity.mapping.DefaultExpressionMatchingMap;
 import io.tapdata.entity.schema.TapTable;
 import com.tapdata.tm.Settings.constant.SettingUtil;
 import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.base.dto.Where;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
@@ -682,6 +683,26 @@ class DataSourceServiceImplTest {
 
             Assertions.assertEquals("test", dto.getConfig().get("uri"),
                     "MongoDB URI password should be masked");
+        }
+
+        @Test
+        void malformedMongoUriDoesNotWriteCredentialsToLogs() {
+            DataSourceConnectionDto connection = new DataSourceConnectionDto();
+            connection.setDatabase_type("mongodb");
+            connection.setConfig(new HashMap<>(Map.of("uri", "not-mongodb://user:synthetic-uri-value@localhost")));
+            Logger logger = (Logger) LoggerFactory.getLogger(DataSourceServiceImpl.class);
+            ListAppender<ILoggingEvent> events = new ListAppender<>();
+            events.start();
+            logger.addAppender(events);
+            try {
+                dataSourceService.hiddenMqPasswd(connection);
+
+                assertTrue(events.list.stream().anyMatch(event -> event.getFormattedMessage().contains("Parse")));
+                assertFalse(events.list.stream().anyMatch(event -> event.getFormattedMessage().contains("synthetic-uri-value")));
+            } finally {
+                logger.detachAppender(events);
+                events.stop();
+            }
         }
 
         @Test
@@ -2771,6 +2792,54 @@ class DataSourceServiceImplTest {
             assertTrue(config.contains("synthetic-stored-pass"));
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = {"dto", "update", "module"})
+        void browserUpsertRejectsSslPlaceholdersBeforeWrite(String operation) {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setConfig(Map.of("sslKey", "******"));
+            Where where = Where.where("_id", updateDto.getId().toHexString());
+            Document update = new Document("$setOnInsert", new Document("config.sslKey", "******"));
+            doNothing().when(dataSourceService).beforeSave(updateDto, user);
+            doThrow(new IllegalStateException("would handle the masked update"))
+                    .when(dataSourceService).findOne(any(Query.class));
+
+            BizException error = assertThrows(BizException.class, () -> {
+                switch (operation) {
+                    case "dto" -> dataSourceService.upsertByWhere(where, updateDto, user);
+                    case "update" -> dataSourceService.upsertByWhere(where, update, null, user);
+                    case "module" -> dataSourceService.refreshModel(where, update, null, user);
+                    default -> throw new AssertionError(operation);
+                }
+            });
+
+            assertEquals("Datasource.SslCredentialRequired", error.getErrorCode());
+        }
+
+        @Test
+        void browserRootPutRestoresTheEncodedMongoUriPassword() {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setDatabase_type("mongodb");
+            updateDto.setConfig(new HashMap<>(Map.of("uri", "mongodb://tap:******@new.example/db")));
+            updateDto.setDatabase_uri("mongodb://tap:*********@new.example/db");
+            oldConnection.setConfig(Map.of("uri", "mongodb://tap:synthetic%40value@old.example/db"));
+            oldConnection.setDatabase_uri("mongodb://tap:synthetic%40value@old.example/db");
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.replaceById(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenReturn(new DataSourceEntity());
+
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(5)).get());
+                dataSourceService.replaceOrInsert(updateDto, user);
+            }
+            ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceById(any(Query.class), entity.capture(), eq(user));
+            assertEquals("mongodb://tap:synthetic%40value@new.example/db", entity.getValue().getDatabase_uri());
+            assertTrue(DSConfigUtil.decrypt(entity.getValue().getEncryptConfig())
+                    .contains("mongodb://tap:synthetic%40value@new.example/db"));
+        }
+
         @Test
         void frontendRootPutForMissingIdInsertsWithoutReplacingAConnection() {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
@@ -2797,7 +2866,17 @@ class DataSourceServiceImplTest {
             updateDto.setSslKey("new-key");
             updateDto.setSslPass("new-passphrase");
             updateDto.setConfig(new HashMap<>(oldConnection.getConfig()));
-            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            DataSourceDefinitionService definitions = mock(DataSourceDefinitionService.class);
+            ReflectionTestUtils.setField(dataSourceService, "dataSourceDefinitionService", definitions);
+            ReflectionTestUtils.setField(dataSourceService, "modulesService",
+                    mock(ModulesService.class, CALLS_REAL_METHODS));
+            DataSourceDefinitionDto definition = new DataSourceDefinitionDto();
+            var fields = new LinkedHashMap<>(Map.of(
+                    "sslKey", new LinkedHashMap<>(Map.of("apiServerKey", "sslKey", "x-component", "TextFileReader")),
+                    "sslPass", new LinkedHashMap<>(Map.of("apiServerKey", "sslPass", "x-component", "Password"))));
+            definition.setProperties(new LinkedHashMap<>(Map.of("connection",
+                    new LinkedHashMap<>(Map.of("properties", fields)))));
+            when(definitions.getByDataSourceType(updateDto.getDatabase_type(), user)).thenReturn(definition);
             doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
             doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
 
@@ -2805,6 +2884,8 @@ class DataSourceServiceImplTest {
 
             assertEquals("new-key", updateDto.getSslKey());
             assertEquals("new-passphrase", updateDto.getSslPass());
+            assertEquals("new-key", updateDto.getConfig().get("sslKey"));
+            assertEquals("new-passphrase", updateDto.getConfig().get("sslPass"));
         }
 
         @Test
