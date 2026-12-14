@@ -1,5 +1,9 @@
 package com.tapdata.tm.ds.service.impl;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.commons.util.PdkSchemaConvert;
@@ -32,6 +36,7 @@ import com.tapdata.tm.ds.dto.BatchUpdateAgentSettingsResponse;
 import com.tapdata.tm.ds.entity.DataSourceEntity;
 import com.tapdata.tm.ds.repository.DataSourceRepository;
 import com.tapdata.tm.ds.utils.DataSourceServiceUtil;
+import com.tapdata.tm.ds.utils.DSConfigUtil;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
@@ -59,6 +64,7 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.slf4j.LoggerFactory;
 
 import java.util.*;
 import java.util.ArrayList;
@@ -1455,6 +1461,39 @@ class DataSourceServiceImplTest {
             assertDoesNotThrow(() -> dataSourceService.beforeSave(connection, user, true));
         }
 
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void connectionSetupLogsDoNotContainCredentials(boolean validUri) {
+            DataSourceConnectionDto connection = maskedMongoConnection();
+            connection.setDatabase_uri(validUri
+                    ? "mongodb://tap:synthetic-uri-secret@localhost/db" : "not-a-uri-synthetic-uri-secret");
+            connection.setPlain_password("synthetic-login-secret");
+            connection.setConfig(Map.of("sslKey", "synthetic-uploaded-key"));
+            when(definitionService.findByPdkHash(any(), anyInt(), eq(user))).thenReturn(mongoDefinitionWithUri());
+
+            Logger logger = (Logger) LoggerFactory.getLogger(DataSourceServiceImpl.class);
+            Level original = logger.getLevel();
+            ListAppender<ILoggingEvent> logs = new ListAppender<>();
+            logs.start();
+            logger.setLevel(Level.DEBUG);
+            logger.addAppender(logs);
+            try {
+                if (validUri) {
+                    assertDoesNotThrow(() -> dataSourceService.beforeSave(connection, user, true));
+                } else {
+                    assertThrows(BizException.class, () -> dataSourceService.beforeSave(connection, user, true));
+                }
+                assertTrue(logs.list.stream().anyMatch(event -> event.getFormattedMessage().contains("parser mongo")));
+                assertFalse(logs.list.stream().map(ILoggingEvent::getFormattedMessage)
+                        .anyMatch(line -> line.contains("synthetic-uploaded-key")
+                                || line.contains("synthetic-uri-secret") || line.contains("synthetic-login-secret")));
+            } finally {
+                logger.detachAppender(logs);
+                logger.setLevel(original);
+                logs.stop();
+            }
+        }
+
         @Test
         @DisplayName("Mongo with host still constructs uri and parses it")
         void mongoWithHost_stillConstructsAndParsesUri() {
@@ -2583,6 +2622,47 @@ class DataSourceServiceImplTest {
             assertEquals("stored-passphrase", entity.getValue().getConfig().get("sslPass"));
             assertEquals("stored-key-password", entity.getValue().getConfig().get("sslKeyPassword"));
             assertEquals("stored-passphrase", entity.getValue().getSslPass());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void frontendRootPutPreservesSslCredentialsInExistingEncryptedFormat(boolean mirrorOnly) {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            oldConnection.setSslKey("synthetic-stored-key");
+            oldConnection.setSslPass("synthetic-stored-passphrase");
+            oldConnection.setConfig(mirrorOnly ? Map.of("sslCert", "old-public-cert")
+                    : Map.of("sslKey", "synthetic-stored-key", "sslPass", "synthetic-stored-passphrase",
+                            "sslKeyPassword", "synthetic-stored-key-password"));
+            updateDto.setConfig(new HashMap<>(Map.of("sslCert", "new-public-cert")));
+            if (!mirrorOnly) {
+                updateDto.getConfig().put("sslKey", "******");
+                updateDto.getConfig().put("sslPass", "******");
+                updateDto.getConfig().put("sslKeyPassword", "******");
+            }
+
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.replaceOrInsert(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenReturn(new DataSourceEntity());
+
+            try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
+                permission.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(5)).get());
+                dataSourceService.replaceOrInsert(updateDto, user);
+            }
+
+            ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceOrInsert(any(Query.class), entity.capture(), eq(user));
+            DataSourceEntity saved = entity.getValue();
+            assertEquals("synthetic-stored-key", saved.getSslKey());
+            assertEquals("synthetic-stored-passphrase", saved.getSslPass());
+            assertNull(saved.getConfig());
+            assertNotNull(saved.getEncryptConfig());
+            String config = DSConfigUtil.decrypt(saved.getEncryptConfig());
+            assertTrue(config.contains("new-public-cert"));
+            assertFalse(config.contains("******"));
+            assertEquals(!mirrorOnly, config.contains("synthetic-stored-key-password"));
+            assertEquals(!mirrorOnly, config.contains("synthetic-stored-passphrase"));
         }
 
         @Test

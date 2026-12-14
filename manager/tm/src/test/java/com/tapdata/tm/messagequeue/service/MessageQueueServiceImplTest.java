@@ -7,7 +7,7 @@ import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.slf4j.LoggerFactory;
 
@@ -25,16 +25,16 @@ import static org.mockito.Mockito.verify;
 
 class MessageQueueServiceImplTest {
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void excludesSslPrivateKeyFromDeliveryLogs(boolean agentConnected) {
+    @CsvSource({"true, false", "false, false", "true, true", "false, true"})
+    void excludesSslPrivateKeyFromDeliveryLogs(boolean agentConnected, boolean topLevel) {
         String privateKey = "synthetic-ssl-private-key";
         MessageQueueServiceImpl service = spy(new MessageQueueServiceImpl(mock(MessageQueueRepository.class)));
         MessageQueueDto delivery = new MessageQueueDto();
         delivery.setType("pipe");
         delivery.setReceiver("agent");
         delivery.setSender("browser");
-        delivery.setData(Map.of("type", "testConnection", "config",
-                Map.of("sslKey", privateKey, "sslPass", "synthetic-passphrase")));
+        Map<String, Object> credentials = Map.of("sslKey", privateKey, "sslPass", "synthetic-passphrase");
+        delivery.setData(topLevel ? credentials : Map.of("type", "testConnection", "config", credentials));
         if (!agentConnected) {
             doNothing().when(service).save(delivery);
         }

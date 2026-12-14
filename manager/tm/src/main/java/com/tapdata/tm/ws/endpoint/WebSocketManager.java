@@ -142,7 +142,7 @@ public class WebSocketManager {
 		if(sessionInfo != null && sessionInfo.getSession() != null){
 			WebSocketSession session = sessionInfo.getSession();
 			message = formatMessageIfNeed(message, session);
-			log.debug("WebSocket send message, userId {},id {}, message {}", sessionInfo.getUserId(), id, message);
+			log.debug("WebSocket send message, userId {},id {}", sessionInfo.getUserId(), id);
 			sendMessageWithLock(sessionInfo, message);
 		}else{
 			log.warn("Can not send message,session does not exist, id: {}", id);

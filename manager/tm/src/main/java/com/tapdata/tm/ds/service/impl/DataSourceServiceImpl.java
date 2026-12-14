@@ -130,6 +130,7 @@ import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.group;
@@ -679,8 +680,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             }
         }
 
-        updateDto.setSslKey(restoreSslMirror(config, SSL_KEY_CONFIG_PATH, updateDto.getSslKey(), connectionDto.getSslKey()));
-        updateDto.setSslPass(restoreSslMirror(config, SSL_PASSPHRASE_CONFIG_PATH, updateDto.getSslPass(), connectionDto.getSslPass()));
+        restoreSslMirrors(updateDto, connectionDto);
 
 //        校验数据源定义的，暂时可以先不管
 //        if (updateDto.getConfig() != null) {
@@ -751,6 +751,45 @@ public class DataSourceServiceImpl extends DataSourceService{
         return result;
     }
 
+
+    @Override
+    public DataSourceConnectionDto replaceOrInsert(DataSourceConnectionDto dto, UserDetail user) {
+        ObjectId id = dto.getId();
+        if (id == null || isAccessCodeSession(user)) {
+            return super.replaceOrInsert(dto, user);
+        }
+
+        DataSourceConnectionDto existing = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                user, DataPermissionActionEnums.Edit, () -> findById(id, user));
+        if (existing == null) {
+            Map<String, Object> submitted = dto.getConfig();
+            if (SSL_KEY_MASK.equals(dto.getSslKey()) || SSL_KEY_MASK.equals(dto.getSslPass())
+                    || (submitted != null
+                        && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(submitted.get(path))))) {
+                throw new BizException("Datasource.NotFound");
+            }
+            return super.replaceOrInsert(dto, user);
+        }
+
+        Map<String, Object> config = dto.getConfig() == null
+                ? new LinkedHashMap<>() : new LinkedHashMap<>(dto.getConfig());
+        restoreSslSecrets(config, existing.getConfig(), SSL_SECRET_CONFIG_PATHS);
+        if (dto.getConfig() != null || !config.isEmpty()) {
+            dto.setConfig(config);
+        }
+        restoreSslMirrors(dto, existing);
+
+        DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
+        repository.encryptConfig(entity);
+        entity = repository.replaceOrInsert(Query.query(Criteria.where("_id").is(id)), entity, user);
+        return convertToDto(entity, DataSourceConnectionDto.class);
+    }
+
+    private static void restoreSslMirrors(DataSourceConnectionDto submitted, DataSourceConnectionDto stored) {
+        Map<String, Object> config = submitted.getConfig();
+        submitted.setSslKey(restoreSslMirror(config, SSL_KEY_CONFIG_PATH, submitted.getSslKey(), stored.getSslKey()));
+        submitted.setSslPass(restoreSslMirror(config, SSL_PASSPHRASE_CONFIG_PATH, submitted.getSslPass(), stored.getSslPass()));
+    }
 
     private static String restoreSslMirror(Map<String, Object> config, String path, String submitted, String stored) {
         if (stored != null && config != null && config.containsKey(path)) {
@@ -1484,7 +1523,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private void setAgentTag(DataSourceConnectionDto connection) {
-        log.debug("set connection agent tag, connection = {}", connection);
+        log.debug("set connection agent tag, connectionId = {}", connection.getId());
         List<String> tags = new ArrayList<>();
         if (connection.getPlatformInfo() != null) {
             PlatformInfo platformInfo = connection.getPlatformInfo();
@@ -1510,17 +1549,16 @@ public class DataSourceServiceImpl extends DataSourceService{
 
 
     private void parserMongo(DataSourceConnectionDto connection) {
-        log.debug("parser mongo, connection = {}", connection);
+        log.debug("parser mongo, connectionId = {}", connection.getId());
         ConnectionString connectionString;
         try {
             //解析mongodb的uri 可以得到Mongo的连接信息
             connectionString = new ConnectionString(connection.getDatabase_uri());
         } catch (Exception e) {
-            log.warn("Parse connection " + connection.getName() + " database uri " + connection.getDatabase_uri() + " failed " + e.getMessage());
+            log.warn("Parse MongoDB connection URI failed, connectionId = {}", connection.getId());
             throw new BizException("IllegalArgument");
         }
 
-        log.debug("parser mongo connection uri, connectionString = {}", connectionString);
         connection.setDatabase_username(connectionString.getUsername());
         if (connectionString.getPassword() != null) {
             StringBuilder psd = new StringBuilder();

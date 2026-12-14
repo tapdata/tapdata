@@ -47,7 +47,7 @@ public class ResourceHandlerImportPreserveTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword", "sslKey"})
+    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword", "sslKey", "sslPass", "sslKeyPassword"})
     void missingKeyCredentialKeepsTargetValue(String path) {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
         DataSourceConnectionDto existing = connection(new LinkedHashMap<>(Map.of(path, "target-key")));
