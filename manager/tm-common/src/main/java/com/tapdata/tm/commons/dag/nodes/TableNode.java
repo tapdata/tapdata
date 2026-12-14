@@ -20,7 +20,6 @@ import lombok.Data;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.ToString;
-import org.bson.types.ObjectId;
 import org.apache.commons.lang3.StringUtils;
 
 import java.io.Serializable;
@@ -208,19 +207,12 @@ public class TableNode extends DataNode {
         if (service == null)
             return null;
 
-        ObjectId id = toObjectId(connectionId);
-        Schema schema = usesFileModel()
-                ? service.loadTableNodeSchema(getId(), ownerId(), id, tableName)
-                : service.loadSchema(ownerId(), id, tableName);
+        Schema schema = service.loadSchema(ownerId(), toObjectId(connectionId), tableName);
         if (schema != null) {
             schema.setSourceNodeDatabaseType(getDatabaseType());
         }
         return schema;
 
-    }
-
-    public boolean usesFileModel() {
-        return "excel".equalsIgnoreCase(getDatabaseType()) || "csv".equalsIgnoreCase(getDatabaseType());
     }
 
     @Override
