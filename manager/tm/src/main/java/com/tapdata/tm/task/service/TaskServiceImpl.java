@@ -1144,9 +1144,6 @@ public class TaskServiceImpl extends TaskService{
             boolean canStart
     ) {
         TaskDto taskDto = findById(MongoUtils.toObjectId(id));
-        if (canStart && !TaskOpStatusEnum.to_start_status.v().contains(taskDto.getStatus())) {
-            throw new BizException("Task.StartStatusInvalid");
-        }
         parseCacheToTaskDto(saveShareCacheParam, taskDto);
 
         updateById(taskDto, user);
