@@ -45,6 +45,7 @@ import io.tapdata.pdk.apis.entity.Capability;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.*;
 import org.mockito.ArgumentCaptor;
@@ -2485,6 +2486,33 @@ class DataSourceServiceImplTest {
             } else {
                 assertNull(response.getConfig());
             }
+        }
+
+        @ParameterizedTest
+        @NullSource
+        @ValueSource(strings = {"******", "replacement-key", ""})
+        void keepsStoredSslKeyUnlessReplacedOrCleared(String submittedKey) {
+            String expected = submittedKey == null || "******".equals(submittedKey) ? "stored-key" : submittedKey;
+            oldConnection.setSslKey("stored-key");
+            oldConnection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert")));
+            updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert")));
+            if (submittedKey != null) {
+                updateDto.getConfig().put("sslKey", submittedKey);
+            }
+            doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId());
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            when(dataSourceRepository.buildUpdateSet(any(), eq(user))).thenReturn(mock(Update.class));
+            doNothing().when(dataSourceService).updateAfter(user, oldConnection, null, null);
+
+            dataSourceService.update(user, updateDto, false);
+
+            ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).buildUpdateSet(entity.capture(), eq(user));
+            assertEquals(expected, entity.getValue().getConfig().get("sslKey"));
+            assertEquals(expected, entity.getValue().getSslKey());
+            assertEquals("public-cert", entity.getValue().getConfig().get("sslCert"));
         }
 
         @Test
