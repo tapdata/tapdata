@@ -45,7 +45,7 @@ import io.tapdata.pdk.apis.entity.Capability;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.*;
 import org.mockito.ArgumentCaptor;
@@ -2490,14 +2490,21 @@ class DataSourceServiceImplTest {
         }
 
         @ParameterizedTest
-        @NullSource
-        @ValueSource(strings = {"******", "replacement-key", ""})
-        void keepsStoredSslKeyUnlessReplacedOrCleared(String submittedKey) {
-            String expected = submittedKey == null || "******".equals(submittedKey) ? "stored-key" : submittedKey;
+        @CsvSource({
+                "false, , stored-key",
+                "true, , stored-key",
+                "true, ******, stored-key",
+                "true, replacement-key, replacement-key",
+                "true, '', ''"
+        })
+        void keepsStoredSslKeyUnlessReplacedOrCleared(boolean includeKey, String submittedKey, String expected) {
             oldConnection.setSslKey("stored-key");
-            oldConnection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert")));
-            updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert")));
-            if (submittedKey != null) {
+            oldConnection.setSslPass("stored-passphrase");
+            oldConnection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert",
+                    "sslPass", "stored-passphrase", "sslKeyPassword", "stored-key-password")));
+            updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert",
+                    "sslPass", "******", "sslKeyPassword", "******")));
+            if (includeKey) {
                 updateDto.getConfig().put("sslKey", submittedKey);
             }
             doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
@@ -2513,6 +2520,9 @@ class DataSourceServiceImplTest {
             verify(dataSourceRepository).buildUpdateSet(entity.capture(), eq(user));
             assertEquals(expected, entity.getValue().getConfig().get("sslKey"));
             assertEquals(expected, entity.getValue().getSslKey());
+            assertEquals("stored-passphrase", entity.getValue().getSslPass());
+            assertEquals("stored-passphrase", entity.getValue().getConfig().get("sslPass"));
+            assertEquals("stored-key-password", entity.getValue().getConfig().get("sslKeyPassword"));
             assertEquals("public-cert", entity.getValue().getConfig().get("sslCert"));
         }
 

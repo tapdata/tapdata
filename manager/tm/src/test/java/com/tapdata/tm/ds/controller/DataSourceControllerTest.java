@@ -1,5 +1,7 @@
 package com.tapdata.tm.ds.controller;
 
+import com.tapdata.tm.accessToken.dto.AuthType;
+import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.config.security.UserDetail;
@@ -17,6 +19,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -53,12 +56,15 @@ class DataSourceControllerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"GET", "PATCH", "PATCH_BY_ID"})
+    @ValueSource(strings = {"GET", "PATCH", "PATCH_BY_ID", "LIST", "FIND_ONE", "LIST_ALL", "PUT_BY_ID", "REPLACE"})
     void masksSslKeyInConnectionEditResponses(String operation) {
         ObjectId id = new ObjectId();
         DataSourceConnectionDto connection = new DataSourceConnectionDto();
         connection.setSslKey("stored-key");
-        connection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert")));
+        connection.setSslPass("stored-passphrase");
+        connection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert",
+                "sslPass", "stored-passphrase", "sslKeyPassword", "stored-key-password")));
+        when(userDetail.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
 
         try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
             helper.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
@@ -78,12 +84,57 @@ class DataSourceControllerTest {
                     when(dataSourceService.update(eq(userDetail), same(candidate), eq(true))).thenReturn(connection);
                     yield controller.updateById(id.toHexString(), candidate).getData();
                 }
+                case "LIST" -> {
+                    Page<DataSourceConnectionDto> page = new Page<>();
+                    page.setItems(List.of(connection));
+                    when(dataSourceService.list(any(), eq(true), eq(userDetail))).thenReturn(page);
+                    yield controller.find(null, true).getData().getItems().get(0);
+                }
+                case "FIND_ONE" -> {
+                    when(dataSourceService.findOne(any(), eq(userDetail), eq(true))).thenReturn(connection);
+                    yield controller.findOne(null).getData();
+                }
+                case "LIST_ALL" -> {
+                    when(dataSourceService.listAll(any(), eq(userDetail))).thenReturn(List.of(connection));
+                    yield controller.logCollectorInfo(null).getData().get(0);
+                }
+                case "PUT_BY_ID", "REPLACE" -> {
+                    when(dataSourceService.replaceById(id, candidate, userDetail)).thenReturn(connection);
+                    if ("PUT_BY_ID".equals(operation)) {
+                        yield controller.replaceById(id.toHexString(), candidate).getData();
+                    }
+                    yield controller.replaceById2(id.toHexString(), candidate).getData();
+                }
                 default -> throw new AssertionError(operation);
             };
 
             assertEquals("******", response.getConfig().get("sslKey"));
             assertNull(response.getSslKey());
+            assertNull(response.getSslPass());
+            assertEquals("******", response.getConfig().get("sslPass"));
+            assertEquals("******", response.getConfig().get("sslKeyPassword"));
             assertEquals("public-cert", response.getConfig().get("sslCert"));
+        }
+    }
+
+    @Test
+    void preservesSslKeyForTheApiServerConnectionLookup() {
+        ObjectId id = new ObjectId();
+        DataSourceConnectionDto connection = new DataSourceConnectionDto();
+        connection.setSslPass("synthetic-passphrase");
+        connection.setConfig(new HashMap<>(Map.of("sslKey", "synthetic-stored-key", "sslPass", "synthetic-passphrase")));
+        when(userDetail.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+        when(dataSourceService.getById(id, null, false, userDetail)).thenReturn(connection);
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+
+            DataSourceConnectionDto response = controller.findById(id.toHexString(), null, null).getData();
+
+            assertEquals("synthetic-stored-key", response.getConfig().get("sslKey"));
+            assertEquals("synthetic-passphrase", response.getConfig().get("sslPass"));
+            assertEquals("synthetic-passphrase", response.getSslPass());
         }
     }
 

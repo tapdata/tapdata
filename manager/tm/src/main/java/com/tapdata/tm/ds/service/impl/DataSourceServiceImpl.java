@@ -127,7 +127,10 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.group;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.match;
@@ -647,18 +650,15 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         Map<String, Object> config = updateDto.getConfig();
         if (config != null) {
-            if (!config.containsKey(SSL_KEY_CONFIG_PATH) || SSL_KEY_MASK.equals(config.get(SSL_KEY_CONFIG_PATH))) {
-                Map<String, Object> storedConfig = connectionDto.getConfig();
-                Object storedKey = storedConfig == null ? null : storedConfig.get(SSL_KEY_CONFIG_PATH);
-                if (storedKey == null) {
-                    config.remove(SSL_KEY_CONFIG_PATH);
-                } else {
-                    config.put(SSL_KEY_CONFIG_PATH, storedKey);
-                }
-            }
+            boolean accessCodeSession = isAccessCodeSession(user);
+            restoreSslSecrets(config, connectionDto.getConfig(),
+                    accessCodeSession ? List.of(SSL_KEY_CONFIG_PATH) : SSL_SECRET_CONFIG_PATHS);
             generatePasswordTag(updateDto, user);
             if (connectionDto.getSslKey() != null && config.containsKey(SSL_KEY_CONFIG_PATH)) {
                 updateDto.setSslKey(Objects.toString(config.get(SSL_KEY_CONFIG_PATH), ""));
+            }
+            if (!accessCodeSession && connectionDto.getSslPass() != null && config.containsKey(SSL_PASSPHRASE_CONFIG_PATH)) {
+                updateDto.setSslPass(Objects.toString(config.get(SSL_PASSPHRASE_CONFIG_PATH), ""));
             }
             if (CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
                 updateDto.getPasswordTag().forEach(v -> {

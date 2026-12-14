@@ -6,7 +6,18 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
+
 class DataSourceServiceUtilTest {
+
+    @Test
+    void leavesConfigWithoutSslCredentialsUntouched() {
+        Map<String, Object> config = Map.of("host", "example.invalid");
+
+        DataSourceServiceUtil.restoreSslSecrets(config, Map.of(), DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS);
+
+        Assertions.assertEquals(Map.of("host", "example.invalid"), config);
+    }
 
     @Nested
     class SetAccessNodeInfoFromOldConnectionDtoTest {
