@@ -2264,6 +2264,11 @@ class TaskServiceImplTest {
                 when(mergeTableNode.getId()).thenReturn("222");
                 MigrateFieldRenameProcessorNode renameProcessorNode = mock(MigrateFieldRenameProcessorNode.class);
                 nodes.add(renameProcessorNode);
+                CacheNode cacheNode = new CacheNode();
+                cacheNode.setId("original-cache-node");
+                cacheNode.setCacheName("live-cache");
+                cacheNode.setCacheKeyRevision("old-revision");
+                nodes.add(cacheNode);
                 when(renameProcessorNode.getId()).thenReturn("333");
                 when(dag.getNodes()).thenReturn(nodes);
                 when(taskDto.getDag()).thenReturn(dag);
@@ -2280,6 +2285,8 @@ class TaskServiceImplTest {
                 doCallRealMethod().when(taskService).copy(id,user);
                 TaskDto actual = taskService.copy(id, user);
                 assertEquals(taskDto,actual);
+                assertEquals("cache-copy-" + cacheNode.getId(), cacheNode.getCacheName());
+                assertNull(cacheNode.getCacheKeyRevision());
             }
         }
     }

@@ -28,14 +28,16 @@ class ShareCacheKeyRevisionTest {
         var storage = new ExternalStorageDto();
         storage.setId(new ObjectId());
         storage.setType("mongodb");
-        when(storageService.findNotCheckById("mongo-storage")).thenReturn(storage);
+        when(storageService.findNotCheckById("507f1f77bcf86cd799439011")).thenReturn(storage);
         when(storageService.findOne(any(Query.class))).thenReturn(storage);
 
         var oldTask = new TaskDto();
         var editedTask = new TaskDto();
         editedTask.setShareCache(true);
         editedTask.setAttrs(new HashMap<>(Map.of("syncProgress", Map.of("edge", "old-cdc"),
-                "SNAPSHOT_ORDER_LIST", "old-progress", "other", "keep")));
+                "SNAPSHOT_ORDER_LIST", "old-progress", "other", "keep",
+                "edgeMilestones", Map.of(), "heartbeatWatchdog", Map.of(),
+                "heartbeatHealth", Map.of(), "heartbeatRecovery", Map.of("state", "CIRCUIT_OPEN"))));
         editedTask.setSnapshotDoneAt(100L);
         editedTask.setCurrentEventTimestamp(200L);
         editedTask.setNodeCurrentEventTimestamp(Map.of("source", 200L));
@@ -83,8 +85,10 @@ class ShareCacheKeyRevisionTest {
         assertEquals(400L, unchangedUpdate.get("$set", Document.class).get("currentEventTimestamp"));
         assertEquals(Map.of("source", 400L), unchangedUpdate.get("$set", Document.class).get("nodeCurrentEventTimestamp"));
 
-        current.setCacheKeys("id");
+        current.setCacheName("renamed-cache");
+        current.setExternalStorageId("legacy-id");
         service.updateShareCacheKeyRevision(editedTask, oldTask);
+        verify(storageService, never()).findNotCheckById("legacy-id");
         assertNotEquals("revision-1", current.getCacheKeyRevision());
         assertNotEquals(revision, current.getCacheKeyRevision());
         assertFalse(editedTask.getAttrs().containsKey("syncProgress"));
@@ -98,7 +102,7 @@ class ShareCacheKeyRevisionTest {
 
     private static CacheNode node(String keys, String revision) {
         var node = new CacheNode();
-        node.setExternalStorageId("mongo-storage");
+        node.setExternalStorageId("507f1f77bcf86cd799439011");
         node.setCacheKeys(keys);
         node.setCacheKeyRevision(revision);
         return node;

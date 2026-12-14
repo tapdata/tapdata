@@ -475,6 +475,7 @@ public class TaskServiceImpl extends TaskService{
      */
     //@Transactional
     public TaskDto create(TaskDto taskDto, UserDetail user) {
+        clearIncomingCacheKeyRevisions(taskDto);
         //新增任务校验
         taskDto.setStatus(TaskDto.STATUS_EDIT);
         restrictNewTaskAlarmReceivers(taskDto, user);
@@ -1011,6 +1012,17 @@ public class TaskServiceImpl extends TaskService{
     }
 
 
+    private static void clearIncomingCacheKeyRevisions(TaskDto task) {
+        DAG dag = task.getDag();
+        if (dag != null && CollectionUtils.isNotEmpty(dag.getNodes())) {
+            for (Node node : dag.getNodes()) {
+                if (node instanceof CacheNode cacheNode) {
+                    cacheNode.setCacheKeyRevision(null);
+                }
+            }
+        }
+    }
+
     void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
         task.setResetShareCacheTimestamps(false);
         if (!Boolean.TRUE.equals(task.getShareCache())
@@ -1018,8 +1030,9 @@ public class TaskServiceImpl extends TaskService{
                 || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
             return;
         }
-        boolean sameKeys = Objects.equals(current.getCacheKeys(), previous.getCacheKeys());
-        if (sameKeys && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
+        boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
+                && Objects.equals(current.getCacheName(), previous.getCacheName());
+        if (sameKeySpace && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
             current.setCacheKeyRevision(previous.getCacheKeyRevision());
             return;
         }
@@ -1029,7 +1042,7 @@ public class TaskServiceImpl extends TaskService{
             current.setCacheKeyRevision(null);
             return;
         }
-        if (sameKeys) {
+        if (sameKeySpace) {
             ExternalStorageDto previousStorage = resolveShareCacheStorage(previous.getExternalStorageId());
             if (previousStorage != null && storage.getId() != null && storage.getId().equals(previousStorage.getId())) {
                 current.setCacheKeyRevision(previous.getCacheKeyRevision());
@@ -1041,6 +1054,10 @@ public class TaskServiceImpl extends TaskService{
         Map<String, Object> attrs = new HashMap<>(Optional.ofNullable(task.getAttrs()).orElseGet(Collections::emptyMap));
         attrs.remove(SYNC_PROGRESS);
         attrs.remove("SNAPSHOT_ORDER_LIST");
+        attrs.remove(EDGE_MILESTONES);
+        attrs.remove(HeartbeatWatchdog.CONFIG);
+        attrs.remove(HeartbeatWatchdog.HEALTH);
+        attrs.remove(HeartbeatWatchdog.RECOVERY);
         task.setAttrs(attrs);
         task.setResetShareCacheTimestamps(true);
         task.setSnapshotDoneAt(null);
@@ -1049,8 +1066,8 @@ public class TaskServiceImpl extends TaskService{
     }
 
     private ExternalStorageDto resolveShareCacheStorage(String storageId) {
-        ExternalStorageDto storage = StringUtils.isBlank(storageId)
-                ? null : externalStorageService.findNotCheckById(storageId);
+        ExternalStorageDto storage = storageId != null && ObjectId.isValid(storageId)
+                ? externalStorageService.findNotCheckById(storageId) : null;
         if (storage == null) {
             storage = externalStorageService.findOne(Query.query(Criteria.where("defaultStorage").is(true)));
         }
@@ -1512,6 +1529,12 @@ public class TaskServiceImpl extends TaskService{
                 String newNodeId = UUID.randomUUID().toString();
                 oldnewNodeIdMap.put(node.getId(), newNodeId);
                 node.setId(newNodeId);
+                if (node instanceof CacheNode cacheNode) {
+                    String cacheName = "cache-copy-" + newNodeId;
+                    cacheNode.setCacheName(cacheName);
+                    cacheNode.setName(cacheName);
+                    cacheNode.setCacheKeyRevision(null);
+                }
             }
 
 
@@ -4359,6 +4382,7 @@ public class TaskServiceImpl extends TaskService{
                 taskDto.setListtags(tagList);
             }
 
+            clearIncomingCacheKeyRevisions(taskDto);
             TaskEntity taskEntity = repository.importEntity(convertToEntity(TaskEntity.class, taskDto), user);
             taskDto = convertToDto(taskEntity, TaskDto.class);
 
@@ -4506,6 +4530,7 @@ public class TaskServiceImpl extends TaskService{
         }
 
         // 导入为新任务
+        clearIncomingCacheKeyRevisions(taskDto);
         TaskEntity taskEntity = repository.importEntity(convertToEntity(TaskEntity.class, taskDto), user);
         taskDto = convertToDto(taskEntity, TaskDto.class);
 
