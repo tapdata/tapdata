@@ -3,6 +3,7 @@ package com.tapdata.tm.commons.dag;
 import cn.hutool.core.util.StrUtil;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.exception.DDLException;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.Schema;
@@ -174,12 +175,15 @@ public abstract class Node<S> extends Element{
             return;
         }
 
+        DAGDataServiceImpl transformData = service instanceof DAGDataServiceImpl data ? data : null;
         if (schema == null) {
             try {
-                schema = loadSchema(options);
+                Schema scoped = transformData != null && this instanceof TableNode table
+                        ? transformData.loadScopedFileSchema(table) : null;
+                schema = scoped == null ? loadSchema(options) : (S) scoped;
                 log.info("load schema complete");
             } catch (Exception e) {
-                if (service != null && service.rejectPartialSchema()) {
+                if (transformData != null && transformData.rejectPartialSchema()) {
                     throw e;
                 }
                 log.error("Load schema failed.", e);
@@ -277,7 +281,7 @@ public abstract class Node<S> extends Element{
                     }
                     service.upsertTransformTemp(this.listener.getSchemaTransformResult(nodeId), taskId, nodeId, tableSize(), sourceQualifiedNames, version);
                 } catch (Exception e) {
-                    if (service != null && service.rejectPartialSchema()) {
+                    if (transformData != null && transformData.rejectPartialSchema()) {
                         throw e;
                     }
                     log.error("Save schema failed.", e);

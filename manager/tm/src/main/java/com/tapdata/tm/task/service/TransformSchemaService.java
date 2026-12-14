@@ -84,7 +84,8 @@ public class TransformSchemaService {
     private FileSchemaRefreshStore fileSchemaRefreshStore;
 
     static boolean fileSource(Node<?> node) {
-        return node instanceof TableNode table && table.usesFileModel();
+        return node instanceof TableNode table
+                && ("excel".equalsIgnoreCase(table.getDatabaseType()) || "csv".equalsIgnoreCase(table.getDatabaseType()));
     }
 
     static boolean hasFileSource(DAG dag) {

@@ -161,8 +161,7 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
     }
 
 
-    @Override
-    public boolean rejectPartialSchema() {
+    boolean rejectPartialSchema() {
         return fileRefreshOperationId != null;
     }
 
@@ -179,17 +178,17 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
                 .toList();
     }
 
-    @Override
-    public Schema loadTableNodeSchema(String nodeId, String ownerId, ObjectId dataSourceId, String tableName) {
-        MetadataInstancesDto scopedModel = fileModelsByNode.get(nodeId);
-        if (scopedModel != null) {
-            Schema schema = convertToSchema(scopedModel);
-            if (schema != null && CollectionUtils.isNotEmpty(schema.getFields())) {
-                consumedFileModels.add(nodeId);
-            }
-            return schema;
+    Schema loadScopedFileSchema(TableNode node) {
+        MetadataInstancesDto scopedModel = fileModelsByNode.get(node.getId());
+        if (scopedModel == null) {
+            return null;
         }
-        return loadSchema(ownerId, dataSourceId, tableName);
+        Schema schema = convertToSchema(scopedModel);
+        if (CollectionUtils.isNotEmpty(schema.getFields())) {
+            consumedFileModels.add(node.getId());
+        }
+        schema.setSourceNodeDatabaseType(node.getDatabaseType());
+        return schema;
     }
 
     @Override
