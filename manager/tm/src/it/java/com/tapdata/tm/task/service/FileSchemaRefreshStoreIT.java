@@ -82,8 +82,8 @@ class FileSchemaRefreshStoreIT {
         }
 
         FileSchemaRefreshStore reopened = new FileSchemaRefreshStore(mongo);
-        assertThat(reopened.findByTransform(first.getId(), "1001").getId()).isEqualTo(firstOperation.getId());
-        assertThat(reopened.findByTransform(second.getId(), "1001").getId()).isEqualTo(secondOperation.getId());
+        assertThat(reopened.find(firstOperation.getId()).getTaskId()).isEqualTo(first.getId());
+        assertThat(reopened.find(secondOperation.getId()).getTaskId()).isEqualTo(second.getId());
         assertThat(reopened.published(first.getId(), firstNode).getModel().getFields().get(0).getFieldName()).isEqualTo("first_only");
         assertThat(reopened.published(second.getId(), secondNode).getModel().getFields().get(0).getFieldName()).isEqualTo("second_only");
         assertThat(reopened.published(first.getId(), secondNode)).isNull();
@@ -110,6 +110,7 @@ class FileSchemaRefreshStoreIT {
             return model("fresh");
         })).isTrue();
         store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "wrong"));
+        store.publishOrdinary(task.getId(), "1002", () -> setFields(task.getId(), "missing operation id"));
         assertThat(fields(task.getId())).isEqualTo("fresh");
         assertThat(store.find(refresh.getId()).getState()).isEqualTo("SUCCEEDED");
         refresh(pending(task, node), "1003", "newer");
