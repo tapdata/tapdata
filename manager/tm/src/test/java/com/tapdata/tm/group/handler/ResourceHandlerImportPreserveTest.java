@@ -47,7 +47,7 @@ public class ResourceHandlerImportPreserveTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword"})
+    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword", "sslKey"})
     void missingKeyCredentialKeepsTargetValue(String path) {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
         DataSourceConnectionDto existing = connection(new LinkedHashMap<>(Map.of(path, "target-key")));
@@ -58,6 +58,22 @@ public class ResourceHandlerImportPreserveTest {
         incoming.getConfig().put(path, "replacement-key");
         assertTrue(ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null).isEmpty());
         assertEquals("replacement-key", incoming.getConfig().get(path));
+    }
+
+    @Test
+    void restoresSslKeyMirrorAndReportsTheFieldOnce() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
+        DataSourceConnectionDto existing = connection(Map.of("sslKey", "target-key"));
+        existing.setSslKey("target-key");
+
+        assertEquals(List.of("sslKey"),
+                ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals("target-key", incoming.getConfig().get("sslKey"));
+        assertEquals("target-key", incoming.getSslKey());
+
+        DataSourceConnectionDto replacement = connection(Map.of("sslKey", "replacement-key"));
+        assertTrue(ResourceHandler.restoreMissingSecretsFromExisting(replacement, existing, null).isEmpty());
+        assertEquals("replacement-key", replacement.getSslKey());
     }
 
     @Test

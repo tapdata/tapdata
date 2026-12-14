@@ -1,29 +1,39 @@
 package com.tapdata.tm.ws.handler;
 
 import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.base.dto.Field;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.schema.DataSourceDefinitionDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceDefinitionService;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
+import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
+import com.tapdata.tm.permissions.DataPermissionHelper;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.worker.entity.Worker;
 import com.tapdata.tm.worker.service.WorkerService;
+import com.tapdata.tm.worker.vo.CalculationEngineVo;
 import com.tapdata.tm.ws.dto.MessageInfo;
 import com.tapdata.tm.ws.dto.WebSocketContext;
 import com.tapdata.tm.ws.dto.WebSocketResult;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
 import lombok.SneakyThrows;
 import org.apache.commons.collections4.map.HashedMap;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
+import java.util.function.Supplier;
 
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -157,6 +167,66 @@ public class TestConnectionHandlerTest {
 
             assertEquals(expected, ((Map<?, ?>) data.get("config")).get("rawRedoClientKeyPassword"));
         }
+        @ParameterizedTest
+        @CsvSource({
+                "mysql, ******, true, stored-key",
+                "mongodb, ******, true, stored-key",
+                "mysql, replacement-key, true, replacement-key",
+                "mysql, ******, false,"
+        })
+        void resolvesMaskedSslKeyOnlyForTheAuthorizedAgentPayload(String type, String submitted,
+                                                                  boolean visible, String expected) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(context.getUserId()).thenReturn(id.toHexString());
+            when(context.getSender()).thenReturn("browser");
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
+                    .thenReturn(agent);
+
+            Map<String, Object> config = new HashMap<>(Map.of("sslKey", submitted, "sslCert", "public-cert"));
+            Map<String, Object> data = new HashMap<>(Map.of("id", id.toHexString(), "database_type", type,
+                    "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            if ("mongodb".equals(type)) {
+                data.put("database_uri", "mongodb://localhost/test");
+                config.put("uri", "mongodb://localhost/test");
+            }
+            messageInfo.setData(data);
+
+            DataSourceConnectionDto stored = new DataSourceConnectionDto();
+            stored.setConfig(Map.of("sslKey", "stored-key"));
+            when(dataSourceService.findById(id)).thenReturn(stored);
+            when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(stored);
+            when(dataSourceService.findById(eq(id),
+                    argThat((Field fields) -> fields.containsKey("encryptConfig")), eq(user)))
+                    .thenReturn(visible ? stored : null);
+
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
+                        eq(DataPermissionActionEnums.View), any(), isNull(), any(), any()))
+                        .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+                handler.handleMessage(context);
+            }
+
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            Map<?, ?> outgoing = (Map<?, ?>) message.getValue().getData();
+            if (expected == null) {
+                assertEquals("browser", message.getValue().getReceiver());
+                Assertions.assertFalse(outgoing.containsKey("config"));
+            } else {
+                assertEquals("agent", message.getValue().getReceiver());
+                Map<?, ?> agentConfig = (Map<?, ?>) outgoing.get("config");
+                assertEquals(expected, agentConfig.get("sslKey"));
+                assertEquals("public-cert", agentConfig.get("sslCert"));
+            }
+            assertEquals(submitted, ((Map<?, ?>) data.get("config")).get("sslKey"));
+        }
+
         @Test
         @SneakyThrows
         @DisplayName("test handle message with blank database type")

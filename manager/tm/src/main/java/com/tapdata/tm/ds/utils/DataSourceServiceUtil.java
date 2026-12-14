@@ -3,6 +3,9 @@ package com.tapdata.tm.ds.utils;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 
 public class DataSourceServiceUtil {
+    public static final String SSL_KEY_CONFIG_PATH = "sslKey";
+    public static final String SSL_KEY_MASK = "******";
+
     private DataSourceServiceUtil() {
 
     }

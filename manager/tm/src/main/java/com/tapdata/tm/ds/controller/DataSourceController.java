@@ -70,6 +70,8 @@ import java.util.*;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
 /**
@@ -125,7 +127,7 @@ public class DataSourceController extends BaseController {
 					DataSourceEntity.STATUS_TESTING.equals(updateDto.getStatus()) || "loading".equals(updateDto.getLoadFieldsStatus()) // 界面连接测试和加载模型不修改时间
 				));
 			});
-        return success(resultDto);
+        return success(maskSslKey(resultDto));
     }
 
     /**
@@ -152,7 +154,7 @@ public class DataSourceController extends BaseController {
                 }
                 return updated;
 			});
-			return success(resultDto);
+			return success(maskSslKey(resultDto));
 		}
 
     @PostMapping("agent-settings-conflicts")
@@ -348,8 +350,20 @@ public class DataSourceController extends BaseController {
 				DataPermissionActionEnums.View,
 				() -> dataSourceService.getById(toObjectId(id), fields, no, getLoginUser())
 			);
-			return success(connectionDto);
+			return success(maskSslKey(connectionDto));
 		}
+
+    private static DataSourceConnectionDto maskSslKey(DataSourceConnectionDto connection) {
+        if (connection != null) {
+            connection.setSslKey(null);
+            if (connection.getConfig() != null) {
+                // Keep a value in the required upload field so the existing key can be reused.
+                connection.getConfig().computeIfPresent(SSL_KEY_CONFIG_PATH, (field, value) ->
+                        value instanceof String key && key.isBlank() ? value : SSL_KEY_MASK);
+            }
+        }
+        return connection;
+    }
 
     /**
      * Replace attributes for a model instance and persist it into the data source.
