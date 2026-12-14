@@ -3,18 +3,24 @@ package com.tapdata.tm.messagequeue.service;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
@@ -24,6 +30,27 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 class MessageQueueServiceImplTest {
+    @Test
+    void formatsDeliveryFailureWithOnlyTheSafeExceptionType() {
+        MessageQueueServiceImpl service = new MessageQueueServiceImpl(mock(MessageQueueRepository.class));
+        MessageQueueDto delivery = new MessageQueueDto();
+        delivery.setReceiver("agent");
+        delivery.setSender("browser");
+
+        try (MockedStatic<WebSocketManager> sockets = mockStatic(WebSocketManager.class)) {
+            sockets.when(() -> WebSocketManager.containsSession("agent")).thenReturn(true);
+            sockets.when(() -> WebSocketManager.sendMessage(eq("agent"), anyString()))
+                    .thenThrow(new IOException("synthetic-sensitive-detail"));
+
+            BizException error = assertThrows(BizException.class, () -> service.sendMessage(delivery));
+
+            assertEquals("SystemError", error.getErrorCode());
+            assertTrue(error.getMessage().contains("IOException"), error.getMessage());
+            assertFalse(error.getMessage().contains("{0}"));
+            assertFalse(error.getMessage().contains("synthetic-sensitive-detail"));
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"nested", "list", "json"})
     void excludesPayloadFromAgentQueueLogsRegardlessOfShape(String shape) {
