@@ -465,7 +465,7 @@ public class TransformSchemaService {
 
     public void transformRefreshedFileModel(TaskDto task, FileSchemaRefreshStore.Operation operation, UserDetail user) {
         TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, operation);
-        parameters.setRejectPartialSchema(true);
+        parameters.setFileRefreshOperationId(operation.getId());
         String transformId = parameters.getOptions().getUuid();
         operation.setTransformId(transformId);
         if (!fileSchemaRefreshStore.begin(operation, transformId, operation.getModel())) {
@@ -513,6 +513,7 @@ public class TransformSchemaService {
         transformerWsMessageResult.setBatchMetadataUpdateMap(dagDataService1.getBatchMetadataUpdateMap());
         transformerWsMessageResult.setTaskId(taskDto.getId().toHexString());
         transformerWsMessageResult.setTransformUuid(transformParam.getOptions().getUuid());
+        transformerWsMessageResult.setFileRefreshOperationId(transformParam.getFileRefreshOperationId());
         transformerWsMessageResult.setTransformedFileNodes(dagDataService1.transformedFileNodes());
         transformerWsMessageResult.setDag(taskDto.getDag());
         transformerResult(user, transformerWsMessageResult);
@@ -532,12 +533,16 @@ public class TransformSchemaService {
             return;
         }
         if (!saveHistory && fileSchemaRefreshStore != null) {
-            FileSchemaRefreshStore.Operation operation = fileSchemaRefreshStore.findByTransform(taskId, result.getTransformUuid());
-            if (operation != null) {
-                completeFileRefresh(user, result, task, operation);
+            String operationId = result.getFileRefreshOperationId();
+            if (operationId != null) {
+                FileSchemaRefreshStore.Operation operation = fileSchemaRefreshStore.find(operationId);
+                if (operation != null && taskId.equals(operation.getTaskId())
+                        && Objects.equals(result.getTransformUuid(), operation.getTransformId())) {
+                    completeFileRefresh(user, result, task, operation);
+                }
                 return;
             }
-            if (hasFileSource(task.getDag())) {
+            if (hasFileSource(task.getDag()) || hasFileSource(result.getDag())) {
                 if (StringUtils.isBlank(result.getTransformUuid())) {
                     return;
                 }

@@ -591,6 +591,36 @@ class TransformSchemaServiceTest {
         }
 
         @Test
+        void fileRefreshCallbackMustMatchItsOperationTaskAndTransform() {
+            ObjectId taskId = new ObjectId();
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            when(taskService.checkExistById(taskId, "transformUuid", "dag")).thenReturn(new TaskDto());
+            when(result.getTaskId()).thenReturn(taskId.toHexString());
+            when(result.getFileRefreshOperationId()).thenReturn("operation");
+            when(result.getTransformUuid()).thenReturn("1002");
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, result, false);
+
+            FileSchemaRefreshStore.Operation operation = new FileSchemaRefreshStore.Operation();
+            operation.setState("RUNNING");
+            operation.setTaskId(new ObjectId());
+            operation.setTransformId("1002");
+            when(store.find("operation")).thenReturn(operation);
+
+            transformSchemaService.transformerResult(user, result, false);
+            operation.setTaskId(taskId);
+            operation.setTransformId("1001");
+            transformSchemaService.transformerResult(user, result, false);
+            verify(store, times(2)).find("operation");
+            verifyNoMoreInteractions(store);
+            verifyNoInteractions(ldpService);
+
+            operation.setTransformId("1002");
+            transformSchemaService.transformerResult(user, result, false);
+            verify(store).stop(operation, "FAILED", "TRANSFORM_FAILED");
+        }
+
+        @Test
         void testTransformerResultWithTransformUuid() {
             List<String> batchRemoveMetaDataList = new ArrayList<>();
             batchRemoveMetaDataList.add("T_mongodb_io_tapdata_1_0-SNAPSHOT_TEST_63468098c87faf3ba64fece0");

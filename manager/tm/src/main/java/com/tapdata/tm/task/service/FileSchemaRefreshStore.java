@@ -72,13 +72,6 @@ public class FileSchemaRefreshStore {
         return mongo.findById(id, Operation.class);
     }
 
-    public Operation findByTransform(ObjectId taskId, String transformId) {
-        if (transformId == null) {
-            return null;
-        }
-        return mongo.findOne(Query.query(where("taskId").is(taskId).and("transformId").is(transformId)), Operation.class);
-    }
-
     public Operation published(ObjectId taskId, TableNode node) {
         return mongo.findOne(Query.query(where("taskId").is(taskId).and("nodeId").is(node.getId())
                         .and("inputFingerprint").is(inputFingerprint(node)).and("state").is("SUCCEEDED"))
@@ -108,7 +101,7 @@ public class FileSchemaRefreshStore {
                             where("_id").is(operation.getTaskId()).and("editVersion").is(operation.getEditVersion()),
                             olderTransform(transformId), inactiveFence(now))),
                     new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
-                            .set(TRANSFORM_ID, transformId),
+                            .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION),
                     TaskCollectionObj.class).getMatchedCount() != 1) {
                 status.setRollbackOnly();
                 return false;
