@@ -4,7 +4,7 @@ import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
-import com.tapdata.tm.task.entity.TaskCollectionObj;
+import com.tapdata.tm.task.entity.TaskEntity;
 import lombok.Data;
 import org.bson.types.ObjectId;
 import org.springframework.data.annotation.Id;
@@ -102,7 +102,7 @@ public class FileSchemaRefreshStore {
                             olderTransform(transformId), inactiveFence(now))),
                     new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
                             .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION),
-                    TaskCollectionObj.class).getMatchedCount() != 1) {
+                    TaskEntity.class).getMatchedCount() != 1) {
                 status.setRollbackOnly();
                 return false;
             }
@@ -117,7 +117,7 @@ public class FileSchemaRefreshStore {
                         olderTransform(transformId), inactiveFence(new Date()))),
                 new Update().set(TRANSFORM_ID, transformId).set(ORDINARY_EDIT_VERSION, task.getEditVersion())
                         .set("transformed", false),
-                TaskCollectionObj.class).getMatchedCount() == 1;
+                TaskEntity.class).getMatchedCount() == 1;
     }
 
     public void publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
@@ -127,7 +127,7 @@ public class FileSchemaRefreshStore {
                             where("_id").is(taskId).and(TRANSFORM_ID).is(transformId),
                             inactiveFence(new Date()),
                             sameOrdinaryEditVersion())),
-                    new Update().inc("fileModelPublishFence", 1), TaskCollectionObj.class).getMatchedCount() == 1) {
+                    new Update().inc("fileModelPublishFence", 1), TaskEntity.class).getMatchedCount() == 1) {
                 publication.run();
             }
         });
@@ -139,7 +139,7 @@ public class FileSchemaRefreshStore {
                             .and(FENCE).is(operation.getId()).and(DEADLINE).gt(new Date())
                             .and("editVersion").is(operation.getEditVersion())
                             .and(TRANSFORM_ID).is(operation.getTransformId())),
-                    new Update().inc("fileModelPublishFence", 1), TaskCollectionObj.class).getMatchedCount() != 1) {
+                    new Update().inc("fileModelPublishFence", 1), TaskEntity.class).getMatchedCount() != 1) {
                 return false;
             }
             MetadataInstancesDto publishedModel = Objects.requireNonNull(publication.get());
@@ -186,7 +186,7 @@ public class FileSchemaRefreshStore {
 
     private void clearFence(Operation operation) {
         mongo.updateFirst(Query.query(where("_id").is(operation.getTaskId()).and(FENCE).is(operation.getId())),
-                new Update().unset(FENCE).unset(DEADLINE), TaskCollectionObj.class);
+                new Update().unset(FENCE).unset(DEADLINE), TaskEntity.class);
     }
 
     private static Criteria sameOrdinaryEditVersion() {
