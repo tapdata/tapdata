@@ -650,14 +650,15 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         Map<String, Object> config = updateDto.getConfig();
         if (config != null) {
-            restoreSslSecrets(config, connectionDto.getConfig(), SSL_SECRET_CONFIG_PATHS);
+            Map<String, Object> storedConfig = connectionDto.getConfig();
+            restoreSslSecrets(config, storedConfig, SSL_SECRET_CONFIG_PATHS);
             generatePasswordTag(updateDto, user);
-            if (CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
+            if (storedConfig != null && CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
                 updateDto.getPasswordTag().forEach(v -> {
                     Object password = config.get(v);
                     if (password == null || StringUtils.isBlank((String) password)) {
-                        if (StringUtils.isNotBlank((String) connectionDto.getConfig().get(v))) {
-                            config.put(v, connectionDto.getConfig().get(v));
+                        if (StringUtils.isNotBlank((String) storedConfig.get(v))) {
+                            config.put(v, storedConfig.get(v));
                         }
                     }
                 });

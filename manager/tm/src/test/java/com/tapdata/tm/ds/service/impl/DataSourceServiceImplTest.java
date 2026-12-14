@@ -2535,7 +2535,10 @@ class DataSourceServiceImplTest {
             updateDto.setSslPass(submitted);
             if (includeConfig) {
                 updateDto.setConfig(new HashMap<>(Map.of("sslCert", "public-cert")));
-                doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+                doAnswer(invocation -> {
+                    updateDto.setPasswordTag(Set.of("password"));
+                    return null;
+                }).when(dataSourceService).generatePasswordTag(updateDto, user);
             }
             doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
             doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
