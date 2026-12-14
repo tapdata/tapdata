@@ -151,9 +151,13 @@ public class TestConnectionHandler implements WebSocketHandler {
 			String uri = config1.getString("uri");
 			if (StringUtils.isNotBlank(database_type) && database_type.toLowerCase(Locale.ROOT).contains("mongo") && StringUtils.isNotBlank(uri)) {
 				if (uri.contains(MASK_PWD) && connectionId != null) {
-					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(connectionId);
+					DataSourceConnectionDto dataSourceConnectionDto = findViewableConnection(connectionId, null, userDetail);
+					if (dataSourceConnectionDto == null) {
+						sendConnectionUnavailable(context, connectionId);
+						return;
+					}
 					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
-					if (dataSourceConfig.containsKey("uri") && dataSourceConfig.get("uri") instanceof String) {
+					if (dataSourceConfig != null && dataSourceConfig.get("uri") instanceof String) {
 						Object uriFormDataSource = dataSourceConfig.get("uri");
 						ConnectionString connectionString = new ConnectionString(uriFormDataSource.toString());
 						char[] passwordChars = connectionString.getPassword();
@@ -172,10 +176,14 @@ public class TestConnectionHandler implements WebSocketHandler {
 				}
 			} else {
 				if (connectionId != null) {
-					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(connectionId);
+					DataSourceConnectionDto dataSourceConnectionDto = findViewableConnection(connectionId, null, userDetail);
+					if (dataSourceConnectionDto == null) {
+						sendConnectionUnavailable(context, connectionId);
+						return;
+					}
 					dataSourceService.generatePasswordTag(dataSourceConnectionDto, userDetail);
 					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
-					if (CollectionUtils.isNotEmpty(dataSourceConnectionDto.getPasswordTag())) {
+					if (dataSourceConfig != null && CollectionUtils.isNotEmpty(dataSourceConnectionDto.getPasswordTag())) {
 						boolean editTest = Boolean.TRUE.equals(data.get("editTest"));
 						dataSourceConnectionDto.getPasswordTag().forEach(tag -> {
 							Object submitted = config1.get(tag);
@@ -254,7 +262,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 			field.put("database_uri", 1);
 			field.put("database_username", 1);
 			if (connectionId != null) {
-				DataSourceConnectionDto connectionDto = dataSourceService.findById(connectionId, field);
+				DataSourceConnectionDto connectionDto = findViewableConnection(connectionId, field, userDetail);
 				if (connectionDto != null) {
 					Boolean justTest = MapUtils.getAsBoolean(data, "justTest");
 					String database_username = MapUtils.getAsString(data, "database_username");
@@ -283,9 +291,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 						sendToAgent(receiver, context, userDetail, connectionId);
 					}
 				} else {
-					data.put("status", "error");
-					data.put("msg", "Connection info not found");
-					sendMessage(context.getSender(), context);
+					sendConnectionUnavailable(context, connectionId);
 				}
 
 			} else {
@@ -367,15 +373,22 @@ public class TestConnectionHandler implements WebSocketHandler {
 		field.put("encryptConfig", 1);
 		field.put(SSL_KEY_CONFIG_PATH, 1);
 		field.put(SSL_PASSPHRASE_CONFIG_PATH, 1);
-		DataSourceConnectionDto saved = connectionId == null ? null
-				: DataPermissionHelper.check(userDetail, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.View,
-						DataPermissionMenuEnums.Connections.getDataType(), connectionId.toHexString(),
-						() -> dataSourceService.findById(connectionId, field, userDetail), () -> null);
-		Map<String, Object> storedConfig = saved == null || saved.getConfig() == null
-				? Collections.emptyMap() : saved.getConfig();
-		Object key = resolveSslMirrorForTest(config.get(SSL_KEY_CONFIG_PATH), saved == null ? null : saved.getSslKey());
-		Object passphrase = resolveSslMirrorForTest(config.get(SSL_PASSPHRASE_CONFIG_PATH), saved == null ? null : saved.getSslPass());
-		if (saved == null || (maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
+		DataSourceConnectionDto saved = connectionId == null ? null : findViewableConnection(connectionId, field, userDetail);
+		if (saved == null) {
+			sendMessage(context.getSender(), context,
+					testConnectErrorData(String.valueOf(data.get("id")), "Stored SSL credential is unavailable"));
+			return;
+		}
+
+		Map<String, Object> storedConfig = saved.getConfig() == null
+				? new LinkedHashMap<>() : new LinkedHashMap<>(saved.getConfig());
+		storedConfig.putIfAbsent(SSL_KEY_CONFIG_PATH, saved.getSslKey());
+		storedConfig.putIfAbsent(SSL_PASSPHRASE_CONFIG_PATH, saved.getSslPass());
+		Object key = resolveSslMirrorForTest(config.get(SSL_KEY_CONFIG_PATH),
+				saved.getSslKey() == null ? storedConfig.get(SSL_KEY_CONFIG_PATH) : saved.getSslKey());
+		Object passphrase = resolveSslMirrorForTest(config.get(SSL_PASSPHRASE_CONFIG_PATH),
+				saved.getSslPass() == null ? storedConfig.get(SSL_PASSPHRASE_CONFIG_PATH) : saved.getSslPass());
+		if ((maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
 					path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null))
 				|| (restoreKey && key == null)
 				|| (restorePassphrase && passphrase == null)) {
@@ -400,7 +413,18 @@ public class TestConnectionHandler implements WebSocketHandler {
 		sendMessage(receiver, context, agentData);
 	}
 
-	private static Object resolveSslMirrorForTest(Object submitted, String stored) {
+	private DataSourceConnectionDto findViewableConnection(ObjectId id, Field fields, UserDetail user) {
+		return DataPermissionHelper.check(user, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.View,
+				DataPermissionMenuEnums.Connections.getDataType(), id.toHexString(),
+				() -> fields == null ? dataSourceService.findById(id, user) : dataSourceService.findById(id, fields, user),
+				() -> null);
+	}
+
+	private void sendConnectionUnavailable(WebSocketContext context, ObjectId id) {
+		sendMessage(context.getSender(), context, testConnectErrorData(id.toHexString(), "Connection info not found"));
+	}
+
+	private static Object resolveSslMirrorForTest(Object submitted, Object stored) {
 		return submitted != null && !SSL_KEY_MASK.equals(submitted) ? submitted : stored;
 	}
 

@@ -138,9 +138,13 @@ public class TestConnectionHandlerTest {
             Map dataSourceConfig = new HashMap();
             dataSourceConfig.put("uri","mongodb://root:123456@localhost/test");
             dataSourceConnectionDto.setConfig(dataSourceConfig);
-            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(dataSourceConnectionDto);
+            when(dataSourceService.findById(eq(toObjectId(SAVED_CONNECTION_ID)), any(UserDetail.class))).thenReturn(dataSourceConnectionDto);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
-            testConnectionHandler.handleMessage(context);
+            try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
+                permission.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
+                testConnectionHandler.handleMessage(context);
+            }
             Map config1 = (Map)data.get("config");
             assertEquals(dataSourceConfig.get("uri"),config1.get("uri"));
         }
@@ -166,10 +170,14 @@ public class TestConnectionHandlerTest {
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
             stored.setPasswordTag(Set.of("rawRedoClientKeyPassword"));
             stored.setConfig(Map.of("rawRedoClientKeyPassword", "saved-value"));
-            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(stored);
+            when(dataSourceService.findById(eq(toObjectId(SAVED_CONNECTION_ID)), any(UserDetail.class))).thenReturn(stored);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
 
-            testConnectionHandler.handleMessage(context);
+            try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
+                permission.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
+                testConnectionHandler.handleMessage(context);
+            }
 
             assertEquals(expected, ((Map<?, ?>) data.get("config")).get("rawRedoClientKeyPassword"));
         }
@@ -205,8 +213,8 @@ public class TestConnectionHandlerTest {
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
             stored.setConfig(Map.of("sslKey", "stored-key", "sslPass", "stored-passphrase",
                     "sslKeyPassword", "stored-key-password"));
-            when(dataSourceService.findById(id)).thenReturn(stored);
-            when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(stored);
+            when(dataSourceService.findById(id, user)).thenReturn(visible ? stored : null);
+            when(dataSourceService.findById(eq(id), any(Field.class), eq(user))).thenReturn(visible ? stored : null);
             when(dataSourceService.findById(eq(id),
                     argThat((Field fields) -> fields.containsKey("encryptConfig")), eq(user)))
                     .thenReturn(visible ? stored : null);
@@ -293,6 +301,94 @@ public class TestConnectionHandlerTest {
                 assertEquals("testConnectionResult", payload.get("type"));
                 Assertions.assertFalse(payload.containsKey("sslKey"));
             }
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"config-only", "mirror-only"})
+        void restoresEachSslMarkerFromTheAvailableSavedRepresentation(String representation) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection"))).thenReturn(agent);
+            boolean configOnly = "config-only".equals(representation);
+            Map<String, Object> data = new HashMap<>(Map.of(
+                    "id", id.toHexString(), "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
+                    "config", Map.of("uri", "mongodb://localhost/test", "sslKey", "******", "sslPass", "******"),
+                    "sslKey", "******", "sslPass", "******",
+                    "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            messageInfo.setData(data);
+            DataSourceConnectionDto saved = new DataSourceConnectionDto();
+            if (configOnly) {
+                saved.setConfig(Map.of("sslKey", "synthetic-key", "sslPass", "synthetic-pass"));
+            } else {
+                saved.setSslKey("synthetic-key");
+                saved.setSslPass("synthetic-pass");
+            }
+            when(dataSourceService.findById(eq(id), any(Field.class), eq(user))).thenReturn(saved);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
+                        eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
+                        .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+                handler.handleMessage(new WebSocketContext("session", "browser", id.toHexString(), messageInfo));
+            }
+
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            assertEquals("agent", message.getValue().getReceiver());
+            Map<?, ?> payload = (Map<?, ?>) message.getValue().getData();
+            assertEquals("synthetic-key", payload.get("sslKey"));
+            assertEquals("synthetic-pass", payload.get("sslPass"));
+            Map<?, ?> config = (Map<?, ?>) payload.get("config");
+            assertEquals("synthetic-key", config.get("sslKey"));
+            assertEquals("synthetic-pass", config.get("sslPass"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"mongo-uri", "password-tag", "legacy-fields"})
+        void rejectsSavedConnectionDetailsWithoutViewPermission(String scenario) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection"))).thenReturn(agent);
+            Map<String, Object> data = new HashMap<>(Map.of(
+                    "id", id.toHexString(), "database_type", "mongo-uri".equals(scenario) ? "mongodb" : "mysql",
+                    "database_username", "fixture-user",
+                    "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            if ("mongo-uri".equals(scenario)) {
+                data.put("config", Map.of("uri", "mongodb://fixture-user:******@localhost/test"));
+                data.put("database_uri", "mongodb://localhost/test");
+            } else if ("password-tag".equals(scenario)) {
+                data.put("config", Map.of("host", "db.example.invalid"));
+            }
+            messageInfo.setData(data);
+
+            DataSourceConnectionDto saved = new DataSourceConnectionDto();
+            saved.setConfig(Map.of("uri", "mongodb://fixture-user:synthetic-value@localhost/test", "password", "synthetic-value"));
+            saved.setPasswordTag(Set.of("password"));
+            saved.setDatabase_password("synthetic-value");
+            when(dataSourceService.findById(id)).thenReturn(saved);
+            when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(saved);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
+                        eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
+                        .thenAnswer(call -> ((Supplier<?>) call.getArgument(6)).get());
+                handler.handleMessage(new WebSocketContext("session", "browser", id.toHexString(), messageInfo));
+            }
+
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            assertEquals("browser", message.getValue().getReceiver());
+            assertEquals("testConnectionResult", ((Map<?, ?>) message.getValue().getData()).get("type"));
+            verify(dataSourceService, never()).findById(id);
+            verify(dataSourceService, never()).findById(eq(id), any(Field.class));
         }
 
         @ParameterizedTest
@@ -394,9 +490,13 @@ public class TestConnectionHandlerTest {
             Map dataSourceConfig = new HashMap();
             dataSourceConfig.put("otherToken", "123456");
             dataSourceConnectionDto.setConfig(dataSourceConfig);
-            when(dataSourceService.findById(toObjectId(SAVED_CONNECTION_ID))).thenReturn(dataSourceConnectionDto);
+            when(dataSourceService.findById(eq(toObjectId(SAVED_CONNECTION_ID)), any(UserDetail.class))).thenReturn(dataSourceConnectionDto);
             doCallRealMethod().when(testConnectionHandler).handleMessage(context);
-            testConnectionHandler.handleMessage(context);
+            try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
+                permission.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
+                testConnectionHandler.handleMessage(context);
+            }
             Map config1 = (Map)data.get("config");
             assertEquals(dataSourceConfig.get("otherToken"),config1.get("otherToken"));
         }
