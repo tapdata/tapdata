@@ -60,7 +60,7 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     private final Map<String, MetadataInstancesDto> metadataMap;
     private Map<String, MetadataInstancesDto> fileModelsByNode = Collections.emptyMap();
-    private boolean rejectPartialSchema;
+    private String fileRefreshOperationId;
     private final Set<String> consumedFileModels = ConcurrentHashMap.newKeySet();
     protected final Map<String, DataSourceConnectionDto> dataSourceMap;
     protected final Map<String, DataSourceDefinitionDto> definitionDtoMap;
@@ -86,7 +86,7 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     public DAGDataServiceImpl(TransformerWsMessageDto transformerWsMessageDto) {
         this.metadataMap = new HashMap<>();
-        this.rejectPartialSchema = transformerWsMessageDto.isRejectPartialSchema();
+        this.fileRefreshOperationId = transformerWsMessageDto.getFileRefreshOperationId();
         if (transformerWsMessageDto.getFileModelsByNode() != null) {
             this.fileModelsByNode = transformerWsMessageDto.getFileModelsByNode();
         }
@@ -163,7 +163,11 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     @Override
     public boolean rejectPartialSchema() {
-        return rejectPartialSchema;
+        return fileRefreshOperationId != null;
+    }
+
+    protected String fileRefreshOperationId() {
+        return fileRefreshOperationId;
     }
 
     public List<String> transformedFileNodes() {
