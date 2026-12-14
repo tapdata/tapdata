@@ -174,7 +174,7 @@ public class TestConnectionHandlerTest {
                 "mysql, replacement-key, true, replacement-key",
                 "mysql, ******, false,"
         })
-        void resolvesMaskedSslKeyOnlyForTheAuthorizedAgentPayload(String type, String submitted,
+        void resolvesSslCredentialsOnlyForTheAuthorizedAgentPayload(String type, String submitted,
                                                                   boolean visible, String expected) throws Exception {
             ObjectId id = new ObjectId();
             UserDetail user = mock(UserDetail.class);
@@ -186,7 +186,8 @@ public class TestConnectionHandlerTest {
             when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
                     .thenReturn(agent);
 
-            Map<String, Object> config = new HashMap<>(Map.of("sslKey", submitted, "sslCert", "public-cert"));
+            Map<String, Object> config = new HashMap<>(Map.of("sslKey", submitted, "sslCert", "public-cert",
+                    "sslPass", "******", "sslKeyPassword", "******"));
             Map<String, Object> data = new HashMap<>(Map.of("id", id.toHexString(), "database_type", type,
                     "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
             if ("mongodb".equals(type)) {
@@ -196,7 +197,8 @@ public class TestConnectionHandlerTest {
             messageInfo.setData(data);
 
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
-            stored.setConfig(Map.of("sslKey", "stored-key"));
+            stored.setConfig(Map.of("sslKey", "stored-key", "sslPass", "stored-passphrase",
+                    "sslKeyPassword", "stored-key-password"));
             when(dataSourceService.findById(id)).thenReturn(stored);
             when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(stored);
             when(dataSourceService.findById(eq(id),
@@ -222,9 +224,12 @@ public class TestConnectionHandlerTest {
                 assertEquals("agent", message.getValue().getReceiver());
                 Map<?, ?> agentConfig = (Map<?, ?>) outgoing.get("config");
                 assertEquals(expected, agentConfig.get("sslKey"));
+                assertEquals("stored-passphrase", agentConfig.get("sslPass"));
+                assertEquals("stored-key-password", agentConfig.get("sslKeyPassword"));
                 assertEquals("public-cert", agentConfig.get("sslCert"));
             }
             assertEquals(submitted, ((Map<?, ?>) data.get("config")).get("sslKey"));
+            assertEquals("******", ((Map<?, ?>) data.get("config")).get("sslPass"));
         }
 
         @Test

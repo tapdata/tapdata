@@ -27,6 +27,8 @@ import org.springframework.stereotype.Service;
 
 import java.util.Map;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+
 @Service
 @Slf4j
 public class MessageQueueServiceImpl extends MessageQueueService{
@@ -83,7 +85,8 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 		if (messageDto == null){
 			throw new BizException("MessageQueue is null");
 		}
-		log.info("WebSocket handle message, messageQueue: {}", JsonUtil.toJson(messageDto));
+		String logMessage = describeForLog(messageDto);
+		log.info("WebSocket handle message, messageQueue: {}", logMessage);
 		if(WebSocketManager.containsSession(messageDto.getReceiver())){
 			try {
 				WebSocketManager.sendMessage(messageDto.getReceiver(), JsonUtil.toJsonUseJackson(messageDto));
@@ -97,12 +100,20 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 				throw new BizException(e);
 			}
 		} else if (StringUtils.isNotBlank(messageDto.getReceiver())){
-			log.info("SessionId not found, save message data to db, messageQueue: {}", JsonUtil.toJson(messageDto));
+			log.info("SessionId not found, save message data to db, messageQueue: {}", logMessage);
 			save(messageDto);
 		} else {
-			log.warn("SessionId, receiver not found,  save message data to db, messageQueue: {}", JsonUtil.toJson(messageDto));
+			log.warn("SessionId, receiver not found,  save message data to db, messageQueue: {}", logMessage);
 			save(messageDto);
 		}
+	}
+
+	private static String describeForLog(MessageQueueDto message) {
+		if (message.getData() instanceof Map<?, ?> data && data.get("config") instanceof Map<?, ?> config
+				&& SSL_SECRET_CONFIG_PATHS.stream().anyMatch(config::containsKey)) {
+			return "type=" + message.getType() + ", sender=" + message.getSender() + ", receiver=" + message.getReceiver();
+		}
+		return JsonUtil.toJson(message);
 	}
 
 	public void sendPipeMessage(Map<String, Object> map, String sender, String receiver) {
