@@ -367,8 +367,8 @@ public class DataSourceController extends BaseController {
     private static DataSourceConnectionDto maskSslSecrets(DataSourceConnectionDto connection, UserDetail user) {
         // TM marks access-code sessions after token validation. A request header cannot grant raw-key access.
         if (connection != null && !isAccessCodeSession(user)) {
-            connection.setSslKey(null);
-            connection.setSslPass(null);
+            connection.setSslKey(maskSslMirror(connection.getSslKey()));
+            connection.setSslPass(maskSslMirror(connection.getSslPass()));
             Map<String, Object> config = connection.getConfig();
             if (config != null) {
                 for (String field : SSL_SECRET_CONFIG_PATHS) {
@@ -378,6 +378,10 @@ public class DataSourceController extends BaseController {
             }
         }
         return connection;
+    }
+
+    private static String maskSslMirror(String value) {
+        return StringUtils.isBlank(value) ? value : SSL_KEY_MASK;
     }
 
     private static void maskSslSecrets(List<DataSourceConnectionDto> connections, UserDetail user) {

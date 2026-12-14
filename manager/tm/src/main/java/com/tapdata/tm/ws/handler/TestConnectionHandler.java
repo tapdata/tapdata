@@ -128,7 +128,10 @@ public class TestConnectionHandler implements WebSocketHandler {
 		if (webSocketAudit != null) {
 			webSocketAudit.testRequested(AuditAction.DATASOURCE_TEST, userDetail, data);
 		}
-		String id = MapUtils.getAsString(data, "id");
+		String id = data.get("id") instanceof String value ? value : null;
+		if (id == null) {
+			data.remove("id");
+		}
 		ObjectId connectionId = toObjectId(id);
 		if (StringUtils.isNotBlank(id) && connectionId == null) {
 			sendMessage(context.getSender(), context, testConnectErrorData(id, "Invalid connection ID"));
@@ -352,9 +355,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 		Map<String, Object> data = context.getMessageInfo().getData();
 		Map<?, ?> config = data.get("config") instanceof Map<?, ?> fields ? fields : Collections.emptyMap();
 		boolean maskedConfig = SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)));
-		boolean savedConnection = connectionId != null;
-		boolean restoreKey = shouldRestoreSslMirror(data, config, SSL_KEY_CONFIG_PATH, savedConnection);
-		boolean restorePassphrase = shouldRestoreSslMirror(data, config, SSL_PASSPHRASE_CONFIG_PATH, savedConnection);
+		boolean restoreKey = SSL_KEY_MASK.equals(data.get(SSL_KEY_CONFIG_PATH));
+		boolean restorePassphrase = SSL_KEY_MASK.equals(data.get(SSL_PASSPHRASE_CONFIG_PATH));
 		if (!maskedConfig && !restoreKey && !restorePassphrase) {
 			sendMessage(receiver, context);
 			return;
@@ -371,10 +373,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 						() -> dataSourceService.findById(connectionId, field, userDetail), () -> null);
 		Map<String, Object> storedConfig = saved == null || saved.getConfig() == null
 				? Collections.emptyMap() : saved.getConfig();
+		Object key = resolveSslMirrorForTest(config.get(SSL_KEY_CONFIG_PATH), saved == null ? null : saved.getSslKey());
+		Object passphrase = resolveSslMirrorForTest(config.get(SSL_PASSPHRASE_CONFIG_PATH), saved == null ? null : saved.getSslPass());
 		if (saved == null || (maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
-				path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null))
-				|| (SSL_KEY_MASK.equals(data.get(SSL_KEY_CONFIG_PATH)) && saved.getSslKey() == null)
-				|| (SSL_KEY_MASK.equals(data.get(SSL_PASSPHRASE_CONFIG_PATH)) && saved.getSslPass() == null)) {
+					path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null))
+				|| (restoreKey && key == null)
+				|| (restorePassphrase && passphrase == null)) {
 			sendMessage(context.getSender(), context,
 					testConnectErrorData(String.valueOf(data.get("id")), "Stored SSL credential is unavailable"));
 			return;
@@ -387,17 +391,17 @@ public class TestConnectionHandler implements WebSocketHandler {
 			restoreSslSecrets(agentConfig, storedConfig, SSL_SECRET_CONFIG_PATHS);
 			agentData.put("config", agentConfig);
 		}
-		if (restoreKey && saved.getSslKey() != null) {
-			agentData.put(SSL_KEY_CONFIG_PATH, saved.getSslKey());
+		if (restoreKey) {
+			agentData.put(SSL_KEY_CONFIG_PATH, key);
 		}
-		if (restorePassphrase && saved.getSslPass() != null) {
-			agentData.put(SSL_PASSPHRASE_CONFIG_PATH, saved.getSslPass());
+		if (restorePassphrase) {
+			agentData.put(SSL_PASSPHRASE_CONFIG_PATH, passphrase);
 		}
 		sendMessage(receiver, context, agentData);
 	}
 
-	private static boolean shouldRestoreSslMirror(Map<String, Object> data, Map<?, ?> config, String path, boolean savedConnection) {
-		return SSL_KEY_MASK.equals(data.get(path)) || (savedConnection && data.get(path) == null && config.get(path) == null);
+	private static Object resolveSslMirrorForTest(Object submitted, String stored) {
+		return submitted != null && !SSL_KEY_MASK.equals(submitted) ? submitted : stored;
 	}
 
 	private void sendMessage(String receiver, WebSocketContext context) {

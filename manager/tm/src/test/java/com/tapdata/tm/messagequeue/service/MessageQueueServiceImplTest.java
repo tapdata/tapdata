@@ -25,6 +25,41 @@ import static org.mockito.Mockito.verify;
 
 class MessageQueueServiceImplTest {
     @ParameterizedTest
+    @CsvSource({"nested", "list", "json"})
+    void excludesPayloadFromAgentQueueLogsRegardlessOfShape(String shape) {
+        MessageQueueServiceImpl service = spy(new MessageQueueServiceImpl(mock(MessageQueueRepository.class)));
+        MessageQueueDto delivery = new MessageQueueDto();
+        delivery.setType("pipe");
+        delivery.setReceiver("agent");
+        Map<String, Object> connection = Map.of("config", Map.of("sslKey", "synthetic-queued-key"));
+        Object payload = switch (shape) {
+            case "nested" -> Map.of("connection", connection);
+            case "list" -> Map.of("connections", java.util.List.of(connection));
+            case "json" -> "{\"connection\":{\"config\":{\"sslKey\":\"synthetic-queued-key\"}}}";
+            default -> throw new AssertionError(shape);
+        };
+        delivery.setData(payload);
+        doNothing().when(service).save(delivery);
+
+        Logger logger = (Logger) LoggerFactory.getLogger(MessageQueueServiceImpl.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try (MockedStatic<WebSocketManager> sockets = mockStatic(WebSocketManager.class)) {
+            sockets.when(() -> WebSocketManager.containsSession("agent")).thenReturn(false);
+
+            service.sendMessage(delivery);
+
+            verify(service).save(delivery);
+            assertTrue(appender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("agent")));
+            assertFalse(appender.list.stream().anyMatch(event -> event.getFormattedMessage().contains("synthetic-queued-key")));
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @ParameterizedTest
     @CsvSource({"true, false, true", "false, false, true", "true, true, true", "false, true, true",
             "true, true, false", "false, false, false"})
     void excludesConnectionSecretsFromDeliveryLogs(boolean agentConnected, boolean topLevel, boolean ssl) {

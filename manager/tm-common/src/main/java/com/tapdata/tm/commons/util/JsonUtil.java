@@ -154,6 +154,11 @@ public class JsonUtil {
 		return json == null ? null : buildObjectMapper().readValue(json, clazz);
 	}
 
+	/** Serializes without printing Jackson's exception or the input value. */
+	public static String toJsonUseJacksonOrThrow(Object object) throws JsonProcessingException {
+		return object == null ? "" : buildObjectMapper().writeValueAsString(object);
+	}
+
 	public static String toJsonUseJackson(Object object) {
 		if (object == null) {
 			return "";
