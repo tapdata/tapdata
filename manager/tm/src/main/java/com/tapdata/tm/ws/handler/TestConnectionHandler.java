@@ -26,6 +26,7 @@ import com.tapdata.tm.ds.service.impl.DataSourceDefinitionService;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
+import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.user.service.UserService;
@@ -351,9 +352,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 		Map<String, Object> data = context.getMessageInfo().getData();
 		Map<?, ?> config = data.get("config") instanceof Map<?, ?> fields ? fields : Collections.emptyMap();
 		boolean maskedConfig = SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)));
-		boolean editTest = Boolean.TRUE.equals(data.get("editTest")) && connectionId != null;
-		boolean restoreKey = shouldRestoreSslMirror(data, config, SSL_KEY_CONFIG_PATH, editTest);
-		boolean restorePassphrase = shouldRestoreSslMirror(data, config, SSL_PASSPHRASE_CONFIG_PATH, editTest);
+		boolean savedConnection = connectionId != null;
+		boolean restoreKey = shouldRestoreSslMirror(data, config, SSL_KEY_CONFIG_PATH, savedConnection);
+		boolean restorePassphrase = shouldRestoreSslMirror(data, config, SSL_PASSPHRASE_CONFIG_PATH, savedConnection);
 		if (!maskedConfig && !restoreKey && !restorePassphrase) {
 			sendMessage(receiver, context);
 			return;
@@ -365,8 +366,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 		field.put(SSL_KEY_CONFIG_PATH, 1);
 		field.put(SSL_PASSPHRASE_CONFIG_PATH, 1);
 		DataSourceConnectionDto saved = connectionId == null ? null
-				: DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View,
-						() -> dataSourceService.findById(connectionId, field, userDetail));
+				: DataPermissionHelper.check(userDetail, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.View,
+						DataPermissionMenuEnums.Connections.getDataType(), connectionId.toHexString(),
+						() -> dataSourceService.findById(connectionId, field, userDetail), () -> null);
 		Map<String, Object> storedConfig = saved == null || saved.getConfig() == null
 				? Collections.emptyMap() : saved.getConfig();
 		if (saved == null || (maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
@@ -394,8 +396,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 		sendMessage(receiver, context, agentData);
 	}
 
-	private static boolean shouldRestoreSslMirror(Map<String, Object> data, Map<?, ?> config, String path, boolean editTest) {
-		return SSL_KEY_MASK.equals(data.get(path)) || (editTest && data.get(path) == null && config.get(path) == null);
+	private static boolean shouldRestoreSslMirror(Map<String, Object> data, Map<?, ?> config, String path, boolean savedConnection) {
+		return SSL_KEY_MASK.equals(data.get(path)) || (savedConnection && data.get(path) == null && config.get(path) == null);
 	}
 
 	private void sendMessage(String receiver, WebSocketContext context) {

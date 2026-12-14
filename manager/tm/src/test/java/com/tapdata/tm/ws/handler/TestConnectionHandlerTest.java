@@ -215,7 +215,7 @@ public class TestConnectionHandlerTest {
                     dataSourceService, userService, workerService, dataSourceDefinitionService);
             try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
                 permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
-                        eq(DataPermissionActionEnums.View), any(), isNull(), any(), any()))
+                        eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
                         .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
                 handler.handleMessage(context);
             }
@@ -239,8 +239,9 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
-        @CsvSource({"true, true", "true, false", "false, true", "false, false"})
-        void editTestRestoresOnlyAuthorizedLegacySslMirrors(boolean validId, boolean allowed) throws Exception {
+        @CsvSource({"true, true, true", "true, false, true", "false, true, true", "false, false, true",
+                "true, true, false", "true, false, false"})
+        void testAndLoadSchemaRestoreOnlyAuthorizedLegacySslMirrors(boolean validId, boolean allowed, boolean editTest) throws Exception {
             ObjectId id = new ObjectId();
             UserDetail user = mock(UserDetail.class);
             when(userService.loadUserById(id)).thenReturn(user);
@@ -255,7 +256,7 @@ public class TestConnectionHandlerTest {
                 config.put("sslKey", "******");
             }
             Map<String, Object> data = new HashMap<>(Map.of(
-                    "id", targetId, "editTest", true, "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
+                    "id", targetId, "editTest", editTest, "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
                     "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
             messageInfo.setData(data);
             WebSocketContext edit = new WebSocketContext("session", "browser", id.toHexString(), messageInfo);
@@ -270,7 +271,7 @@ public class TestConnectionHandlerTest {
                     dataSourceService, userService, workerService, dataSourceDefinitionService);
             try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
                 permissions.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
-                        eq(DataPermissionActionEnums.View), any(), isNull(), any(), any()))
+                        eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
                         .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
                 handler.handleMessage(edit);
             }

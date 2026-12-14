@@ -25,16 +25,25 @@ import static org.mockito.Mockito.verify;
 
 class MessageQueueServiceImplTest {
     @ParameterizedTest
-    @CsvSource({"true, false", "false, false", "true, true", "false, true"})
-    void excludesSslPrivateKeyFromDeliveryLogs(boolean agentConnected, boolean topLevel) {
+    @CsvSource({"true, false, true", "false, false, true", "true, true, true", "false, true, true",
+            "true, true, false", "false, false, false"})
+    void excludesConnectionSecretsFromDeliveryLogs(boolean agentConnected, boolean topLevel, boolean ssl) {
         String privateKey = "synthetic-ssl-private-key";
         MessageQueueServiceImpl service = spy(new MessageQueueServiceImpl(mock(MessageQueueRepository.class)));
         MessageQueueDto delivery = new MessageQueueDto();
         delivery.setType("pipe");
         delivery.setReceiver("agent");
         delivery.setSender("browser");
-        Map<String, Object> credentials = Map.of("sslKey", privateKey, "sslPass", "synthetic-passphrase");
-        delivery.setData(topLevel ? credentials : Map.of("type", "testConnection", "config", credentials));
+        Map<String, Object> credentials = ssl
+                ? Map.of("sslKey", privateKey, "sslPass", "synthetic-passphrase")
+                : Map.of("database_password", privateKey, "database_uri", "mongodb://tap:synthetic-passphrase@localhost/db");
+        Map<String, Object> data = new java.util.HashMap<>(Map.of("type", "testConnection"));
+        if (topLevel) {
+            data.putAll(credentials);
+        } else {
+            data.put("config", credentials);
+        }
+        delivery.setData(data);
         if (!agentConnected) {
             doNothing().when(service).save(delivery);
         }
