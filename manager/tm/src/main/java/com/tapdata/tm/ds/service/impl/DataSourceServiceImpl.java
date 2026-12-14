@@ -126,6 +126,8 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.group;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.match;
@@ -645,7 +647,19 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         Map<String, Object> config = updateDto.getConfig();
         if (config != null) {
+            if (!config.containsKey(SSL_KEY_CONFIG_PATH) || SSL_KEY_MASK.equals(config.get(SSL_KEY_CONFIG_PATH))) {
+                Map<String, Object> storedConfig = connectionDto.getConfig();
+                Object storedKey = storedConfig == null ? null : storedConfig.get(SSL_KEY_CONFIG_PATH);
+                if (storedKey == null) {
+                    config.remove(SSL_KEY_CONFIG_PATH);
+                } else {
+                    config.put(SSL_KEY_CONFIG_PATH, storedKey);
+                }
+            }
             generatePasswordTag(updateDto, user);
+            if (connectionDto.getSslKey() != null && config.containsKey(SSL_KEY_CONFIG_PATH)) {
+                updateDto.setSslKey(Objects.toString(config.get(SSL_KEY_CONFIG_PATH), ""));
+            }
             if (CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
                 updateDto.getPasswordTag().forEach(v -> {
                     Object password = config.get(v);
@@ -1408,7 +1422,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     protected void beforeSave(DataSourceConnectionDto connection, UserDetail user, boolean skipRepeatNameCheck) {
-        log.debug("create connection before, connection = {}, user = {}", connection, user == null ? null : user.getUserId());
+        log.debug("create connection before, connectionId = {}, user = {}", connection.getId(), user == null ? null : user.getUserId());
         //校验数据源的名称是否合法
         checkName(connection.getName());
 

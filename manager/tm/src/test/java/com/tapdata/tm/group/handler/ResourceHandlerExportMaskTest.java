@@ -54,6 +54,7 @@ public class ResourceHandlerExportMaskTest {
         Map<String, Object> connProps = new LinkedHashMap<>();
         connProps.put("uri", uriMeta);
         connProps.put("privateKey", Map.of("x-component", "Password"));
+        connProps.put("sslKey", Map.of("x-component", "TextFileReader", "apiServerKey", "sslKey"));
         Map<String, Object> connection = new LinkedHashMap<>();
         connection.put("properties", connProps);
         LinkedHashMap<String, Object> properties = new LinkedHashMap<>();
@@ -74,6 +75,8 @@ public class ResourceHandlerExportMaskTest {
         config.put("privateKey", "synthetic-key-content");
         config.put("rawRedoClientKeyPassword", "synthetic-key-password");
         config.put("rawRedoServerCertificatePem", "public-cert-content");
+        config.put("sslKey", "synthetic-ssl-key-content");
+        config.put("sslCert", "public-ssl-cert-content");
         entity.setConfig(config);
         return entity;
     }
@@ -116,11 +119,29 @@ public class ResourceHandlerExportMaskTest {
     }
 
     @Test
+    void masksSslKeyAndKeepsPublicCertificate() {
+        String json = exportedConnectionJson(connectionWithRealUri(), true);
+        assertFalse(json.contains("\"sslKey\""));
+        assertFalse(json.contains("synthetic-ssl-key-content"));
+        assertTrue(json.contains("public-ssl-cert-content"));
+    }
+
+    @Test
+    void masksSslKeyWhenDefinitionIsUnavailable() {
+        String json = exportedConnectionJson(connectionWithRealUri(), true, null);
+        assertFalse(json.contains("\"sslKey\""));
+        assertFalse(json.contains("synthetic-ssl-key-content"));
+        assertTrue(json.contains("public-ssl-cert-content"));
+    }
+
+    @Test
     @DisplayName("保真：包里留着真实 uri —— 本地导出的包要能直接用")
     void keepsSecretsWhenMaskDisabled() {
         String json = exportedConnectionJson(connectionWithRealUri(), false);
         assertTrue(json.contains("synthetic-key-content"));
         assertTrue(json.contains("synthetic-key-password"));
+        assertTrue(json.contains("synthetic-ssl-key-content"));
+        assertTrue(json.contains("public-ssl-cert-content"));
         assertTrue(json.contains(REAL_URI),
                 "本地导出默认保真（ADR-0034 D1），凭据被抹掉的包搬到另一个环境就是不可用的：" + json);
     }

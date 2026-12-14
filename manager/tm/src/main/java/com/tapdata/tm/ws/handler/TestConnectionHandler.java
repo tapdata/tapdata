@@ -26,6 +26,8 @@ import com.tapdata.tm.ds.service.impl.DataSourceDefinitionService;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.utils.AES256Util;
 import com.tapdata.tm.utils.FunctionUtils;
@@ -51,6 +53,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
 @WebSocketMessageHandler(type = MessageType.TEST_CONNECTION)
@@ -223,15 +227,15 @@ public class TestConnectionHandler implements WebSocketHandler {
 			return;
 		}
 
-		handleData(agentId, context);
+		handleData(agentId, context, userDetail);
 	}
-		protected void handleData(String receiver, WebSocketContext context) {
+		protected void handleData(String receiver, WebSocketContext context, UserDetail userDetail) {
 			Map<String, Object> data = context.getMessageInfo().getData();
 			String database_type = MapUtils.getAsString(data, "database_type");
 			String database_uri = MapUtils.getAsString(data, "database_uri");
 			boolean containsDatabaseType = Arrays.asList("mongodb", "gridfs").contains(database_type);
 			if (containsDatabaseType && StringUtils.isNotBlank(database_uri)) {
-				sendMessage(receiver, context);
+				sendToAgent(receiver, context, userDetail);
 				return;
 			}
 			String id = MapUtils.getAsString(data, "id");
@@ -252,7 +256,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 						// 兼容老数据，充填mongodb uri
 						data.put("database_uri", connectionDto.getDatabase_uri());
 
-						sendMessage(receiver, context);
+						sendToAgent(receiver, context, userDetail);
 					} else {
 						if (StringUtils.isNotBlank(database_username) && StringUtils.isBlank(plain_password)) {
 							// 由于脱敏，如果是编辑，前端不会传回来密码，使用从中间库查出来的密码
@@ -266,7 +270,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 							constructURI(data);
 						}
 
-						sendMessage(receiver, context);
+						sendToAgent(receiver, context, userDetail);
 					}
 				} else {
 					data.put("status", "error");
@@ -337,11 +341,41 @@ public class TestConnectionHandler implements WebSocketHandler {
 		return str;
 	}
 
-	private void sendMessage(String receiver, WebSocketContext context){
+	private void sendToAgent(String receiver, WebSocketContext context, UserDetail userDetail) {
+		Map<String, Object> data = context.getMessageInfo().getData();
+		if (data.get("config") instanceof Map<?, ?> config && SSL_KEY_MASK.equals(config.get(SSL_KEY_CONFIG_PATH))) {
+			String id = MapUtils.getAsString(data, "id");
+			Field field = new Field();
+			field.put("config", 1);
+			field.put("encryptConfig", 1);
+			DataSourceConnectionDto saved = StringUtils.isBlank(id) ? null
+					: DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View,
+							() -> dataSourceService.findById(toObjectId(id), field, userDetail));
+			Object key = saved == null || saved.getConfig() == null ? null : saved.getConfig().get(SSL_KEY_CONFIG_PATH);
+			if (key == null) {
+				sendMessage(context.getSender(), context, testConnectErrorData(String.valueOf(id), "Stored SSL private key is unavailable"));
+				return;
+			}
+			// Only the agent payload needs the stored key. Keep it out of the original message.
+			Map<Object, Object> agentConfig = new LinkedHashMap<>(config);
+			agentConfig.put(SSL_KEY_CONFIG_PATH, key);
+			Map<String, Object> agentData = new LinkedHashMap<>(data);
+			agentData.put("config", agentConfig);
+			sendMessage(receiver, context, agentData);
+			return;
+		}
+		sendMessage(receiver, context);
+	}
+
+	private void sendMessage(String receiver, WebSocketContext context) {
+		sendMessage(receiver, context, context.getMessageInfo().getData());
+	}
+
+	private void sendMessage(String receiver, WebSocketContext context, Map<String, Object> data) {
 		MessageQueueDto messageQueueDto = new MessageQueueDto();
 		messageQueueDto.setSender(context.getSender());
 		messageQueueDto.setReceiver(receiver);
-		messageQueueDto.setData(context.getMessageInfo().getData());
+		messageQueueDto.setData(data);
 		messageQueueDto.setType(context.getMessageInfo().getType());
 		messageQueueService.sendMessage(messageQueueDto);
 	}

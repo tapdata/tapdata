@@ -104,6 +104,8 @@ import com.tapdata.tm.user.entity.User;
 import com.tapdata.tm.user.repository.UserRepository;
 import com.tapdata.tm.role.dto.RoleDto;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+
 @Service
 @Slf4j
 @Setter(onMethod_ = { @Autowired })
@@ -1728,7 +1730,8 @@ public class GroupInfoService extends BaseService<GroupInfoDto, GroupInfoEntity,
 
     /** Config paths whose old and new values must be masked in the import preview. */
     private static final Set<String> MASKED_DISPLAY_CONFIG_PATHS = Set.of(
-            "database_password", ResourceHandler.PRIVATE_KEY_CONFIG_PATH, ResourceHandler.RAW_REDO_KEY_PASSWORD_CONFIG_PATH
+            "database_password", ResourceHandler.PRIVATE_KEY_CONFIG_PATH, ResourceHandler.RAW_REDO_KEY_PASSWORD_CONFIG_PATH,
+            SSL_KEY_CONFIG_PATH
     );
 
     /** 需要智能 mask 的 URI 类 apiServerKey：MongoDB URI 只 mask 密码部分，其他 URI 全部 mask */
@@ -3025,7 +3028,7 @@ public class GroupInfoService extends BaseService<GroupInfoDto, GroupInfoEntity,
             // database_name / database_owner 额外带上：它们不是镜像密钥字段，但格式 3 的库名与
             // schema 保留要读目标那份。⚠ 漏掉任一个，对应的保留会静默失效——顶层取到 null，
             // 而 config 那份在 schema BFS 落空时也没有落点，两头都空却不报错。
-            String[] projection = Stream.concat(Stream.of("config", "database_name", "database_owner"),
+            String[] projection = Stream.concat(Stream.of("config", "encryptConfig", "database_name", "database_owner"),
                     ResourceHandler.MIRRORED_SECRET_FIELDS.stream()).toArray(String[]::new);
             DataSourceConnectionDto existing = dataSourceService.findById(conn.getId(), projection);
             if (existing == null) {

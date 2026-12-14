@@ -90,9 +90,6 @@ public class DataSourceRepository extends BaseRepository<DataSourceEntity, Objec
         applyUserDetail(query, userDetail);
         Update update = buildUpdateSet(entity, userDetail);
 
-        log.info("[importSave] after buildUpdateSet: entity.userId={}, update=$set keys={}",
-                entity.getUserId(), update.getUpdateObject().get("$set"));
-
         // 覆盖回原始 userId 和 createUser（buildUpdateSet 中 applyUserDetail 已将其改为 admin）
         // 先从 $setOnInsert 移除，再放入 $set，避免同一字段同时出现在两个操作符中导致 MongoDB 路径冲突
         Object setOnInsertObj = update.getUpdateObject().get("$setOnInsert");
@@ -109,8 +106,6 @@ public class DataSourceRepository extends BaseRepository<DataSourceEntity, Objec
             update.set("createUser", originalCreateUser);
             entity.setCreateUser(originalCreateUser);
         }
-
-        log.info("[importSave] final update object: {}", update.getUpdateObject());
 
         UpdateResult result = mongoOperations.updateFirst(query, update, entityInformation.getJavaType());
 

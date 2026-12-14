@@ -29,6 +29,8 @@ import org.springframework.data.mongodb.core.query.Query;
 import java.io.IOException;
 import java.util.*;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+
 /**
  * 资源处理器接口
  * 定义分组模块中各种资源类型的统一处理规范
@@ -468,6 +470,7 @@ public interface ResourceHandler {
         Set<String> paths = new HashSet<>();
         paths.add(PRIVATE_KEY_CONFIG_PATH);
         paths.add(RAW_REDO_KEY_PASSWORD_CONFIG_PATH);
+        paths.add(SSL_KEY_CONFIG_PATH);
         Map<String, String> pathToApiKey = buildConfigPathToApiKeyMap(definition);
         for (Map.Entry<String, String> entry : pathToApiKey.entrySet()) {
             if (SENSITIVE_API_KEYS.contains(entry.getValue())) {
@@ -486,12 +489,12 @@ public interface ResourceHandler {
      * 导出包里照样躺着明文 uri/password。
      *
      * {@code plain_password} / {@code database_password_1} 是同一个口令的别名；
-     * {@code database_name} / {@code database_type} 等不是凭据，不动。证书材料（{@code sslPass} 等）
+     * {@code database_name} / {@code database_type} 等不是凭据，不动。其他证书材料（{@code sslPass} 等）
      * 属 ADR 划出的「扩敏感字段集合是另一件事」，不在此列。
      */
     List<String> MIRRORED_SECRET_FIELDS = List.of(
             "database_host", "database_username", "database_port",
-            "database_uri", "database_password", "plain_password", "database_password_1");
+            "database_uri", "database_password", "plain_password", "database_password_1", SSL_KEY_CONFIG_PATH);
 
     /** 抹掉连接实体上的顶层凭据镜像（导出侧）。 */
     static void maskMirroredSecretFields(DataSourceEntity conn) {
@@ -505,6 +508,7 @@ public interface ResourceHandler {
         conn.setDatabase_password(null);
         conn.setPlain_password(null);
         conn.setDatabase_password_1(null);
+        conn.setSslKey(null);
     }
 
     /** 抹掉 metadata 里那份连接拷贝上的顶层凭据镜像（导出侧）。 */
@@ -520,6 +524,7 @@ public interface ResourceHandler {
         source.setDatabase_password(null);
         source.setPlain_password(null);
         source.setDatabase_password_1(null);
+        source.setSslKey(null);
     }
 
     private static void maskSensitiveConfigFields(DataSourceEntity conn,
@@ -1314,11 +1319,19 @@ public interface ResourceHandler {
         restoreMirroredField("database_password_1", incoming.getDatabase_password_1(),
                 existing.getDatabase_password_1(), incoming::setDatabase_password_1, preserved);
 
+        Map<String, Object> config = incoming.getConfig();
+        Object incomingSslKey = config == null ? null : config.get(SSL_KEY_CONFIG_PATH);
+        if (isPresent(existing.getSslKey()) && !isPresent(incoming.getSslKey())
+                && incomingSslKey instanceof String key && isPresent(key)) {
+            incoming.setSslKey(key);
+        }
+        restoreMirroredField(SSL_KEY_CONFIG_PATH, incoming.getSslKey(), existing.getSslKey(),
+                incoming::setSslKey, preserved);
+
         Map<String, Object> existingConfig = existing.getConfig();
         if (MapUtils.isEmpty(existingConfig)) {
             return preserved;
         }
-        Map<String, Object> config = incoming.getConfig();
         if (config == null) {
             config = new LinkedHashMap<>();
             incoming.setConfig(config);
@@ -1332,7 +1345,9 @@ public interface ResourceHandler {
                 continue;
             }
             setNestedValue(config, path, existingValue);
-            preserved.add(path);
+            if (!SSL_KEY_CONFIG_PATH.equals(path) || !preserved.contains(path)) {
+                preserved.add(path);
+            }
         }
         return preserved;
     }
