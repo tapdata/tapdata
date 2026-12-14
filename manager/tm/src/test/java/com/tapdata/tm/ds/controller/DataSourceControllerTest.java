@@ -56,7 +56,8 @@ class DataSourceControllerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"GET", "PATCH", "PATCH_BY_ID", "LIST", "FIND_ONE", "LIST_ALL", "PUT_BY_ID", "REPLACE"})
+    @ValueSource(strings = {"GET", "PATCH", "PATCH_BY_ID", "LIST", "FIND_ONE", "LIST_ALL",
+            "PUT_BY_ID", "REPLACE", "PUT", "COPY", "ADD", "ADD_WITH_ID", "UPSERT"})
     void masksSslKeyInConnectionEditResponses(String operation) {
         ObjectId id = new ObjectId();
         DataSourceConnectionDto connection = new DataSourceConnectionDto();
@@ -105,15 +106,44 @@ class DataSourceControllerTest {
                     }
                     yield controller.replaceById2(id.toHexString(), candidate).getData();
                 }
+                case "PUT" -> {
+                    when(dataSourceService.replaceOrInsert(candidate, userDetail)).thenReturn(connection);
+                    yield controller.put(candidate).getData();
+                }
+                case "COPY" -> {
+                    connection.setConfig(null);
+                    when(request.getRequestURI()).thenReturn("/api/Connections/" + id + "/copy");
+                    when(dataSourceService.dataPermissionFindById(eq(id), any())).thenReturn(() -> connection);
+                    helper.when(() -> DataPermissionHelper.checkOfQuery(any(), any(), any(), any(), any(), any(), any()))
+                            .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+                    when(dataSourceService.copy(userDetail, id.toHexString(), request.getRequestURI())).thenReturn(connection);
+                    yield controller.copy(id.toHexString(), request).getData();
+                }
+                case "ADD" -> {
+                    when(dataSourceService.add(candidate, userDetail)).thenReturn(connection);
+                    yield controller.add(candidate, null).getData();
+                }
+                case "ADD_WITH_ID" -> {
+                    when(dataSourceService.addWithSpecifiedId(candidate, userDetail)).thenReturn(connection);
+                    yield controller.add(candidate, id.toHexString()).getData();
+                }
+                case "UPSERT" -> {
+                    when(dataSourceService.upsertByWhere(any(), eq(candidate), eq(userDetail))).thenReturn(connection);
+                    yield controller.upsertByWhere("{}", candidate).getData();
+                }
                 default -> throw new AssertionError(operation);
             };
 
-            assertEquals("******", response.getConfig().get("sslKey"));
             assertNull(response.getSslKey());
             assertNull(response.getSslPass());
-            assertEquals("******", response.getConfig().get("sslPass"));
-            assertEquals("******", response.getConfig().get("sslKeyPassword"));
-            assertEquals("public-cert", response.getConfig().get("sslCert"));
+            if ("COPY".equals(operation)) {
+                assertNull(response.getConfig());
+            } else {
+                assertEquals("******", response.getConfig().get("sslKey"));
+                assertEquals("******", response.getConfig().get("sslPass"));
+                assertEquals("******", response.getConfig().get("sslKeyPassword"));
+                assertEquals("public-cert", response.getConfig().get("sslCert"));
+            }
         }
     }
 
@@ -136,6 +166,23 @@ class DataSourceControllerTest {
             assertEquals("synthetic-passphrase", response.getConfig().get("sslPass"));
             assertEquals("synthetic-passphrase", response.getSslPass());
         }
+    }
+
+    @Test
+    void preservesSslCredentialsInAccessCodePutResponse() {
+        DataSourceConnectionDto connection = new DataSourceConnectionDto();
+        connection.setSslKey("synthetic-key");
+        connection.setSslPass("synthetic-pass");
+        connection.setConfig(new HashMap<>(Map.of("sslKey", "synthetic-key", "sslPass", "synthetic-pass")));
+        when(userDetail.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+        when(dataSourceService.replaceOrInsert(connection, userDetail)).thenReturn(connection);
+
+        DataSourceConnectionDto response = controller.put(connection).getData();
+
+        assertEquals("synthetic-key", response.getSslKey());
+        assertEquals("synthetic-pass", response.getSslPass());
+        assertEquals("synthetic-key", response.getConfig().get("sslKey"));
+        assertEquals("synthetic-pass", response.getConfig().get("sslPass"));
     }
 
     @Nested
