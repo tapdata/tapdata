@@ -2873,13 +2873,9 @@ class DataSourceServiceImplTest {
             }
         }
 
-        @ParameterizedTest
-        @ValueSource(booleans = {true, false})
-        void writesUseExistingEncryptedFormatForAccessCodeOrIdlessPut(boolean accessCode) {
-            when(user.getAuthType()).thenReturn(accessCode ? AuthType.ACCESS_CODE.getValue() : AuthType.USERNAME_LOGIN.getValue());
-            if (!accessCode) {
-                updateDto.setId(null);
-            }
+        @Test
+        void accessCodePutWithIdUsesExistingEncryptedFormat() {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
             updateDto.setConfig(Map.of("sslKey", "synthetic-new-key", "host", "db.example.invalid"));
             doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
             doCallRealMethod().when(dataSourceRepository).decryptConfig(any(DataSourceEntity.class));
@@ -2900,6 +2896,51 @@ class DataSourceServiceImplTest {
             assertNotNull(written.getValue().getEncryptConfig());
             assertTrue(DSConfigUtil.decrypt(written.getValue().getEncryptConfig()).contains("synthetic-new-key"));
             assertEquals("synthetic-new-key", response.getConfig().get("sslKey"));
+        }
+
+        @Test
+        void replaceByIdPersistsConnectionConfigInEncryptedForm() {
+            updateDto.setConfig(Map.of("sslKey", "synthetic-restored-key", "sslKeyPassword", "synthetic-passphrase"));
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+
+            dataSourceService.replaceById(updateDto.getId(), updateDto, user);
+
+            ArgumentCaptor<DataSourceEntity> written = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceById(any(Query.class), written.capture(), eq(user));
+            assertNull(written.getValue().getConfig());
+            String config = DSConfigUtil.decrypt(written.getValue().getEncryptConfig());
+            assertTrue(config.contains("synthetic-restored-key"));
+            assertTrue(config.contains("synthetic-passphrase"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void eachIdlessPutInsertsAnIndependentEncryptedConnection(boolean accessCode) {
+            when(user.getAuthType()).thenReturn(accessCode ? AuthType.ACCESS_CODE.getValue() : AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setId(null);
+            updateDto.setConfig(Map.of("sslKey", "synthetic-new-key"));
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            doCallRealMethod().when(dataSourceRepository).decryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.insert(any(DataSourceEntity.class), eq(user))).thenAnswer(invocation -> {
+                DataSourceEntity entity = invocation.getArgument(0);
+                assertNull(entity.getId());
+                dataSourceRepository.encryptConfig(entity);
+                assertNull(entity.getConfig());
+                assertTrue(DSConfigUtil.decrypt(entity.getEncryptConfig()).contains("synthetic-new-key"));
+                entity.setId(new ObjectId());
+                return entity;
+            });
+
+            DataSourceConnectionDto first = dataSourceService.replaceOrInsert(updateDto, user);
+            DataSourceConnectionDto second = dataSourceService.replaceOrInsert(updateDto, user);
+
+            verify(dataSourceRepository, times(2)).insert(any(DataSourceEntity.class), eq(user));
+            verify(dataSourceRepository, never()).replaceOrInsert(any(Query.class), any(DataSourceEntity.class), eq(user));
+            assertNotNull(first.getId());
+            assertNotNull(second.getId());
+            assertNotEquals(first.getId(), second.getId());
+            assertEquals("synthetic-new-key", first.getConfig().get("sslKey"));
+            assertEquals("synthetic-new-key", second.getConfig().get("sslKey"));
         }
 
         @ParameterizedTest

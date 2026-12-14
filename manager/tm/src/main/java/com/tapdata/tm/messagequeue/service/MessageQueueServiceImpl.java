@@ -96,7 +96,7 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 					log.error("WebSocket send failure notification failed, sender: {}, errorType: {}",
 							messageDto.getSender(), notificationFailure.getClass().getSimpleName());
 				}
-				throw new BizException("SystemError");
+				throw new BizException("SystemError", e.getClass().getSimpleName());
 			}
 		} else if (StringUtils.isNotBlank(messageDto.getReceiver())){
 			log.info("SessionId not found, save message data to db, messageQueue: {}", logMessage);

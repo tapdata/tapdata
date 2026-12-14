@@ -52,7 +52,6 @@ import java.net.URLEncoder;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
@@ -239,7 +238,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 		}
 
 		if (Objects.nonNull(data.get("msg"))){
-			Map<String, Object> msg = testConnectErrorData(String.valueOf(data.get("id")), data.get("msg").toString());
+			Map<String, Object> msg = testConnectErrorData(connectionId == null ? null : connectionId.toHexString(), data.get("msg").toString());
 			context.getMessageInfo().setData(msg);
 
 			sendMessage(context.getSender(), context);
@@ -373,10 +372,11 @@ public class TestConnectionHandler implements WebSocketHandler {
 		field.put("encryptConfig", 1);
 		field.put(SSL_KEY_CONFIG_PATH, 1);
 		field.put(SSL_PASSPHRASE_CONFIG_PATH, 1);
+		String id = connectionId == null ? null : connectionId.toHexString();
 		DataSourceConnectionDto saved = connectionId == null ? null : findViewableConnection(connectionId, field, userDetail);
 		if (saved == null) {
 			sendMessage(context.getSender(), context,
-					testConnectErrorData(String.valueOf(data.get("id")), "Stored SSL credential is unavailable"));
+					testConnectErrorData(id, "Stored SSL credential is unavailable"));
 			return;
 		}
 
@@ -393,7 +393,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 				|| (restoreKey && key == null)
 				|| (restorePassphrase && passphrase == null)) {
 			sendMessage(context.getSender(), context,
-					testConnectErrorData(String.valueOf(data.get("id")), "Stored SSL credential is unavailable"));
+					testConnectErrorData(id, "Stored SSL credential is unavailable"));
 			return;
 		}
 
@@ -442,27 +442,16 @@ public class TestConnectionHandler implements WebSocketHandler {
 	}
 
 	private Map<String, Object> testConnectErrorData(String id, String failMessage) {
-		Map<String, Object> validate_details = Stream.of(new Object[][]{
-				{"status", "failed"},
-				{"show_msg", "Connection error"},
-				{"fail_message", failMessage},
-		}).collect(Collectors.toMap(data -> (String) data[0], data -> data[1]));
-
-		Map<String, Object> response_body = Stream.of(new Object[][]{
-				{"validate_details", Collections.singletonList(validate_details)}
-		}).collect(Collectors.toMap(data -> (String) data[0], data -> data[1]));
-
-		Map<String, Object> result = Stream.of(new Object[][]{
-				{"id", id},
-				{"response_body", response_body},
-				{"status", "invalid"},
-		}).collect(Collectors.toMap(data -> (String) data[0], data -> data[1]));
-
-		return Stream.of(new Object[][]{
-				{"type", "testConnectionResult"},
-				{"result", result},
-				{"status", "SUCCESS"},
-		}).collect(Collectors.toMap(data -> (String) data[0], data -> data[1]));
+		Map<String, Object> validateDetails = Map.of(
+				"status", "failed", "show_msg", "Connection error", "fail_message", failMessage);
+		Map<String, Object> responseBody = Map.of("validate_details", Collections.singletonList(validateDetails));
+		Map<String, Object> result = new LinkedHashMap<>();
+		if (id != null) {
+			result.put("id", id);
+		}
+		result.put("response_body", responseBody);
+		result.put("status", "invalid");
+		return Map.of("type", "testConnectionResult", "result", result, "status", "SUCCESS");
 	}
 
 	protected List<Worker> checkPriorityEngine(List<Worker> availableAgents,String priorityProcessId){

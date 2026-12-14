@@ -300,7 +300,42 @@ public class TestConnectionHandlerTest {
                 assertEquals("browser", message.getValue().getReceiver());
                 assertEquals("testConnectionResult", payload.get("type"));
                 Assertions.assertFalse(payload.containsKey("sslKey"));
+                assertEquals(targetId, ((Map<?, ?>) payload.get("result")).get("id"));
             }
+        }
+
+        @ParameterizedTest
+        @CsvSource({"false, true", "true, true", "false, false"})
+        void testErrorsForNewConnectionsOmitTheConnectionId(boolean temporaryId, boolean agentAvailable) throws Exception {
+            ObjectId userId = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(userId)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
+                    .thenReturn(agentAvailable ? agent : null);
+            Map<String, Object> data = new HashMap<>(Map.of(
+                    "database_type", "mongodb", "database_uri", "mongodb://localhost/test",
+                    "config", Map.of("uri", "mongodb://localhost/test", "sslKey", "******"),
+                    "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            if (temporaryId) {
+                data.put("id", Map.of());
+            }
+            messageInfo.setData(data);
+            WebSocketContext context = new WebSocketContext("session", "browser", userId.toHexString(), messageInfo);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+
+            handler.handleMessage(context);
+
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            assertEquals("browser", message.getValue().getReceiver());
+            Map<?, ?> payload = (Map<?, ?>) message.getValue().getData();
+            assertEquals("testConnectionResult", payload.get("type"));
+            Map<?, ?> result = (Map<?, ?>) payload.get("result");
+            assertEquals("invalid", result.get("status"));
+            Assertions.assertFalse(result.containsKey("id"));
         }
 
         @ParameterizedTest

@@ -749,12 +749,20 @@ public class DataSourceServiceImpl extends DataSourceService{
 
 
     @Override
+    public DataSourceConnectionDto replaceById(ObjectId id, DataSourceConnectionDto dto, UserDetail user) {
+        return replaceEncryptedConnection(Query.query(Criteria.where("_id").is(id)), dto, user);
+    }
+
+    @Override
     public DataSourceConnectionDto replaceOrInsert(DataSourceConnectionDto dto, UserDetail user) {
         ObjectId id = dto.getId();
         if (id == null) {
             requireUnmaskedConnectionCredentials(dto);
+            DataSourceEntity entity = repository.insert(convertToEntity(DataSourceEntity.class, dto), user);
+            repository.decryptConfig(entity);
+            return convertToDto(entity, DataSourceConnectionDto.class);
         }
-        if (id == null || isAccessCodeSession(user)) {
+        if (isAccessCodeSession(user)) {
             DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
             repository.encryptConfig(entity);
             Query query = Query.query(Criteria.where("_id").is(id));
@@ -786,10 +794,14 @@ public class DataSourceServiceImpl extends DataSourceService{
         dto.setDatabase_uri(restoreMaskedMongoUri(dto.getDatabase_uri(), existing.getDatabase_uri()));
         restoreSslMirrors(dto, existing);
 
-        DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
-        repository.encryptConfig(entity);
         Query query = Query.query(Criteria.where("_id").is(id));
         repository.applyUserDetail(query, user);
+        return replaceEncryptedConnection(query, dto, user);
+    }
+
+    private DataSourceConnectionDto replaceEncryptedConnection(Query query, DataSourceConnectionDto dto, UserDetail user) {
+        DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
+        repository.encryptConfig(entity);
         return convertToDto(repository.replaceById(query, entity, user), DataSourceConnectionDto.class);
     }
 
