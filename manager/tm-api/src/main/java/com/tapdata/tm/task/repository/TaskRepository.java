@@ -75,11 +75,18 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
 //        }
 
         for (Field field : files) {
-            if ("$jacocoData".equals(field.getName())) {
+            if ("$jacocoData".equals(field.getName()) || "resetShareCacheTimestamps".equals(field.getName())) {
                 continue;
             }
             //控制其他的方法修改任务状态。状态流转需要同意控制
             if ("status".equals(field.getName())) {
+                continue;
+            }
+            if (entity.isResetShareCacheTimestamps() && switch (field.getName()) {
+                case "snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp" -> true;
+                default -> false;
+            }) {
+                update.unset(field.getName());
                 continue;
             }
             Object value = ReflectionUtils.getField(field, entity);
@@ -101,7 +108,7 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         Update update = new Update();
         Field[] files = ReflectionUtils.getAllDeclaredFields(TaskEntity.class);
         for (Field field : files) {
-            if (field.getName().equals("id")) {
+            if (field.getName().equals("id") || field.getName().equals("resetShareCacheTimestamps")) {
                 continue;
             }
             //控制其他的方法修改任务状态。状态流转需要同意控制

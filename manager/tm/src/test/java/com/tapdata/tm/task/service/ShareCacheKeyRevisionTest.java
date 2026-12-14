@@ -4,8 +4,12 @@ import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.externalStorage.service.ExternalStorageService;
+import com.tapdata.tm.task.entity.TaskEntity;
+import com.tapdata.tm.task.repository.TaskRepository;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.BeanUtils;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -34,6 +38,7 @@ class ShareCacheKeyRevisionTest {
                 "SNAPSHOT_ORDER_LIST", "old-progress", "other", "keep")));
         editedTask.setSnapshotDoneAt(100L);
         editedTask.setCurrentEventTimestamp(200L);
+        editedTask.setNodeCurrentEventTimestamp(Map.of("source", 200L));
         var previous = node("id", "revision-1");
         var current = node("payload", null);
         when(service.getCacheNode(same(oldTask))).thenReturn(previous);
@@ -47,6 +52,14 @@ class ShareCacheKeyRevisionTest {
         assertEquals(Map.of("other", "keep"), editedTask.getAttrs());
         assertNull(editedTask.getSnapshotDoneAt());
         assertNull(editedTask.getCurrentEventTimestamp());
+        assertNull(editedTask.getNodeCurrentEventTimestamp());
+        Document rotatedUpdate = mongoUpdate(editedTask);
+        var unsets = rotatedUpdate.get("$unset", Document.class);
+        assertEquals(java.util.Set.of("snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp"),
+                unsets.keySet());
+        var sets = rotatedUpdate.get("$set", Document.class);
+        assertEquals(Map.of("other", "keep"), sets.get("attrs"));
+        assertFalse(sets.containsKey("resetShareCacheTimestamps"));
 
         previous.setCacheKeys("payload");
         previous.setCacheKeyRevision(revision);
@@ -56,16 +69,31 @@ class ShareCacheKeyRevisionTest {
         assertEquals(revision, current.getCacheKeyRevision());
         assertTrue(editedTask.getAttrs().containsKey("syncProgress"));
 
+        editedTask.setSnapshotDoneAt(300L);
+        editedTask.setCurrentEventTimestamp(400L);
+        editedTask.setNodeCurrentEventTimestamp(Map.of("source", 400L));
         current.setExternalStorageId(null);
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         assertEquals(revision, current.getCacheKeyRevision());
         assertTrue(editedTask.getAttrs().containsKey("syncProgress"));
+
+        var unchangedUpdate = mongoUpdate(editedTask);
+        assertFalse(unchangedUpdate.containsKey("$unset"));
+        assertEquals(300L, unchangedUpdate.get("$set", Document.class).get("snapshotDoneAt"));
+        assertEquals(400L, unchangedUpdate.get("$set", Document.class).get("currentEventTimestamp"));
+        assertEquals(Map.of("source", 400L), unchangedUpdate.get("$set", Document.class).get("nodeCurrentEventTimestamp"));
 
         current.setCacheKeys("id");
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         assertNotEquals("revision-1", current.getCacheKeyRevision());
         assertNotEquals(revision, current.getCacheKeyRevision());
         assertFalse(editedTask.getAttrs().containsKey("syncProgress"));
+    }
+
+    private static Document mongoUpdate(TaskDto dto) {
+        var entity = new TaskEntity();
+        BeanUtils.copyProperties(dto, entity);
+        return mock(TaskRepository.class, CALLS_REAL_METHODS).buildUpdateSet(entity).getUpdateObject();
     }
 
     private static CacheNode node(String keys, String revision) {

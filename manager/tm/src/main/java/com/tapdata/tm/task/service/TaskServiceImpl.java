@@ -1012,6 +1012,7 @@ public class TaskServiceImpl extends TaskService{
 
 
     void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
+        task.setResetShareCacheTimestamps(false);
         if (!Boolean.TRUE.equals(task.getShareCache())
                 || !(getCacheNode(task) instanceof CacheNode current)
                 || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
@@ -1041,8 +1042,10 @@ public class TaskServiceImpl extends TaskService{
         attrs.remove(SYNC_PROGRESS);
         attrs.remove("SNAPSHOT_ORDER_LIST");
         task.setAttrs(attrs);
+        task.setResetShareCacheTimestamps(true);
         task.setSnapshotDoneAt(null);
         task.setCurrentEventTimestamp(null);
+        task.setNodeCurrentEventTimestamp(null);
     }
 
     private ExternalStorageDto resolveShareCacheStorage(String storageId) {
