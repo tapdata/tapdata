@@ -1,5 +1,7 @@
 package com.tapdata.cache;
 
+import com.hazelcast.config.Config;
+import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 import com.mongodb.client.*;
@@ -52,14 +54,6 @@ class CacheInvalidationServiceTest {
 
     @Test
     void revisionPublicationReachesAnIndependentClusterOnPoll() {
-        HazelcastInstance consumerCluster = mock(HazelcastInstance.class);
-        IMap<String, String> publisherGenerations = mock(IMap.class);
-        IMap<String, String> consumerGenerations = mock(IMap.class);
-        String mapName = CacheUtil.CACHE_NAME_PREFIX + "generation";
-        when(hazelcastInstance.<String, String>getMap(mapName)).thenReturn(publisherGenerations);
-        when(consumerCluster.<String, String>getMap(mapName)).thenReturn(consumerGenerations);
-        when(publisherGenerations.tryLock("cache")).thenReturn(true);
-        when(consumerGenerations.tryLock("cache")).thenReturn(true);
         FindIterable<Document> revisionQuery = mock(FindIterable.class);
         MongoCursor<Document> cursor = mock(MongoCursor.class);
         when(mongoCollection.find()).thenReturn(revisionQuery);
@@ -67,14 +61,35 @@ class CacheInvalidationServiceTest {
         when(cursor.hasNext()).thenReturn(true, false);
         when(cursor.next()).thenReturn(new Document("_id", "cache").append("revision", "new"));
 
-        service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
-        var consumer = new CacheInvalidationService(consumerCluster, mongoClient, "testDB", "reader");
-        service.publishCacheKeyRevision("cache", "new");
-        verify(mongoCollection).updateOne(any(Bson.class), any(Bson.class), any(com.mongodb.client.model.UpdateOptions.class));
-        verify(publisherGenerations).put("cache", "key-revision:new");
-        verify(consumerGenerations, never()).put(anyString(), anyString());
-        consumer.refreshCacheKeyRevisions();
-        verify(consumerGenerations).put("cache", "key-revision:new");
+        HazelcastInstance writer = newIsolatedCluster();
+        HazelcastInstance reader = null;
+        try {
+            reader = newIsolatedCluster();
+            String mapName = CacheUtil.CACHE_NAME_PREFIX + "generation";
+            IMap<String, String> publisherGenerations = writer.getMap(mapName);
+            IMap<String, String> consumerGenerations = reader.getMap(mapName);
+            consumerGenerations.put("cache", "active:old");
+            service = new CacheInvalidationService(writer, mongoClient, "testDB", "writer");
+            var consumer = new CacheInvalidationService(reader, mongoClient, "testDB", "reader");
+            service.publishCacheKeyRevision("cache", "new");
+            verify(mongoCollection).updateOne(any(Bson.class), any(Bson.class), any(com.mongodb.client.model.UpdateOptions.class));
+            assertEquals("key-revision:new", publisherGenerations.get("cache"));
+            assertEquals("active:old", consumerGenerations.get("cache"));
+            consumer.refreshCacheKeyRevisions();
+            assertEquals("key-revision:new", consumerGenerations.get("cache"));
+        } finally {
+            if (reader != null) reader.shutdown();
+            writer.shutdown();
+        }
+    }
+
+    private static HazelcastInstance newIsolatedCluster() {
+        Config config = new Config().setClusterName("cache-revision-" + UUID.randomUUID());
+        var join = config.getNetworkConfig().getJoin();
+        join.getAutoDetectionConfig().setEnabled(false);
+        join.getMulticastConfig().setEnabled(false);
+        config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+        return Hazelcast.newHazelcastInstance(config);
     }
 
     @Nested
