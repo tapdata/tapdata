@@ -6,7 +6,7 @@ import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
-import com.tapdata.tm.task.entity.TaskCollectionObj;
+import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -128,7 +128,7 @@ class FileSchemaRefreshStoreIT {
         task.setTransformUuid("1001");
         assertThat(store.beginOrdinaryTransform(task, "1002")).isTrue();
         mongo.updateFirst(query(where("_id").is(task.getId())), update("editVersion", "edit-2"),
-                TaskCollectionObj.class);
+                TaskEntity.class);
         store.publishOrdinary(task.getId(), "1002", () -> setFields(task.getId(), "wrong"));
         assertThat(fields(task.getId())).isEqualTo("saved");
     }
@@ -174,7 +174,7 @@ class FileSchemaRefreshStoreIT {
         task.setId(new ObjectId());
         task.setEditVersion("edit-1");
         mongo.insert(new Document("_id", task.getId()).append("editVersion", "edit-1"),
-                mongo.getCollectionName(TaskCollectionObj.class));
+                mongo.getCollectionName(TaskEntity.class));
         mongo.insert(new Document("_id", task.getId()).append("field", "old"), "TestNodeModel");
         return task;
     }
