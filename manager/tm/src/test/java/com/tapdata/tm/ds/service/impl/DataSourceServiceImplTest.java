@@ -2839,6 +2839,106 @@ class DataSourceServiceImplTest {
                     .contains("mongodb://tap:synthetic%40value@new.example/db"));
         }
 
+        @ParameterizedTest
+        @CsvSource({"add, config", "specified, top", "insert, config", "noId, top"})
+        void creationRejectsMaskedMongoUri(String operation, String location) {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setDatabase_type("mongodb");
+            if ("config".equals(location)) {
+                updateDto.setConfig(new HashMap<>(Map.of("uri", "mongodb://tap:******@localhost/db")));
+            } else {
+                updateDto.setDatabase_uri("mongodb://tap:*********@localhost/db");
+            }
+            doNothing().when(dataSourceService).beforeSave(updateDto, user);
+            doThrow(new IllegalStateException("would persist the MongoDB placeholder")).when(dataSourceService).save(updateDto, user);
+            when(dataSourceRepository.insert(any(DataSourceEntity.class), eq(user)))
+                    .thenThrow(new IllegalStateException("would persist the MongoDB placeholder"));
+            when(dataSourceRepository.replaceOrInsert(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenThrow(new IllegalStateException("would persist the MongoDB placeholder"));
+            if ("noId".equals(operation)) {
+                updateDto.setId(null);
+            }
+            try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                permissions.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                        .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(5)).get());
+                BizException error = assertThrows(BizException.class, () -> {
+                    switch (operation) {
+                        case "add" -> dataSourceService.add(updateDto, user);
+                        case "specified" -> dataSourceService.addWithSpecifiedId(updateDto, user);
+                        default -> dataSourceService.replaceOrInsert(updateDto, user);
+                    }
+                });
+                assertEquals("Datasource.IllegalUserNameOrPasswd", error.getErrorCode());
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void writesUseExistingEncryptedFormatForAccessCodeOrIdlessPut(boolean accessCode) {
+            when(user.getAuthType()).thenReturn(accessCode ? AuthType.ACCESS_CODE.getValue() : AuthType.USERNAME_LOGIN.getValue());
+            if (!accessCode) {
+                updateDto.setId(null);
+            }
+            updateDto.setConfig(Map.of("sslKey", "synthetic-new-key", "host", "db.example.invalid"));
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            doCallRealMethod().when(dataSourceRepository).decryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.replaceOrInsert(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenAnswer(invocation -> {
+                        DataSourceEntity write = invocation.getArgument(1);
+                        DataSourceEntity loaded = new DataSourceEntity();
+                        loaded.setEncryptConfig(write.getEncryptConfig());
+                        dataSourceRepository.decryptConfig(loaded);
+                        return loaded;
+                    });
+
+            DataSourceConnectionDto response = dataSourceService.replaceOrInsert(updateDto, user);
+
+            ArgumentCaptor<DataSourceEntity> written = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceOrInsert(any(Query.class), written.capture(), eq(user));
+            assertNull(written.getValue().getConfig());
+            assertNotNull(written.getValue().getEncryptConfig());
+            assertTrue(DSConfigUtil.decrypt(written.getValue().getEncryptConfig()).contains("synthetic-new-key"));
+            assertEquals("synthetic-new-key", response.getConfig().get("sslKey"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void sslMirrorOnlyUpdateSynchronizesExistingConfig(boolean patch) {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setSslKey("new-key");
+            updateDto.setSslPass("new-passphrase");
+            oldConnection.setSslKey("old-key");
+            oldConnection.setSslPass("old-passphrase");
+            oldConnection.setConfig(Map.of("sslKey", "old-key", "sslPass", "old-passphrase", "host", "db.example.invalid"));
+            doReturn(false).when(dataSourceService).checkRepeatNameBool(user, updateDto.getName(), updateDto.getId());
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.replaceById(any(Query.class), any(DataSourceEntity.class), eq(user)))
+                    .thenReturn(new DataSourceEntity());
+
+            if (patch) {
+                dataSourceService.updateCheck(user, updateDto);
+                assertNotNull(updateDto.getConfig());
+                assertEquals("new-key", updateDto.getConfig().get("sslKey"));
+                assertEquals("new-passphrase", updateDto.getConfig().get("sslPass"));
+                assertEquals("db.example.invalid", updateDto.getConfig().get("host"));
+            } else {
+                try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+                    permissions.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
+                            .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(5)).get());
+                    dataSourceService.replaceOrInsert(updateDto, user);
+                }
+                ArgumentCaptor<DataSourceEntity> written = ArgumentCaptor.forClass(DataSourceEntity.class);
+                verify(dataSourceRepository).replaceById(any(Query.class), written.capture(), eq(user));
+                String config = DSConfigUtil.decrypt(written.getValue().getEncryptConfig());
+                assertTrue(config.contains("new-key"));
+                assertTrue(config.contains("new-passphrase"));
+                assertTrue(config.contains("db.example.invalid"));
+            }
+            assertEquals("old-key", oldConnection.getConfig().get("sslKey"));
+        }
+
         @Test
         void frontendRootPutForMissingIdInsertsWithoutReplacingAConnection() {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());

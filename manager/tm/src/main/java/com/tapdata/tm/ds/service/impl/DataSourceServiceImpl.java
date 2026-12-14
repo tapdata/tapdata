@@ -221,7 +221,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     public DataSourceConnectionDto add(DataSourceConnectionDto connectionDto, UserDetail userDetail) {
-        requireUnmaskedSslCredentials(connectionDto);
+        requireUnmaskedConnectionCredentials(connectionDto);
         Boolean submit = connectionDto.getSubmit();
         connectionDto.setLastUpdAt(new Date());
         checkMongoUri(connectionDto);
@@ -240,7 +240,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     public DataSourceConnectionDto addWithSpecifiedId(DataSourceConnectionDto connectionDto, UserDetail userDetail) {
-        requireUnmaskedSslCredentials(connectionDto);
+        requireUnmaskedConnectionCredentials(connectionDto);
         Boolean submit = connectionDto.getSubmit();
         connectionDto.setLastUpdAt(new Date());
 
@@ -673,6 +673,8 @@ public class DataSourceServiceImpl extends DataSourceService{
             }
 
             restoreMongoConfigUri(config, storedConfig);
+        } else {
+            updateDto.setConfig(copyConfigWithChangedSslMirrors(updateDto, connectionDto));
         }
 
         restoreSslMirrors(updateDto, connectionDto);
@@ -749,12 +751,14 @@ public class DataSourceServiceImpl extends DataSourceService{
     @Override
     public DataSourceConnectionDto replaceOrInsert(DataSourceConnectionDto dto, UserDetail user) {
         ObjectId id = dto.getId();
-        if (isAccessCodeSession(user)) {
-            return super.replaceOrInsert(dto, user);
-        }
         if (id == null) {
-            requireUnmaskedSslCredentials(dto);
-            return super.replaceOrInsert(dto, user);
+            requireUnmaskedConnectionCredentials(dto);
+        }
+        if (id == null || isAccessCodeSession(user)) {
+            DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
+            repository.encryptConfig(entity);
+            Query query = Query.query(Criteria.where("_id").is(id));
+            return convertToDto(repository.replaceOrInsert(query, entity, user), DataSourceConnectionDto.class);
         }
         return DataPermissionHelper.check(user, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.Edit,
                 DataPermissionMenuEnums.Connections.getDataType(), id.toHexString(),
@@ -770,7 +774,8 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         Map<String, Object> submitted = dto.getConfig();
         if (submitted == null) {
-            dto.setConfig(existing.getConfig());
+            Map<String, Object> updatedConfig = copyConfigWithChangedSslMirrors(dto, existing);
+            dto.setConfig(updatedConfig == null ? existing.getConfig() : updatedConfig);
         } else {
             Map<String, Object> config = new LinkedHashMap<>(submitted);
             synchronizeSubmittedSslMirrors(config, dto, existing);
@@ -792,14 +797,15 @@ public class DataSourceServiceImpl extends DataSourceService{
         if (repository.existsById(dto.getId())) {
             throw new BizException("Datasource.NotFound");
         }
-        requireUnmaskedSslCredentials(dto);
+        requireUnmaskedConnectionCredentials(dto);
         // Insert only: a connection created concurrently must not be overwritten.
         DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
         return convertToDto(repository.insert(entity, user), DataSourceConnectionDto.class);
     }
 
-    private static void requireUnmaskedSslCredentials(DataSourceConnectionDto connection) {
+    private static void requireUnmaskedConnectionCredentials(DataSourceConnectionDto connection) {
         requireUnmaskedSslValues(connection.getSslKey(), connection.getSslPass(), connection.getConfig());
+        requireUnmaskedMongoUris(connection.getDatabase_uri(), connection.getConfig());
     }
 
     private static void requireUnmaskedSslValues(Object key, Object passphrase, Map<?, ?> config) {
@@ -812,8 +818,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     @Override
     public DataSourceConnectionDto upsertByWhere(Where where, DataSourceConnectionDto dto, UserDetail user) {
         if (!isAccessCodeSession(user)) {
-            requireUnmaskedSslCredentials(dto);
-            requireUnmaskedMongoUris(dto.getDatabase_uri(), dto.getConfig());
+            requireUnmaskedConnectionCredentials(dto);
         }
         return super.upsertByWhere(where, dto, user);
     }
@@ -875,6 +880,20 @@ public class DataSourceServiceImpl extends DataSourceService{
             Object old = storedConfig == null ? null : storedConfig.get("uri");
             config.put("uri", restoreMaskedMongoUri(submittedUri, old instanceof String uri ? uri : null));
         }
+    }
+
+    private static Map<String, Object> copyConfigWithChangedSslMirrors(DataSourceConnectionDto submitted,
+                                                                       DataSourceConnectionDto stored) {
+        Map<String, Object> config = stored.getConfig();
+        if (config == null || !((config.containsKey(SSL_KEY_CONFIG_PATH)
+                && isExplicitSslMirrorChange(submitted.getSslKey(), stored.getSslKey()))
+                || (config.containsKey(SSL_PASSPHRASE_CONFIG_PATH)
+                && isExplicitSslMirrorChange(submitted.getSslPass(), stored.getSslPass())))) {
+            return null;
+        }
+        Map<String, Object> updated = new LinkedHashMap<>(config);
+        synchronizeSubmittedSslMirrors(updated, submitted, stored);
+        return updated;
     }
 
     private static void synchronizeSubmittedSslMirrors(Map<String, Object> config,
