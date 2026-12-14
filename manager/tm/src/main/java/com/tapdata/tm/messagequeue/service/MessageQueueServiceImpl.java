@@ -109,11 +109,16 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 	}
 
 	private static String describeForLog(MessageQueueDto message) {
-		if (message.getData() instanceof Map<?, ?> data && data.get("config") instanceof Map<?, ?> config
-				&& SSL_SECRET_CONFIG_PATHS.stream().anyMatch(config::containsKey)) {
+		if (message.getData() instanceof Map<?, ?> data
+				&& (containsSslCredentials(data)
+				|| (data.get("config") instanceof Map<?, ?> config && containsSslCredentials(config)))) {
 			return "type=" + message.getType() + ", sender=" + message.getSender() + ", receiver=" + message.getReceiver();
 		}
 		return JsonUtil.toJson(message);
+	}
+
+	private static boolean containsSslCredentials(Map<?, ?> fields) {
+		return SSL_SECRET_CONFIG_PATHS.stream().anyMatch(fields::containsKey);
 	}
 
 	public void sendPipeMessage(Map<String, Object> map, String sender, String receiver) {

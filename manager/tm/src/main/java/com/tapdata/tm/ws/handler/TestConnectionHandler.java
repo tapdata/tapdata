@@ -53,7 +53,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
@@ -125,6 +127,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 		if (webSocketAudit != null) {
 			webSocketAudit.testRequested(AuditAction.DATASOURCE_TEST, userDetail, data);
 		}
+		String id = MapUtils.getAsString(data, "id");
+		ObjectId connectionId = toObjectId(id);
+		if (StringUtils.isNotBlank(id) && connectionId == null) {
+			sendMessage(context.getSender(), context, testConnectErrorData(id, "Invalid connection ID"));
+			return;
+		}
 		if (config != null) {
 			String database_type = (String)data.get("database_type");
 			if (StringUtils.isBlank(database_type)) {
@@ -138,9 +146,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 			assert config1 != null;
 			String uri = config1.getString("uri");
 			if (StringUtils.isNotBlank(database_type) && database_type.toLowerCase(Locale.ROOT).contains("mongo") && StringUtils.isNotBlank(uri)) {
-				if (uri.contains(MASK_PWD) && data.get("id") instanceof String) {
-					Object id = data.get("id");
-					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(toObjectId(id.toString()));
+				if (uri.contains(MASK_PWD) && connectionId != null) {
+					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(connectionId);
 					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
 					if (dataSourceConfig.containsKey("uri") && dataSourceConfig.get("uri") instanceof String) {
 						Object uriFormDataSource = dataSourceConfig.get("uri");
@@ -160,9 +167,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 					}
 				}
 			} else {
-				Object id = data.get("id");
-				if (id instanceof String) {
-					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(toObjectId(id.toString()));
+				if (connectionId != null) {
+					DataSourceConnectionDto dataSourceConnectionDto = dataSourceService.findById(connectionId);
 					dataSourceService.generatePasswordTag(dataSourceConnectionDto, userDetail);
 					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
 					if (CollectionUtils.isNotEmpty(dataSourceConnectionDto.getPasswordTag())) {
@@ -228,24 +234,23 @@ public class TestConnectionHandler implements WebSocketHandler {
 			return;
 		}
 
-		handleData(agentId, context, userDetail);
+		handleData(agentId, context, userDetail, connectionId);
 	}
-		protected void handleData(String receiver, WebSocketContext context, UserDetail userDetail) {
+		protected void handleData(String receiver, WebSocketContext context, UserDetail userDetail, ObjectId connectionId) {
 			Map<String, Object> data = context.getMessageInfo().getData();
 			String database_type = MapUtils.getAsString(data, "database_type");
 			String database_uri = MapUtils.getAsString(data, "database_uri");
 			boolean containsDatabaseType = Arrays.asList("mongodb", "gridfs").contains(database_type);
 			if (containsDatabaseType && StringUtils.isNotBlank(database_uri)) {
-				sendToAgent(receiver, context, userDetail);
+				sendToAgent(receiver, context, userDetail, connectionId);
 				return;
 			}
-			String id = MapUtils.getAsString(data, "id");
 			Field field = new Field();
 			field.put("database_password", 1);
 			field.put("database_uri", 1);
 			field.put("database_username", 1);
-			if (StringUtils.isNotBlank(id)) {
-				DataSourceConnectionDto connectionDto = dataSourceService.findById(new ObjectId(id), field);
+			if (connectionId != null) {
+				DataSourceConnectionDto connectionDto = dataSourceService.findById(connectionId, field);
 				if (connectionDto != null) {
 					Boolean justTest = MapUtils.getAsBoolean(data, "justTest");
 					String database_username = MapUtils.getAsString(data, "database_username");
@@ -257,7 +262,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 						// 兼容老数据，充填mongodb uri
 						data.put("database_uri", connectionDto.getDatabase_uri());
 
-						sendToAgent(receiver, context, userDetail);
+						sendToAgent(receiver, context, userDetail, connectionId);
 					} else {
 						if (StringUtils.isNotBlank(database_username) && StringUtils.isBlank(plain_password)) {
 							// 由于脱敏，如果是编辑，前端不会传回来密码，使用从中间库查出来的密码
@@ -271,7 +276,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 							constructURI(data);
 						}
 
-						sendToAgent(receiver, context, userDetail);
+						sendToAgent(receiver, context, userDetail, connectionId);
 					}
 				} else {
 					data.put("status", "error");
@@ -293,7 +298,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 				}
 
 				log.info("Handler message start, sessionId: {}, receiver: {}", context.getSessionId(), receiver);
-				sendMessage(receiver, context);
+				sendToAgent(receiver, context, userDetail, connectionId);
 				log.info("Handler message end,sessionId: {}", context.getSessionId());
 			}
 
@@ -342,32 +347,55 @@ public class TestConnectionHandler implements WebSocketHandler {
 		return str;
 	}
 
-	private void sendToAgent(String receiver, WebSocketContext context, UserDetail userDetail) {
+	private void sendToAgent(String receiver, WebSocketContext context, UserDetail userDetail, ObjectId connectionId) {
 		Map<String, Object> data = context.getMessageInfo().getData();
-		if (data.get("config") instanceof Map<?, ?> config
-				&& SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)))) {
-			String id = MapUtils.getAsString(data, "id");
-			Field field = new Field();
-			field.put("config", 1);
-			field.put("encryptConfig", 1);
-			DataSourceConnectionDto saved = StringUtils.isBlank(id) ? null
-					: DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View,
-							() -> dataSourceService.findById(toObjectId(id), field, userDetail));
-			Map<String, Object> storedConfig = saved == null ? null : saved.getConfig();
-			if (storedConfig == null || SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
-					path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null)) {
-				sendMessage(context.getSender(), context, testConnectErrorData(String.valueOf(id), "Stored SSL credential is unavailable"));
-				return;
-			}
-			// Only the agent payload needs the stored key. Keep it out of the original message.
-			Map<Object, Object> agentConfig = new LinkedHashMap<>(config);
-			restoreSslSecrets(agentConfig, storedConfig, SSL_SECRET_CONFIG_PATHS);
-			Map<String, Object> agentData = new LinkedHashMap<>(data);
-			agentData.put("config", agentConfig);
-			sendMessage(receiver, context, agentData);
+		Map<?, ?> config = data.get("config") instanceof Map<?, ?> fields ? fields : Collections.emptyMap();
+		boolean maskedConfig = SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)));
+		boolean editTest = Boolean.TRUE.equals(data.get("editTest")) && connectionId != null;
+		boolean restoreKey = shouldRestoreSslMirror(data, config, SSL_KEY_CONFIG_PATH, editTest);
+		boolean restorePassphrase = shouldRestoreSslMirror(data, config, SSL_PASSPHRASE_CONFIG_PATH, editTest);
+		if (!maskedConfig && !restoreKey && !restorePassphrase) {
+			sendMessage(receiver, context);
 			return;
 		}
-		sendMessage(receiver, context);
+
+		Field field = new Field();
+		field.put("config", 1);
+		field.put("encryptConfig", 1);
+		field.put(SSL_KEY_CONFIG_PATH, 1);
+		field.put(SSL_PASSPHRASE_CONFIG_PATH, 1);
+		DataSourceConnectionDto saved = connectionId == null ? null
+				: DataPermissionMenuEnums.Connections.checkAndSetFilter(userDetail, DataPermissionActionEnums.View,
+						() -> dataSourceService.findById(connectionId, field, userDetail));
+		Map<String, Object> storedConfig = saved == null || saved.getConfig() == null
+				? Collections.emptyMap() : saved.getConfig();
+		if (saved == null || (maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
+				path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null))
+				|| (SSL_KEY_MASK.equals(data.get(SSL_KEY_CONFIG_PATH)) && saved.getSslKey() == null)
+				|| (SSL_KEY_MASK.equals(data.get(SSL_PASSPHRASE_CONFIG_PATH)) && saved.getSslPass() == null)) {
+			sendMessage(context.getSender(), context,
+					testConnectErrorData(String.valueOf(data.get("id")), "Stored SSL credential is unavailable"));
+			return;
+		}
+
+		// Only the agent payload needs the stored credentials.
+		Map<String, Object> agentData = new LinkedHashMap<>(data);
+		if (maskedConfig) {
+			Map<Object, Object> agentConfig = new LinkedHashMap<>(config);
+			restoreSslSecrets(agentConfig, storedConfig, SSL_SECRET_CONFIG_PATHS);
+			agentData.put("config", agentConfig);
+		}
+		if (restoreKey && saved.getSslKey() != null) {
+			agentData.put(SSL_KEY_CONFIG_PATH, saved.getSslKey());
+		}
+		if (restorePassphrase && saved.getSslPass() != null) {
+			agentData.put(SSL_PASSPHRASE_CONFIG_PATH, saved.getSslPass());
+		}
+		sendMessage(receiver, context, agentData);
+	}
+
+	private static boolean shouldRestoreSslMirror(Map<String, Object> data, Map<?, ?> config, String path, boolean editTest) {
+		return SSL_KEY_MASK.equals(data.get(path)) || (editTest && data.get(path) == null && config.get(path) == null);
 	}
 
 	private void sendMessage(String receiver, WebSocketContext context) {
