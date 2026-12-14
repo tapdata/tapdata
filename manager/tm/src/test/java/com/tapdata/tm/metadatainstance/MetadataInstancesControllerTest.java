@@ -1,6 +1,28 @@
 package com.tapdata.tm.metadatainstance;
 
+import com.tapdata.tm.accessToken.dto.AuthType;
+import com.tapdata.tm.base.dto.Page;
+import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.schema.bean.SourceDto;
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.metadatainstance.controller.MetadataInstancesController;
+import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
+import com.tapdata.tm.metadatainstance.vo.MetadataInstancesVo;
+import com.tapdata.tm.metadatainstance.vo.SourceVo;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.List;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 import io.tapdata.entity.schema.type.TapBinary;
 import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapString;
@@ -16,6 +38,88 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("Class MetadataInstancesController Test")
 public class MetadataInstancesControllerTest {
+
+    @ParameterizedTest
+    @CsvSource({"list,false", "byId,false", "findOne,false", "list,true", "byId,true", "findOne,true"})
+    void onlyBrowserMetadataResponsesRemoveConnectionCredentials(String route, boolean accessCode) {
+        MetadataInstancesController controller = spy(new MetadataInstancesController());
+        MetadataInstancesService service = mock(MetadataInstancesService.class);
+        UserDetail user = mock(UserDetail.class);
+        ReflectionTestUtils.setField(controller, "metadataInstancesService", service);
+        doReturn(user).when(controller).getLoginUser();
+        when(user.getAuthType()).thenReturn((accessCode ? AuthType.ACCESS_CODE : AuthType.USERNAME_LOGIN).getValue());
+        MetadataInstancesDto metadata = new MetadataInstancesDto();
+        SourceDto source = new SourceDto();
+        source.setId(new ObjectId());
+        source.setDatabase_host("db.example.invalid");
+        source.setSslCert("public-cert");
+        source.setDatabase_uri("mongodb://fixture:synthetic-uri-secret@db.example.invalid");
+        source.setDatabase_password("synthetic-db-value");
+        source.setPlain_password("synthetic-plain-value");
+        source.setDatabase_password_1("synthetic-legacy-db-value");
+        source.setSslKey("synthetic-key");
+        source.setSslPass("synthetic-pass");
+        metadata.setSource(source);
+
+        MetadataInstancesDto result = switch (route) {
+            case "list" -> {
+                Page<MetadataInstancesDto> page = new Page<>();
+                page.setItems(List.of(metadata));
+                when(service.list(any(), eq(user))).thenReturn(page);
+                yield controller.find(null).getData().getItems().get(0);
+            }
+            case "byId" -> {
+                ObjectId id = new ObjectId();
+                when(service.queryById(eq(id), any(), eq(user))).thenReturn(metadata);
+                yield controller.findById(id.toHexString(), null).getData();
+            }
+            default -> {
+                when(service.queryByOne(any(), eq(user))).thenReturn(metadata);
+                yield controller.findOne(null).getData();
+            }
+        };
+
+        SourceDto response = result.getSource();
+        assertEquals("db.example.invalid", response.getDatabase_host());
+        assertEquals("public-cert", response.getSslCert());
+        assertEquals(accessCode ? "synthetic-key" : null, response.getSslKey());
+        assertEquals(accessCode ? "synthetic-pass" : null, response.getSslPass());
+        assertEquals(accessCode ? "synthetic-db-value" : null, response.getDatabase_password());
+        assertEquals(accessCode ? "synthetic-plain-value" : null, response.getPlain_password());
+        assertEquals(accessCode ? "synthetic-legacy-db-value" : null, response.getDatabase_password_1());
+        assertEquals(accessCode ? "mongodb://fixture:synthetic-uri-secret@db.example.invalid" : null, response.getDatabase_uri());
+        assertEquals("synthetic-key", source.getSslKey());
+        assertEquals("synthetic-db-value", source.getDatabase_password());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void inspectionMetadataDoesNotExposeSourceCredentialsToBrowser(boolean accessCode) {
+        MetadataInstancesController controller = spy(new MetadataInstancesController());
+        MetadataInstancesService service = mock(MetadataInstancesService.class);
+        UserDetail user = mock(UserDetail.class);
+        ReflectionTestUtils.setField(controller, "metadataInstancesService", service);
+        doReturn(user).when(controller).getLoginUser();
+        when(user.getAuthType()).thenReturn((accessCode ? AuthType.ACCESS_CODE : AuthType.USERNAME_LOGIN).getValue());
+        MetadataInstancesVo metadata = new MetadataInstancesVo();
+        SourceVo source = new SourceVo();
+        source.setDatabase_host("db.example.invalid");
+        source.setConfig(Map.of("sslKey", "synthetic-config-key"));
+        source.setSslKey("synthetic-key");
+        source.setSslPass("synthetic-pass");
+        source.setDatabase_password("synthetic-db");
+        metadata.setSource(source);
+        when(service.findInspect(any(), eq(user))).thenReturn(List.of(metadata));
+
+        SourceVo response = controller.findInspect(null).getData().get(0).getSource();
+
+        assertEquals("db.example.invalid", response.getDatabase_host());
+        assertEquals(accessCode ? "synthetic-key" : null, response.getSslKey());
+        assertEquals(accessCode ? "synthetic-pass" : null, response.getSslPass());
+        assertEquals(accessCode ? "synthetic-db" : null, response.getDatabase_password());
+        assertEquals(accessCode ? source.getConfig() : null, response.getConfig());
+        assertEquals("synthetic-key", source.getSslKey());
+    }
 
     @Test
     void testConvertTapTypeToMap() {

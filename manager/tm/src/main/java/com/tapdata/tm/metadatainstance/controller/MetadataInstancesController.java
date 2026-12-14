@@ -9,6 +9,7 @@ import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.base.dto.Where;
 import com.tapdata.tm.commons.schema.*;
+import com.tapdata.tm.commons.schema.bean.SourceDto;
 import com.tapdata.tm.commons.schema.bean.Table;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
@@ -61,6 +62,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.stream.Collectors;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
+
 
 /**
  * @Author: Zed
@@ -79,6 +82,52 @@ public class MetadataInstancesController extends BaseController {
     private MetaMigrateService metaMigrateService;
     private MetadataInstancesCompareService metadataInstancesCompareService;
 
+    private static MetadataInstancesDto withoutSourceCredentials(MetadataInstancesDto metadata, UserDetail user) {
+        if (metadata == null || metadata.getSource() == null || isAccessCodeSession(user)) {
+            return metadata;
+        }
+        // Mask the HTTP response copy so internal consumers retain the stored metadata.
+        MetadataInstancesDto response = BeanUtil.copyProperties(metadata, MetadataInstancesDto.class);
+        SourceDto source = BeanUtil.copyProperties(metadata.getSource(), SourceDto.class);
+        source.setSslKey(null);
+        source.setSslPass(null);
+        source.setDatabase_password(null);
+        source.setPlain_password(null);
+        source.setDatabase_password_1(null);
+        source.setDatabase_uri(null);
+        response.setSource(source);
+        return response;
+    }
+
+    private static List<MetadataInstancesDto> withoutSourceCredentials(List<MetadataInstancesDto> metadata, UserDetail user) {
+        if (metadata == null || isAccessCodeSession(user)) {
+            return metadata;
+        }
+        return metadata.stream().map(item -> withoutSourceCredentials(item, user)).collect(Collectors.toList());
+    }
+
+    private static List<MetadataInstancesVo> withoutInspectSourceCredentials(List<MetadataInstancesVo> metadata, UserDetail user) {
+        if (metadata == null || isAccessCodeSession(user)) {
+            return metadata;
+        }
+        return metadata.stream().map(item -> {
+            if (item.getSource() == null) {
+                return item;
+            }
+            MetadataInstancesVo response = BeanUtil.copyProperties(item, MetadataInstancesVo.class);
+            SourceVo source = BeanUtil.copyProperties(item.getSource(), SourceVo.class);
+            source.setSslKey(null);
+            source.setSslPass(null);
+            source.setDatabase_password(null);
+            source.setPlain_password(null);
+            source.setDatabase_password_1(null);
+            source.setDatabase_uri(null);
+            source.setConfig(null);
+            response.setSource(source);
+            return response;
+        }).collect(Collectors.toList());
+    }
+
     /**
      * 新增元数据
      */
@@ -86,7 +135,8 @@ public class MetadataInstancesController extends BaseController {
     @PostMapping
     public ResponseMessage<MetadataInstancesDto> save(@RequestBody MetadataInstancesDto metadataInstances) {
         metadataInstances.setId(null);
-        return success(metadataInstancesService.save(metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.save(metadataInstances, user), user));
     }
 
     /**
@@ -98,7 +148,8 @@ public class MetadataInstancesController extends BaseController {
     @Operation(summary = "Patch an existing model instance or insert a new one into the data source")
     @PatchMapping()
     public ResponseMessage<MetadataInstancesDto> update(@RequestBody MetadataInstancesDto metadataInstances) {
-        return success(metadataInstancesService.save(metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.save(metadataInstances, user), user));
     }
 
 
@@ -112,7 +163,10 @@ public class MetadataInstancesController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
-        return success(metadataInstancesService.list(filter, getLoginUser()));
+        UserDetail user = getLoginUser();
+        Page<MetadataInstancesDto> result = metadataInstancesService.list(filter, user);
+        return success(isAccessCodeSession(user) ? result
+                : new Page<>(result.getTotal(), withoutSourceCredentials(result.getItems(), user)));
     }
 
 
@@ -129,8 +183,8 @@ public class MetadataInstancesController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
-        List<MetadataInstancesVo> list = metadataInstancesService.findInspect(filter, getLoginUser());
-        return success(list);
+        UserDetail user = getLoginUser();
+        return success(withoutInspectSourceCredentials(metadataInstancesService.findInspect(filter, user), user));
     }
 
 
@@ -149,22 +203,23 @@ public class MetadataInstancesController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
-        List<MetadataInstancesVo> list = metadataInstancesService.findInspect(filter, getLoginUser());
-        return success(list);
+        UserDetail user = getLoginUser();
+        return success(withoutInspectSourceCredentials(metadataInstancesService.findInspect(filter, user), user));
     }
 
     @GetMapping("node/schema")
     public ResponseMessage<List<MetadataInstancesDto>> findByNodeId(@RequestParam("nodeId") String nodeId,
                                                                     @RequestParam(value = "fields", required = false) List<String> fields) {
 
-        List<MetadataInstancesDto> metadataInstancesDtos = metadataInstancesService.findByNodeId(nodeId, fields, getLoginUser(), null);
+        UserDetail user = getLoginUser();
+        List<MetadataInstancesDto> metadataInstancesDtos = metadataInstancesService.findByNodeId(nodeId, fields, user, null);
         if (CollectionUtils.isNotEmpty(metadataInstancesDtos)) {
             for (MetadataInstancesDto metadataInstancesDto : metadataInstancesDtos) {
                 ////页面显示排序问题处理
                 MetadataInstancesDto.sortField(metadataInstancesDto.getFields());
             }
         }
-        return success(metadataInstancesDtos);
+        return success(withoutSourceCredentials(metadataInstancesDtos, user));
     }
 
     @GetMapping("nodes/schema-map")
@@ -172,8 +227,14 @@ public class MetadataInstancesController extends BaseController {
     public ResponseMessage<Map<String, List<MetadataInstancesDto>>> getNodeSchemaMapByIds(@RequestParam("nodeIds") List<String> nodeIds,
                                                                     @RequestParam(value = "fields", required = false) List<String> fields) {
 
-        Map<String, List<MetadataInstancesDto>> metadataInstancesMap = metadataInstancesService.findByNodeIds(nodeIds, fields, getLoginUser(), null);
-        return success(metadataInstancesMap);
+        UserDetail user = getLoginUser();
+        Map<String, List<MetadataInstancesDto>> metadataInstancesMap = metadataInstancesService.findByNodeIds(nodeIds, fields, user, null);
+        if (isAccessCodeSession(user)) {
+            return success(metadataInstancesMap);
+        }
+        Map<String, List<MetadataInstancesDto>> visible = new LinkedHashMap<>();
+        metadataInstancesMap.forEach((key, items) -> visible.put(key, withoutSourceCredentials(items, user)));
+        return success(visible);
     }
 
     @GetMapping("node/filterTypeList")
@@ -190,7 +251,8 @@ public class MetadataInstancesController extends BaseController {
                                                           @RequestParam(value = "fields", required = false) List<String> fields,
                                                           @RequestParam(value = "page", defaultValue = "1") Integer page,
                                                           @RequestParam(value = "pageSize", defaultValue = "0") Integer pageSize) {
-        Page<MetadataInstancesDto> data = metadataInstancesService.findByNodeId(nodeId, fields, getLoginUser(), null, tableFilter, filterType, page, pageSize);
+        UserDetail user = getLoginUser();
+        Page<MetadataInstancesDto> data = metadataInstancesService.findByNodeId(nodeId, fields, user, null, tableFilter, filterType, page, pageSize);
         if (CollectionUtils.isNotEmpty(data.getItems())) {
             for (MetadataInstancesDto metadataInstancesDto : data.getItems()) {
                 ////页面显示排序问题处理
@@ -202,7 +264,7 @@ public class MetadataInstancesController extends BaseController {
         long transformExNum = metadataInstancesService.countTransformExNum(nodeId);
         long wholeNum = metadataInstancesService.countTotalNum(nodeId);
 
-        return success(new NodeInfoPage(data.getTotal(), data.getItems(), wholeNum, updateExNum,transformExNum));
+        return success(new NodeInfoPage(data.getTotal(), withoutSourceCredentials(data.getItems(), user), wholeNum, updateExNum, transformExNum));
     }
 
     @GetMapping("node/oldSchema")
@@ -236,7 +298,8 @@ public class MetadataInstancesController extends BaseController {
     @Operation(summary = "Replace an existing model instance or insert a new one into the data source")
     @PutMapping
     public ResponseMessage<MetadataInstancesDto> put(@RequestBody MetadataInstancesDto metadataInstances) {
-        return success(metadataInstancesService.replaceOrInsert(metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.replaceOrInsert(metadataInstances, user), user));
     }
 
 
@@ -262,7 +325,8 @@ public class MetadataInstancesController extends BaseController {
     @PatchMapping("{id}")
     public ResponseMessage<MetadataInstancesDto> updateById(@PathVariable("id") String id, @RequestBody MetadataInstancesDto metadataInstances) {
         ObjectId objectId = MongoUtils.toObjectId(id);
-        return success(metadataInstancesService.modifyById(objectId, metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.modifyById(objectId, metadataInstances, user), user));
     }
 
 
@@ -277,7 +341,8 @@ public class MetadataInstancesController extends BaseController {
     public ResponseMessage<MetadataInstancesDto> findById(@PathVariable("id") String id,
                                                           @RequestParam(value = "fields", required = false) String fieldsJson) {
         Field fields = parseField(fieldsJson);
-        return success(metadataInstancesService.queryById(MongoUtils.toObjectId(id), fields, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.queryById(MongoUtils.toObjectId(id), fields, user), user));
     }
 
 
@@ -304,7 +369,8 @@ public class MetadataInstancesController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PutMapping("{id}")
     public ResponseMessage<MetadataInstancesDto> replceById(@PathVariable("id") String id, @RequestBody MetadataInstancesDto metadataInstances) {
-        return success(metadataInstancesService.replaceById(MongoUtils.toObjectId(id), metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.replaceById(MongoUtils.toObjectId(id), metadataInstances, user), user));
     }
 
     /**
@@ -317,7 +383,8 @@ public class MetadataInstancesController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PostMapping("{id}/replace")
     public ResponseMessage<MetadataInstancesDto> replaceById2(@PathVariable("id") String id, @RequestBody MetadataInstancesDto metadataInstances) {
-        return success(metadataInstancesService.replaceById(MongoUtils.toObjectId(id), metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.replaceById(MongoUtils.toObjectId(id), metadataInstances, user), user));
     }
 
 
@@ -385,7 +452,8 @@ public class MetadataInstancesController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
-        return success(metadataInstancesService.queryByOne(filter, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.queryByOne(filter, user), user));
     }
 
     /**
@@ -422,7 +490,8 @@ public class MetadataInstancesController extends BaseController {
     @PostMapping("upsertWithWhere")
     public ResponseMessage<MetadataInstancesDto> upsertByWhere(@RequestParam("where") String whereJson, @RequestBody MetadataInstancesDto metadataInstances) {
         Where where = parseWhere(whereJson);
-        return success(metadataInstancesService.upsertByWhere(where, metadataInstances, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.upsertByWhere(where, metadataInstances, user), user));
     }
 
 
@@ -445,12 +514,14 @@ public class MetadataInstancesController extends BaseController {
     @GetMapping("schema")
     public ResponseMessage<List<MetadataInstancesDto>> schema(@RequestParam("filter") String filterJson) {
         Filter filter = parseFilter(filterJson);
-        return success(metadataInstancesService.schema(filter, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.schema(filter, user), user));
     }
 
     @GetMapping("{id}/lienage")
     public ResponseMessage<List<MetadataInstancesDto>> lienage(@PathVariable("id") String id) {
-        return success(metadataInstancesService.lienage(id));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.lienage(id), user));
     }
 
     @GetMapping("compareHistory")
@@ -460,7 +531,8 @@ public class MetadataInstancesController extends BaseController {
 
     @GetMapping("tableConnection")
     public ResponseMessage<List<MetadataInstancesDto>> tableConnection(@RequestParam("name") String name) {
-        return success(metadataInstancesService.tableConnection(name, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.tableConnection(name, user), user));
     }
 
     /**
@@ -483,7 +555,8 @@ public class MetadataInstancesController extends BaseController {
     @GetMapping("originalData")
     public ResponseMessage<List<MetadataInstancesDto>> originalData(@RequestParam(value = "isTarget", required = false) String isTarget,
                                                                     @RequestParam("qualified_name") String qualified_name) {
-        return success(metadataInstancesService.originalData(isTarget, qualified_name, getLoginUser()));
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.originalData(isTarget, qualified_name, user), user));
     }
 
     @GetMapping("tables")
@@ -861,8 +934,8 @@ public class MetadataInstancesController extends BaseController {
     @Operation(summary = "目标模型支持系数调整的模型展示")
     @PostMapping("multi/transform")
     public ResponseMessage<MetadataInstancesDto> multiTransform(@RequestBody MultiPleTransformReq multiPleTransformReq) {
-        MetadataInstancesDto metadataInstancesDto = metadataInstancesService.multiTransform(multiPleTransformReq, getLoginUser());
-        return success(metadataInstancesDto);
+        UserDetail user = getLoginUser();
+        return success(withoutSourceCredentials(metadataInstancesService.multiTransform(multiPleTransformReq, user), user));
     }
     @Operation(summary = "校验缓存键是否有索引")
     @GetMapping("check/filedIndex")
