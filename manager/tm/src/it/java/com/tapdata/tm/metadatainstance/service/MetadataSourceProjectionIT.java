@@ -40,7 +40,7 @@ class MetadataSourceProjectionIT {
 
     @ParameterizedTest
     @EnumSource(UserMode.class)
-    void projectionReachesMongoTemplateWithoutChangingRepositoryFilters(UserMode mode) {
+    void projectionReachesMongoTemplateWhenPermissionHelperDelegatesToRepository(UserMode mode) {
         MongoTemplate mongo = mock(MongoTemplate.class);
         MongoConverter converter = mock(MongoConverter.class);
         MongoMappingContext mappingContext = new MongoMappingContext();
@@ -54,6 +54,8 @@ class MetadataSourceProjectionIT {
         user.setFreeAuth(mode == UserMode.FREE_AUTH);
 
         try (MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
+            permissions.when(() -> DataPermissionHelper.setFilterConditions(eq(false), any(Query.class), eq(user)))
+                    .thenReturn(false);
             service.findSourceSchemaBySourceId("connection-1", TABLES, user);
             service.findSourceSchemaBySourceId("connection-1", TABLES, user, "original_name", "fields");
             service.findSourceSchemasForStart("connection-1", TABLES, user);

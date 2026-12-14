@@ -1271,6 +1271,19 @@ public class MetadataInstancesServiceImplTest {
 		}
 
 		@Test
+		void projectsRequestedFieldsWithoutFilteringByTableName() {
+			metadataInstancesService.findSourceSchemaBySourceId("111", List.of(), userDetail, "original_name");
+			metadataInstancesService.findSourceSchemaBySourceIdIgnoreCase("111", List.of(), userDetail, "original_name");
+
+			ArgumentCaptor<Query> queries = ArgumentCaptor.forClass(Query.class);
+			verify(metadataInstancesService, times(2)).findAllDto(queries.capture(), eq(userDetail));
+			for (Query query : queries.getAllValues()) {
+				assertEquals(new Document("original_name", 1), query.getFieldsObject());
+				assertFalse(query.getQueryObject().containsKey("original_name"));
+			}
+		}
+
+		@Test
 		void projectsRequestedFieldsWhenFilteringByTableName() {
 			metadataInstancesService.findSourceSchemaBySourceId("111", List.of("test"), userDetail, "test_field");
 
