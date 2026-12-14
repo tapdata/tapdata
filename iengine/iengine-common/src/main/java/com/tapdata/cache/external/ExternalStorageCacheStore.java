@@ -19,25 +19,26 @@ import java.util.Map;
 public class ExternalStorageCacheStore implements ICacheStore {
 	protected final Logger logger = LogManager.getLogger(ExternalStorageCacheStore.class);
 
-	private final String referenceId;
 	private final ConstructIMap<Map<String, Map<String, Object>>> dataMap;
 	private final DataFlowCacheConfig cacheConfig;
 	private final String cacheKeyRevision;
 
 
 	public ExternalStorageCacheStore(DataFlowCacheConfig config, HazelcastInstance hazelcastInstance) {
-		this.cacheConfig = config;
-		ExternalStorageDto externalStorage = ExternalStorageUtil.getExternalStorage(config.getCacheNode());
-		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), externalStorage);
-		this.referenceId = String.format("%s", getClass().getSimpleName());
-		this.dataMap = new DocumentIMap<>(hazelcastInstance, referenceId, CacheUtil.CACHE_NAME_PREFIX + config.getCacheName(), externalStorage);
+		this(config, hazelcastInstance, ExternalStorageUtil.getExternalStorage(config.getCacheNode()));
 	}
 
-	ExternalStorageCacheStore(DataFlowCacheConfig config, ConstructIMap<Map<String, Map<String, Object>>> dataMap) {
+	private ExternalStorageCacheStore(DataFlowCacheConfig config, HazelcastInstance hazelcastInstance,
+									  ExternalStorageDto storage) {
+		this(config, new DocumentIMap<>(hazelcastInstance, ExternalStorageCacheStore.class.getSimpleName(),
+				CacheUtil.CACHE_NAME_PREFIX + config.getCacheName(), storage), storage);
+	}
+
+	ExternalStorageCacheStore(DataFlowCacheConfig config, ConstructIMap<Map<String, Map<String, Object>>> dataMap,
+							  ExternalStorageDto storage) {
 		this.cacheConfig = config;
-		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = dataMap;
-		this.cacheKeyRevision = null;
+		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage);
 	}
 
 	@Override

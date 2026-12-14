@@ -137,8 +137,11 @@ class HazelcastTargetPdkCacheNodeTest{
     private static HazelcastTargetPdkCacheNode writer(HazelcastInstance hazelcast, String key, String revision)
             throws Exception {
         var node = mock(HazelcastTargetPdkCacheNode.class);
-        ReflectionTestUtils.setField(node, "dataFlowCacheConfig", config(key, revision));
-        ReflectionTestUtils.setField(node, "cacheKeyRevision", revision);
+        var config = config(key, revision);
+        var storage = ExternalStorageUtil.getExternalStorage(config.getCacheNode());
+        ReflectionTestUtils.setField(node, "dataFlowCacheConfig", config);
+        ReflectionTestUtils.setField(node, "cacheKeyRevision",
+                CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage));
         ReflectionTestUtils.setField(node, "dataMap",
                 new DocumentIMap<>(hazelcast, "probe-" + key, MAP_NAME));
         doCallRealMethod().when(node).processEvents(anyList());

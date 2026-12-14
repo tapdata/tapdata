@@ -171,7 +171,7 @@ class ExternalStorageCacheServiceTest {
                 throw new IllegalStateException(e);
             }
             dataMaps.add(dataMap);
-            return new ExternalStorageCacheStore(config, dataMap);
+            return new ExternalStorageCacheStore(config, dataMap, null);
         }
 
         ICacheStore store(String cacheName) {

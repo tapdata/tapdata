@@ -1017,8 +1017,8 @@ public class TaskServiceImpl extends TaskService{
                 || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
             return;
         }
-        if (Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
-                && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
+        boolean sameKeys = Objects.equals(current.getCacheKeys(), previous.getCacheKeys());
+        if (sameKeys && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
             current.setCacheKeyRevision(previous.getCacheKeyRevision());
             return;
         }
@@ -1027,6 +1027,13 @@ public class TaskServiceImpl extends TaskService{
         if (storage == null || !ExternalStorageType.mongodb.name().equals(storage.getType())) {
             current.setCacheKeyRevision(null);
             return;
+        }
+        if (sameKeys) {
+            ExternalStorageDto previousStorage = resolveShareCacheStorage(previous.getExternalStorageId());
+            if (previousStorage != null && storage.getId() != null && storage.getId().equals(previousStorage.getId())) {
+                current.setCacheKeyRevision(previous.getCacheKeyRevision());
+                return;
+            }
         }
         current.setCacheKeyRevision(new ObjectId().toHexString());
         // A new physical key space must start from a snapshot rather than resume an old CDC offset.

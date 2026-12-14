@@ -4,7 +4,9 @@ import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.externalStorage.service.ExternalStorageService;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.HashMap;
@@ -20,8 +22,10 @@ class ShareCacheKeyRevisionTest {
         var storageService = mock(ExternalStorageService.class);
         ReflectionTestUtils.setField(service, "externalStorageService", storageService);
         var storage = new ExternalStorageDto();
+        storage.setId(new ObjectId());
         storage.setType("mongodb");
         when(storageService.findNotCheckById("mongo-storage")).thenReturn(storage);
+        when(storageService.findOne(any(Query.class))).thenReturn(storage);
 
         var oldTask = new TaskDto();
         var editedTask = new TaskDto();
@@ -48,6 +52,11 @@ class ShareCacheKeyRevisionTest {
         previous.setCacheKeyRevision(revision);
         editedTask.setAttrs(new HashMap<>(Map.of("syncProgress", Map.of("edge", "current-cdc"))));
         current.setCacheKeyRevision(null);
+        service.updateShareCacheKeyRevision(editedTask, oldTask);
+        assertEquals(revision, current.getCacheKeyRevision());
+        assertTrue(editedTask.getAttrs().containsKey("syncProgress"));
+
+        current.setExternalStorageId(null);
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         assertEquals(revision, current.getCacheKeyRevision());
         assertTrue(editedTask.getAttrs().containsKey("syncProgress"));
