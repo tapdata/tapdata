@@ -46,6 +46,7 @@ import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
 import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
+import java.time.temporal.TemporalAccessor;
 import java.util.*;
 import java.util.function.Function;
 import java.util.regex.Pattern;
@@ -66,10 +67,14 @@ public class FieldProcessUtil {
 			.optionalStart()
 			.appendFraction(ChronoField.NANO_OF_SECOND, 1, 9, true)
 			.optionalEnd()
+			.optionalStart()
+			.appendOffset("+HH:MM", "Z")
+			.optionalEnd()
 			.toFormatter(Locale.ROOT)
 			.withResolverStyle(ResolverStyle.STRICT);
 	private static final Pattern DATE_TIME_WITHOUT_OFFSET = Pattern.compile(
 			DATE_TEXT.pattern() + "[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?");
+	private static final Pattern LEGACY_COMPACT_OFFSET = Pattern.compile("([+-][0-9]{2})([0-9]{2})$");
 
 	private FieldProcessUtil() {
 	}
@@ -715,7 +720,11 @@ public class FieldProcessUtil {
 		}
 		if (value instanceof String text) {
 			try {
-				return dateTimeFromLocalTime(LocalTime.parse(text, PURE_TIME_FORMAT));
+				TemporalAccessor time = PURE_TIME_FORMAT.parse(text);
+				if (preserveTimeZone && time.isSupported(ChronoField.OFFSET_SECONDS)) {
+					return dateTimeFromOffsetTime(OffsetTime.from(time));
+				}
+				return dateTimeFromLocalTime(LocalTime.from(time));
 			} catch (DateTimeParseException pureTimeParseException) {
 				try {
 					ParsedDateTime parsed = parseDateTimeText(text);
@@ -880,8 +889,13 @@ public class FieldProcessUtil {
 	}
 
 	private static DateTime convertLegacyDateTimeText(String text) {
+		String normalized = LEGACY_COMPACT_OFFSET.matcher(text).replaceFirst("$1:$2");
+		if (normalized.length() > 12 && normalized.charAt(12) == ':') {
+			// The caller already checked the date prefix; a colon here follows a one-digit hour.
+			normalized = normalized.substring(0, 11) + '0' + normalized.substring(11);
+		}
 		try {
-			ParsedDateTime parsed = parseDateTimeText(text);
+			ParsedDateTime parsed = parseDateTimeText(normalized);
 			DateTime dateTime = parsed.toDateTime();
 			if (parsed.offset == null) {
 				// Preserve the wall-clock behavior already used for MySQL datetime text.
@@ -889,9 +903,9 @@ public class FieldProcessUtil {
 			}
 			return dateTime;
 		} catch (DateTimeParseException e) {
-			if (DATE_TIME_WITHOUT_OFFSET.matcher(text).matches()) {
+			if (DATE_TIME_WITHOUT_OFFSET.matcher(normalized).matches()) {
 				// The framework's illegal datetime constructor expects hyphen-separated components.
-				String components = text.replace('T', '-').replace(' ', '-').replace(':', '-').replace('.', '-');
+				String components = normalized.replace('T', '-').replace(' ', '-').replace(':', '-').replace('.', '-');
 				return new DateTime(components, DateTime.DATETIME_TYPE);
 			}
 			throw new FieldProcessRuntimeException("Invalid DateTime text", e);

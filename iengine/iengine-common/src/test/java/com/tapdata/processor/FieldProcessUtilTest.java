@@ -14,6 +14,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.internal.verification.Times;
 
 import java.time.Instant;
@@ -30,6 +32,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -71,6 +74,20 @@ public class FieldProcessUtilTest {
                 FieldProcessUtil.convert2Date("2024-02-29T01:00:00.123456789+08:00"));
         assertEquals(Instant.parse("2024-02-28T17:00:00.123456789Z"), value.toInstant());
         assertEquals(TimeZone.getTimeZone("GMT+08:00"), value.getTimeZone());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "2024-02-29 10:00, 2024-02-29T10:00:00, Z",
+            "2024-02-29 9:05:01, 2024-02-29T09:05:01, Z",
+            "2024-02-29 10:00:00+0800, 2024-02-29T10:00:00, +08:00",
+            "2024-02-29T9:05:01.123456789-0530, 2024-02-29T09:05:01.123456789, -05:30"
+    })
+    void legacyDateKeepsTimeFromCompatibleFormats(String text, LocalDateTime localTime, ZoneOffset offset) {
+        DateTime value = assertInstanceOf(DateTime.class, FieldProcessUtil.convert2Date(text));
+        assertEquals(localTime, value.toLocalDateTime());
+        assertEquals(localTime.toInstant(offset), value.toInstant());
+        assertEquals(offset, value.zoneOffset());
     }
 
     @Test
@@ -138,6 +155,25 @@ public class FieldProcessUtilTest {
             DateTime time = assertInstanceOf(DateTime.class, record.get("time"));
             assertEquals(LocalTime.of(9, 5, 1, 123_456_789), time.toLocalDateTime().toLocalTime());
             assertEquals(ZoneOffset.ofHoursMinutes(5, 30), time.zoneOffset());
+        }
+
+        @ParameterizedTest
+        @CsvSource({"09:05:01.123456789+05:30, 09:05:01.123456789, +05:30", "09:05:01Z, 09:05:01, Z"})
+        void convertsOffsetTimeTextAccordingToTargetSchema(String text, LocalTime localTime, ZoneOffset offset) throws Exception {
+            Map<String, Object> record = new HashMap<>(Map.of("zoned", text, "local", text));
+            TapField zonedField = new TapField("zoned", "time with time zone").tapType(new TapTime().withTimeZone(true));
+            fieldProcess(record, List.of(conversion("zoned", "TimeOnly"), conversion("local", "TimeOnly")),
+                    Set.of(), false, Map.of("zoned", zonedField));
+
+            DateTime zoned = assertInstanceOf(DateTime.class, record.get("zoned"));
+            assertEquals(localTime, zoned.toLocalDateTime().toLocalTime());
+            assertEquals(offset, zoned.zoneOffset());
+            assertEquals(localTime.atDate(LocalDate.ofEpochDay(0)).toInstant(offset), zoned.toInstant());
+            assertNotNull(zoned.getTimeZone());
+
+            DateTime local = assertInstanceOf(DateTime.class, record.get("local"));
+            assertEquals(localTime, local.toLocalDateTime().toLocalTime());
+            assertNull(local.getTimeZone());
         }
 
         @Test
