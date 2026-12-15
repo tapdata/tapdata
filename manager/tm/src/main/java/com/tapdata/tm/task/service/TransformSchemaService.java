@@ -88,7 +88,7 @@ public class TransformSchemaService {
                 && ("excel".equalsIgnoreCase(table.getDatabaseType()) || "csv".equalsIgnoreCase(table.getDatabaseType()));
     }
 
-    static boolean hasFileSource(DAG dag) {
+    public static boolean hasFileSource(DAG dag) {
         return dag != null && dag.getSourceNodes().stream().anyMatch(TransformSchemaService::fileSource);
     }
 
@@ -148,11 +148,17 @@ public class TransformSchemaService {
 
     private TransformerWsMessageDto getTransformParam(TaskDto taskDto, UserDetail user, List<String> includes,
                                                        boolean allParam, FileSchemaRefreshStore.Operation refresh) {
+        return getTransformParam(taskDto, user, includes, allParam, refresh, true, new HashMap<>());
+    }
+
+    private TransformerWsMessageDto getTransformParam(TaskDto taskDto, UserDetail user, List<String> includes,
+                                                       boolean allParam, FileSchemaRefreshStore.Operation refresh,
+                                                       boolean reusePublishedFileModel,
+                                                       Map<String, List<SchemaTransformerResult>> results) {
         log.debug("start transform schema, task = {}, user = {}", taskDto, user);
         taskDto.setUserId(user.getUserId());
         DAG dag = taskDto.getDag();
 
-        Map<String, List<SchemaTransformerResult>> results = new HashMap<>();
         Map<String, List<SchemaTransformerResult>> lastBatchResults = new HashMap<>();
 
         dag.addNodeEventListener(new Node.EventListener<Object>() {
@@ -363,8 +369,11 @@ public class TransformSchemaService {
                     .collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, model -> model, (first, second) -> first));
             for (Node<?> source : dag.getSourceNodes()) {
                 if (fileSource(source)) {
-                    FileSchemaRefreshStore.Operation model = refresh != null && refresh.getNodeId().equals(source.getId())
-                            ? refresh : fileSchemaRefreshStore.published(taskDto.getId(), (TableNode) source);
+                    FileSchemaRefreshStore.Operation model = refresh;
+                    if (refresh == null || !refresh.getNodeId().equals(source.getId())) {
+                        model = reusePublishedFileModel
+                                ? fileSchemaRefreshStore.published(taskDto.getId(), (TableNode) source) : null;
+                    }
                     MetadataInstancesDto input = model == null
                             ? taskModels.get(fileSourceQualifiedNames.get(source.getId())) : model.getModel();
                     if (input != null) {
@@ -408,6 +417,36 @@ public class TransformSchemaService {
 
     public void transformSchema(TaskDto taskDto, UserDetail user) {
         transformSchema(taskDto, user, true);
+    }
+
+    public void transformReloadedFileSchema(TaskDto task, UserDetail user, Runnable clearOldModels) {
+        String transformId = String.valueOf(System.currentTimeMillis());
+        if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
+            log.debug("Skipped stale or fenced connection schema reload for task {}", task.getId());
+            return;
+        }
+        clearOldModels.run();
+        TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, null, false, new HashMap<>());
+        parameters.getOptions().setUuid(transformId);
+        runTransform(task, parameters, true, user);
+    }
+
+    public List<SchemaTransformerResult> previewFileTask(TaskDto draft, TaskDto saved, UserDetail user) {
+        if (saved != null) {
+            draft.setEditVersion(saved.getEditVersion());
+            draft.setTransformUuid(saved.getTransformUuid());
+        } else if (draft.getId() == null) {
+            draft.setId(new ObjectId());
+        }
+        Map<String, List<SchemaTransformerResult>> results = new HashMap<>();
+        TransformerWsMessageDto parameters = getTransformParam(draft, user, null, false, null, false, results);
+        if (saved != null && startSavedFileTransform(draft, parameters)) {
+            runTransform(draft, parameters, true, user);
+        } else {
+            // A preview without a publication slot still deduces the submitted DAG in memory.
+            draft.getDag().transformSchema(null, new DAGDataServiceImpl(parameters), parameters.getOptions());
+        }
+        return results.values().stream().flatMap(Collection::stream).toList();
     }
 
     /**
@@ -479,7 +518,8 @@ public class TransformSchemaService {
     protected void transformSchema(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user) {
         String transformId = transformParam.getOptions().getUuid();
         if (fileSchemaRefreshStore != null && hasFileSource(taskDto.getDag())) {
-            if (!fileSchemaRefreshStore.beginOrdinaryTransform(taskDto, transformId)) {
+            if (!startSavedFileTransform(taskDto, transformParam)) {
+                log.debug("Skipped stale or fenced file transform {} for task {}", transformId, taskDto.getId());
                 return;
             }
         } else {
@@ -487,6 +527,10 @@ public class TransformSchemaService {
                     Update.update(TRANSFORM_UUID, transformId).set(TRANSFORMED, false));
         }
         runTransform(taskDto, transformParam, checkJs, user);
+    }
+
+    private boolean startSavedFileTransform(TaskDto task, TransformerWsMessageDto parameters) {
+        return fileSchemaRefreshStore.beginOrdinaryTransform(task, parameters.getOptions().getUuid());
     }
 
     private void runTransform(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user) {

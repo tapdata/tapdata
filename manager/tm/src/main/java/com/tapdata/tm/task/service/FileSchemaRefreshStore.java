@@ -6,6 +6,7 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.task.entity.TaskEntity;
 import lombok.Data;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.domain.Sort;
@@ -111,13 +112,36 @@ public class FileSchemaRefreshStore {
     }
 
     public boolean beginOrdinaryTransform(TaskDto task, String transformId) {
-        return mongo.updateFirst(Query.query(new Criteria().andOperator(
-                        where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
-                                .and(TRANSFORM_ID).is(task.getTransformUuid()),
-                        olderTransform(transformId), inactiveFence(new Date()))),
-                new Update().set(TRANSFORM_ID, transformId).set(ORDINARY_EDIT_VERSION, task.getEditVersion())
-                        .set("transformed", false),
-                TaskEntity.class).getMatchedCount() == 1;
+        Criteria version = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+                .and(TRANSFORM_ID).is(task.getTransformUuid());
+        Update begin = new Update().set(TRANSFORM_ID, transformId)
+                .set(ORDINARY_EDIT_VERSION, task.getEditVersion()).set("transformed", false);
+        if (mongo.updateFirst(Query.query(new Criteria().andOperator(version, olderTransform(transformId),
+                inactiveFence(new Date()))), begin, TaskEntity.class).getMatchedCount() == 1) {
+            return true;
+        }
+
+        return Boolean.TRUE.equals(transaction.execute(status -> {
+            Query query = Query.query(new Criteria().andOperator(version, olderTransform(transformId)));
+            query.fields().include(FENCE);
+            Document row = mongo.findOne(query, Document.class, mongo.getCollectionName(TaskEntity.class));
+            if (row == null) {
+                return false;
+            }
+            String activeId = row.getString(FENCE);
+            Operation active = activeId == null ? null : find(activeId);
+            if (active == null || Objects.equals(active.getEditVersion(), task.getEditVersion())) {
+                return mongo.updateFirst(Query.query(new Criteria().andOperator(version, olderTransform(transformId),
+                        inactiveFence(new Date()))), begin, TaskEntity.class).getMatchedCount() == 1;
+            }
+            if (mongo.updateFirst(Query.query(new Criteria().andOperator(version, olderTransform(transformId),
+                            where(FENCE).is(activeId))), begin.unset(FENCE).unset(DEADLINE),
+                    TaskEntity.class).getMatchedCount() != 1) {
+                return false;
+            }
+            change(active, "RUNNING", "SUPERSEDED", "TASK_VERSION_CHANGED");
+            return true;
+        }));
     }
 
     public void publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {

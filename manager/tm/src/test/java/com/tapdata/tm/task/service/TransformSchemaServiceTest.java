@@ -82,6 +82,28 @@ class TransformSchemaServiceTest {
     }
 
     @Nested
+    class FilePreviewTest {
+        @Test
+        void previewWithoutSavedTaskDeductsSubmittedDagWithoutPublishing() {
+            TaskDto draft = new TaskDto();
+            DAG dag = mock(DAG.class);
+            draft.setDag(dag);
+            TableNode source = new TableNode();
+            source.setId("file-source");
+            source.setDatabaseType("excel");
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, null, user);
+
+            transformSchemaService.previewFileTask(draft, null, user);
+
+            verify(dag).transformSchema(isNull(), any(), any());
+            verifyNoInteractions(store, taskService);
+        }
+    }
+
+    @Nested
     class getTransformParamTest {
         @Test
         void testGetTransformParamSimple(){
