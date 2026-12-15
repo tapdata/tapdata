@@ -132,12 +132,15 @@ class FileSchemaRefreshStoreIT {
         TableNode node = node("A.xlsx");
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
         Operation refresh = pending(task, node);
+        assertThat(store.begin(refresh, "1002", model("fresh"))).isFalse();
+        assertThat(store.find(refresh.getId()).getState()).isEqualTo("PENDING");
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "saved"))).isTrue();
         assertThat(store.begin(refresh, "1002", model("fresh"))).isTrue();
         refresh.setTransformId("1002");
 
         store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "wrong"));
         assertThat(store.find(refresh.getId()).getState()).isEqualTo("RUNNING");
-        assertThat(fields(task.getId())).isEqualTo("old");
+        assertThat(fields(task.getId())).isEqualTo("saved");
         assertThat(store.beginOrdinaryTransform(task, "1003")).isFalse();
 
         assertThat(store.publish(refresh, () -> {
@@ -151,6 +154,57 @@ class FileSchemaRefreshStoreIT {
         refresh(pending(task, node), "1003", "newer");
         assertThat(fields(task.getId())).isEqualTo("newer");
         assertThat(store.find(refresh.getId()).getPublishedModel().getFields().get(0).getFieldName()).isEqualTo("fresh");
+    }
+
+    @Test
+    void sameTaskRefreshWaitsForTheOtherNodeToPublishBeforeReadingModels() {
+        TaskDto task = task();
+        TableNode excel = node("A.xlsx");
+        TableNode csv = node("B.csv");
+        csv.setId("csv");
+        Operation first = pending(task, excel);
+        Operation second = pending(task, csv);
+        assertThat(store.begin(first, "1001", model("A2"))).isTrue();
+        first.setTransformId("1001");
+        assertThat(store.begin(second, "1002", model("B2"))).isFalse();
+        assertThat(store.find(second.getId()).getState()).isEqualTo("PENDING");
+
+        assertThat(store.publish(first, () -> {
+            setFields(task.getId(), "A2,B1");
+            return model("A2");
+        })).isTrue();
+        assertThat(store.begin(second, "1003", model("B2"))).isTrue();
+        second.setTransformId("1003");
+        String latest = fields(task.getId());
+        assertThat(store.publish(second, () -> {
+            setFields(task.getId(), latest.replace("B1", "B2"));
+            return model("B2");
+        })).isTrue();
+        assertThat(fields(task.getId())).isEqualTo("A2,B2");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"TRANSFORM_FAILED", "REFRESH_TIMEOUT"})
+    void failedRefreshDoesNotInvalidateTheCompletedAutosave(String failure) {
+        TaskDto task = task();
+        Operation refresh = pending(task, node("A.xlsx"));
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        assertThat(store.begin(refresh, "1002", model("fresh"))).isFalse();
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> {
+            setFields(task.getId(), "autosaved");
+            mongo.updateFirst(query(where("_id").is(task.getId())), update("transformed", true), TaskEntity.class);
+        })).isTrue();
+        assertThat(store.begin(refresh, "1002", model("fresh"))).isTrue();
+        refresh.setTransformId("1002");
+        if ("REFRESH_TIMEOUT".equals(failure)) {
+            refresh.setDeadline(new Date(0));
+            store.expire(refresh);
+        } else {
+            store.stop(refresh, "FAILED", failure);
+        }
+        assertThat(store.find(refresh.getId()).getErrorCode()).isEqualTo(failure);
+        assertThat(fields(task.getId())).isEqualTo("autosaved");
+        assertThat(mongo.findById(task.getId(), TaskEntity.class).getTransformed()).isTrue();
     }
 
     @Test
@@ -190,6 +244,22 @@ class FileSchemaRefreshStoreIT {
                 TaskEntity.class);
         store.publishOrdinary(task.getId(), "1002", () -> setFields(task.getId(), "wrong"));
         assertThat(fields(task.getId())).isEqualTo("saved");
+    }
+
+    @Test
+    void failedOrStaleConnectionReloadDoesNotRemoveThePublishedModel() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        assertThatThrownBy(() -> store.publishOrdinary(task.getId(), "1001", () -> {
+            setFields(task.getId(), "failed reload");
+            throw new IllegalStateException("controlled reload publication failure");
+        })).isInstanceOf(IllegalStateException.class);
+        store.finishOrdinaryTransform(task.getId(), "1001");
+        assertThat(fields(task.getId())).isEqualTo("old");
+
+        refresh(pending(task, node("A.xlsx")), "1002", "title refresh");
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "stale reload"))).isFalse();
+        assertThat(fields(task.getId())).isEqualTo("title refresh");
     }
 
     @Test
