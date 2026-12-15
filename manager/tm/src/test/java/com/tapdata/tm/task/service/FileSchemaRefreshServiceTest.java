@@ -79,7 +79,8 @@ class FileSchemaRefreshServiceTest {
                     assertThat(result.operationId()).isEqualTo(operation.getId());
                     assertThat(result.status()).isEqualTo("SUCCEEDED");
                     assertThat(result.modelVersion()).isEqualTo(operation.getTransformId());
-                    assertThat(result.statusUrl()).endsWith("/file-schema-refresh/" + operation.getId());
+                    assertThat(result.statusUrl()).isEqualTo("/api/task/" + task.getId().toHexString()
+                            + "/nodes/node-a/file-schema-refresh/" + operation.getId());
                 });
         assertThatThrownBy(() -> service.start(task, "node-a", new Request("request-a", "version-1"), user))
                 .isInstanceOfSatisfying(RefreshRequestException.class,
