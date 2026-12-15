@@ -12,6 +12,7 @@ import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageType;
 import io.tapdata.construct.constructImpl.ConstructIMap;
 import io.tapdata.construct.constructImpl.DocumentIMap;
 import io.tapdata.entity.codec.filter.TapCodecsFilterManager;
@@ -48,6 +49,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 	private final String cacheName;
 	private final String referenceId;
 	private final String cacheKeyRevision;
+	private final boolean mongoBackedCache;
 
 	private DataFlowCacheConfig dataFlowCacheConfig;
 
@@ -64,6 +66,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 		this.referenceId = referenceId(node);
 		ExternalStorageDto externalStorage = ExternalStorageUtil.getExternalStorage(node);
 		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(node, externalStorage);
+		this.mongoBackedCache = externalStorage != null && ExternalStorageType.mongodb.name().equals(externalStorage.getType());
 		this.dataMap = new DocumentIMap<>(HazelcastUtil.getInstance(), referenceId, CacheUtil.CACHE_NAME_PREFIX + this.cacheName, externalStorage);
 	}
 
@@ -110,8 +113,10 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 	}
 
 	void processEvents(List<TapEvent> tapEvents) {
-		CacheInvalidationService service = tapEvents.stream().anyMatch(HazelcastTargetPdkCacheNode::isSnapshotInsert)
-				? awaitCacheInvalidationService() : null;
+		CacheInvalidationService service = null;
+		if (tapEvents.stream().anyMatch(HazelcastTargetPdkCacheNode::isSnapshotInsert)) {
+			service = mongoBackedCache ? awaitCacheInvalidationService() : HazelcastUtil.getCacheInvalidationService();
+		}
 		Set<String> snapshotKeys = new LinkedHashSet<>();
 		try {
 			processEvents(tapEvents, snapshotKeys);

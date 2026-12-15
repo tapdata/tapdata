@@ -81,6 +81,7 @@ class ShareCacheKeyRevisionTest {
                 "SNAPSHOT_ORDER_LIST", "old-progress", "other", "keep",
                 "edgeMilestones", Map.of(), "heartbeatWatchdog", Map.of(),
                 "heartbeatHealth", Map.of(), "heartbeatRecovery", Map.of("state", "CIRCUIT_OPEN"))));
+        editedTask.setMilestones(List.of());
         editedTask.setSnapshotDoneAt(100L);
         editedTask.setCurrentEventTimestamp(200L);
         editedTask.setNodeCurrentEventTimestamp(Map.of("source", 200L));
@@ -96,11 +97,12 @@ class ShareCacheKeyRevisionTest {
         assertNotEquals("revision-1", revision);
         assertEquals(Map.of("other", "keep"), editedTask.getAttrs());
         assertNull(editedTask.getSnapshotDoneAt());
+        assertNull(editedTask.getMilestones());
         assertNull(editedTask.getCurrentEventTimestamp());
         assertNull(editedTask.getNodeCurrentEventTimestamp());
         Document rotatedUpdate = mongoUpdate(editedTask);
         var unsets = rotatedUpdate.get("$unset", Document.class);
-        assertEquals(java.util.Set.of("snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp"),
+        assertEquals(java.util.Set.of("snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp", "milestones"),
                 unsets.keySet());
         var sets = rotatedUpdate.get("$set", Document.class);
         assertEquals(Map.of("other", "keep"), sets.get("attrs"));
@@ -108,6 +110,9 @@ class ShareCacheKeyRevisionTest {
 
         previous.setCacheKeys("payload");
         previous.setCacheKeyRevision(revision);
+        previous.setFields(List.of("id", "payload"));
+        current.setFields(List.of("payload", "id"));
+        oldTask.setStatus(TaskDto.STATUS_RUNNING);
         editedTask.setAttrs(new HashMap<>(Map.of("syncProgress", Map.of("edge", "current-cdc"))));
         current.setCacheKeyRevision(null);
         service.updateShareCacheKeyRevision(editedTask, oldTask);

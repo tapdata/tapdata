@@ -66,6 +66,7 @@ class HazelcastTargetPdkCacheNodeTest{
 
     @Test
     void snapshotDoesNotWriteBeforeInvalidationServiceIsReady() {
+        ReflectionTestUtils.setField(hazelcastTargetPdkCacheNode, "mongoBackedCache", true);
         var snapshot = new TapInsertRecordEvent();
         snapshot.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
         doCallRealMethod().when(hazelcastTargetPdkCacheNode).processEvents(anyList());
@@ -74,6 +75,20 @@ class HazelcastTargetPdkCacheNodeTest{
 
         assertThrows(IllegalStateException.class, () -> hazelcastTargetPdkCacheNode.processEvents(List.of(snapshot)));
         verifyNoInteractions(dataMap);
+    }
+
+    @Test
+    void nonMongoSnapshotWritesWithoutInvalidationService() {
+        var snapshot = new TapInsertRecordEvent();
+        snapshot.setAfter(Map.of("field1", "row"));
+        snapshot.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+        doCallRealMethod().when(hazelcastTargetPdkCacheNode).processEvents(anyList());
+
+        try (MockedStatic<HazelcastUtil> ignored = mockStatic(HazelcastUtil.class)) {
+            hazelcastTargetPdkCacheNode.processEvents(List.of(snapshot));
+        }
+        verify(hazelcastTargetPdkCacheNode, never()).awaitCacheInvalidationService();
+        verify(dataMap).insert(eq("row-"), anyMap());
     }
 
     @Test

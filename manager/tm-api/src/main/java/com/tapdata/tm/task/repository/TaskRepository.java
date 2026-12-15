@@ -83,7 +83,7 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
                 continue;
             }
             if (entity.isResetShareCacheTimestamps() && switch (field.getName()) {
-                case "snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp" -> true;
+                case "snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp", "milestones" -> true;
                 default -> false;
             }) {
                 update.unset(field.getName());

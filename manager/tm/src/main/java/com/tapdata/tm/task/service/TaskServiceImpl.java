@@ -1057,9 +1057,7 @@ public class TaskServiceImpl extends TaskService{
                 if (isDagPath(path) || ("$rename".equals(operator.getKey())
                         && value instanceof String destination && isDagPath(destination))) {
                     editsDag = true;
-                    if (path.endsWith(".cacheKeyRevision") || containsRawCacheNode(value)
-                            || (path.endsWith(".catalog") && "memCache".equals(value))
-                            || (path.endsWith(".type") && "mem_cache".equals(value))) {
+                    if (changesCacheNodeTypeOrRevision(path, value)) {
                         throw new BizException("Task.ShareCacheUseDedicatedUpdate");
                     }
                 }
@@ -1073,6 +1071,12 @@ public class TaskServiceImpl extends TaskService{
 
     private static boolean isDagPath(String path) {
         return "dag".equals(path) || path.startsWith("dag.");
+    }
+
+    private static boolean changesCacheNodeTypeOrRevision(String path, Object value) {
+        return path.endsWith(".cacheKeyRevision") || containsRawCacheNode(value)
+                || (path.endsWith(".catalog") && "memCache".equals(value))
+                || (path.endsWith(".type") && "mem_cache".equals(value));
     }
 
     private static boolean containsRawCacheNode(Object value) {
@@ -1119,7 +1123,8 @@ public class TaskServiceImpl extends TaskService{
         }
         task.setShareCache(true);
         boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
-                && Objects.equals(current.getFields(), previous.getFields())
+                && new HashSet<>(CollectionUtils.emptyIfNull(current.getFields()))
+                        .equals(new HashSet<>(CollectionUtils.emptyIfNull(previous.getFields())))
                 && Objects.equals(current.getCacheName(), previous.getCacheName())
                 && sameShareCacheSource(task, previousTask);
         if (sameKeySpace && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
@@ -1169,6 +1174,7 @@ public class TaskServiceImpl extends TaskService{
     }
 
     private static void clearShareCacheProgress(TaskDto task) {
+        task.setMilestones(null);
         Map<String, Object> attrs = new HashMap<>(Optional.ofNullable(task.getAttrs()).orElseGet(Collections::emptyMap));
         attrs.remove(SYNC_PROGRESS);
         attrs.remove("SNAPSHOT_ORDER_LIST");
@@ -5926,18 +5932,25 @@ public class TaskServiceImpl extends TaskService{
     }
 
     public void updateNode(ObjectId objectId, String nodeId, Document param, UserDetail user) {
-        TaskDto TaskDto = checkExistById(objectId, user);
+        checkExistById(objectId, user);
+        rejectGenericShareCacheDagWrite(null, Query.query(Criteria.where("_id").is(objectId)), user);
         Criteria criteria = Criteria.where("_id").is(objectId).and(DAG_NODES).elemMatch(Criteria.where("id").is(nodeId));
-        Document set = (Document) param.get("$set");
-        for (String s : set.keySet()) {
-            set.put("dag.nodes.$." + s, set.get(s));
-            set.remove(s);
-        }
-        param.put("$set", set);
-
-        Update update = Update.fromDocument(param);
-        update(new Query(criteria), update, user);
-
+        Document nodeUpdate = new Document();
+        param.forEach((operator, changes) -> {
+            if (!Set.of("$set", "$setOnInsert", "$unset").contains(operator) || !(changes instanceof Document fields)) {
+                throw new IllegalArgumentException("Unsupported task node update operator");
+            }
+            Document qualified = new Document();
+            fields.forEach((field, value) -> {
+                String fieldPath = "dag.nodes.$." + field;
+                if (changesCacheNodeTypeOrRevision(fieldPath, value)) {
+                    throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+                }
+                qualified.put(fieldPath, value);
+            });
+            nodeUpdate.put(operator, qualified);
+        });
+        update(new Query(criteria), Update.fromDocument(nodeUpdate), user);
     }
 
 
@@ -6142,6 +6155,7 @@ public class TaskServiceImpl extends TaskService{
 
     public void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory) {
         TaskDto oldTask = checkExistById(taskDto.getId(), user);
+        rejectGenericShareCacheDagWrite(taskDto, Query.query(Criteria.where("_id").is(taskDto.getId())), user);
         taskUpdateDagService.updateDag(taskDto, oldTask, user, saveHistory);
     }
 

@@ -2284,6 +2284,26 @@ class TaskServiceImplTest {
     }
 
     @Test
+    void genericDagAndNodeUpdatesRejectAnExistingSharedCache() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        dto.setId(id);
+        TaskRepository repository = mock(TaskRepository.class);
+        ReflectionTestUtils.setField(taskService, "repository", repository);
+        when(repository.count(any(Query.class), eq(user))).thenReturn(1L);
+        when(taskService.checkExistById(id, user)).thenReturn(dto);
+        doCallRealMethod().when(taskService).updateDag(dto, user, true);
+        doCallRealMethod().when(taskService).updateNode(eq(id), eq("cache"), any(Document.class), eq(user));
+
+        assertEquals("Task.ShareCacheUseDedicatedUpdate",
+                assertThrows(BizException.class, () -> taskService.updateDag(dto, user, true)).getErrorCode());
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", assertThrows(BizException.class, () ->
+                taskService.updateNode(id, "cache", new Document("$set", new Document("name", "cache")), user))
+                .getErrorCode());
+        verifyNoInteractions(taskUpdateDagService);
+    }
+
+    @Test
     void genericUpdateRejectsCacheNodeIdentifiedOnlyByType() {
         Where where = mock(Where.class);
         for (Document update : List.of(

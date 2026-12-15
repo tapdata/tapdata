@@ -1043,8 +1043,10 @@ public class TaskController extends BaseController {
             _body.put("$set", update);
             update = _body;
         }
-        taskService.updateNode(MongoUtils.toObjectId(taskId), nodeId, update, getLoginUser());
-        return success();
+        UserDetail user = getLoginUser();
+        ObjectId id = MongoUtils.toObjectId(taskId);
+        Document nodeUpdate = update;
+        return withTaskEditPermission(user, id, () -> taskService.updateNode(id, nodeId, nodeUpdate, user));
     }
 
 
@@ -1406,12 +1408,14 @@ public class TaskController extends BaseController {
         byte[] resultByte = GZIPUtil.unGzip(Base64.getDecoder().decode(result));
         String json = new String(resultByte, StandardCharsets.UTF_8);
         TransformerWsMessageResult transformerWsMessageResult = JsonUtil.parseJsonUseJackson(json, TransformerWsMessageResult.class);
-        transformSchemaService.transformerResult(getLoginUser(), transformerWsMessageResult, true);
+        UserDetail user = getLoginUser();
         TaskDto taskDto = new TaskDto();
         taskDto.setDag(transformerWsMessageResult.getDag());
         taskDto.setId(MongoUtils.toObjectId(transformerWsMessageResult.getTaskId()));
-        taskService.updateDag(taskDto, getLoginUser(), true);
-        return success();
+        return withTaskEditPermission(user, taskDto.getId(), () -> {
+            transformSchemaService.transformerResult(user, transformerWsMessageResult, true);
+            taskService.updateDag(taskDto, user, true);
+        });
     }
 
     @Operation(summary = "复制任务节点表字段数据")
@@ -1450,14 +1454,21 @@ public class TaskController extends BaseController {
 
     @PostMapping("dag")
     public ResponseMessage<Void> updateDagAndHistory(@RequestBody TaskDto taskDto) {
-        taskService.updateDag(taskDto, getLoginUser(), true);
-        return success();
+        UserDetail user = getLoginUser();
+        return withTaskEditPermission(user, taskDto.getId(), () -> taskService.updateDag(taskDto, user, true));
     }
 
     @PostMapping("dagNotHistory")
     public ResponseMessage<Void> updateDag(@RequestBody TaskDto taskDto) {
-        taskService.updateDag(taskDto, getLoginUser(), false);
-        return success();
+        UserDetail user = getLoginUser();
+        return withTaskEditPermission(user, taskDto.getId(), () -> taskService.updateDag(taskDto, user, false));
+    }
+
+    private ResponseMessage<Void> withTaskEditPermission(UserDetail user, ObjectId taskId, Runnable change) {
+        return dataPermissionCheckOfId(user, taskId, DataPermissionActionEnums.Edit, () -> {
+            change.run();
+            return success();
+        }, () -> dataPermissionUnAuth(DataPermissionActionEnums.Edit, Collections.singletonList(DataPermissionActionEnums.Edit)));
     }
 
     @PostMapping("migrate-js/test-run")

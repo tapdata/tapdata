@@ -57,17 +57,15 @@ class CacheInvalidationServiceTest {
     @Test
     void revisionPublicationReachesAnIndependentClusterOnPoll() {
         FindIterable<Document> revisionQuery = mock(FindIterable.class);
-        MongoCursor<Document> cursor = mock(MongoCursor.class);
         FindIterable<Document> taskQuery = mock(FindIterable.class);
         when(mongoCollection.find(any(Bson.class))).thenReturn(taskQuery);
         when(taskQuery.projection(any(Bson.class))).thenReturn(taskQuery);
         var cacheNode = new Document("catalog", "memCache").append("cacheName", "cache")
                 .append("cacheKeyRevision", "new");
-        when(taskQuery.first()).thenReturn(new Document("dag", new Document("nodes", List.of(cacheNode))));
+        when(taskQuery.iterator()).thenAnswer(call -> cursorFor(
+                new Document("dag", new Document("nodes", List.of(cacheNode)))));
         when(mongoCollection.find()).thenReturn(revisionQuery);
-        when(revisionQuery.iterator()).thenReturn(cursor);
-        when(cursor.hasNext()).thenReturn(true, false, true, false, true, false, true, false);
-        when(cursor.next()).thenReturn(new Document("_id", "cache").append("revision", "new"));
+        when(revisionQuery.iterator()).thenAnswer(call -> cursorFor(new Document("_id", "cache").append("revision", "new")));
 
         HazelcastInstance writer = newIsolatedCluster();
         HazelcastInstance reader = null;
@@ -102,6 +100,14 @@ class CacheInvalidationServiceTest {
             if (reader != null) reader.shutdown();
             writer.shutdown();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private MongoCursor<Document> cursorFor(Document row) {
+        MongoCursor<Document> cursor = mock(MongoCursor.class);
+        when(cursor.hasNext()).thenReturn(true, false);
+        when(cursor.next()).thenReturn(row);
+        return cursor;
     }
 
     @Test

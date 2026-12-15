@@ -37,6 +37,7 @@ public class CacheInvalidationService {
     private static final String COLLECTION_NAME = "CacheInvalidations";
     static final String KEY_REVISION_PREFIX = "key-revision:";
     private static final String REVISION_COLLECTION = "CacheKeyRevisions";
+    private static final int REVISION_BATCH_SIZE = 200;
     private static final int CHECK_INTERVAL_SECONDS = 5; // 每 5 秒检查一次
     private static final int BATCH_SIZE = 1000; // 每次最多处理 1000 条
     
@@ -153,8 +154,23 @@ public class CacheInvalidationService {
     void refreshCacheKeyRevisions() {
         try (var revisions = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).find().iterator()) {
             while (revisions.hasNext()) {
-                Document revision = revisions.next();
-                applyCacheKeyRevision(revision.getString("_id"), revision.getString("revision"), false);
+                Map<String, String> batch = new LinkedHashMap<>();
+                do {
+                    Document revision = revisions.next();
+                    batch.put(revision.getString("_id"), revision.getString("revision"));
+                } while (batch.size() < REVISION_BATCH_SIZE && revisions.hasNext());
+                Map<String, String> liveRevisions = readCurrentTaskRevisions(batch.keySet());
+                IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
+                batch.forEach((name, revision) -> {
+                    if (revision == null) return;
+                    String live = liveRevisions.get(name);
+                    String generation = KEY_REVISION_PREFIX + revision;
+                    boolean alreadyApplied = generation.equals(generations.get(name));
+                    if ((revision.equals(live) && !alreadyApplied) || (live == null && alreadyApplied)) {
+                        // Recheck TM under the key lock before changing a generation.
+                        applyCacheKeyRevision(name, revision, false);
+                    }
+                });
             }
         } catch (Exception e) {
             logger.warn("Failed to refresh shared cache key revisions", e);
@@ -162,17 +178,27 @@ public class CacheInvalidationService {
     }
 
     private String currentTaskRevision(String cacheName) {
-        var cacheNode = Filters.and(Filters.eq("catalog", "memCache"), Filters.eq("cacheName", cacheName));
-        Document task = mongoClient.getDatabase(databaseName).getCollection(ConnectorConstant.TASK_COLLECTION)
+        return readCurrentTaskRevisions(Set.of(cacheName)).get(cacheName);
+    }
+
+    private Map<String, String> readCurrentTaskRevisions(Set<String> cacheNames) {
+        var cacheNode = Filters.and(Filters.eq("catalog", "memCache"), Filters.in("cacheName", cacheNames));
+        var tasks = mongoClient.getDatabase(databaseName).getCollection(ConnectorConstant.TASK_COLLECTION)
                 .find(Filters.and(Filters.ne("is_deleted", true), Filters.elemMatch("dag.nodes", cacheNode)))
-                .projection(Projections.include("dag.nodes")).first();
-        if (task == null) return null;
-        for (Document node : task.get("dag", Document.class).getList("nodes", Document.class)) {
-            if ("memCache".equals(node.getString("catalog")) && cacheName.equals(node.getString("cacheName"))) {
-                return node.getString("cacheKeyRevision");
+                .projection(Projections.include("dag.nodes.catalog", "dag.nodes.cacheName", "dag.nodes.cacheKeyRevision"));
+        Map<String, String> revisions = new HashMap<>();
+        try (var cursor = tasks.iterator()) {
+            while (cursor.hasNext()) {
+                Document task = cursor.next();
+                for (Document node : task.get("dag", Document.class).getList("nodes", Document.class)) {
+                    String name = node.getString("cacheName");
+                    if (name != null && "memCache".equals(node.getString("catalog")) && cacheNames.contains(name)) {
+                        revisions.put(name, node.getString("cacheKeyRevision"));
+                    }
+                }
             }
         }
-        return null;
+        return revisions;
     }
 
     private boolean applyCacheKeyRevision(String cacheName, String revision, boolean publishing) {
