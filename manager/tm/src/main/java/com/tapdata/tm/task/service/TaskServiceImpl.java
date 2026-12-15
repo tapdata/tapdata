@@ -217,6 +217,7 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
@@ -660,7 +661,41 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return null;
         }
-        return saveGetUpdateResult(taskDto, user);
+        String pendingEdit = pendingTransformEdit(taskDto);
+        UpdateResult updateResult = saveGetUpdateResult(taskDto, user);
+        if (updateResult != null && updateResult.getMatchedCount() == 1) {
+            transformAfterSave(taskDto, pendingEdit, user);
+        }
+        return updateResult;
+    }
+
+    private static String pendingTransformEdit(TaskDto task) {
+        // Capture the decision before save() copies the persisted task back into the request.
+        return Boolean.FALSE.equals(task.getTransformed()) ? task.getEditVersion() : null;
+    }
+
+    private void transformAfterSave(TaskDto task, String pendingEdit, UserDetail user) {
+        if (pendingEdit == null || !pendingEdit.equals(task.getEditVersion())) {
+            return;
+        }
+        if (TransformSchemaService.hasFileSource(task.getDag())) {
+            transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
+        } else {
+            transformDatabaseTask(task, user);
+        }
+    }
+
+    private void transformDatabaseTask(TaskDto task, UserDetail user) {
+        DAG dag = task.getDag();
+        if (TaskDto.SYNC_TYPE_MIGRATE.equals(task.getSyncType())) {
+            if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
+                transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+            }
+        } else if (workerService.checkEngineVersion(user)) {
+            transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+        } else {
+            transformSchemaService.transformSchema(dag, user, task.getId());
+        }
     }
 
     protected TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask) {
@@ -720,24 +755,15 @@ public class TaskServiceImpl extends TaskService{
 
         //校验dag
         DAG dag = taskDto.getDag();
-        int dagHash = 0;
-        if (dag != null) {
-            if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
-                if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
-                    transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
-                }
-            }else{
-                if(workerService.checkEngineVersion(user)){
-                    transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
-                }else{
-                    transformSchemaService.transformSchema(dag, user, taskDto.getId());
-                }
-
-            }
+        boolean hasFileSource = TransformSchemaService.hasFileSource(dag);
+        // Even an immediate database callback must see the removal of the last file source.
+        boolean transformAfterSave = dag != null && (hasFileSource || TransformSchemaService.hasFileSource(oldTaskDto.getDag()));
+        if (dag != null && !transformAfterSave) {
+            transformDatabaseTask(taskDto, user);
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
-        if (!isAgentReq() && !importTask) {
+        if ((!agentReq && !importTask) || transformAfterSave) {
             String editVersion = buildEditVersion(taskDto);
             taskDto.setEditVersion(editVersion);
         }
@@ -746,10 +772,10 @@ public class TaskServiceImpl extends TaskService{
 
         //更新任务
         log.debug("update task, task dto = {}", taskDto);
-        //推演的时候改的，这里必须清空掉。清空只是不会被修改。
-        taskDto.setTransformed(null);
+        // Persist readiness with the new edit. Pre-save transforms own their readiness independently.
+        taskDto.setTransformed(transformAfterSave ? Boolean.FALSE : null);
         taskDto.setTransformUuid(null);
-        taskDto.setTransformDagHash(dagHash);
+        taskDto.setTransformDagHash(0);
 
         taskDto.setWriteBatchSize(null);
         taskDto.setWriteBatchWaitMs(null);
@@ -768,6 +794,9 @@ public class TaskServiceImpl extends TaskService{
             taskDto.setEmailReceivers(oldTaskDto.getEmailReceivers());
         } else if (!Boolean.TRUE.equals(importTask)) {
             restrictNewTaskAlarmReceivers(taskDto, user);
+        }
+        if (hasFileSource) {
+            transformSchemaService.preserveLegacyFileModelInputs(oldTaskDto, dag);
         }
         return null;
     }
@@ -930,7 +959,10 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return result;
         }
-        return save(taskDto, user);
+        String pendingEdit = pendingTransformEdit(taskDto);
+        TaskDto saved = save(taskDto, user);
+        transformAfterSave(taskDto, pendingEdit, user);
+        return saved;
     }
 
     protected void buildLdpNewTables(TaskDto taskDto, TaskDto oldTaskDto) {
@@ -5058,7 +5090,11 @@ public class TaskServiceImpl extends TaskService{
             metadataInstancesCompareService.compareAndGetMetadataInstancesCompareResult(taskDto.getDag().getTargetNodes().get(0).getId(), taskDto.getId().toHexString(), user,false);
         }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType()) || TaskDto.SYNC_TYPE_SYNC.equals(taskDto.getSyncType())) {
-            long deadline = System.currentTimeMillis() + getStartTransformWaitSeconds() * 1000L;
+            boolean fileTask = TransformSchemaService.hasFileSource(taskDto.getDag());
+            boolean recoveryStarted = false;
+            long waitMillis = getStartTransformWaitSeconds() * 1000L;
+            long startedAt = System.currentTimeMillis();
+            TransformWait wait = new TransformWait(startedAt, 0, waitMillis);
             int i = 1;
             while (true) {
                 TaskDto transformedCheck = findByTaskId(taskDto.getId(), "transformed");
@@ -5066,13 +5102,26 @@ public class TaskServiceImpl extends TaskService{
                     run(taskDto, user);
                     return;
                 }
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
+                if (System.currentTimeMillis() >= wait.deadline()) {
                     break;
                 }
+                if (!recoveryStarted && fileTask) {
+                    if (transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
+                        recoveryStarted = true;
+                        long latest = startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS;
+                        wait = new TransformWait(Math.min(System.currentTimeMillis(), latest), 0, waitMillis);
+                        i = 1;
+                        continue;
+                    }
+                    // Read the winning autosave's lease only after the first failed recovery claim.
+                    if (i == 1) {
+                        long leaseEnd = transformSchemaService.ordinaryFileLeaseEnd(taskDto);
+                        wait = new TransformWait(startedAt, leaseEnd, waitMillis);
+                    }
+                }
                 try {
-                    long sleepTime = (1L << i) * 1000L;
-                    Thread.sleep(Math.min(sleepTime, remaining));
+                    long delay = wait.nextDelay(System.currentTimeMillis(), (1L << i) * 1000L);
+                    Thread.sleep(Math.max(0, delay));
                 } catch (InterruptedException e) {
                     throw new BizException("SystemError", "Wait transformed schema timeout");
                 }
@@ -5091,6 +5140,19 @@ public class TaskServiceImpl extends TaskService{
         if (!invalidUnits.isEmpty()) {
             log.warn("TaskHeartbeat taskId={} watchdog configured with unknown syncProgress units={}; detection will remain disabled",
                     taskDto.getId(), invalidUnits);
+        }
+    }
+
+    // Budget the existing lease once. Wake at expiry even when exponential backoff would skip it.
+    record TransformWait(long startedAt, long leaseEnd, long waitMillis) {
+        long deadline() {
+            long latest = startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS;
+            return Math.min(Math.max(startedAt, leaseEnd), latest) + waitMillis;
+        }
+
+        long nextDelay(long now, long backoff) {
+            long next = now < leaseEnd ? Math.min(leaseEnd, deadline()) : deadline();
+            return Math.min(backoff, next - now);
         }
     }
 
@@ -6375,11 +6437,14 @@ public class TaskServiceImpl extends TaskService{
 
     @Override
     public void refreshSchemas(TaskDto taskDto, String nodeIds, String keys, UserDetail userDetail) {
-        // 更新任务加载状态，使前端能自动刷新界面模型
-        updateById(taskDto.getId()
+        Runnable markRunning = () -> updateById(taskDto.getId()
             , Update.update(TaskDto.FIELD_TRANSFORM_STATUS, MetadataTransformerDto.StatusEnum.running.name())
             , userDetail
         );
+        boolean hasFileSource = TransformSchemaService.hasFileSource(taskDto.getDag());
+        if (!hasFileSource) {
+            markRunning.run();
+        }
 
         String taskId = taskDto.getId().toHexString();
         boolean isRefreshTaskSchema = false;
@@ -6421,18 +6486,40 @@ public class TaskServiceImpl extends TaskService{
         if (connIdList.isEmpty()) return; // 没有连接不刷新模型
 
         // 刷新连接模型
+        Map<String, ConnectionLoad> loads = new HashMap<>();
         for (String connId : connIdList) {
             DataSourceConnectionDto connDto = dataSourceService.findById(MongoUtils.toObjectId(connId));
             if (null == connDto) throw new BizException(EX_TASK_NOT_FOUND_DS, connId);
+            if (hasFileSource) {
+                ConnectionLoad load = new ConnectionLoad(UUID.randomUUID().toString(), beginTime + timeout);
+                loads.put(connId, load);
+                Map<String, Object> params = new HashMap<>();
+                if (connDto.getExtParam() != null) {
+                    params.putAll(connDto.getExtParam());
+                }
+                params.put(DataSourceConnectionDto.FILE_RELOAD_VERSION, load.version());
+                connDto.setExtParam(params);
+            }
             dataSourceService.sendTestConnection(connDto, true, true, keys, userDetail);
         }
 
         // 等待连接加载模型完成
         for (String connId : connIdList) {
-            wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
+            if (hasFileSource) {
+                awaitFileTaskConnection(MongoUtils.toObjectId(connId), loads.get(connId));
+            } else {
+                wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
+            }
         }
 
-        // 清理逻辑模型
+        if (hasFileSource) {
+            Set<String> reloadedNodes = isRefreshTaskSchema
+                    ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
+                    : nodeIdList;
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning);
+            return;
+        }
+
         if (isRefreshTaskSchema) {
             metadataInstancesService.deleteTaskMetadata(taskId, userDetail);
         } else {
@@ -6440,10 +6527,42 @@ public class TaskServiceImpl extends TaskService{
                 metadataInstancesService.deleteLogicModel(taskId, nodeId);
             }
         }
-
-        // 执行推演
         transformSchemaService.transformSchema(taskDto, userDetail);
     }
+
+    record ConnectionLoad(String version, long deadline) {
+        boolean finished(DataSourceConnectionDto current, long now) {
+            if (now >= deadline) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+            }
+            if (current == null || DataSourceConnectionDto.STATUS_INVALID.equals(current.getStatus())) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            }
+            if (!version.equals(current.getSchemaVersion())) {
+                return false;
+            }
+            if (DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR.equals(current.getLoadFieldsStatus())) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            }
+            return DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED.equals(current.getLoadFieldsStatus());
+        }
+    }
+
+    private void awaitFileTaskConnection(ObjectId id, ConnectionLoad load) {
+        Field fields = new Field();
+        fields.put(DataSourceConnectionDto.FIELD_LOAD_FIELDS_STATUS, 1);
+        fields.put(DataSourceConnectionDto.FIELD_SCHEMA_VERSION, 1);
+        fields.put("status", 1);
+        while (!load.finished(dataSourceService.findById(id, fields), System.currentTimeMillis())) {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+            }
+        }
+    }
+
     @Override
     public void wait2ConnectionsLoadFinished(String taskId, ObjectId connId, long beginTime, int timeout, UserDetail userDetail) {
         wait2ConnectionsLoadFinished(taskId, connId, beginTime, timeout, userDetail,null);

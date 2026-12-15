@@ -31,7 +31,6 @@ import io.tapdata.observable.logging.ObsLoggerFactory;
 import io.tapdata.pdk.core.utils.CommonUtils;
 import io.tapdata.schema.TapTableMap;
 import io.tapdata.schema.TapTableUtil;
-import io.tapdata.websocket.handler.DeduceSchemaHandler;
 import org.apache.commons.collections4.CollectionUtils;
 import org.springframework.data.mongodb.core.query.Query;
 
@@ -70,8 +69,8 @@ public class DAGDataEngineServiceImpl extends DAGDataServiceImpl {
         this.tableNodeSameMetadataInstances = transformerWsMessageDto.getTableNodeSameMetadataInstances();
     }
 
-    public DAGDataEngineServiceImpl(DeduceSchemaHandler.DeduceSchemaRequest request,TaskService<TaskDto> taskService, ClientMongoOperator clientMongoOperator) {
-        super(request.getMetadataInstancesDtoList(), request.getDataSourceMap(), request.getDefinitionDtoMap(),request.getUserId(), request.getUserName(), request.getTaskDto(), request.getTransformerDtoMap());
+    public DAGDataEngineServiceImpl(TransformerWsMessageDto request,TaskService<TaskDto> taskService, ClientMongoOperator clientMongoOperator) {
+        super(request);
         this.obsLogger = ObsLoggerFactory.getInstance().getObsLogger(request.getTaskDto());
         this.taskService = taskService;
         this.tapTableMapHashMap = new HashMap<>();
@@ -242,6 +241,8 @@ public class DAGDataEngineServiceImpl extends DAGDataServiceImpl {
         wsMessageResult.setTransformSchema(transformSchema);
         wsMessageResult.setTaskId(taskDto.getId().toHexString());
         wsMessageResult.setTransformUuid(uuid);
+        wsMessageResult.setFileRefreshOperationId(fileRefreshOperationId());
+        wsMessageResult.setTransformedFileNodes(transformedFileNodes());
         if (taskDto.getDag() != null) {
             List<Node> nodes = taskDto.getDag().getNodes();
             if (CollectionUtils.isNotEmpty(nodes)) {

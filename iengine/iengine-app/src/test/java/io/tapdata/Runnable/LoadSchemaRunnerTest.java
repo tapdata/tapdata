@@ -22,6 +22,7 @@ import org.springframework.data.mongodb.core.query.Update;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -53,6 +54,33 @@ class LoadSchemaRunnerTest {
         UnitTestUtils.injectField(LoadSchemaRunner.class, runner, "connections", connections);
         clientMongoOperator = mock(ClientMongoOperator.class);
         UnitTestUtils.injectField(LoadSchemaRunner.class, runner, "clientMongoOperator", clientMongoOperator);
+    }
+
+    @Test
+    void fileTaskReloadUsesRequestedVersionWhileOtherLoadsGenerateTheirOwn() {
+        String requested = UUIDGenerator.uuid();
+        when(connections.getExtParam()).thenReturn(Map.of(DataSourceConnectionDto.FILE_RELOAD_VERSION, requested));
+        LoadSchemaRunner fileLoad = spy(new LoadSchemaRunner(connections, clientMongoOperator, 0));
+        doNothing().when(fileLoad).updateConnections(any());
+        fileLoad.updateConnections2Loading(connections);
+        verify(fileLoad).updateConnections(argThat(update -> requested.equals(
+                update.getUpdateObject().get("$set", Document.class).getString(DataSourceConnectionDto.FIELD_SCHEMA_VERSION))));
+
+        fileLoad.tableConsumer((TapTable) null);
+        verify(fileLoad).updateConnections(argThat(update -> {
+            Document values = update.getUpdateObject().get("$set", Document.class);
+            return requested.equals(values.getString(DataSourceConnectionDto.FIELD_SCHEMA_VERSION))
+                    && DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED.equals(values.getString(DataSourceConnectionDto.FIELD_LOAD_FIELDS_STATUS));
+        }));
+
+        when(connections.getExtParam()).thenReturn(null);
+        LoadSchemaRunner regular = spy(new LoadSchemaRunner(connections, clientMongoOperator, 0));
+        doNothing().when(regular).updateConnections(any());
+        regular.updateConnections2Loading(connections);
+        verify(regular).updateConnections(argThat(update -> {
+            String generated = update.getUpdateObject().get("$set", Document.class).getString(DataSourceConnectionDto.FIELD_SCHEMA_VERSION);
+            return generated != null && !generated.equals(requested);
+        }));
     }
 
     @Nested

@@ -30,6 +30,7 @@ public class DataSourceConnectionDto extends BaseDto implements IDataPermissionD
 
     public static final String FIELD_LAST_UPDATE = "lastUpdate";
     public static final String FIELD_SCHEMA_VERSION = "schemaVersion";
+    public static final String FILE_RELOAD_VERSION = "fileSchemaReloadVersion";
     public static final String FIELD_EVER_LOAD_SCHEMA = "everLoadSchema";
     public static final String FIELD_PARTIAL_UPDATE_FILTER = "partialUpdateFilter";
     public static final String FIELD_PARTIAL_UPDATE_WITH_SCHEMA_VERSION = "partialUpdateWithSchemaVersion";

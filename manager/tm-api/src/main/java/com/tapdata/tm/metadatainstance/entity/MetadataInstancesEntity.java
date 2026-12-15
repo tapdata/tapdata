@@ -105,6 +105,7 @@ public class MetadataInstancesEntity extends BaseEntity {
 
     private Long tmCurrentTime;
     private String transformUuid;
+    private String fileModelInputFingerprint;
 
     private String beforeDynamicTableName;
     private String afterDynamicTableName;
