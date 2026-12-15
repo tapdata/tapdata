@@ -2,6 +2,7 @@ package com.tapdata.tm.task.service;
 
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 
 import java.util.Collections;
@@ -37,6 +39,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -222,5 +226,35 @@ class FileSchemaRefreshServiceTest {
 
         verify(store).stopDiscovery(operation, "SUPERSEDED", "TASK_VERSION_CHANGED");
         verifyNoInteractions(transforms);
+    }
+
+    @Test
+    void discoveryRetriesAfterAnotherTransformReleasesTheTask() {
+        TableNode source = new TableNode();
+        source.setId(operation.getNodeId());
+        source.setDatabaseType("csv");
+        source.setTableName("same_model");
+        source.setConnectionId(new ObjectId().toHexString());
+        DAG dag = mock(DAG.class);
+        when(dag.getNode(source.getId())).thenReturn(source);
+        when(dag.getSourceNodes()).thenReturn(List.of(source));
+        task.setDag(dag);
+        operation.setEditVersion(task.getEditVersion());
+        operation.setInputFingerprint(FileSchemaRefreshStore.inputFingerprint(source));
+        when(store.expire(operation)).thenReturn(operation);
+        when(tasks.checkExistById(task.getId(), user)).thenReturn(task);
+        when(transforms.transformRefreshedFileModel(task, operation, user)).thenReturn(false, true);
+        MetadataInstancesDto model = new MetadataInstancesDto();
+        model.setFields(List.of(new Field()));
+        String result = JsonUtil.toJsonUseJackson(new Discovery(operation.getId(), task.getId().toHexString(),
+                source.getId(), model));
+
+        service.discovered(operation, user, result, null);
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(transforms).retryFileTransform(retry.capture(), any());
+        retry.getValue().run();
+
+        verify(transforms, times(2)).transformRefreshedFileModel(task, operation, user);
+        verify(store, never()).stopDiscovery(any(), any(), any());
     }
 }

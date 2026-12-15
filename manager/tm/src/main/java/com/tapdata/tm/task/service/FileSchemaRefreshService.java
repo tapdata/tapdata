@@ -263,7 +263,14 @@ public class FileSchemaRefreshService {
             model.setNodeId(node.getId());
             model.setTaskId(current.getTaskId().toHexString());
             current.setModel(model);
-            transforms.transformRefreshedFileModel(task, current, user);
+            if (!transforms.transformRefreshedFileModel(task, current, user)) {
+                if (FileSchemaRefreshStore.isExpired(current)) {
+                    store.stopDiscovery(current, "FAILED", "REFRESH_TIMEOUT");
+                } else {
+                    transforms.retryFileTransform(() -> discovered(operation, user, payload, null),
+                            () -> store.stopDiscovery(current, "FAILED", "TRANSFORM_FAILED"));
+                }
+            }
         } catch (RuntimeException failure) {
             log.warn("File model transformation failed for operation {}", current.getId(), failure);
             store.stop(current, "FAILED", "TRANSFORM_FAILED");
