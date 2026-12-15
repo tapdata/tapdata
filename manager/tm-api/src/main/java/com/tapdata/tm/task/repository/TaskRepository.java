@@ -7,6 +7,7 @@ import com.tapdata.manager.common.annotation.SetOnInsert;
 import com.tapdata.manager.common.utils.ReflectionUtils;
 import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.task.entity.TaskEntity;
 import org.apache.commons.lang3.ObjectUtils;
 import org.bson.Document;
@@ -127,7 +128,12 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
                 continue;
             }
             Object value = ReflectionUtils.getField(field, entity);
-            update.set(field.getName(), value);
+            // TaskDto carries effective actions, not the stored grants. Preserve those and ownership on replace.
+            if (DataPermissionHelper.FIELD_NAME.equals(field.getName()) || field.isAnnotationPresent(SetOnInsert.class)) {
+                update.setOnInsert(field.getName(), value);
+            } else {
+                update.set(field.getName(), value);
+            }
         }
         return update;
     }

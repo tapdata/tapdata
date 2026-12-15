@@ -589,7 +589,7 @@ public class TaskController extends BaseController {
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
     public ResponseMessage<TaskDto> replceById(HttpServletRequest request, @PathVariable("id") String id,
             @RequestBody TaskDto task) {
-        return replaceTaskWithEditPermission(request, id, task);
+        return replaceTaskWithEditPermission(id, task);
     }
 
     /**
@@ -603,13 +603,14 @@ public class TaskController extends BaseController {
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
     public ResponseMessage<TaskDto> replaceById2(HttpServletRequest request, @PathVariable("id") String id,
             @RequestBody TaskDto task) {
-        return replaceTaskWithEditPermission(request, id, task);
+        return replaceTaskWithEditPermission(id, task);
     }
 
 
-    private ResponseMessage<TaskDto> replaceTaskWithEditPermission(HttpServletRequest request, String id, TaskDto task) {
+    private ResponseMessage<TaskDto> replaceTaskWithEditPermission(String id, TaskDto task) {
         UserDetail user = getLoginUser();
-        ObjectId taskId = resolvePermissionTaskId(request, MongoUtils.toObjectId(id));
+        // A parent signature must never redirect a replacement or authorize a different task.
+        ObjectId taskId = MongoUtils.toObjectId(id);
         var action = DataPermissionActionEnums.Edit;
         return success(dataPermissionCheckOfId(user, taskId, action, () -> taskService.replaceById(taskId, task, user),
                 () -> dataPermissionUnAuth(action, Collections.singletonList(action))));
@@ -1403,8 +1404,7 @@ public class TaskController extends BaseController {
     @Operation(summary = "模型推演结果推送")
     @PostMapping("transformer/resultWithHistory")
     public ResponseMessage<Void> transformerResultHistory(@RequestBody TransformerWsMessageResult result) {
-        transformSchemaService.transformerResult(getLoginUser(), result, true);
-        return success();
+        return saveTransformerHistory(result, false);
     }
 
     @Operation(summary = "模型推演结果推送")
@@ -1424,14 +1424,13 @@ public class TaskController extends BaseController {
         byte[] resultByte = GZIPUtil.unGzip(Base64.getDecoder().decode(result));
         String json = new String(resultByte, StandardCharsets.UTF_8);
         TransformerWsMessageResult transformerWsMessageResult = JsonUtil.parseJsonUseJackson(json, TransformerWsMessageResult.class);
+        return saveTransformerHistory(transformerWsMessageResult, true);
+    }
+
+    private ResponseMessage<Void> saveTransformerHistory(TransformerWsMessageResult result, boolean saveDagHistory) {
         UserDetail user = getLoginUser();
-        TaskDto taskDto = new TaskDto();
-        taskDto.setDag(transformerWsMessageResult.getDag());
-        taskDto.setId(MongoUtils.toObjectId(transformerWsMessageResult.getTaskId()));
-        return withTaskEditPermission(user, taskDto.getId(), () -> {
-            transformSchemaService.transformerResult(user, transformerWsMessageResult, true);
-            taskService.updateDag(taskDto, user, true);
-        });
+        return withTaskEditPermission(user, MongoUtils.toObjectId(result.getTaskId()),
+                () -> taskService.saveTransformerHistory(result, user, saveDagHistory));
     }
 
     @Operation(summary = "复制任务节点表字段数据")

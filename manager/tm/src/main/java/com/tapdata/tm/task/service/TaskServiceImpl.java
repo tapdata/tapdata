@@ -6168,9 +6168,28 @@ public class TaskServiceImpl extends TaskService{
         return findOne(query, user);
     }
 
-    public void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory) {
+    private TaskDto checkDagWrite(TaskDto taskDto, UserDetail user) {
         TaskDto oldTask = checkExistById(taskDto.getId(), user);
         rejectGenericShareCacheDagWrite(taskDto, Query.query(Criteria.where("_id").is(taskDto.getId())), user);
+        return oldTask;
+    }
+
+    @Override
+    public void saveTransformerHistory(TransformerWsMessageResult result, UserDetail user, boolean saveDagHistory) {
+        TaskDto task = new TaskDto();
+        task.setId(MongoUtils.toObjectId(result.getTaskId()));
+        task.setDag(result.getDag());
+        // transformerResult itself persists metadata and the DAG. Validate before either write.
+        TaskDto oldTask = checkDagWrite(task, user);
+        transformSchemaService.transformerResult(user, result, true);
+        if (saveDagHistory) {
+            taskUpdateDagService.updateDag(task, oldTask, user, true);
+        }
+    }
+
+    @Override
+    public void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory) {
+        TaskDto oldTask = checkDagWrite(taskDto, user);
         taskUpdateDagService.updateDag(taskDto, oldTask, user, saveHistory);
     }
 
