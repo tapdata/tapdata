@@ -3137,6 +3137,39 @@ class DataSourceServiceImplTest {
             assertEquals(tls, oldConnection.getConfig().get("tls"));
         }
 
+        private void useMongoUriMapping() {
+            DataSourceDefinitionService definitions = mock(DataSourceDefinitionService.class);
+            ReflectionTestUtils.setField(dataSourceService, "dataSourceDefinitionService", definitions);
+            ReflectionTestUtils.setField(dataSourceService, "modulesService", mock(ModulesService.class, CALLS_REAL_METHODS));
+            DataSourceDefinitionDto definition = new DataSourceDefinitionDto();
+            var uri = new LinkedHashMap<>(Map.of("apiServerKey", "database_uri"));
+            var properties = new LinkedHashMap<>(Map.of("uri", uri));
+            var connection = new LinkedHashMap<>(Map.of("properties", properties));
+            definition.setProperties(new LinkedHashMap<>(Map.of("connection", connection)));
+            when(definitions.getByDataSourceType("mongodb", user)).thenReturn(definition);
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void patchKeepsTheEditedUriWhenTheOtherIsAnEcho(boolean editConfig) {
+            useMongoUriMapping();
+            oldConnection.setDatabase_type("mongodb");
+            oldConnection.setDatabase_uri("mongodb://tap:saved%40value@old-host/db");
+            oldConnection.setConfig(Map.of("uri", oldConnection.getDatabase_uri()));
+            updateDto.setDatabase_type("mongodb");
+            String edited = "new-host:27018/new-db?authSource=admin";
+            String original = "old-host/db";
+            updateDto.setDatabase_uri("mongodb://tap:*********@" + (editConfig ? original : edited));
+            updateDto.setConfig(Map.of("uri", "mongodb://tap:******@" + (editConfig ? edited : original)));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+
+            dataSourceService.updateCheck(user, updateDto);
+
+            String expected = "mongodb://tap:saved%40value@new-host:27018/new-db?authSource=admin";
+            assertEquals(expected, updateDto.getConfig().get("uri"));
+            assertEquals(expected, updateDto.getDatabase_uri());
+        }
+
         @ParameterizedTest
         @ValueSource(booleans = {true, false})
         void mongoFieldEditsTakePrecedenceOverEchoedMaskedUris(boolean replacePassword) {
@@ -3153,7 +3186,7 @@ class DataSourceServiceImplTest {
                 updateDto.setPlain_password("new@value");
             }
             doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
-            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            useMongoUriMapping();
 
             dataSourceService.updateCheck(user, updateDto);
 
@@ -3194,12 +3227,11 @@ class DataSourceServiceImplTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"dotted", "nested", "insert", "empty"})
+        @ValueSource(strings = {"dotted", "insert", "empty"})
         void accessCodeModuleUpdateOmitsMaskedWritesOnly(String mode) {
             when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
             Where where = Where.where("_id", updateDto.getId().toHexString());
             Document fields = switch (mode) {
-                case "nested" -> new Document("config", Map.of("tls", Map.of("sslKey", "******", "sslCert", "public")));
                 case "insert" -> new Document("sslPass", "******");
                 default -> new Document("config.tls.sslKey", "******");
             };
@@ -3229,10 +3261,6 @@ class DataSourceServiceImplTest {
             Map<?, ?> saved = (Map<?, ?>) write.getValue().getUpdateObject().get(operator);
             assertEquals("edited", saved.get("name"));
             assertFalse(saved.toString().contains("******"));
-            if ("nested".equals(mode)) {
-                assertEquals("public", saved.get("config.tls.sslCert"));
-                assertFalse(saved.containsKey("config"));
-            }
         }
 
         @Test

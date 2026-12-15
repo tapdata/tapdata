@@ -56,8 +56,12 @@ public class UriRootConvertUtils {
   }
 
   public static String restoreMaskedMongoUri(String submitted, Object... candidates) {
+    return submitted == null ? null : requireMongoUri(submitted, candidates);
+  }
+
+  private static String requireMongoUri(String submitted, Object... candidates) {
     String resolved = resolveMongoUri(submitted, candidates);
-    if (submitted != null && resolved == null) {
+    if (resolved == null) {
       throw new BizException("Datasource.MongoUriPasswordRequired");
     }
     return resolved;
@@ -84,6 +88,11 @@ public class UriRootConvertUtils {
     return null;
   }
 
+  public static boolean sameMongoAddress(String submitted, Object stored) {
+    return stored instanceof String uri && StringUtils.isNotBlank(uri)
+        && hidePassword(submitted).equals(hidePassword(uri));
+  }
+
   // Preserve the raw password encoding and any URI components omitted by the field editor.
   public static String applyMongoEdits(DataSourceConnectionDto connection, Object... passwordSources) {
     String submitted = connection.getDatabase_uri();
@@ -96,7 +105,7 @@ public class UriRootConvertUtils {
       String password = URLEncoder.encode(connection.getPlain_password(), StandardCharsets.UTF_8);
       resolved = submitted.substring(0, userInfo.start(1)) + password + submitted.substring(userInfo.end(1));
     } else {
-      resolved = restoreMaskedMongoUri(submitted, passwordSources);
+      resolved = requireMongoUri(submitted, passwordSources);
     }
     int userStart = resolved.indexOf("://") + 3;
     int passwordStart = resolved.indexOf(':', userStart);
