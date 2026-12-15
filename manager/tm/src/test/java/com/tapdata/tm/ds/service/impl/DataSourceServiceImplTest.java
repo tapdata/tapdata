@@ -2741,10 +2741,11 @@ class DataSourceServiceImplTest {
             verify(dataSourceRepository, never()).insert(any(DataSourceEntity.class), eq(user));
         }
 
-        @Test
-        void frontendRootPutDoesNotReplaceAConnectionWhenEditIsDenied() {
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void frontendRootPutDeniesWritesWithoutEditPermission(boolean exists) {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
-            when(dataSourceRepository.existsById(updateDto.getId())).thenReturn(true);
+            when(dataSourceRepository.existsById(updateDto.getId())).thenReturn(exists);
             doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
             when(dataSourceRepository.replaceOrInsert(any(Query.class), any(DataSourceEntity.class), eq(user)))
                     .thenReturn(new DataSourceEntity());
@@ -2755,7 +2756,8 @@ class DataSourceServiceImplTest {
                             String id = call.getArgument(4);
                             return ((java.util.function.Supplier<?>) call.getArgument(id == null ? 5 : 6)).get();
                         });
-                assertThrows(BizException.class, () -> dataSourceService.replaceOrInsert(updateDto, user));
+                BizException error = assertThrows(BizException.class, () -> dataSourceService.replaceOrInsert(updateDto, user));
+                assertEquals("NotAuthorized", error.getErrorCode());
             }
 
             verify(dataSourceRepository, never()).replaceOrInsert(any(), any(), any());
@@ -2793,12 +2795,18 @@ class DataSourceServiceImplTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"dto", "update", "module"})
+        @ValueSource(strings = {"dto", "update", "module", "nested", "dotted", "parent"})
         void browserUpsertRejectsSslPlaceholdersBeforeWrite(String operation) {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
             updateDto.setConfig(Map.of("sslKey", "******"));
             Where where = Where.where("_id", updateDto.getId().toHexString());
-            Document update = new Document("$setOnInsert", new Document("config.sslKey", "******"));
+            Document fields = switch (operation) {
+                case "nested" -> new Document("config", Map.of("tls", Map.of("sslKey", "******")));
+                case "dotted" -> new Document("config.tls.sslPass", "******");
+                case "parent" -> new Document("config.tls", Map.of("sslKeyPassword", "******"));
+                default -> new Document("config.sslKey", "******");
+            };
+            Document update = new Document("module".equals(operation) ? "$setOnInsert" : "$set", fields);
             doNothing().when(dataSourceService).beforeSave(updateDto, user);
             doThrow(new IllegalStateException("would handle the masked update"))
                     .when(dataSourceService).findOne(any(Query.class));
@@ -2806,13 +2814,39 @@ class DataSourceServiceImplTest {
             BizException error = assertThrows(BizException.class, () -> {
                 switch (operation) {
                     case "dto" -> dataSourceService.upsertByWhere(where, updateDto, user);
-                    case "update" -> dataSourceService.upsertByWhere(where, update, null, user);
+                    case "update", "nested", "dotted", "parent" -> dataSourceService.upsertByWhere(where, update, null, user);
                     case "module" -> dataSourceService.refreshModel(where, update, null, user);
                     default -> throw new AssertionError(operation);
                 }
             });
 
             assertEquals("Datasource.SslCredentialRequired", error.getErrorCode());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"MONGODB://tap:******@host/db", "mongodb://:*********@host/db"})
+        void rejectsMaskedMongoUriVariantsOnCreateAndRestoresOnEdit(String uri) {
+            when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
+            updateDto.setId(null);
+            updateDto.setConfig(new HashMap<>(Map.of("uri", uri)));
+            BizException error = assertThrows(BizException.class, () -> dataSourceService.replaceOrInsert(updateDto, user));
+            assertEquals("Datasource.MongoUriPasswordRequired", error.getErrorCode());
+            updateDto.setId(oldConnection.getId());
+            oldConnection.setConfig(Map.of("uri", "mongodb://tap:stored%40value@host/db"));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            dataSourceService.updateCheck(user, updateDto);
+            assertEquals(uri.replaceAll("[*]+", "stored%40value"), updateDto.getConfig().get("uri"));
+        }
+
+        @Test
+        void cannotRestoreMaskedMongoUriFromPasswordlessConnection() {
+            updateDto.setConfig(new HashMap<>(Map.of("uri", "mongodb://tap:******@host/db")));
+            oldConnection.setConfig(Map.of("uri", "mongodb://host/db"));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            BizException error = assertThrows(BizException.class, () -> dataSourceService.updateCheck(user, updateDto));
+            assertEquals("Datasource.MongoUriPasswordRequired", error.getErrorCode());
         }
 
         @Test
@@ -2869,7 +2903,7 @@ class DataSourceServiceImplTest {
                         default -> dataSourceService.replaceOrInsert(updateDto, user);
                     }
                 });
-                assertEquals("Datasource.IllegalUserNameOrPasswd", error.getErrorCode());
+                assertEquals("Datasource.MongoUriPasswordRequired", error.getErrorCode());
             }
         }
 
@@ -2985,18 +3019,61 @@ class DataSourceServiceImplTest {
         void frontendRootPutForMissingIdInsertsWithoutReplacingAConnection() {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
             updateDto.setConfig(Map.of("sslKey", "synthetic-new-key"));
-            when(dataSourceRepository.insert(any(DataSourceEntity.class), eq(user))).thenReturn(new DataSourceEntity());
+            doReturn(null).when(dataSourceService).findById(updateDto.getId(), user);
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+            doCallRealMethod().when(dataSourceRepository).decryptConfig(any(DataSourceEntity.class));
+            when(dataSourceRepository.insert(any(DataSourceEntity.class), eq(user))).thenAnswer(call -> {
+                DataSourceEntity entity = call.getArgument(0);
+                dataSourceRepository.encryptConfig(entity);
+                assertNull(entity.getConfig());
+                assertNotNull(entity.getEncryptConfig());
+                return entity;
+            });
 
             try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
                 permission.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()))
-                        .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(6)).get());
-                dataSourceService.replaceOrInsert(updateDto, user);
+                        .thenAnswer(call -> ((java.util.function.Supplier<?>) call.getArgument(5)).get());
+                DataSourceConnectionDto response = dataSourceService.replaceOrInsert(updateDto, user);
+                assertEquals(updateDto.getConfig(), response.getConfig());
             }
 
             ArgumentCaptor<DataSourceEntity> inserted = ArgumentCaptor.forClass(DataSourceEntity.class);
             verify(dataSourceRepository).insert(inserted.capture(), eq(user));
             assertEquals(updateDto.getId(), inserted.getValue().getId());
             verify(dataSourceRepository, never()).replaceOrInsert(any(), any(), any());
+        }
+
+        @ParameterizedTest
+        @CsvSource({"******, stored", "new-value, new-value", "'', ''"})
+        void restoresNestedSslAtItsOwnPath(String submitted, String expected) {
+            oldConnection.setConfig(Map.of("tls", Map.of("sslKey", "stored", "sslPass", "stored-pass")));
+            updateDto.setConfig(new HashMap<>(Map.of("tls", Map.of("sslKey", submitted, "sslCert", "public"))));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            dataSourceService.updateCheck(user, updateDto);
+            assertEquals(Map.of("sslKey", expected, "sslPass", "stored-pass", "sslCert", "public"),
+                    updateDto.getConfig().get("tls"));
+        }
+
+        @ParameterizedTest
+        @CsvSource({"new-key, ******, new-key", "******, new-key, new-key", "******, '', ''", "new-key, , new-key"})
+        void updatesNestedTlsAndItsMatchingLegacyMirror(String mirror, String nested, String expected) {
+            oldConnection.setSslKey("stored-key");
+            oldConnection.setConfig(Map.of("tls", Map.of("sslKey", "stored-key", "sslCert", "public"),
+                    "other", Map.of("sslKey", "independent-key")));
+            updateDto.setSslKey(mirror);
+            if (nested != null) {
+                updateDto.setConfig(Map.of("tls", Map.of("sslKey", nested, "sslCert", "public")));
+            }
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+            dataSourceService.updateCheck(user, updateDto);
+
+            assertEquals(expected, updateDto.getSslKey());
+            assertNotNull(updateDto.getConfig());
+            assertEquals(Map.of("sslKey", expected, "sslCert", "public"), updateDto.getConfig().get("tls"));
+            assertEquals(Map.of("sslKey", "independent-key"), updateDto.getConfig().get("other"));
+            assertEquals("stored-key", ((Map<?, ?>) oldConnection.getConfig().get("tls")).get("sslKey"));
         }
 
         @Test

@@ -83,11 +83,16 @@ public class MetadataInstancesController extends BaseController {
     private MetadataInstancesCompareService metadataInstancesCompareService;
 
     private static MetadataInstancesDto withoutSourceCredentials(MetadataInstancesDto metadata, UserDetail user) {
-        if (metadata == null || metadata.getSource() == null || isAccessCodeSession(user)) {
+        if (metadata == null || isAccessCodeSession(user)) {
             return metadata;
         }
         // Mask the HTTP response copy so internal consumers retain the stored metadata.
         MetadataInstancesDto response = BeanUtil.copyProperties(metadata, MetadataInstancesDto.class);
+        response.setHistories(withoutSourceCredentials(metadata.getHistories(), user));
+        response.setCollections(withoutSourceCredentials(metadata.getCollections(), user));
+        if (metadata.getSource() == null) {
+            return response;
+        }
         SourceDto source = BeanUtil.copyProperties(metadata.getSource(), SourceDto.class);
         source.setSslKey(null);
         source.setSslPass(null);
@@ -95,6 +100,11 @@ public class MetadataInstancesController extends BaseController {
         source.setPlain_password(null);
         source.setDatabase_password_1(null);
         source.setDatabase_uri(null);
+        source.setMqPassword(null);
+        source.setJiraPassword(null);
+        source.setConnectionUrl(null);
+        source.setUrl_info(null);
+        source.setEditorData(null);
         response.setSource(source);
         return response;
     }
@@ -122,6 +132,11 @@ public class MetadataInstancesController extends BaseController {
             source.setPlain_password(null);
             source.setDatabase_password_1(null);
             source.setDatabase_uri(null);
+            source.setMqPassword(null);
+            source.setJiraPassword(null);
+            source.setConnectionUrl(null);
+            source.setUrl_info(null);
+            source.setEditorData(null);
             source.setConfig(null);
             response.setSource(source);
             return response;
