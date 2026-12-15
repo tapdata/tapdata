@@ -39,24 +39,40 @@ public class DataSourceServiceUtil {
     }
 
     public static Map<String, Object> redactSslConfig(Map<?, ?> fields, boolean remove) {
+        return copySslConfig(fields, remove ? SslAction.REMOVE : SslAction.MASK);
+    }
+
+    public static Object redactSslValue(Object value, boolean remove) {
+        return copySslValue(value, remove ? SslAction.REMOVE : SslAction.MASK);
+    }
+
+    public static Map<String, Object> withoutSslPlaceholders(Map<?, ?> fields) {
+        return copySslConfig(fields, SslAction.IGNORE_MASK);
+    }
+
+    private enum SslAction { MASK, REMOVE, IGNORE_MASK }
+
+    private static Map<String, Object> copySslConfig(Map<?, ?> fields, SslAction action) {
         Map<String, Object> copy = new LinkedHashMap<>();
         fields.forEach((key, value) -> {
             String name = key.toString();
             if (!isSslField(name)) {
-                copy.put(name, redactSslValue(value, remove));
-            } else if (!remove) {
+                copy.put(name, copySslValue(value, action));
+            } else if (action == SslAction.MASK) {
                 copy.put(name, value == null || (value instanceof String text && text.isBlank()) ? value : SSL_KEY_MASK);
+            } else if (action == SslAction.IGNORE_MASK && !SSL_KEY_MASK.equals(value)) {
+                copy.put(name, value);
             }
         });
         return copy;
     }
 
-    public static Object redactSslValue(Object value, boolean remove) {
+    private static Object copySslValue(Object value, SslAction action) {
         if (value instanceof Map<?, ?> fields) {
-            return redactSslConfig(fields, remove);
+            return copySslConfig(fields, action);
         }
         if (value instanceof Collection<?> values) {
-            return values.stream().map(item -> redactSslValue(item, remove)).toList();
+            return values.stream().map(item -> copySslValue(item, action)).toList();
         }
         return value;
     }
@@ -64,7 +80,8 @@ public class DataSourceServiceUtil {
     // Work on copies so resolving a marker for an agent never modifies the browser's request.
     public static Map<String, Object> restoreSslSecrets(Map<?, ?> submitted, Map<?, ?> stored) {
         return restoreSslSecrets(submitted, stored, "", (path, value, saved) ->
-                saved != null && (value == null || SSL_KEY_MASK.equals(value)));
+                saved != null && !(saved instanceof String text && text.isBlank())
+                        && (value == null || SSL_KEY_MASK.equals(value)));
     }
 
     @FunctionalInterface

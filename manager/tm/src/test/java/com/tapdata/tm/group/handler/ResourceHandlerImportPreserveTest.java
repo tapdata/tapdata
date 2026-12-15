@@ -81,6 +81,22 @@ public class ResourceHandlerImportPreserveTest {
                 incoming.getConfig().get("endpoints"));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void faithfulImportUsesNestedReplacementForLegacyMirrors(boolean list) {
+        Map<String, Object> tls = Map.of("sslKey", "new-key", "sslPass", "new-pass");
+        DataSourceConnectionDto incoming = connection(Map.of("tls", list ? List.of(tls) : tls));
+        DataSourceConnectionDto existing = connection(Map.of());
+        existing.setSslKey("old-key");
+        existing.setSslPass("old-pass");
+
+        List<String> preserved = ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null);
+
+        assertEquals("new-key", incoming.getSslKey());
+        assertEquals("new-pass", incoming.getSslPass());
+        assertTrue(preserved.isEmpty());
+    }
+
     @Test
     void restoresSslKeyMirrorAndReportsTheFieldOnce() {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());

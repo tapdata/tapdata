@@ -383,8 +383,8 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"******", "*********", "nested"})
-        void restoresOnlyTheMatchingSecretsForAgentTests(String marker) throws Exception {
+        @CsvSource({"******, both", "*********, both", "nested, both", "******, blankConfig", "*********, noTopPassword"})
+        void restoresOnlyTheMatchingSecretsForAgentTests(String marker, String source) throws Exception {
             ObjectId id = new ObjectId();
             UserDetail user = mock(UserDetail.class);
             when(userService.loadUserById(id)).thenReturn(user);
@@ -403,7 +403,11 @@ public class TestConnectionHandlerTest {
             messageInfo.setData(data);
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
             stored.setDatabase_uri("mongodb://user:saved%40value@old-host/db");
-            stored.setConfig(Map.of("uri", stored.getDatabase_uri(), "tls", Map.of("sslKey", "nested-key")));
+            stored.setConfig(Map.of("uri", "blankConfig".equals(source) ? " " : stored.getDatabase_uri(),
+                    "tls", Map.of("sslKey", "nested-key")));
+            if ("noTopPassword".equals(source)) {
+                stored.setDatabase_uri("mongodb://old-host/db");
+            }
             when(dataSourceService.findById(id, user)).thenReturn(stored);
             when(dataSourceService.findById(eq(id), any(Field.class), eq(user))).thenReturn(stored);
             TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
@@ -473,8 +477,8 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
-        @ValueSource(booleans = {true, false})
-        void testsWithoutSslMarkersDoNotLookUpSavedSslCredentials(boolean savedId) throws Exception {
+        @ValueSource(strings = {"saved", "object", "111", "6adf2881-c670-446a-8726-5fce22bb8c6e"})
+        void testsWithoutSslMarkersDoNotLookUpSavedSslCredentials(String idType) throws Exception {
             ObjectId id = new ObjectId();
             UserDetail user = mock(UserDetail.class);
             when(userService.loadUserById(id)).thenReturn(user);
@@ -483,7 +487,11 @@ public class TestConnectionHandlerTest {
             when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection")))
                     .thenReturn(agent);
 
-            Object submittedId = savedId ? id.toHexString() : Map.of("temporary", 1);
+            Object submittedId = switch (idType) {
+                case "saved" -> id.toHexString();
+                case "object" -> Map.of("temporary", 1);
+                default -> idType;
+            };
             messageInfo.setData(new HashMap<>(Map.of("id", submittedId, "database_type", "mongodb",
                     "database_uri", "mongodb://localhost/test", "config", Map.of("uri", "mongodb://localhost/test"),
                     "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name())));
@@ -498,7 +506,7 @@ public class TestConnectionHandlerTest {
             ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
             verify(messageQueueService).sendMessage(message.capture());
             assertEquals("agent", message.getValue().getReceiver());
-            assertEquals(savedId ? submittedId : null, ((Map<?, ?>) message.getValue().getData()).get("id"));
+            assertEquals("saved".equals(idType) ? submittedId : null, ((Map<?, ?>) message.getValue().getData()).get("id"));
         }
 
         @ParameterizedTest

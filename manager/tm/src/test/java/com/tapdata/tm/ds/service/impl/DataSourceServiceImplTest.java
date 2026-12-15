@@ -2849,14 +2849,21 @@ class DataSourceServiceImplTest {
             assertEquals("Datasource.MongoUriPasswordRequired", error.getErrorCode());
         }
 
-        @Test
-        void browserRootPutRestoresTheEncodedMongoUriPassword() {
+        @ParameterizedTest
+        @ValueSource(strings = {"both", "topOnly", "configOnly", "replaceConfig", "replaceTop"})
+        void browserRootPutRestoresTheEncodedMongoUriPassword(String source) {
             when(user.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
             updateDto.setDatabase_type("mongodb");
             updateDto.setConfig(new HashMap<>(Map.of("uri", "mongodb://tap:******@new.example/db")));
             updateDto.setDatabase_uri("mongodb://tap:*********@new.example/db");
             oldConnection.setConfig(Map.of("uri", "mongodb://tap:synthetic%40value@old.example/db"));
             oldConnection.setDatabase_uri("mongodb://tap:synthetic%40value@old.example/db");
+            switch (source) {
+                case "topOnly" -> oldConnection.setConfig(Map.of("uri", " "));
+                case "configOnly" -> oldConnection.setDatabase_uri(null);
+                case "replaceConfig" -> updateDto.getConfig().put("uri", "mongodb://tap:new%40value@new.example/db");
+                case "replaceTop" -> updateDto.setDatabase_uri("mongodb://tap:new%40value@new.example/db");
+            }
             doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
             doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
             when(dataSourceRepository.replaceById(any(Query.class), any(DataSourceEntity.class), eq(user)))
@@ -2869,9 +2876,10 @@ class DataSourceServiceImplTest {
             }
             ArgumentCaptor<DataSourceEntity> entity = ArgumentCaptor.forClass(DataSourceEntity.class);
             verify(dataSourceRepository).replaceById(any(Query.class), entity.capture(), eq(user));
-            assertEquals("mongodb://tap:synthetic%40value@new.example/db", entity.getValue().getDatabase_uri());
-            assertTrue(DSConfigUtil.decrypt(entity.getValue().getEncryptConfig())
-                    .contains("mongodb://tap:synthetic%40value@new.example/db"));
+            String expected = source.startsWith("replace") ? "mongodb://tap:new%40value@new.example/db"
+                    : "mongodb://tap:synthetic%40value@new.example/db";
+            assertEquals(expected, entity.getValue().getDatabase_uri());
+            assertTrue(DSConfigUtil.decrypt(entity.getValue().getEncryptConfig()).contains(expected));
         }
 
         @ParameterizedTest
@@ -2904,6 +2912,38 @@ class DataSourceServiceImplTest {
                     }
                 });
                 assertEquals("Datasource.MongoUriPasswordRequired", error.getErrorCode());
+            }
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void accessCodePutIgnoresMaskedCredentialsAndSavesOtherChanges(boolean exists) {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+            updateDto.setConfig(Map.of("tls", Map.of("sslKey", "******"), "sslPass", "******",
+                    "host", "new-host", "uri", "mongodb://tap:*********@new-host/db"));
+            updateDto.setSslKey("******");
+            updateDto.setDatabase_uri("mongodb://tap:******@new-host/db");
+            oldConnection.setSslKey("stored-key");
+            oldConnection.setConfig(Map.of("tls", Map.of("sslKey", "stored-key"), "sslPass", "stored-pass",
+                    "uri", "mongodb://tap:saved%40value@old-host/db"));
+            doReturn(exists ? oldConnection : null).when(dataSourceService).findById(updateDto.getId(), user);
+            doCallRealMethod().when(dataSourceRepository).encryptConfig(any(DataSourceEntity.class));
+
+            dataSourceService.replaceOrInsert(updateDto, user);
+
+            ArgumentCaptor<DataSourceEntity> written = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).replaceOrInsert(any(Query.class), written.capture(), eq(user));
+            DataSourceEntity entity = written.getValue();
+            assertNull(entity.getConfig());
+            String config = DSConfigUtil.decrypt(entity.getEncryptConfig());
+            assertFalse(config.contains("******"));
+            assertTrue(config.contains("new-host"));
+            assertEquals(exists ? "stored-key" : null, entity.getSslKey());
+            assertEquals(exists ? "mongodb://tap:saved%40value@new-host/db" : null, entity.getDatabase_uri());
+            if (exists) {
+                assertTrue(config.contains("stored-key"));
+                assertTrue(config.contains("stored-pass"));
+                assertTrue(config.contains("mongodb://tap:saved%40value@new-host/db"));
             }
         }
 
@@ -3074,6 +3114,52 @@ class DataSourceServiceImplTest {
             assertEquals(Map.of("sslKey", expected, "sslCert", "public"), updateDto.getConfig().get("tls"));
             assertEquals(Map.of("sslKey", "independent-key"), updateDto.getConfig().get("other"));
             assertEquals("stored-key", ((Map<?, ?>) oldConnection.getConfig().get("tls")).get("sslKey"));
+        }
+
+        @Test
+        void patchRestoresMongoUriFromLegacyTopLevelOnly() {
+            oldConnection.setDatabase_uri("mongodb://tap:saved%40value@old.example/db");
+            updateDto.setDatabase_type("mongodb");
+            updateDto.setConfig(Map.of("uri", "mongodb://tap:******@new.example/db"));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+
+            dataSourceService.updateCheck(user, updateDto);
+
+            assertEquals("mongodb://tap:saved%40value@new.example/db", updateDto.getConfig().get("uri"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"", "  "})
+        void rejectsSslPlaceholderWhenStoredConfigValueIsBlank(String blank) {
+            oldConnection.setSslKey("legacy-key");
+            oldConnection.setConfig(Map.of("sslKey", blank));
+            updateDto.setConfig(Map.of("sslKey", "******"));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+
+            BizException error = assertThrows(BizException.class, () -> dataSourceService.updateCheck(user, updateDto));
+
+            assertEquals("Datasource.SslCredentialRequired", error.getErrorCode());
+            assertEquals("legacy-key", oldConnection.getSslKey());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void updatesListEntryAndLegacyMirrorInBothDirections(boolean editTop) {
+            oldConnection.setSslKey("old");
+            oldConnection.setConfig(Map.of("endpoints", List.of(Map.of("sslKey", "other"), Map.of("sslKey", "old"))));
+            updateDto.setSslKey(editTop ? "new-key" : "******");
+            updateDto.setConfig(Map.of("endpoints", List.of(Map.of("sslKey", "******"),
+                    Map.of("sslKey", editTop ? "******" : "new-key"))));
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+
+            dataSourceService.updateCheck(user, updateDto);
+
+            assertEquals("new-key", updateDto.getSslKey());
+            assertEquals(List.of(Map.of("sslKey", "other"), Map.of("sslKey", "new-key")), updateDto.getConfig().get("endpoints"));
+            assertEquals(List.of(Map.of("sslKey", "other"), Map.of("sslKey", "old")), oldConnection.getConfig().get("endpoints"));
         }
 
         @Test

@@ -129,13 +129,15 @@ public class TestConnectionHandler implements WebSocketHandler {
 			webSocketAudit.testRequested(AuditAction.DATASOURCE_TEST, userDetail, data);
 		}
 		String id = data.get("id") instanceof String value ? value : null;
-		if (id == null) {
-			data.remove("id");
-		}
 		ObjectId connectionId = toObjectId(id);
-		if (StringUtils.isNotBlank(id) && connectionId == null) {
-			sendMessage(context.getSender(), context, testConnectErrorData(id, "Invalid connection ID"));
-			return;
+		if (connectionId == null) {
+			boolean needsStoredCredentials = hasMaskedSslValue(data) || isMaskedMongoUri(data.get("database_uri"))
+					|| (config instanceof Map<?, ?> fields && isMaskedMongoUri(fields.get("uri")));
+			if (StringUtils.isNotBlank(id) && needsStoredCredentials) {
+				sendMessage(context.getSender(), context, testConnectErrorData(id, "Invalid connection ID"));
+				return;
+			}
+			data.remove("id");
 		}
 		if (config != null) {
 			String database_type = (String)data.get("database_type");
@@ -159,7 +161,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 					}
 					Object stored = saved.getConfig() == null ? null : saved.getConfig().get("uri");
 					try {
-						config1.put("uri", restoreMaskedMongoUri(uri, stored instanceof String value ? value : saved.getDatabase_uri()));
+						config1.put("uri", restoreMaskedMongoUri(uri, data.get("database_uri"), stored, saved.getDatabase_uri()));
 					} catch (BizException error) {
 						sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
 						return;
@@ -399,12 +401,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 			agentData.put("config", agentConfig);
 		}
 		if (restoreUri) {
-			String storedUri = saved.getDatabase_uri();
-			if (StringUtils.isBlank(storedUri) && storedConfig.get("uri") instanceof String uri) {
-				storedUri = uri;
-			}
 			try {
-				agentData.put("database_uri", restoreMaskedMongoUri(databaseUri, storedUri));
+				agentData.put("database_uri", restoreMaskedMongoUri(databaseUri, config.get("uri"),
+						saved.getDatabase_uri(), storedConfig.get("uri")));
 			} catch (BizException error) {
 				sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
 				return;
