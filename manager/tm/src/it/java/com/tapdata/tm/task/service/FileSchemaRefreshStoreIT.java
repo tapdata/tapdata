@@ -183,6 +183,33 @@ class FileSchemaRefreshStoreIT {
         assertThat(fields(task.getId())).isEqualTo("A2,B2");
     }
 
+    @Test
+    void simultaneousClaimsForOneTaskLeaveTheOtherRefreshPending() throws Exception {
+        TaskDto task = task();
+        TableNode excel = node("A.xlsx");
+        TableNode csv = node("B.csv");
+        csv.setId("csv");
+        Operation first = pending(task, excel);
+        Operation second = pending(task, csv);
+        var start = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var firstClaim = pool.submit(() -> {
+                start.await();
+                return store.begin(first, "1001", model("A2"));
+            });
+            var secondClaim = pool.submit(() -> {
+                start.await();
+                return store.begin(second, "1002", model("B2"));
+            });
+            assertThat(firstClaim.get()).isNotEqualTo(secondClaim.get());
+            assertThat(List.of(store.find(first.getId()).getState(), store.find(second.getId()).getState()))
+                    .containsExactlyInAnyOrder("RUNNING", "PENDING");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"TRANSFORM_FAILED", "REFRESH_TIMEOUT"})
     void failedRefreshDoesNotInvalidateTheCompletedAutosave(String failure) {
