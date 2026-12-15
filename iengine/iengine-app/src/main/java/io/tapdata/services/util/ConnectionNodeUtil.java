@@ -13,6 +13,8 @@ import io.tapdata.pdk.core.api.ConnectionNode;
 import io.tapdata.pdk.core.api.PDKIntegration;
 import org.apache.commons.collections4.MapUtils;
 
+import java.util.Map;
+
 /**
  * @author <a href="2749984520@qq.com">Gavin'Xiao</a>
  * @author <a href="https://github.com/11000100111010101100111">Gavin'Xiao</a>
@@ -25,6 +27,11 @@ public final class ConnectionNodeUtil {
     }
 
     public static ConnectionNode createConnectionNode(ClientMongoOperator clientMongoOperator, String connectionId, String associateId) {
+        return createConnectionNode(clientMongoOperator, connectionId, associateId, null);
+    }
+
+    public static ConnectionNode createConnectionNode(ClientMongoOperator clientMongoOperator, String connectionId,
+                                                       String associateId, Map<String, Object> nodeConfig) {
         Connections connections = HazelcastTaskService.taskService().getConnection(connectionId);
         if (connections == null)
             throw new CoreException("Connection is empty for id {}.", connectionId);
@@ -42,6 +49,9 @@ public final class ConnectionNodeUtil {
                     .withJarFile(databaseType.getJarFile(), databaseType.getJarRid());
             if (MapUtils.isNotEmpty(connections.getConfig())) {
                 connectorBuilder.withConnectionConfig(DataMap.create(connections.getConfig()));
+            }
+            if (MapUtils.isNotEmpty(nodeConfig)) {
+                connectorBuilder.withNodeConfig(DataMap.create(nodeConfig));
             }
             ConnectionNode node = connectorBuilder.build();
             PdkUtil.populateConnectionInfo(node.getConnectionContext(), connections);

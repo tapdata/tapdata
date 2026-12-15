@@ -36,6 +36,16 @@ public class ScheduleConfig {
 		return new MongoLockProvider(mongoTemplate.getCollection("DrsScheduleLock"));
 	}
 
+	@Bean(value = "FileSchemaRefreshExecutor", defaultCandidate = false)
+	public Executor fileSchemaRefreshExecutor() {
+		ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+		executor.setCorePoolSize(2);
+		executor.setMaxPoolSize(4);
+		executor.setQueueCapacity(64);
+		executor.setThreadNamePrefix("FileSchemaRefresh-");
+		return executor;
+	}
+
 	@Bean("NotificationExecutor")
 	public Executor initNotificationExecutor () {
 		int poolSize = Runtime.getRuntime().availableProcessors() * 2;
