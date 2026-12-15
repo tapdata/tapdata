@@ -3608,6 +3608,31 @@ class TaskServiceImplTest {
             when(iLicenseService.checkTaskPipelineLimit(taskDto, user)).thenReturn(true);
         }
         @Test
+        void startRetriesMissingFileTransformAndWaitsForPublication() {
+            DAG dag = mock(DAG.class);
+            TableNode source = new TableNode();
+            source.setDatabaseType("excel");
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(taskDto.getDag()).thenReturn(dag);
+            when(taskDto.getStatus()).thenReturn("edit");
+            when(taskDto.getSyncType()).thenReturn(TaskDto.SYNC_TYPE_SYNC);
+            TaskDto pending = new TaskDto();
+            pending.setTransformed(false);
+            TaskDto ready = new TaskDto();
+            ready.setTransformed(true);
+            when(taskService.findByTaskId(taskDto.getId(), "transformed")).thenReturn(pending, ready);
+            TransformSchemaService transforms = mock(TransformSchemaService.class);
+            ReflectionTestUtils.setField(taskService, "transformSchemaService", transforms);
+            when(transforms.recoverFileTransformOnStart(taskDto, user)).thenReturn(true);
+            doCallRealMethod().when(taskService).start(taskDto, user, startFlag);
+            taskService.start(taskDto, user, startFlag);
+            var order = inOrder(transforms, taskService);
+            order.verify(transforms).recoverFileTransformOnStart(taskDto, user);
+            order.verify(taskService).findByTaskId(taskDto.getId(), "transformed");
+            order.verify(taskService).run(taskDto, user);
+        }
+
+        @Test
         @DisplayName("test start method when dag is invalid")
         void test1(){
             DAG dag = mock(DAG.class);
@@ -6326,6 +6351,50 @@ class TaskServiceImplTest {
             UnitTestUtils.injectField(TaskServiceImpl.class, taskService, "metadataInstancesService", metadataInstancesService);
             transformSchemaService = mock(TransformSchemaService.class);
             UnitTestUtils.injectField(TaskServiceImpl.class, taskService, "transformSchemaService", transformSchemaService);
+        }
+
+        @Test
+        void fileReloadRejectsFailedConnectionEvenWithAnExistingModel() {
+            ObjectId id = new ObjectId();
+            TableNode source = new TableNode();
+            source.setId("file");
+            source.setDatabaseType("csv");
+            source.setTableName("orders");
+            source.setConnectionId(id.toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(dag.getNode("file")).thenReturn((Node) source);
+            DataSourceConnectionDto connection = new DataSourceConnectionDto();
+            connection.setSchemaVersion("old");
+            connection.setLastUpdate(Long.MAX_VALUE);
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR);
+            when(dataSourceService.findById(id)).thenReturn(connection);
+            when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(connection);
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, "file", null, user));
+            assertEquals("FILE_SCHEMA_LOAD_FAILED", error.getReason());
+            verifyNoInteractions(metadataInstancesService, transformSchemaService);
+        }
+
+        @Test
+        void onlyNewCompletedConnectionModelsCanBeReloadedBeforeTimeout() {
+            var load = new TaskServiceImpl.ConnectionLoad("old", 100, 200);
+            DataSourceConnectionDto connection = new DataSourceConnectionDto();
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+            connection.setSchemaVersion("old");
+            connection.setLastUpdate(110L);
+            assertFalse(load.finished(connection, 120));
+            var timeout = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> load.finished(connection, 200));
+            assertEquals("FILE_SCHEMA_LOAD_TIMEOUT", timeout.getReason());
+            connection.setSchemaVersion("new");
+            connection.setLastUpdate(99L);
+            assertFalse(load.finished(connection, 120));
+            connection.setLastUpdate(110L);
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_LOADING);
+            assertFalse(load.finished(connection, 120));
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+            assertTrue(load.finished(connection, 120));
         }
 
         @Test

@@ -14,6 +14,7 @@ import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.CustomProcessorNode;
 import com.tapdata.tm.commons.dag.process.JsProcessorNode;
+import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
 import com.tapdata.tm.commons.task.dto.Message;
@@ -86,6 +87,33 @@ class TransformSchemaServiceTest {
         metadataInstancesCompareService = mock(MetadataInstancesCompareService.class);
         ReflectionTestUtils.setField(transformSchemaService,"metadataInstancesCompareService",metadataInstancesCompareService);
         user = mock(UserDetail.class);
+    }
+
+    @Test
+    void startRecoveryRedispatchesPythonOnlyAfterAcquiringTheSavedEdit() {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setEditVersion("edit");
+        DAG dag = mock(DAG.class);
+        TableNode source = new TableNode();
+        source.setDatabaseType("excel");
+        when(dag.getSourceNodes()).thenReturn(List.of(source));
+        when(dag.getNodes()).thenReturn(List.of(source, mock(PyProcessNode.class)));
+        task.setDag(dag);
+        FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        when(taskService.checkExistById(task.getId(), user)).thenReturn(task);
+        when(store.beginRecovery(eq(task), anyString())).thenReturn(false, true);
+        TransformerWsMessageDto parameters = mock(TransformerWsMessageDto.class);
+        when(parameters.getOptions()).thenReturn(new DAG.Options());
+        when(transformSchemaService.getTransformParam(task, user)).thenReturn(parameters);
+        when(transformSchemaService.checkTaskContainJs(task)).thenCallRealMethod();
+        when(transformSchemaService.recoverFileTransformOnStart(task, user)).thenCallRealMethod();
+        Assertions.assertFalse(transformSchemaService.recoverFileTransformOnStart(task, user));
+        verify(transformSchemaService, never()).sendTransformer(any(), any());
+        Assertions.assertTrue(transformSchemaService.recoverFileTransformOnStart(task, user));
+        verify(transformSchemaService).sendTransformer(parameters, user);
+        verify(store).beginRecovery(task, parameters.getOptions().getUuid());
     }
 
     @Test

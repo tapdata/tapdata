@@ -138,8 +138,7 @@ public class FileSchemaRefreshStore {
             if (mongo.updateFirst(Query.query(new Criteria().andOperator(
                             where("_id").is(operation.getTaskId()).and("editVersion").is(operation.getEditVersion()),
                             olderTransform(transformId), inactiveFence(now),
-                            new Criteria().norOperator(where(ORDINARY_EDIT_VERSION).is(operation.getEditVersion())
-                                    .and(ORDINARY_DEADLINE).gt(now)))),
+                            inactiveOrdinary(operation.getEditVersion(), now))),
                     new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
                             .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION)
                             .unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES),
@@ -156,8 +155,20 @@ public class FileSchemaRefreshStore {
     }
 
     boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources) {
-        Criteria version = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+        return beginOrdinaryTransform(task, transformId, reloadSources, false);
+    }
+
+    boolean beginRecovery(TaskDto task, String transformId) {
+        return beginOrdinaryTransform(task, transformId, null, true);
+    }
+
+    private boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources, boolean recovery) {
+        Criteria snapshot = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(TRANSFORM_ID).is(task.getTransformUuid());
+        if (recovery) {
+            snapshot.and("transformed").ne(true);
+        }
+        Criteria version = new Criteria().andOperator(snapshot, inactiveOrdinary(task.getEditVersion(), new Date()));
         Update begin = new Update().set(TRANSFORM_ID, transformId)
                 .set(ORDINARY_EDIT_VERSION, task.getEditVersion())
                 .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusSeconds(90)));
@@ -207,9 +218,12 @@ public class FileSchemaRefreshStore {
     private boolean publishClaimedOrdinary(ObjectId taskId, String transformId, Runnable publication) {
         return Boolean.TRUE.equals(transaction.execute(status -> {
             // A real write locks the task row for the transaction before any model writes.
+            // A slow autosave may finish after its lease, but only until a successor changes the transform ID.
+            Date now = new Date();
             Query claim = Query.query(new Criteria().andOperator(
-                    where("_id").is(taskId).and(TRANSFORM_ID).is(transformId).and(ORDINARY_DEADLINE).gt(new Date()),
-                    inactiveFence(new Date()), sameOrdinaryEditVersion()));
+                    where("_id").is(taskId).and(TRANSFORM_ID).is(transformId).and(ORDINARY_EDIT_VERSION).exists(true),
+                    new Criteria().orOperator(where(RELOAD_SOURCES).exists(false), where(ORDINARY_DEADLINE).gt(now)),
+                    inactiveFence(now), sameOrdinaryEditVersion()));
             claim.fields().include(RELOAD_SOURCES);
             var row = mongo.findAndModify(claim, new Update().inc("fileModelPublishFence", 1),
                     org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
@@ -310,6 +324,10 @@ public class FileSchemaRefreshStore {
     private void clearFence(Operation operation) {
         mongo.updateFirst(Query.query(where("_id").is(operation.getTaskId()).and(FENCE).is(operation.getId())),
                 new Update().unset(FENCE).unset(DEADLINE), TaskEntity.class);
+    }
+
+    private static Criteria inactiveOrdinary(String editVersion, Date now) {
+        return new Criteria().norOperator(where(ORDINARY_EDIT_VERSION).is(editVersion).and(ORDINARY_DEADLINE).gt(now));
     }
 
     private static Criteria sameOrdinaryEditVersion() {
