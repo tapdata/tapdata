@@ -355,7 +355,7 @@ public class TransformSchemaService {
                         qualifiedName = qualifiedName.substring(0, i);
                     }
                     qualifiedNames.add(qualifiedName);
-                    if (reloadedNodes.contains(node.getId())) {
+                    if (node.getId() != null && reloadedNodes.contains(node.getId())) {
                         reloadedNames.add(qualifiedName);
                     }
                 } else if (node instanceof DatabaseNode) {
@@ -371,7 +371,7 @@ public class TransformSchemaService {
                         }).collect(Collectors.toList());
                     }
                     qualifiedNames.addAll(metas);
-                    if (reloadedNodes.contains(node.getId())) {
+                    if (node.getId() != null && reloadedNodes.contains(node.getId())) {
                         reloadedNames.addAll(metas);
                     }
                 }
@@ -465,7 +465,7 @@ public class TransformSchemaService {
             }
             for (TableNode table : fileSources.values()) {
                 String nodeId = table.getId();
-                if (reloadedNodes.contains(nodeId)) {
+                if (nodeId != null && reloadedNodes.contains(nodeId)) {
                     continue;
                 }
                 MetadataInstancesDto input;
