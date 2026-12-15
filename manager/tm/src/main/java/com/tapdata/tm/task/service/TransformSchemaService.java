@@ -432,7 +432,10 @@ public class TransformSchemaService {
     }
 
     public List<SchemaTransformerResult> previewFileTask(TaskDto draft, TaskDto saved, UserDetail user) {
-        if (saved != null) {
+        boolean canPublish = false;
+        if (saved != null && (draft.getEditVersion() == null
+                || Objects.equals(draft.getEditVersion(), saved.getEditVersion()))) {
+            canPublish = true;
             draft.setEditVersion(saved.getEditVersion());
             draft.setTransformUuid(saved.getTransformUuid());
         } else if (draft.getId() == null) {
@@ -440,7 +443,7 @@ public class TransformSchemaService {
         }
         Map<String, List<SchemaTransformerResult>> results = new HashMap<>();
         TransformerWsMessageDto parameters = getTransformParam(draft, user, null, false, null, false, results);
-        if (saved != null && startSavedFileTransform(draft, parameters)) {
+        if (canPublish && startSavedFileTransform(draft, parameters)) {
             runTransform(draft, parameters, true, user);
         } else {
             // A preview without a publication slot still deduces the submitted DAG in memory.
