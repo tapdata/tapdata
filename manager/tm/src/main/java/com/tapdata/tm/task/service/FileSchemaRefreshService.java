@@ -113,7 +113,7 @@ public class FileSchemaRefreshService {
     }
 
     public PublishedModel publishedModel(TaskDto task, String nodeId, String operationId) {
-        Operation operation = findOperation(task, nodeId, operationId);
+        Operation operation = store.expire(findOperation(task, nodeId, operationId));
         if (!"SUCCEEDED".equals(operation.getState()) || operation.getPublishedModel() == null) {
             throw new RefreshRequestException(HttpStatus.CONFLICT, "REFRESH_MODEL_UNAVAILABLE");
         }

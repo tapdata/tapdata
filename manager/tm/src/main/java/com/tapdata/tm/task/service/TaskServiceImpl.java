@@ -793,6 +793,9 @@ public class TaskServiceImpl extends TaskService{
         } else if (!Boolean.TRUE.equals(importTask)) {
             restrictNewTaskAlarmReceivers(taskDto, user);
         }
+        if (hasFileSource) {
+            transformSchemaService.preserveLegacyFileModelInputs(oldTaskDto, dag);
+        }
         return null;
     }
 
