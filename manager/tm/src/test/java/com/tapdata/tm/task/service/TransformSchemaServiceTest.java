@@ -32,6 +32,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.internal.verification.Times;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -83,20 +85,26 @@ class TransformSchemaServiceTest {
 
     @Nested
     class FilePreviewTest {
-        @Test
-        void previewWithoutSavedTaskDeductsSubmittedDagWithoutPublishing() {
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void detachedOrStalePreviewDeductsSubmittedDagWithoutPublishing(boolean hasSavedTask) {
             TaskDto draft = new TaskDto();
             DAG dag = mock(DAG.class);
             draft.setDag(dag);
+            draft.setEditVersion("draft-version");
+            TaskDto saved = hasSavedTask ? new TaskDto() : null;
+            if (saved != null) {
+                saved.setEditVersion("saved-version");
+            }
             TableNode source = new TableNode();
             source.setId("file-source");
             source.setDatabaseType("excel");
             when(dag.getSourceNodes()).thenReturn(List.of(source));
             FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
             ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
-            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, null, user);
+            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, saved, user);
 
-            transformSchemaService.previewFileTask(draft, null, user);
+            transformSchemaService.previewFileTask(draft, saved, user);
 
             verify(dag).transformSchema(isNull(), any(), any());
             verifyNoInteractions(store, taskService);
