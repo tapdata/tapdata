@@ -30,6 +30,7 @@ import java.io.IOException;
 import java.util.*;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslConfig;
@@ -1359,11 +1360,33 @@ public interface ResourceHandler {
     private static void restoreSslMirror(String path, Map<String, Object> config, String incoming, String existing,
             java.util.function.Consumer<String> setter, List<String> preserved) {
         Object submitted = config == null ? null : config.get(path);
-        if (isPresent(existing) && !isPresent(incoming) && submitted instanceof String value && isPresent(value)) {
-            setter.accept(value);
-            return;
+        if (isPresent(existing) && !isPresent(incoming)) {
+            if (submitted instanceof String value && isPresent(value)) {
+                setter.accept(value);
+                return;
+            }
+            Set<String> nested = new HashSet<>();
+            collectSslValues(config, path, nested);
+            if (!nested.isEmpty()) {
+                // Independent endpoints can have different credentials. Avoid selecting one arbitrarily.
+                if (nested.size() == 1) {
+                    setter.accept(nested.iterator().next());
+                }
+                return;
+            }
         }
         restoreMirroredField(path, incoming, existing, setter, preserved);
+    }
+
+    private static void collectSslValues(Object config, String field, Set<String> values) {
+        if (config instanceof Map<?, ?> fields) {
+            if (fields.get(field) instanceof String value && StringUtils.isNotBlank(value) && !SSL_KEY_MASK.equals(value)) {
+                values.add(value);
+            }
+            fields.values().forEach(child -> collectSslValues(child, field, values));
+        } else if (config instanceof List<?> items) {
+            items.forEach(item -> collectSslValues(item, field, values));
+        }
     }
 
     /** 空字符串与 null 同等对待：脱敏既可能删键，也可能留下空串。 */

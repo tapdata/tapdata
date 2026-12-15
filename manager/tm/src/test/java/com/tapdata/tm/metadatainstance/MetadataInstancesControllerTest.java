@@ -10,6 +10,7 @@ import com.tapdata.tm.metadatainstance.controller.MetadataInstancesController;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.metadatainstance.vo.MetadataInstancesVo;
 import com.tapdata.tm.metadatainstance.vo.SourceVo;
+import com.tapdata.tm.metadatainstance.vo.TableListVo;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -166,6 +167,39 @@ public class MetadataInstancesControllerTest {
         assertEquals(accessCode ? "synthetic-key" : null, response.getSslKey());
         assertEquals(accessCode ? "synthetic-db" : null, response.getDatabase_password());
         assertEquals("synthetic-key", source.getSslKey());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void tableLookupProtectsBothTheSourceAndHistoryForBrowsers(boolean accessCode) {
+        MetadataInstancesController controller = spy(new MetadataInstancesController());
+        MetadataInstancesService service = mock(MetadataInstancesService.class);
+        UserDetail user = mock(UserDetail.class);
+        ReflectionTestUtils.setField(controller, "metadataInstancesService", service);
+        doReturn(user).when(controller).getLoginUser();
+        when(user.getAuthType()).thenReturn((accessCode ? AuthType.ACCESS_CODE : AuthType.USERNAME_LOGIN).getValue());
+        TableListVo tables = new TableListVo();
+        SourceDto source = new SourceDto();
+        source.setSslKey("synthetic-key");
+        source.setDatabase_uri("synthetic-uri");
+        source.setMqPassword("synthetic-mq");
+        source.setSslCert("public");
+        tables.setSource(source);
+        MetadataInstancesDto history = new MetadataInstancesDto();
+        history.setSource(source);
+        tables.setHistories(List.of(history));
+        when(service.findTablesById("db-id")).thenReturn(tables);
+
+        TableListVo result = controller.findTablesById("db-id", null).getData();
+
+        for (SourceDto response : List.of(result.getSource(), result.getHistories().get(0).getSource())) {
+            assertEquals(accessCode ? "synthetic-key" : null, response.getSslKey());
+            assertEquals(accessCode ? "synthetic-uri" : null, response.getDatabase_uri());
+            assertEquals(accessCode ? "synthetic-mq" : null, response.getMqPassword());
+            assertEquals("public", response.getSslCert());
+        }
+        assertEquals("synthetic-key", tables.getSource().getSslKey());
+        assertEquals("synthetic-key", history.getSource().getSslKey());
     }
 
     @Test

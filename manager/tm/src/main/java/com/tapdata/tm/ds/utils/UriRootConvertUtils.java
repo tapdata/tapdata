@@ -54,7 +54,16 @@ public class UriRootConvertUtils {
     return SSL_KEY_MASK.equals(value) || mongoHiddenPwd.equals(value);
   }
 
-  public static String restoreMaskedMongoUri(String submitted, String stored) {
+  public static String restoreMaskedMongoUri(String submitted, Object... candidates) {
+    String resolved = resolveMongoUri(submitted, candidates);
+    if (submitted != null && resolved == null) {
+      throw new BizException("Datasource.MongoUriPasswordRequired");
+    }
+    return resolved;
+  }
+
+  // Prefer an explicitly updated mirror, then the stored URI and its legacy representation.
+  public static String resolveMongoUri(String submitted, Object... candidates) {
     if (submitted == null) {
       return null;
     }
@@ -62,13 +71,16 @@ public class UriRootConvertUtils {
     if (!submittedPassword.find() || !isMongoUriPasswordMask(submittedPassword.group(1))) {
       return submitted;
     }
-    Matcher oldPassword = MONGO_URI_USER_INFO.matcher(StringUtils.defaultString(stored));
-    if (!oldPassword.find() || oldPassword.group(1).isEmpty() || isMongoUriPasswordMask(oldPassword.group(1))) {
-      throw new BizException("Datasource.MongoUriPasswordRequired");
+    for (Object candidate : candidates) {
+      if (candidate instanceof String uri) {
+        Matcher password = MONGO_URI_USER_INFO.matcher(uri);
+        if (password.find() && StringUtils.isNotBlank(password.group(1)) && !isMongoUriPasswordMask(password.group(1))) {
+          return submitted.substring(0, submittedPassword.start(1)) + password.group(1)
+              + submitted.substring(submittedPassword.end(1));
+        }
+      }
     }
-
-    return submitted.substring(0, submittedPassword.start(1)) + oldPassword.group(1)
-        + submitted.substring(submittedPassword.end(1));
+    return null;
   }
 
   public static String hidePassword(String uri) {
