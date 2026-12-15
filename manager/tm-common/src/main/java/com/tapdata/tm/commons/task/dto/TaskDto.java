@@ -1,5 +1,6 @@
 package com.tapdata.tm.commons.task.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.fasterxml.jackson.databind.annotation.JsonSerialize;
 import com.tapdata.tm.commons.base.IDataPermissionDto;
@@ -159,6 +160,9 @@ public class TaskDto extends ParentTaskDto implements IDataPermissionDto {
 
     private Long currentEventTimestamp;
     private Map<String, Long> nodeCurrentEventTimestamp;
+    @JsonIgnore
+    private transient boolean resetShareCacheTimestamps;
+
     private Long snapshotDoneAt;
 
     private Long scheduleDate;

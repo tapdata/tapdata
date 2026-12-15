@@ -5,6 +5,7 @@ import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.entity.dataflow.DataFlow;
 import com.tapdata.entity.dataflow.DataFlowCacheConfig;
 import com.tapdata.mongo.ClientMongoOperator;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.error.ShareCacheExCode_20;
 import org.apache.commons.lang3.StringUtils;
@@ -340,9 +341,15 @@ public abstract class AbstractCacheService implements ICacheService {
 						String currentGeneration = sharedCacheGeneration(cacheName);
 						destroying = currentGeneration != null && currentGeneration.startsWith("destroying:");
 						if (!destroying) {
+							String revision = cacheKeyRevision(cacheConfig);
+							String generation = revision == null ? "active:" + UUID.randomUUID()
+									: CacheInvalidationService.KEY_REVISION_PREFIX + revision;
+							if (isKeyRevisionGeneration(currentGeneration)
+									&& (revision == null || currentGeneration.compareTo(generation) > 0)) {
+								throw new IllegalStateException("Cannot register a superseded cache configuration: " + cacheName);
+							}
 							cacheConfigMap.put(cacheName, new CacheConfigEntry(cacheConfig, currentTimeMillis()));
 							onCacheRegistered(cacheConfig);
-							String generation = "active:" + UUID.randomUUID();
 							publishSharedCacheGeneration(cacheName, generation);
 							cacheStoreGenerationMap.put(cacheName, generation);
 							return;
@@ -611,7 +618,13 @@ public abstract class AbstractCacheService implements ICacheService {
 	@Override
 	public DataFlowCacheConfig getConfig(String cacheName) {
 		CacheConfigEntry cached = cacheConfigMap.getIfPresent(cacheName);
-		if (cached != null && configIsFresh(cached)) {
+		String generation = sharedCacheGeneration(cacheName);
+		if (cached != null && cached.config != null && !matchesKeyRevision(cached.config, generation)) {
+			invalidateLocalCacheGeneration(cacheName, generation);
+			cached = cacheConfigMap.getIfPresent(cacheName);
+			generation = sharedCacheGeneration(cacheName);
+		}
+		if (cached != null && configIsFresh(cached) && matchesKeyRevision(cached.config, generation)) {
 			return cached.config;
 		}
 		ConfigLoad candidate = new ConfigLoad(cacheName);
@@ -626,7 +639,7 @@ public abstract class AbstractCacheService implements ICacheService {
 				cacheConfigLoads.remove(cacheName, existing);
 			}
 			CacheConfigEntry current = cacheConfigMap.getIfPresent(cacheName);
-			return current == null ? null : current.config;
+			return current == null || !matchesKeyRevision(current.config, sharedCacheGeneration(cacheName)) ? null : current.config;
 		}
 		if (existing != null && existing.owner == Thread.currentThread()) {
 			return null;
@@ -635,7 +648,8 @@ public abstract class AbstractCacheService implements ICacheService {
 		try {
 			// FutureTask.run is idempotent: a follower can start an abandoned NEW task.
 			load.result.run();
-			return load.result.get();
+			DataFlowCacheConfig loaded = load.result.get();
+			return matchesKeyRevision(loaded, sharedCacheGeneration(cacheName)) ? loaded : null;
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
 		} catch (ExecutionException e) {
@@ -651,12 +665,12 @@ public abstract class AbstractCacheService implements ICacheService {
 			}
 		}
 		CacheConfigEntry current = cacheConfigMap.getIfPresent(cacheName);
-		return current == null ? null : current.config;
+		return current == null || !matchesKeyRevision(current.config, sharedCacheGeneration(cacheName)) ? null : current.config;
 	}
 
 	private DataFlowCacheConfig refreshConfig(String cacheName, ConfigLoad load) {
 		CacheConfigEntry before = cacheConfigMap.getIfPresent(cacheName);
-		if (before != null && configIsFresh(before)) {
+		if (before != null && configIsFresh(before) && matchesKeyRevision(before.config, sharedCacheGeneration(cacheName))) {
 			return before.config;
 		}
 		if (before != null) {
@@ -670,6 +684,9 @@ public abstract class AbstractCacheService implements ICacheService {
 			if ((current != null && current != before) || cacheConfigLoads.get(cacheName) != load) {
 				return current == null ? null : current.config;
 			}
+			if (!matchesKeyRevision(loaded, sharedCacheGeneration(cacheName))) {
+				return null;
+			}
 			// Publishing and side effects share destroy's per-cache lock, never Guava's segment lock.
 			cacheConfigMap.put(cacheName, new CacheConfigEntry(loaded, currentTimeMillis()));
 			if (loaded != null) {
@@ -681,6 +698,20 @@ public abstract class AbstractCacheService implements ICacheService {
 			}
 			return loaded;
 		}
+	}
+
+	private static boolean matchesKeyRevision(DataFlowCacheConfig config, String generation) {
+		return generation == null || (!generation.startsWith("destroying:")
+				&& (!isKeyRevisionGeneration(generation)
+				|| generation.equals(CacheInvalidationService.KEY_REVISION_PREFIX + cacheKeyRevision(config))));
+	}
+
+	private static boolean isKeyRevisionGeneration(String generation) {
+		return generation != null && generation.startsWith(CacheInvalidationService.KEY_REVISION_PREFIX);
+	}
+
+	private static String cacheKeyRevision(DataFlowCacheConfig config) {
+		return config != null && config.getCacheNode() instanceof CacheNode node ? node.getCacheKeyRevision() : null;
 	}
 
 	private final class ConfigLoad {

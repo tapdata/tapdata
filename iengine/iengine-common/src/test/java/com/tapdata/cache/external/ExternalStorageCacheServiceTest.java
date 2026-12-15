@@ -32,6 +32,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -171,7 +172,7 @@ class ExternalStorageCacheServiceTest {
                 throw new IllegalStateException(e);
             }
             dataMaps.add(dataMap);
-            return new ExternalStorageCacheStore(config, dataMap);
+            return new ExternalStorageCacheStore(config, dataMap, null);
         }
 
         ICacheStore store(String cacheName) {
@@ -299,6 +300,39 @@ class ExternalStorageCacheServiceTest {
 
         assertNotSame(oldStoreOnSecond, refreshedStoreOnSecond);
         assertSame(configB, storesB.get(storesB.size() - 1).config);
+    }
+
+    @Test
+    void rejectsConfigurationFromBeforeSharedKeyRevision() {
+        SharedHazelcast hazelcast = new SharedHazelcast();
+        String cacheName = "stale-config";
+        DataFlowCacheConfig oldConfig = config(cacheName, "oldPk");
+        var oldNode = new com.tapdata.tm.commons.dag.nodes.CacheNode();
+        oldNode.setCacheKeyRevision("r1");
+        oldConfig.setCacheNode(oldNode);
+        var remote = new AtomicReference<>(oldConfig);
+        var service = new TestService(hazelcast.instance, remote, new java.util.ArrayList<>());
+        service.registerCache(oldConfig);
+        assertEquals("key-revision:r1", hazelcast.values.get(cacheName));
+
+        DataFlowCacheConfig newConfig = config(cacheName, "newPk");
+        var newNode = new com.tapdata.tm.commons.dag.nodes.CacheNode();
+        newNode.setCacheKeyRevision("r2");
+        newConfig.setCacheNode(newNode);
+        var writer = new TestService(hazelcast.instance, new AtomicReference<>(newConfig), new java.util.ArrayList<>());
+        writer.registerCache(newConfig);
+        assertEquals("key-revision:r2", hazelcast.values.get(cacheName));
+        assertThrows(IllegalStateException.class, () -> service.registerCache(oldConfig));
+
+        // The generation can change again before the reader acquires its invalidation lock.
+        when(hazelcast.map.get(cacheName)).thenReturn("key-revision:r2", "key-revision:r3");
+        assertNull(service.getConfig(cacheName));
+        when(hazelcast.map.get(cacheName)).thenAnswer(call -> hazelcast.values.get(cacheName));
+
+        remote.set(newConfig);
+        assertSame(newConfig, service.getConfig(cacheName));
+        hazelcast.map.put(cacheName, "destroying:v2:test");
+        assertNull(service.getConfig(cacheName));
     }
 
     @Test

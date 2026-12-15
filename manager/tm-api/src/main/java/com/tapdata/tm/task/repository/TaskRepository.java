@@ -1,10 +1,13 @@
 package com.tapdata.tm.task.repository;
 
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Projections;
 import com.mongodb.client.result.UpdateResult;
 import com.tapdata.manager.common.annotation.SetOnInsert;
 import com.tapdata.manager.common.utils.ReflectionUtils;
 import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.task.entity.TaskEntity;
 import org.apache.commons.lang3.ObjectUtils;
 import org.bson.Document;
@@ -61,6 +64,15 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         return one.orElse(null);
     }
 
+    public String findPublishedCacheKeyRevision(String cacheName) {
+        // Engine stores cache names as strings, even when Spring Data would map the _id to an ObjectId.
+        Document record = getMongoOperations().getCollection("CacheKeyRevisions")
+                .find(Filters.eq("_id", cacheName), Document.class)
+                .projection(Projections.include("revision"))
+                .first();
+        return record == null ? null : record.getString("revision");
+    }
+
     @Override
     public Update buildUpdateSet(TaskEntity entity) {
         return buildUpdateSet(entity, null);
@@ -75,11 +87,18 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
 //        }
 
         for (Field field : files) {
-            if ("$jacocoData".equals(field.getName())) {
+            if ("$jacocoData".equals(field.getName()) || "resetShareCacheTimestamps".equals(field.getName())) {
                 continue;
             }
             //控制其他的方法修改任务状态。状态流转需要同意控制
             if ("status".equals(field.getName())) {
+                continue;
+            }
+            if (entity.isResetShareCacheTimestamps() && switch (field.getName()) {
+                case "snapshotDoneAt", "currentEventTimestamp", "nodeCurrentEventTimestamp", "milestones" -> true;
+                default -> false;
+            }) {
+                update.unset(field.getName());
                 continue;
             }
             Object value = ReflectionUtils.getField(field, entity);
@@ -101,7 +120,7 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         Update update = new Update();
         Field[] files = ReflectionUtils.getAllDeclaredFields(TaskEntity.class);
         for (Field field : files) {
-            if (field.getName().equals("id")) {
+            if (field.getName().equals("id") || field.getName().equals("resetShareCacheTimestamps")) {
                 continue;
             }
             //控制其他的方法修改任务状态。状态流转需要同意控制
@@ -109,7 +128,12 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
                 continue;
             }
             Object value = ReflectionUtils.getField(field, entity);
-            update.set(field.getName(), value);
+            // TaskDto carries effective actions, not the stored grants. Preserve those and ownership on replace.
+            if (DataPermissionHelper.FIELD_NAME.equals(field.getName()) || field.isAnnotationPresent(SetOnInsert.class)) {
+                update.setOnInsert(field.getName(), value);
+            } else {
+                update.set(field.getName(), value);
+            }
         }
         return update;
     }
