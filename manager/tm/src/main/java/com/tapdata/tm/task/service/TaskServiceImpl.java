@@ -87,6 +87,7 @@ import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
 import com.tapdata.tm.commons.dag.vo.SyncObjects;
 import com.tapdata.tm.commons.dag.vo.TestRunDto;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageType;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.task.constant.NotifyEnum;
 import com.tapdata.tm.alarm.service.AlarmReceiverAccess;
@@ -461,6 +462,7 @@ public class TaskServiceImpl extends TaskService{
      */
     //@Transactional
     public TaskDto create(TaskDto taskDto, UserDetail user) {
+        clearIncomingCacheKeyRevisions(taskDto);
         //新增任务校验
         taskDto.setStatus(TaskDto.STATUS_EDIT);
         restrictNewTaskAlarmReceivers(taskDto, user);
@@ -628,8 +630,10 @@ public class TaskServiceImpl extends TaskService{
                         MergeTableProperties.autoFillingArray(mergeProperty, false);
                     }
                 }
-            } else if (node instanceof CacheNode) {
-                task.setType(ParentTaskDto.TYPE_CDC);
+            } else if (node instanceof CacheNode cacheNode) {
+                task.setType(cacheNode.getCacheKeyRevision() != null
+                        || ParentTaskDto.TYPE_INITIAL_SYNC_CDC.equals(task.getType())
+                        ? ParentTaskDto.TYPE_INITIAL_SYNC_CDC : ParentTaskDto.TYPE_CDC);
                 TaskDto.SyncPoint syncPoint = new TaskDto.SyncPoint();
                 syncPoint.setPointType("current");
                 List<Node> sources = dag.getSources();
@@ -706,6 +710,8 @@ public class TaskServiceImpl extends TaskService{
                 }
             }
         }
+
+        updateShareCacheKeyRevision(taskDto, oldTaskDto);
 
         //改名不能重复
         if (StringUtils.isNotBlank(taskDto.getName()) && !taskDto.getName().equals(oldTaskDto.getName())) {
@@ -993,6 +999,243 @@ public class TaskServiceImpl extends TaskService{
         return save(taskDto, user);
     }
 
+
+    @Override
+    public TaskDto replaceById(ObjectId id, TaskDto task, UserDetail user) {
+        rejectGenericShareCacheDagWrite(task, Query.query(Criteria.where("_id").is(id)), user);
+        return super.replaceById(id, task, user);
+    }
+
+    @Override
+    public TaskDto replaceOrInsert(TaskDto task, UserDetail user) {
+        Query query = Query.query(Criteria.where("_id").is(task.getId()));
+        rejectGenericShareCacheDagWrite(task, query, user);
+        return super.replaceOrInsert(task, user);
+    }
+
+    @Override
+    public TaskDto upsertByWhere(Where where, TaskDto task, UserDetail user) {
+        if (task.getDag() != null) {
+            rejectGenericShareCacheDagWrite(task, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.upsertByWhere(where, task, user);
+    }
+
+    @Override
+    public long updateByWhere(Where where, TaskDto task, UserDetail user) {
+        if (task.getDag() != null) {
+            rejectGenericShareCacheDagWrite(task, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.updateByWhere(where, task, user);
+    }
+
+    @Override
+    public long updateByWhere(Where where, Document update, UserDetail user) {
+        boolean editsDag = false;
+        for (Map.Entry<String, Object> operator : update.entrySet()) {
+            if (!(operator.getValue() instanceof Document fields)) continue;
+            for (Map.Entry<String, Object> field : fields.entrySet()) {
+                String path = field.getKey();
+                Object value = field.getValue();
+                if ("$set".equals(operator.getKey()) && "dag.nodes.$.needCreateIndex".equals(path)
+                        && value instanceof List<?> indexes && indexes.stream().allMatch(String.class::isInstance)) {
+                    continue;
+                }
+                if (isDagPath(path) || ("$rename".equals(operator.getKey())
+                        && value instanceof String destination && isDagPath(destination))) {
+                    editsDag = true;
+                    if (changesCacheNodeTypeOrRevision(path, value)) {
+                        throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+                    }
+                }
+            }
+        }
+        if (editsDag) {
+            rejectGenericShareCacheDagWrite(null, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.updateByWhere(where, update, user);
+    }
+
+    private static boolean isDagPath(String path) {
+        return "dag".equals(path) || path.startsWith("dag.");
+    }
+
+    private static boolean changesCacheNodeTypeOrRevision(String path, Object value) {
+        return path.endsWith(".cacheKeyRevision") || containsRawCacheNode(value)
+                || (path.endsWith(".catalog") && "memCache".equals(value))
+                || (path.endsWith(".type") && "mem_cache".equals(value));
+    }
+
+    private static boolean containsRawCacheNode(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            return "memCache".equals(map.get(CATALOG)) || "mem_cache".equals(map.get("type"))
+                    || map.values().stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
+        }
+        if (value instanceof Collection<?> values) {
+            return values.stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
+        }
+        return false;
+    }
+
+    private void rejectGenericShareCacheDagWrite(TaskDto incoming, Query query, UserDetail user) {
+        boolean incomingCache = incoming != null && incoming.getDag() != null
+                && CollectionUtils.isNotEmpty(incoming.getDag().getNodes())
+                && incoming.getDag().getNodes().stream().anyMatch(CacheNode.class::isInstance);
+        var cacheFilter = Criteria.where(DAG_NODES).elemMatch(new Criteria().orOperator(
+                Criteria.where(CATALOG).is("memCache"), Criteria.where("type").is("mem_cache"))).getCriteriaObject();
+        Query existingCache = new org.springframework.data.mongodb.core.query.BasicQuery(
+                new Document("$and", List.of(query.getQueryObject(), cacheFilter)));
+        if (incomingCache || repository.count(existingCache, user) > 0) {
+            throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+        }
+    }
+
+    private static void clearIncomingCacheKeyRevisions(TaskDto task) {
+        DAG dag = task.getDag();
+        if (dag != null && CollectionUtils.isNotEmpty(dag.getNodes())) {
+            for (Node node : dag.getNodes()) {
+                if (node instanceof CacheNode cacheNode) {
+                    cacheNode.setCacheKeyRevision(null);
+                }
+            }
+        }
+    }
+
+    void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
+        task.setResetShareCacheTimestamps(false);
+        clearIncomingCacheKeyRevisions(task);
+        if (!(getCacheNode(task) instanceof CacheNode current)
+                || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
+            return;
+        }
+        task.setShareCache(true);
+        boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
+                && new HashSet<>(CollectionUtils.emptyIfNull(current.getFields()))
+                        .equals(new HashSet<>(CollectionUtils.emptyIfNull(previous.getFields())))
+                && Objects.equals(current.getCacheName(), previous.getCacheName())
+                && sameShareCacheSource(task, previousTask);
+        if (sameKeySpace && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
+            current.setCacheKeyRevision(previous.getCacheKeyRevision());
+            task.setType(previousTask.getType());
+            return;
+        }
+
+        ExternalStorageDto storage = resolveShareCacheStorage(current.getExternalStorageId());
+        if (storage == null) {
+            throw new BizException("Task.ShareCacheStorageUnavailable");
+        }
+        if (sameKeySpace) {
+            ExternalStorageDto previousStorage = resolveShareCacheStorage(previous.getExternalStorageId());
+            if (previousStorage != null && storage.getId() != null && storage.getId().equals(previousStorage.getId())) {
+                current.setCacheKeyRevision(previous.getCacheKeyRevision());
+                task.setType(previousTask.getType());
+                return;
+            }
+        }
+        if (previousTask.getStatus() != null
+                && (!TaskOpStatusEnum.to_start_status.v().contains(previousTask.getStatus())
+                || TaskDto.STATUS_WAIT_START.equals(previousTask.getStatus()))) {
+            throw new BizException("Task.StartStatusInvalid");
+        }
+        if (!ExternalStorageType.mongodb.name().equals(storage.getType())) {
+            throw new BizException("Task.ShareCacheStorageUnsupported");
+        }
+        String revision = nextCacheKeyRevision(previous.getCacheKeyRevision(), new ObjectId().toHexString());
+        // MongoDB and Hazelcast generations are tracked by cache name, even across task replacements.
+        current.setCacheKeyRevision(nextCacheKeyRevision(
+                repository.findPublishedCacheKeyRevision(current.getCacheName()), revision));
+        // A new physical key space must start from a snapshot rather than resume an old CDC offset.
+        clearShareCacheProgress(task);
+        task.setResetShareCacheTimestamps(true);
+        task.setSnapshotDoneAt(null);
+        task.setCurrentEventTimestamp(null);
+        task.setNodeCurrentEventTimestamp(null);
+    }
+
+    static String nextCacheKeyRevision(String previous, String candidate) {
+        if (previous == null || !ObjectId.isValid(previous) || candidate.compareTo(previous) > 0) {
+            return candidate;
+        }
+        var successor = new java.math.BigInteger(previous, 16).add(java.math.BigInteger.ONE);
+        if (successor.bitLength() > 96) {
+            throw new IllegalStateException("Cache key revision space exhausted");
+        }
+        return String.format("%024x", successor);
+    }
+
+    private static void clearShareCacheProgress(TaskDto task) {
+        task.setMilestones(null);
+        Map<String, Object> attrs = new HashMap<>(Optional.ofNullable(task.getAttrs()).orElseGet(Collections::emptyMap));
+        attrs.remove(SYNC_PROGRESS);
+        attrs.remove("SNAPSHOT_ORDER_LIST");
+        attrs.remove(EDGE_MILESTONES);
+        attrs.remove("milestone");
+        attrs.remove("nodeMilestones");
+        AutoInspectUtil.removeProgress(attrs);
+        attrs.remove(HeartbeatWatchdog.CONFIG);
+        attrs.remove(HeartbeatWatchdog.HEALTH);
+        attrs.remove(HeartbeatWatchdog.RECOVERY);
+        task.setAttrs(attrs);
+    }
+
+    private static boolean sameShareCacheSource(TaskDto current, TaskDto previous) {
+        List<Node> currentSources = shareCacheSources(current);
+        List<Node> previousSources = shareCacheSources(previous);
+        if (currentSources.size() != previousSources.size()) {
+            return false;
+        }
+        for (int index = 0; index < currentSources.size(); index++) {
+            if (!(currentSources.get(index) instanceof TableNode currentSource)
+                    || !(previousSources.get(index) instanceof TableNode previousSource)
+                    || !Objects.equals(currentSource.getConnectionId(), previousSource.getConnectionId())
+                    || !Objects.equals(currentSource.getTableName(), previousSource.getTableName())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<Node> shareCacheSources(TaskDto task) {
+        DAG dag = task.getDag();
+        return dag == null ? Collections.emptyList() : dag.getSources();
+    }
+
+    private static void resetCopiedCache(TaskDto task) {
+        DAG dag = task.getDag();
+        if (dag == null || CollectionUtils.isEmpty(dag.getNodes())) {
+            return;
+        }
+        boolean hasCache = false;
+        for (Node node : dag.getNodes()) {
+            if (node instanceof CacheNode cacheNode) {
+                cacheNode.setCacheName(task.getName());
+                cacheNode.setName(task.getName());
+                cacheNode.setCacheKeyRevision(null);
+                hasCache = true;
+            }
+        }
+        if (hasCache) {
+            task.setResetShareCacheTimestamps(true);
+            task.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+            clearShareCacheProgress(task);
+            task.setSnapshotDoneAt(null);
+            task.setCurrentEventTimestamp(null);
+            task.setNodeCurrentEventTimestamp(null);
+        }
+    }
+
+    private ExternalStorageDto resolveShareCacheStorage(String storageId) {
+        ExternalStorageDto storage = storageId != null && ObjectId.isValid(storageId)
+                ? externalStorageService.findNotCheckById(storageId) : null;
+        if (storage == null) {
+            storage = externalStorageService.findOne(Query.query(Criteria.where("defaultStorage").is(true)));
+        }
+        if (storage == null) {
+            storage = externalStorageService.findOne(
+                    Query.query(Criteria.where("name").is("Tapdata MongoDB External Storage")));
+        }
+        return storage;
+    }
 
     public TaskDto updateShareCacheTask(
             String id,
@@ -1521,6 +1764,7 @@ public class TaskServiceImpl extends TaskService{
         log.debug("copy task success, task name = {}", copyName);
 
         taskDto.setName(copyName);
+        resetCopiedCache(taskDto);
         taskDto.setStatus(TaskDto.STATUS_EDIT);
         taskDto.setSyncStatus(SyncStatus.NORMAL);
         taskDto.setStatuses(new ArrayList<>());
@@ -4269,6 +4513,7 @@ public class TaskServiceImpl extends TaskService{
                 taskDto.setListtags(tagList);
             }
 
+            resetCopiedCache(taskDto);
             TaskEntity taskEntity = repository.importEntity(convertToEntity(TaskEntity.class, taskDto), user);
             taskDto = convertToDto(taskEntity, TaskDto.class);
 
@@ -4416,6 +4661,7 @@ public class TaskServiceImpl extends TaskService{
         }
 
         // 导入为新任务
+        resetCopiedCache(taskDto);
         TaskEntity taskEntity = repository.importEntity(convertToEntity(TaskEntity.class, taskDto), user);
         taskDto = convertToDto(taskEntity, TaskDto.class);
 
@@ -5608,18 +5854,25 @@ public class TaskServiceImpl extends TaskService{
     }
 
     public void updateNode(ObjectId objectId, String nodeId, Document param, UserDetail user) {
-        TaskDto TaskDto = checkExistById(objectId, user);
+        checkExistById(objectId, user);
+        rejectGenericShareCacheDagWrite(null, Query.query(Criteria.where("_id").is(objectId)), user);
         Criteria criteria = Criteria.where("_id").is(objectId).and(DAG_NODES).elemMatch(Criteria.where("id").is(nodeId));
-        Document set = (Document) param.get("$set");
-        for (String s : set.keySet()) {
-            set.put("dag.nodes.$." + s, set.get(s));
-            set.remove(s);
-        }
-        param.put("$set", set);
-
-        Update update = Update.fromDocument(param);
-        update(new Query(criteria), update, user);
-
+        Document nodeUpdate = new Document();
+        param.forEach((operator, changes) -> {
+            if (!Set.of("$set", "$setOnInsert", "$unset").contains(operator) || !(changes instanceof Document fields)) {
+                throw new IllegalArgumentException("Unsupported task node update operator");
+            }
+            Document qualified = new Document();
+            fields.forEach((field, value) -> {
+                String fieldPath = "dag.nodes.$." + field;
+                if (changesCacheNodeTypeOrRevision(fieldPath, value)) {
+                    throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+                }
+                qualified.put(fieldPath, value);
+            });
+            nodeUpdate.put(operator, qualified);
+        });
+        update(new Query(criteria), Update.fromDocument(nodeUpdate), user);
     }
 
 
@@ -5809,8 +6062,28 @@ public class TaskServiceImpl extends TaskService{
         return findOne(query, user);
     }
 
-    public void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory) {
+    private TaskDto checkDagWrite(TaskDto taskDto, UserDetail user) {
         TaskDto oldTask = checkExistById(taskDto.getId(), user);
+        rejectGenericShareCacheDagWrite(taskDto, Query.query(Criteria.where("_id").is(taskDto.getId())), user);
+        return oldTask;
+    }
+
+    @Override
+    public void saveTransformerHistory(TransformerWsMessageResult result, UserDetail user, boolean saveDagHistory) {
+        TaskDto task = new TaskDto();
+        task.setId(MongoUtils.toObjectId(result.getTaskId()));
+        task.setDag(result.getDag());
+        // transformerResult itself persists metadata and the DAG. Validate before either write.
+        TaskDto oldTask = checkDagWrite(task, user);
+        transformSchemaService.transformerResult(user, result, true);
+        if (saveDagHistory) {
+            taskUpdateDagService.updateDag(task, oldTask, user, true);
+        }
+    }
+
+    @Override
+    public void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory) {
+        TaskDto oldTask = checkDagWrite(taskDto, user);
         taskUpdateDagService.updateDag(taskDto, oldTask, user, saveHistory);
     }
 

@@ -160,7 +160,17 @@ public class TaskController extends BaseController {
 			Supplier<T> supplier,
 			Supplier<T> unAuthSupplier
 		) {
-			id = Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString())).map(MongoUtils::toObjectId).orElse(id);
+			return dataPermissionCheckOfId(userDetail, resolvePermissionTaskId(request, id), actionEnums, supplier, unAuthSupplier);
+		}
+
+		private ObjectId resolvePermissionTaskId(HttpServletRequest request, ObjectId id) {
+			if (request == null) return id;
+			return Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString()))
+				.map(MongoUtils::toObjectId).orElse(id);
+		}
+
+		private <T> T dataPermissionCheckOfId(UserDetail userDetail, ObjectId id, DataPermissionActionEnums actionEnums,
+				Supplier<T> supplier, Supplier<T> unAuthSupplier) {
 			return DataPermissionHelper.checkOfQuery(
 				userDetail,
 				DataPermissionDataTypeEnums.Task,
@@ -560,8 +570,9 @@ public class TaskController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PutMapping("{id}")
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
-    public ResponseMessage<TaskDto> replceById(@PathVariable("id") String id, @RequestBody TaskDto task) {
-        return success(taskService.replaceById(MongoUtils.toObjectId(id), task, getLoginUser()));
+    public ResponseMessage<TaskDto> replceById(HttpServletRequest request, @PathVariable("id") String id,
+            @RequestBody TaskDto task) {
+        return replaceTaskWithEditPermission(id, task);
     }
 
     /**
@@ -573,10 +584,20 @@ public class TaskController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PostMapping("{id}/replace")
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
-    public ResponseMessage<TaskDto> replaceById2(@PathVariable("id") String id, @RequestBody TaskDto task) {
-        return success(taskService.replaceById(MongoUtils.toObjectId(id), task, getLoginUser()));
+    public ResponseMessage<TaskDto> replaceById2(HttpServletRequest request, @PathVariable("id") String id,
+            @RequestBody TaskDto task) {
+        return replaceTaskWithEditPermission(id, task);
     }
 
+
+    private ResponseMessage<TaskDto> replaceTaskWithEditPermission(String id, TaskDto task) {
+        UserDetail user = getLoginUser();
+        // A parent signature must never redirect a replacement or authorize a different task.
+        ObjectId taskId = MongoUtils.toObjectId(id);
+        var action = DataPermissionActionEnums.Edit;
+        return success(dataPermissionCheckOfId(user, taskId, action, () -> taskService.replaceById(taskId, task, user),
+                () -> dataPermissionUnAuth(action, Collections.singletonList(action))));
+    }
 
     /**
      * Delete a model instance by {{id}} from the data source
@@ -1004,8 +1025,10 @@ public class TaskController extends BaseController {
             _body.put("$set", update);
             update = _body;
         }
-        taskService.updateNode(MongoUtils.toObjectId(taskId), nodeId, update, getLoginUser());
-        return success();
+        UserDetail user = getLoginUser();
+        ObjectId id = MongoUtils.toObjectId(taskId);
+        Document nodeUpdate = update;
+        return withTaskEditPermission(user, id, () -> taskService.updateNode(id, nodeId, nodeUpdate, user));
     }
 
 
@@ -1346,8 +1369,7 @@ public class TaskController extends BaseController {
     @Operation(summary = "模型推演结果推送")
     @PostMapping("transformer/resultWithHistory")
     public ResponseMessage<Void> transformerResultHistory(@RequestBody TransformerWsMessageResult result) {
-        transformSchemaService.transformerResult(getLoginUser(), result, true);
-        return success();
+        return saveTransformerHistory(result, false);
     }
 
     @Operation(summary = "模型推演结果推送")
@@ -1367,12 +1389,13 @@ public class TaskController extends BaseController {
         byte[] resultByte = GZIPUtil.unGzip(Base64.getDecoder().decode(result));
         String json = new String(resultByte, StandardCharsets.UTF_8);
         TransformerWsMessageResult transformerWsMessageResult = JsonUtil.parseJsonUseJackson(json, TransformerWsMessageResult.class);
-        transformSchemaService.transformerResult(getLoginUser(), transformerWsMessageResult, true);
-        TaskDto taskDto = new TaskDto();
-        taskDto.setDag(transformerWsMessageResult.getDag());
-        taskDto.setId(MongoUtils.toObjectId(transformerWsMessageResult.getTaskId()));
-        taskService.updateDag(taskDto, getLoginUser(), true);
-        return success();
+        return saveTransformerHistory(transformerWsMessageResult, true);
+    }
+
+    private ResponseMessage<Void> saveTransformerHistory(TransformerWsMessageResult result, boolean saveDagHistory) {
+        UserDetail user = getLoginUser();
+        return withTaskEditPermission(user, MongoUtils.toObjectId(result.getTaskId()),
+                () -> taskService.saveTransformerHistory(result, user, saveDagHistory));
     }
 
     @Operation(summary = "复制任务节点表字段数据")
@@ -1411,14 +1434,21 @@ public class TaskController extends BaseController {
 
     @PostMapping("dag")
     public ResponseMessage<Void> updateDagAndHistory(@RequestBody TaskDto taskDto) {
-        taskService.updateDag(taskDto, getLoginUser(), true);
-        return success();
+        UserDetail user = getLoginUser();
+        return withTaskEditPermission(user, taskDto.getId(), () -> taskService.updateDag(taskDto, user, true));
     }
 
     @PostMapping("dagNotHistory")
     public ResponseMessage<Void> updateDag(@RequestBody TaskDto taskDto) {
-        taskService.updateDag(taskDto, getLoginUser(), false);
-        return success();
+        UserDetail user = getLoginUser();
+        return withTaskEditPermission(user, taskDto.getId(), () -> taskService.updateDag(taskDto, user, false));
+    }
+
+    private ResponseMessage<Void> withTaskEditPermission(UserDetail user, ObjectId taskId, Runnable change) {
+        return dataPermissionCheckOfId(user, taskId, DataPermissionActionEnums.Edit, () -> {
+            change.run();
+            return success();
+        }, () -> dataPermissionUnAuth(DataPermissionActionEnums.Edit, Collections.singletonList(DataPermissionActionEnums.Edit)));
     }
 
     @PostMapping("migrate-js/test-run")

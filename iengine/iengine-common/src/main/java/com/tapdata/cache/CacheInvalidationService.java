@@ -8,6 +8,11 @@ import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Sorts;
+import com.mongodb.client.model.Projections;
+import com.tapdata.constant.ConnectorConstant;
+import com.mongodb.client.model.FindOneAndUpdateOptions;
+import com.mongodb.client.model.ReturnDocument;
+import com.mongodb.client.model.Updates;
 import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -15,6 +20,7 @@ import org.bson.Document;
 
 import org.bson.types.ObjectId;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
@@ -29,6 +35,9 @@ public class CacheInvalidationService {
     
     private static final Logger logger = LogManager.getLogger(CacheInvalidationService.class);
     private static final String COLLECTION_NAME = "CacheInvalidations";
+    static final String KEY_REVISION_PREFIX = "key-revision:";
+    private static final String REVISION_COLLECTION = "CacheKeyRevisions";
+    private static final int REVISION_BATCH_SIZE = 200;
     private static final int CHECK_INTERVAL_SECONDS = 5; // 每 5 秒检查一次
     private static final int BATCH_SIZE = 1000; // 每次最多处理 1000 条
     
@@ -94,7 +103,10 @@ public class CacheInvalidationService {
         running = true;
         lastSeenId.compareAndSet(null, findCurrentMaxId());
         scheduler.scheduleAtFixedRate(
-            this::checkAndEvictCache,
+            () -> {
+                refreshCacheKeyRevisions();
+                checkAndEvictCache();
+            },
             0,
             CHECK_INTERVAL_SECONDS,
             TimeUnit.SECONDS
@@ -124,6 +136,135 @@ public class CacheInvalidationService {
         logger.info("Cache invalidation service stopped");
     }
     
+    public void publishCacheKeyRevision(String cacheName, String revision) {
+        if (!revision.equals(currentTaskRevision(cacheName))) {
+            throw new IllegalStateException("Cannot start with a superseded cache revision: " + cacheName);
+        }
+        Document accepted = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).findOneAndUpdate(
+                Filters.eq("_id", cacheName), Updates.max("revision", revision),
+                new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
+        if (accepted == null || !revision.equals(accepted.getString("revision"))) {
+            throw new IllegalStateException("Cannot start with a superseded cache revision: " + cacheName);
+        }
+        if (!applyCacheKeyRevision(cacheName, revision, true)) {
+            throw new IllegalStateException("Cannot apply cache key revision locally: " + cacheName);
+        }
+    }
+
+    void refreshCacheKeyRevisions() {
+        try (var revisions = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).find().iterator()) {
+            while (revisions.hasNext()) {
+                Map<String, String> batch = new LinkedHashMap<>();
+                do {
+                    Document revision = revisions.next();
+                    batch.put(revision.getString("_id"), revision.getString("revision"));
+                } while (batch.size() < REVISION_BATCH_SIZE && revisions.hasNext());
+                Map<String, String> liveRevisions = readCurrentTaskRevisions(batch.keySet());
+                IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
+                batch.forEach((name, revision) -> {
+                    if (revision == null) return;
+                    String live = liveRevisions.get(name);
+                    String generation = KEY_REVISION_PREFIX + revision;
+                    String applied = generations.get(name);
+                    if ((revision.equals(live) && !generation.equals(applied))
+                            || (live == null && isKeyRevisionGeneration(applied))) {
+                        // Recheck TM under the key lock before changing a generation.
+                        applyCacheKeyRevision(name, revision, false);
+                    }
+                });
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to refresh shared cache key revisions", e);
+        }
+    }
+
+    private String currentTaskRevision(String cacheName) {
+        return readCurrentTaskRevisions(Set.of(cacheName)).get(cacheName);
+    }
+
+    private Map<String, String> readCurrentTaskRevisions(Set<String> cacheNames) {
+        var cacheNode = Filters.and(Filters.eq("catalog", "memCache"), Filters.in("cacheName", cacheNames));
+        var tasks = mongoClient.getDatabase(databaseName).getCollection(ConnectorConstant.TASK_COLLECTION)
+                .find(Filters.and(Filters.ne("is_deleted", true), Filters.elemMatch("dag.nodes", cacheNode)))
+                .projection(Projections.include("dag.nodes.catalog", "dag.nodes.cacheName", "dag.nodes.cacheKeyRevision"));
+        Map<String, String> revisions = new HashMap<>();
+        try (var cursor = tasks.iterator()) {
+            while (cursor.hasNext()) {
+                Document task = cursor.next();
+                for (Document node : task.get("dag", Document.class).getList("nodes", Document.class)) {
+                    String name = node.getString("cacheName");
+                    if (name != null && "memCache".equals(node.getString("catalog")) && cacheNames.contains(name)) {
+                        revisions.put(name, node.getString("cacheKeyRevision"));
+                    }
+                }
+            }
+        }
+        return revisions;
+    }
+
+    private boolean applyCacheKeyRevision(String cacheName, String revision, boolean publishing) {
+        if (revision == null) return false;
+        String generation = KEY_REVISION_PREFIX + revision;
+        IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
+        try {
+            if (!(publishing ? generations.tryLock(cacheName, 5, TimeUnit.SECONDS) : generations.tryLock(cacheName))) {
+                return false;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        try {
+            String current = generations.get(cacheName);
+            String taskRevision = currentTaskRevision(cacheName);
+            if (taskRevision == null) {
+                // A cluster may have missed the last published revision. Preserve active and destroy fences.
+                if (isKeyRevisionGeneration(current)) {
+                    generations.remove(cacheName, current);
+                }
+                return false;
+            }
+            if (!revision.equals(taskRevision)) return false;
+            if (current != null && (current.startsWith("destroying:")
+                    || (isKeyRevisionGeneration(current) && current.compareTo(generation) > 0))) {
+                return false;
+            }
+            if (!generation.equals(current)) {
+                generations.put(cacheName, generation);
+            }
+            return true;
+        } finally {
+            generations.unlock(cacheName);
+        }
+    }
+
+    private static boolean isKeyRevisionGeneration(String generation) {
+        return generation != null && generation.startsWith(KEY_REVISION_PREFIX);
+    }
+
+    public void publishSnapshotInvalidations(String mapName, Collection<String> keys, boolean deliveryRequired) {
+        final int maxBatchBytes = 1024 * 1024;
+        List<String> batch = new ArrayList<>();
+        int batchBytes = 0;
+        for (String key : keys) {
+            int keyBytes = key.getBytes(StandardCharsets.UTF_8).length + 32;
+            if (keyBytes > maxBatchBytes) {
+                publishInvalidationDocument(new Document("mapName", mapName).append("evictAll", true), deliveryRequired);
+                return;
+            }
+            if (batchBytes + keyBytes > maxBatchBytes) {
+                publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch), deliveryRequired);
+                batch = new ArrayList<>();
+                batchBytes = 0;
+            }
+            batch.add(key);
+            batchBytes += keyBytes;
+        }
+        if (!batch.isEmpty()) {
+            publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch), deliveryRequired);
+        }
+    }
+
     /**
      * 发布缓存失效事件
      * 
@@ -131,24 +272,39 @@ public class CacheInvalidationService {
      * @param key 失效的 key
      */
     public void publishInvalidation(String mapName, String key) {
-        try {
-            Document invalidation = new Document()
-                .append("mapName", mapName)
-                .append("key", key)
-                .append("nodeId", localNodeId)
-                .append("timestamp", System.currentTimeMillis())
-                .append("ttl", new Date(System.currentTimeMillis() + 60000)); // 1 分钟后自动删除
-            
-            mongoClient.getDatabase(databaseName)
-                .getCollection(COLLECTION_NAME)
-                .insertOne(invalidation);
-            
-            logger.debug("Published cache invalidation: map={}, key={}", mapName, key);
-        } catch (Exception e) {
-            logger.error("Failed to publish cache invalidation: map={}, key={}", mapName, key, e);
+        publishInvalidationDocument(new Document("mapName", mapName).append("key", key), false);
+    }
+
+    private void publishInvalidationDocument(Document invalidation, boolean deliveryRequired) {
+        int maxAttempts = deliveryRequired ? 3 : 1;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                long now = System.currentTimeMillis();
+                // Each attempt gets a fresh ObjectId. ObjectIds do not guarantee insertion order across publishers.
+                Document notification = new Document(invalidation).append("nodeId", localNodeId)
+                        .append("timestamp", now).append("ttl", new Date(now + 60000));
+                mongoClient.getDatabase(databaseName).getCollection(COLLECTION_NAME).insertOne(notification);
+                return;
+            } catch (RuntimeException e) {
+                if (attempt >= maxAttempts) {
+                    if (deliveryRequired) {
+                        throw new IllegalStateException("Cannot publish shared cache snapshot invalidation: "
+                                + invalidation.getString("mapName"), e);
+                    }
+                    logger.error("Failed to publish cache invalidation: map={}", invalidation.getString("mapName"), e);
+                    return;
+                }
+                try {
+                    TimeUnit.MILLISECONDS.sleep(100L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while publishing shared cache snapshot invalidation: "
+                            + invalidation.getString("mapName"), interrupted);
+                }
+            }
         }
     }
-    
+
     /**
      * 检查并失效缓存
      *
@@ -187,7 +343,7 @@ public class CacheInvalidationService {
                     String key = inv.getString("key");
                     String docNodeId = inv.getString("nodeId");
 
-                    if (mapName == null || key == null) {
+                    if (mapName == null) {
                         continue;
                     }
                     // 跳过本节点自己发布的事件, 避免 publisher 把刚写入的本地缓存项再次驱逐
@@ -195,7 +351,15 @@ public class CacheInvalidationService {
                         continue;
                     }
 
-                    evictCache(mapName, key);
+                    if (key != null) {
+                        evictCache(mapName, key);
+                    } else if (Boolean.TRUE.equals(inv.getBoolean("evictAll"))) {
+                        evictCache(mapName, null);
+                    } else {
+                        List<String> keys = inv.getList("keys", String.class);
+                        if (keys == null) continue;
+                        keys.stream().filter(Objects::nonNull).forEach(snapshotKey -> evictCache(mapName, snapshotKey));
+                    }
                     processedInBatch++;
                 }
 
@@ -249,7 +413,11 @@ public class CacheInvalidationService {
     private void evictCache(String mapName, String key) {
         try {
             IMap<String, Object> map = hazelcastInstance.getMap(mapName);
-            map.evict(key);
+            if (key == null) {
+                map.evictAll();
+            } else {
+                map.evict(key);
+            }
             logger.debug("Evicted cache: map={}, key={}", mapName, key);
         } catch (Exception e) {
             logger.error("Failed to evict cache: map={}, key={}", mapName, key, e);

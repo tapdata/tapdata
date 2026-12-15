@@ -237,6 +237,9 @@ public class TaskEntity extends BaseEntity implements IDataPermissionEntity {
     private Integer resetTimes;
 
     private Long currentEventTimestamp;
+    @Transient
+    private boolean resetShareCacheTimestamps;
+
     private Map<String, Long> nodeCurrentEventTimestamp;
     private Long snapshotDoneAt;
 

@@ -35,6 +35,8 @@ public class CacheNode extends Node<Object> {
     private Long ttl;
     @EqField
     private String cacheKeys;
+    // Assigned by TM when the persisted key definition changes.
+    private String cacheKeyRevision;
     @EqField
     private Long maxRows;
     /** 最大缓存 单位M */

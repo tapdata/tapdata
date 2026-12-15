@@ -12,6 +12,7 @@ import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.schema.MetadataInstancesCompareDto;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
+import com.tapdata.tm.commons.schema.TransformerWsMessageResult;
 import com.tapdata.tm.commons.task.dto.CheckTaskMemoryResult;
 import com.tapdata.tm.commons.task.dto.MergeTablePropertiesInfo;
 import com.tapdata.tm.commons.task.dto.TaskDto;
@@ -297,6 +298,8 @@ public abstract class TaskService extends BaseService<TaskDto, TaskEntity, Objec
     public abstract void startPlanCronTask();
 
     public abstract TaskDto findByCacheName(String cacheName, UserDetail user);
+
+    public abstract void saveTransformerHistory(TransformerWsMessageResult result, UserDetail user, boolean saveDagHistory);
 
     public abstract void updateDag(TaskDto taskDto, UserDetail user, boolean saveHistory);
 

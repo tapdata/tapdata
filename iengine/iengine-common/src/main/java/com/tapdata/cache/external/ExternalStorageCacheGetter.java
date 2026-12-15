@@ -29,6 +29,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 	private final ExternalStorageDto externalStorageDto;
 
 	private final String referenceId;
+	private final String cacheKeyRevision;
 	private final ConstructIMap<Map<String, Map<String, Object>>> dataMap;
 
 
@@ -41,6 +42,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 		this.hazelcastInstance = hazelcastInstance;
 		String cacheName = this.cacheConfig.getCacheName();
 		this.externalStorageDto = ExternalStorageUtil.getExternalStorage(cacheConfig.getCacheNode());
+		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(cacheConfig.getCacheNode(), externalStorageDto);
 		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = new DocumentIMap<>(hazelcastInstance, referenceId, CacheUtil.CACHE_NAME_PREFIX + cacheName, externalStorageDto);
 	}
@@ -48,7 +50,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 
 	@Override
 	protected List<Map<String, Object>> getRecordList(String cacheName, Object... cacheKeys) throws Throwable {
-		Map<String, Map<String, Object>> recordMap = this.dataMap.find(CacheUtil.cacheKey(cacheKeys));
+		Map<String, Map<String, Object>> recordMap = this.dataMap.find(storageKey(cacheKeys));
 		List<Map<String, Object>> resultList = new ArrayList<>();
 		if (recordMap != null && CollectionUtils.isNotEmpty(recordMap.values())) {
 			for (Map.Entry<String, Map<String, Object>> entry : usableRecords(recordMap).entrySet()) {
@@ -60,7 +62,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 
 	@Override
 	protected Map<String, Object> getRecord(String cacheName, Object... cacheKeys) throws Throwable {
-		Map<String, Map<String, Object>> recordMap = this.dataMap.find(CacheUtil.cacheKey(cacheKeys));
+		Map<String, Map<String, Object>> recordMap = this.dataMap.find(storageKey(cacheKeys));
 		Map<String, Object> result = null;
 		if (recordMap != null && CollectionUtils.isNotEmpty(recordMap.values())) {
 			Optional<Map<String, Object>> optional = usableRecords(recordMap).values().stream().findFirst();
@@ -69,6 +71,10 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 			}
 		}
 		return result;
+	}
+
+	private String storageKey(Object[] cacheKeys) {
+		return CacheUtil.externalStorageKey(cacheKeyRevision, CacheUtil.cacheKey(cacheKeys));
 	}
 
 	/**
