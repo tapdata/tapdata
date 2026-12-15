@@ -78,7 +78,7 @@ class HazelcastTargetPdkCacheNodeTest{
     }
 
     @Test
-    void nonMongoSnapshotWritesWithoutInvalidationService() {
+    void nonMongoSnapshotWritesWithoutInvalidationService() throws Exception {
         var snapshot = new TapInsertRecordEvent();
         snapshot.setAfter(Map.of("field1", "row"));
         snapshot.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
