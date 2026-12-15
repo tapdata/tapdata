@@ -1,5 +1,6 @@
 package com.tapdata.tm.task.service;
 
+import com.mongodb.MongoException;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
@@ -108,6 +109,20 @@ public class FileSchemaRefreshStore {
     }
 
     public boolean begin(Operation operation, String transformId, MetadataInstancesDto model) {
+        try {
+            return claimRefresh(operation, transformId, model);
+        } catch (RuntimeException failure) {
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof MongoException mongoError
+                        && mongoError.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) {
+                    return false;
+                }
+            }
+            throw failure;
+        }
+    }
+
+    private boolean claimRefresh(Operation operation, String transformId, MetadataInstancesDto model) {
         return Boolean.TRUE.equals(transaction.execute(status -> {
             Date now = new Date();
             if (mongo.updateFirst(Query.query(where("_id").is(operation.getId()).and("state").is("PENDING")
