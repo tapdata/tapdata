@@ -219,6 +219,7 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
@@ -5136,6 +5137,7 @@ public class TaskServiceImpl extends TaskService{
             metadataInstancesCompareService.compareAndGetMetadataInstancesCompareResult(taskDto.getDag().getTargetNodes().get(0).getId(), taskDto.getId().toHexString(), user,false);
         }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType()) || TaskDto.SYNC_TYPE_SYNC.equals(taskDto.getSyncType())) {
+            boolean recoveryStarted = false;
             long deadline = System.currentTimeMillis() + getStartTransformWaitSeconds() * 1000L;
             int i = 1;
             while (true) {
@@ -5147,6 +5149,11 @@ public class TaskServiceImpl extends TaskService{
                 long remaining = deadline - System.currentTimeMillis();
                 if (remaining <= 0) {
                     break;
+                }
+                if (!recoveryStarted && TransformSchemaService.hasFileSource(taskDto.getDag())
+                        && transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
+                    recoveryStarted = true;
+                    continue;
                 }
                 try {
                     long sleepTime = (1L << i) * 1000L;
@@ -6534,15 +6541,23 @@ public class TaskServiceImpl extends TaskService{
         if (connIdList.isEmpty()) return; // 没有连接不刷新模型
 
         // 刷新连接模型
+        Map<String, ConnectionLoad> loads = new HashMap<>();
         for (String connId : connIdList) {
             DataSourceConnectionDto connDto = dataSourceService.findById(MongoUtils.toObjectId(connId));
             if (null == connDto) throw new BizException(EX_TASK_NOT_FOUND_DS, connId);
+            if (hasFileSource) {
+                loads.put(connId, new ConnectionLoad(connDto.getSchemaVersion(), System.currentTimeMillis(), beginTime + timeout));
+            }
             dataSourceService.sendTestConnection(connDto, true, true, keys, userDetail);
         }
 
         // 等待连接加载模型完成
         for (String connId : connIdList) {
-            wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
+            if (hasFileSource) {
+                awaitFileTaskConnection(MongoUtils.toObjectId(connId), loads.get(connId));
+            } else {
+                wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
+            }
         }
 
         if (hasFileSource) {
@@ -6562,6 +6577,43 @@ public class TaskServiceImpl extends TaskService{
         }
         transformSchemaService.transformSchema(taskDto, userDetail);
     }
+
+    record ConnectionLoad(String previousVersion, long requestedAt, long deadline) {
+        boolean finished(DataSourceConnectionDto current, long now) {
+            if (now >= deadline) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+            }
+            if (current == null || DataSourceConnectionDto.STATUS_INVALID.equals(current.getStatus())) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            }
+            if (current.getLastUpdate() == null || current.getLastUpdate() < requestedAt) {
+                return false;
+            }
+            if (DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR.equals(current.getLoadFieldsStatus())) {
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            }
+            return DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED.equals(current.getLoadFieldsStatus())
+                    && StringUtils.isNotBlank(current.getSchemaVersion())
+                    && !current.getSchemaVersion().equals(previousVersion);
+        }
+    }
+
+    private void awaitFileTaskConnection(ObjectId id, ConnectionLoad load) {
+        Field fields = new Field();
+        fields.put(DataSourceConnectionDto.FIELD_LOAD_FIELDS_STATUS, 1);
+        fields.put(DataSourceConnectionDto.FIELD_LAST_UPDATE, 1);
+        fields.put(DataSourceConnectionDto.FIELD_SCHEMA_VERSION, 1);
+        fields.put("status", 1);
+        while (!load.finished(dataSourceService.findById(id, fields), System.currentTimeMillis())) {
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+            }
+        }
+    }
+
     @Override
     public void wait2ConnectionsLoadFinished(String taskId, ObjectId connId, long beginTime, int timeout, UserDetail userDetail) {
         wait2ConnectionsLoadFinished(taskId, connId, beginTime, timeout, userDetail,null);

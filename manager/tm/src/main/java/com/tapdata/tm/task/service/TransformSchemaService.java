@@ -147,18 +147,36 @@ public class TransformSchemaService {
         if (Objects.equals(editVersion, task.getEditVersion()) && hasFileSource(task.getDag())) {
             String transformId = nextFileTransformId(task, System.currentTimeMillis());
             if (fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
-                try {
-                    TransformerWsMessageDto parameters = getTransformParam(task, user);
-                    parameters.getOptions().setUuid(transformId);
-                    runTransform(task, parameters, true, user);
-                } catch (RuntimeException error) {
-                    fileSchemaRefreshStore.finishOrdinaryTransform(taskId, transformId);
-                    throw error;
-                }
+                runSavedFileTransform(task, transformId, user);
             } else if (Instant.now().isBefore(deadline)) {
                 retryFileTransform(() -> transformSavedFileTask(taskId, editVersion, user, deadline),
                         () -> log.warn("Saved file model transform queue rejected task {}", taskId));
             }
+        }
+    }
+
+    boolean recoverFileTransformOnStart(TaskDto starting, UserDetail user) {
+        TaskDto saved = taskService.checkExistById(starting.getId(), user);
+        if (!Objects.equals(starting.getEditVersion(), saved.getEditVersion()) || Boolean.TRUE.equals(saved.getTransformed())
+                || !hasFileSource(saved.getDag())) {
+            return false;
+        }
+        String transformId = nextFileTransformId(saved, System.currentTimeMillis());
+        if (!fileSchemaRefreshStore.beginRecovery(saved, transformId)) {
+            return false;
+        }
+        runSavedFileTransform(saved, transformId, user);
+        return true;
+    }
+
+    private void runSavedFileTransform(TaskDto task, String transformId, UserDetail user) {
+        try {
+            TransformerWsMessageDto parameters = getTransformParam(task, user);
+            parameters.getOptions().setUuid(transformId);
+            runTransform(task, parameters, true, user);
+        } catch (RuntimeException error) {
+            fileSchemaRefreshStore.finishOrdinaryTransform(task.getId(), transformId);
+            throw error;
         }
     }
 
