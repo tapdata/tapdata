@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
@@ -74,9 +75,13 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 			awaitCacheInvalidationService().publishCacheKeyRevision(cacheName, cacheKeyRevision);
 		}
 		this.dataFlowCacheConfig = cacheService.getConfig(cacheName);
-		if (dataFlowCacheConfig == null || (cacheKeyRevision != null
-				&& (!(dataFlowCacheConfig.getCacheNode() instanceof CacheNode cacheNode)
-				|| !cacheKeyRevision.equals(cacheNode.getCacheKeyRevision())))) {
+		validateCacheKeyRevision(dataFlowCacheConfig);
+	}
+
+	void validateCacheKeyRevision(DataFlowCacheConfig config) {
+		if (config == null || !(config.getCacheNode() instanceof CacheNode node)
+				|| !Objects.equals(cacheKeyRevision,
+				CacheUtil.mongoCacheKeyRevision(node, ExternalStorageUtil.getExternalStorage(node)))) {
 			throw new IllegalStateException("Current cache configuration is unavailable: " + cacheName);
 		}
 	}
@@ -99,16 +104,20 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 		return service;
 	}
 
+	private static boolean isSnapshotInsert(TapEvent event) {
+		return event instanceof TapInsertRecordEvent insert
+				&& "INITIAL_SYNC".equals(insert.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE));
+	}
+
 	void processEvents(List<TapEvent> tapEvents) {
+		CacheInvalidationService service = tapEvents.stream().anyMatch(HazelcastTargetPdkCacheNode::isSnapshotInsert)
+				? awaitCacheInvalidationService() : null;
 		Set<String> snapshotKeys = new LinkedHashSet<>();
 		try {
 			processEvents(tapEvents, snapshotKeys);
 		} finally {
-			if (!snapshotKeys.isEmpty()) {
-				CacheInvalidationService service = HazelcastUtil.getCacheInvalidationService();
-				if (service != null) {
-					service.publishSnapshotInvalidations(dataMap.getName(), snapshotKeys);
-				}
+			if (service != null && !snapshotKeys.isEmpty()) {
+				service.publishSnapshotInvalidations(dataMap.getName(), snapshotKeys);
 			}
 		}
 	}
@@ -128,8 +137,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 				String afterPk = CacheUtil.getPk(dataFlowCacheConfig.getPrimaryKeys(), after);
 				Map<String, Object> cacheFieldRow = CacheUtil.cacheFieldRow(after, dataFlowCacheConfig.getFields());
 				if (tapEvent instanceof TapUpdateRecordEvent || tapEvent instanceof TapInsertRecordEvent) {
-					boolean snapshotInsert = tapEvent instanceof TapInsertRecordEvent
-							&& "INITIAL_SYNC".equals(tapEvent.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE));
+					boolean snapshotInsert = isSnapshotInsert(tapEvent);
 					if (!snapshotInsert) {
 						CacheUtil.removeRecord(dataMap, beforeCacheKey, beforePk);
 					}

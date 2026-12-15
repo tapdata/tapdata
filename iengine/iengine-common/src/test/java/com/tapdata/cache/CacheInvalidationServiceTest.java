@@ -15,6 +15,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -57,9 +58,15 @@ class CacheInvalidationServiceTest {
     void revisionPublicationReachesAnIndependentClusterOnPoll() {
         FindIterable<Document> revisionQuery = mock(FindIterable.class);
         MongoCursor<Document> cursor = mock(MongoCursor.class);
+        FindIterable<Document> taskQuery = mock(FindIterable.class);
+        when(mongoCollection.find(any(Bson.class))).thenReturn(taskQuery);
+        when(taskQuery.projection(any(Bson.class))).thenReturn(taskQuery);
+        var cacheNode = new Document("catalog", "memCache").append("cacheName", "cache")
+                .append("cacheKeyRevision", "new");
+        when(taskQuery.first()).thenReturn(new Document("dag", new Document("nodes", List.of(cacheNode))));
         when(mongoCollection.find()).thenReturn(revisionQuery);
         when(revisionQuery.iterator()).thenReturn(cursor);
-        when(cursor.hasNext()).thenReturn(true, false, true, false);
+        when(cursor.hasNext()).thenReturn(true, false, true, false, true, false, true, false);
         when(cursor.next()).thenReturn(new Document("_id", "cache").append("revision", "new"));
 
         HazelcastInstance writer = newIsolatedCluster();
@@ -84,6 +91,13 @@ class CacheInvalidationServiceTest {
             consumerGenerations.put("cache", "active:restarted");
             consumer.refreshCacheKeyRevisions();
             assertEquals("key-revision:new", consumerGenerations.get("cache"));
+
+            cacheNode.remove("cacheKeyRevision");
+            consumer.refreshCacheKeyRevisions();
+            assertNull(consumerGenerations.get("cache"));
+            consumerGenerations.put("cache", "active:replacement");
+            consumer.refreshCacheKeyRevisions();
+            assertEquals("active:replacement", consumerGenerations.get("cache"));
         } finally {
             if (reader != null) reader.shutdown();
             writer.shutdown();
@@ -254,6 +268,22 @@ class CacheInvalidationServiceTest {
             var cursor = CacheInvalidationService.class.getDeclaredField("lastSeenId");
             cursor.setAccessible(true);
             assertEquals(lastId, ((java.util.concurrent.atomic.AtomicReference<?>) cursor.get(service)).get());
+        }
+
+        @Test
+        void snapshotBatchIgnoresNullKeys() throws Exception {
+            IMap<String, Object> map = mock(IMap.class);
+            when(hazelcastInstance.<String, Object>getMap("cache")).thenReturn(map);
+            stubFind(List.of(new Document("_id", new ObjectId()).append("mapName", "cache")
+                    .append("keys", Arrays.asList(null, "remaining"))), List.of());
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "reader");
+
+            var poll = CacheInvalidationService.class.getDeclaredMethod("checkAndEvictCache");
+            poll.setAccessible(true);
+            poll.invoke(service);
+
+            verify(map, never()).evictAll();
+            verify(map).evict("remaining");
         }
 
         @Test

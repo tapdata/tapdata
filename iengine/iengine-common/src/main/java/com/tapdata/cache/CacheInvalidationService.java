@@ -8,6 +8,8 @@ import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Sorts;
+import com.mongodb.client.model.Projections;
+import com.tapdata.constant.ConnectorConstant;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
 import com.mongodb.client.model.ReturnDocument;
 import com.mongodb.client.model.Updates;
@@ -134,6 +136,9 @@ public class CacheInvalidationService {
     }
     
     public void publishCacheKeyRevision(String cacheName, String revision) {
+        if (!revision.equals(currentTaskRevision(cacheName))) {
+            throw new IllegalStateException("Cannot start with a superseded cache revision: " + cacheName);
+        }
         Document accepted = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).findOneAndUpdate(
                 Filters.eq("_id", cacheName), Updates.max("revision", revision),
                 new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER));
@@ -156,11 +161,24 @@ public class CacheInvalidationService {
         }
     }
 
+    private String currentTaskRevision(String cacheName) {
+        var cacheNode = Filters.and(Filters.eq("catalog", "memCache"), Filters.eq("cacheName", cacheName));
+        Document task = mongoClient.getDatabase(databaseName).getCollection(ConnectorConstant.TASK_COLLECTION)
+                .find(Filters.and(Filters.ne("is_deleted", true), Filters.elemMatch("dag.nodes", cacheNode)))
+                .projection(Projections.include("dag.nodes")).first();
+        if (task == null) return null;
+        for (Document node : task.get("dag", Document.class).getList("nodes", Document.class)) {
+            if ("memCache".equals(node.getString("catalog")) && cacheName.equals(node.getString("cacheName"))) {
+                return node.getString("cacheKeyRevision");
+            }
+        }
+        return null;
+    }
+
     private boolean applyCacheKeyRevision(String cacheName, String revision, boolean publishing) {
         if (revision == null) return false;
         String generation = KEY_REVISION_PREFIX + revision;
         IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
-        if (!publishing && generation.equals(generations.get(cacheName))) return true;
         try {
             if (!(publishing ? generations.tryLock(cacheName, 5, TimeUnit.SECONDS) : generations.tryLock(cacheName))) {
                 return false;
@@ -171,6 +189,13 @@ public class CacheInvalidationService {
         }
         try {
             String current = generations.get(cacheName);
+            String taskRevision = currentTaskRevision(cacheName);
+            if (taskRevision == null) {
+                // Remove only this record's fence. A different generation may already be active.
+                generations.remove(cacheName, generation);
+                return false;
+            }
+            if (!revision.equals(taskRevision)) return false;
             if (current != null && (current.startsWith("destroying:")
                     || (current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0))) {
                 return false;
@@ -286,7 +311,7 @@ public class CacheInvalidationService {
                     } else {
                         List<String> keys = inv.getList("keys", String.class);
                         if (keys == null) continue;
-                        keys.forEach(snapshotKey -> evictCache(mapName, snapshotKey));
+                        keys.stream().filter(Objects::nonNull).forEach(snapshotKey -> evictCache(mapName, snapshotKey));
                     }
                     processedInBatch++;
                 }

@@ -51,6 +51,32 @@ class HazelcastTargetPdkCacheNodeTest{
     }
 
     @Test
+    void legacyWriterRejectsRevisionedConfig() {
+        var storage = new ExternalStorageDto();
+        storage.setType("mongodb");
+        try (MockedStatic<ExternalStorageUtil> external = mockStatic(ExternalStorageUtil.class)) {
+            external.when(() -> ExternalStorageUtil.getExternalStorage(any(CacheNode.class))).thenReturn(storage);
+            doCallRealMethod().when(hazelcastTargetPdkCacheNode).validateCacheKeyRevision(any());
+
+            assertThrows(IllegalStateException.class,
+                    () -> hazelcastTargetPdkCacheNode.validateCacheKeyRevision(config("payload", "revision-2")));
+            assertDoesNotThrow(() -> hazelcastTargetPdkCacheNode.validateCacheKeyRevision(config("id", null)));
+        }
+    }
+
+    @Test
+    void snapshotDoesNotWriteBeforeInvalidationServiceIsReady() {
+        var snapshot = new TapInsertRecordEvent();
+        snapshot.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+        doCallRealMethod().when(hazelcastTargetPdkCacheNode).processEvents(anyList());
+        when(hazelcastTargetPdkCacheNode.awaitCacheInvalidationService())
+                .thenThrow(new IllegalStateException("Invalidation service unavailable"));
+
+        assertThrows(IllegalStateException.class, () -> hazelcastTargetPdkCacheNode.processEvents(List.of(snapshot)));
+        verifyNoInteractions(dataMap);
+    }
+
+    @Test
     @SneakyThrows
     void processEventsTest() {
         List<TapEvent> tapEvents = new ArrayList<>();
@@ -168,6 +194,7 @@ class HazelcastTargetPdkCacheNodeTest{
         ReflectionTestUtils.setField(node, "dataMap",
                 new DocumentIMap<>(hazelcast, "probe-" + key, MAP_NAME));
         doCallRealMethod().when(node).processEvents(anyList());
+        doCallRealMethod().when(node).awaitCacheInvalidationService();
         return node;
     }
 
