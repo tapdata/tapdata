@@ -435,6 +435,18 @@ class TransformSchemaServiceTest {
             when(workerService.findAvailableAgent(user)).thenReturn(availableAgent);
         }
 
+        @Test
+        void missingWorkerReportsFileDispatchFailure() {
+            TableNode source = new TableNode();
+            source.setDatabaseType("excel");
+            DAG dag = mock(DAG.class);
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(taskDto.getDag()).thenReturn(dag);
+            availableAgent.clear();
+            Assertions.assertThrows(IllegalStateException.class, () -> transformSchemaService.sendTransformer(wsMessageDto, user));
+            verify(messageQueueService, never()).sendMessage(any(MessageQueueDto.class));
+        }
+
         void assertVerify(int definitionDtoMapTimes,String json,
                           int setProperties, int getAccessNodeType,
                           int getProcessNodeListWithGroup,

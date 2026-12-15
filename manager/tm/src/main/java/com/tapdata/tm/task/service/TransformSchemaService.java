@@ -639,7 +639,7 @@ public class TransformSchemaService {
 
     public void transformReloadedFileSchema(TaskDto task, UserDetail user, Set<String> reloadedNodes, Runnable markRunning) {
         String transformId = nextFileTransformId(task, System.currentTimeMillis());
-        if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
+        if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId, fileSourcesById(task.getDag()).keySet())) {
             throw new FileSchemaRefreshService.RefreshRequestException(
                     HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
         }
@@ -758,10 +758,16 @@ public class TransformSchemaService {
                 log.debug("Skipped stale or fenced file transform {} for task {}", transformId, taskDto.getId());
                 return;
             }
-        } else {
-            taskService.update(Query.query(Criteria.where("_id").is(taskDto.getId())),
-                    Update.update(TRANSFORM_UUID, transformId).set(TRANSFORMED, false));
+            try {
+                runTransform(taskDto, transformParam, checkJs, user);
+            } catch (RuntimeException error) {
+                fileSchemaRefreshStore.finishOrdinaryTransform(taskDto.getId(), transformId);
+                throw error;
+            }
+            return;
         }
+        taskService.update(Query.query(Criteria.where("_id").is(taskDto.getId())),
+                Update.update(TRANSFORM_UUID, transformId).set(TRANSFORMED, false));
         runTransform(taskDto, transformParam, checkJs, user);
     }
 
@@ -1023,6 +1029,9 @@ public class TransformSchemaService {
             availableAgent = workerService.findAvailableAgent(user);
         }
         if (CollectionUtils.isEmpty(availableAgent)) {
+            if (hasFileSource(taskDto.getDag())) {
+                throw new IllegalStateException("No available engine for file schema transformation");
+            }
             return;
         }
         HashMap<Object, Object> data = new HashMap<>();
