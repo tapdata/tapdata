@@ -314,6 +314,9 @@ public class ApiCallService {
 
     public Page<ApiCallDetailVo> find(Filter filter) {
         final Where where = filter.getWhere() == null ? new Where() : filter.getWhere();
+        if (filter.getWhere() == null) {
+            filter.setWhere(where);
+        }
         final Object clientId = where.get(Tag.CLIENT_ID);
         final String order = (String) ((filter.getOrder() == null) ? "createTime DESC" : filter.getOrder());
 

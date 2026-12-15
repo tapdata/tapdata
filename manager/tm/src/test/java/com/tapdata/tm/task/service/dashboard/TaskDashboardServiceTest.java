@@ -572,6 +572,46 @@ class TaskDashboardServiceTest {
         assertTrue(nodes.stream().anyMatch(n -> "node-25".equals(n.getPhysicalNodeId())));
     }
 
+    @Test
+    void testFullScopeSkipsDagWithoutSystemConnectionsAndFiltersOnlyRunningTasksViaGuard() {
+        when(moduleAccess.allData(user, DataPermissionEnumsName.V2_DASHBOARD)).thenReturn(true);
+        com.tapdata.tm.permissions.service.ObjectAccessGuard guard =
+                mock(com.tapdata.tm.permissions.service.ObjectAccessGuard.class);
+        ReflectionTestUtils.setField(taskDashboardService, "objectAccessGuard", guard);
+
+        TaskDto visibleRunning = task("Visible Running", TaskDto.STATUS_RUNNING, 100L);
+        TaskDto secretRunning = task("Secret Running", TaskDto.STATUS_RUNNING, 500L);
+        TaskDto stoppedTask = task("Stopped Task", TaskDto.STATUS_STOP, 0L);
+
+        when(dataSourceService.findAll(any(org.springframework.data.mongodb.core.query.Query.class)))
+                .thenReturn(List.of());
+        when(chartViewService.getAllDashboardTaskDtosWithoutDag())
+                .thenReturn(List.of(visibleRunning, secretRunning, stoppedTask));
+        when(guard.filterVisibleTaskIds(eq(user), eq(List.of(visibleRunning, secretRunning))))
+                .thenReturn(Set.of(visibleRunning.getId()));
+        when(measurementServiceV2.findLastMinuteSamplesByTaskIds(any()))
+                .thenReturn(Map.of(
+                        visibleRunning.getId().toHexString(), sample(100L, 50D),
+                        secretRunning.getId().toHexString(), sample(500L, 200D)));
+
+        TaskDashboardVo vo = taskDashboardService.dashboard(user, null, null, "tops", 5);
+
+        verify(chartViewService).getAllDashboardTaskDtosWithoutDag();
+        verify(chartViewService, never()).getAllDashboardTaskDtos();
+        verify(chartViewService, never()).getViewTaskDtoByUser(any());
+        verify(guard).filterVisibleTaskIds(eq(user), eq(List.of(visibleRunning, secretRunning)));
+        assertEquals(2, vo.getTops().getTopLaggingTasks().size());
+        assertTrue(vo.getTops().getTopLaggingTasks().get(0).isRestricted());
+        org.junit.jupiter.api.Assertions.assertFalse(vo.getTops().getTopLaggingTasks().get(1).isRestricted());
+
+        // When MDM/FDM system connection exists, full DAG query is still used
+        when(dataSourceService.findAll(any(org.springframework.data.mongodb.core.query.Query.class)))
+                .thenReturn(List.of(connection("MDM", 1L)));
+        when(chartViewService.getAllDashboardTaskDtos()).thenReturn(List.of(stoppedTask));
+        taskDashboardService.dashboard(user, null, null, "tops", 5);
+        verify(chartViewService).getAllDashboardTaskDtos();
+    }
+
     private TaskDto task(String name, String status, long delayTime) {
         TaskDto taskDto = new TaskDto();
         taskDto.setId(new ObjectId());

@@ -37,7 +37,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
 import jakarta.servlet.http.HttpServletRequest;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -51,6 +53,9 @@ import java.util.concurrent.ExecutionException;
 @Tag(name = "可观测性")
 @Setter(onMethod_ = {@Autowired})
 public class MeasureController extends BaseController {
+    static final String UNBOUND_ENGINE_PLACEHOLDER = "__TAPDATA_UNASSIGNED_ENGINE__";
+    private static final String NOT_AUTHORIZED = "NotAuthorized";
+
     private MeasurementServiceV2 measurementServiceV2;
     private BatchService batchService;
     private ObjectAccessGuard objectAccessGuard;
@@ -58,7 +63,7 @@ public class MeasureController extends BaseController {
 
     private void requireMeasurementQueryAccess(UserDetail user, MeasurementQueryParam param) {
         if (user == null) {
-            throw new BizException("NotAuthorized");
+            throw new BizException(NOT_AUTHORIZED);
         }
         if (user.isRoot()) {
             return;
@@ -69,6 +74,7 @@ public class MeasureController extends BaseController {
         }
         Set<String> authorizedTaskIds = new HashSet<>();
         Set<String> pendingEngineIds = new HashSet<>();
+        List<Runnable> blankEngineSanitizers = new ArrayList<>();
         for (MeasurementQueryParam.MeasurementQuerySample sample : param.getSamples().values()) {
             Map<String, String> tags = sample == null ? null : sample.getTags();
             if (tags == null || tags.isEmpty()) {
@@ -87,11 +93,15 @@ public class MeasureController extends BaseController {
                 pendingEngineIds.add(engineId);
                 checked = true;
             }
+            if (!checked && isBlankEngineTags(tags)) {
+                blankEngineSanitizers.add(() -> sanitizeQuerySampleBlankEngine(sample));
+                checked = true;
+            }
             if (!checked) {
                 requireOverviewOrClusterView(user);
             }
         }
-        requireEngineMetricsAccess(user, pendingEngineIds, authorizedTaskIds);
+        requireEngineMetricsAccess(user, pendingEngineIds, blankEngineSanitizers, authorizedTaskIds);
     }
 
     private void requireBatchRequestAccess(UserDetail user, BatchRequestDto batchRequestDto) {
@@ -101,20 +111,22 @@ public class MeasureController extends BaseController {
         }
         Set<String> authorizedTaskIds = new HashSet<>();
         Set<String> pendingEngineIds = new HashSet<>();
+        List<Runnable> blankEngineSanitizers = new ArrayList<>();
         for (Object entry : batchRequestDto.values()) {
-            requireBatchEntryAccess(user, entry, authorizedTaskIds, pendingEngineIds);
+            requireBatchEntryAccess(user, entry, authorizedTaskIds, pendingEngineIds, blankEngineSanitizers);
         }
-        requireEngineMetricsAccess(user, pendingEngineIds, authorizedTaskIds);
+        requireEngineMetricsAccess(user, pendingEngineIds, blankEngineSanitizers, authorizedTaskIds);
     }
 
     private void requireBatchEntryAccess(UserDetail user, Object entry,
                                          Set<String> authorizedTaskIds,
-                                         Set<String> pendingEngineIds) {
+                                         Set<String> pendingEngineIds,
+                                         List<Runnable> blankEngineSanitizers) {
         if (entry instanceof Map<?, ?> entryMap && entryMap.get("uri") instanceof String uri && StringUtils.isNotBlank(uri)) {
             Object param = entryMap.get("param");
             BatchServiceEnum serviceEnum = BatchServiceEnum.getEnumByServiceAndMethod(uri);
             if (serviceEnum != null) {
-                requireBatchServiceAccess(user, serviceEnum, param, authorizedTaskIds, pendingEngineIds);
+                requireBatchServiceAccess(user, serviceEnum, param, authorizedTaskIds, pendingEngineIds, blankEngineSanitizers);
                 return;
             }
         }
@@ -127,7 +139,8 @@ public class MeasureController extends BaseController {
 
     private void requireBatchServiceAccess(UserDetail user, BatchServiceEnum serviceEnum, Object param,
                                            Set<String> authorizedTaskIds,
-                                           Set<String> pendingEngineIds) {
+                                           Set<String> pendingEngineIds,
+                                           List<Runnable> blankEngineSanitizers) {
         switch (serviceEnum) {
             case TASK_AUTO_INSPECT_RESULTS_TOTAL, TASK_AUTO_INSPECT_RESULTS_GROUP_BY_TABLE -> {
                 String taskId = extractStringField(param, "id", "taskId", "dataFlowId");
@@ -140,19 +153,28 @@ public class MeasureController extends BaseController {
                 requireTaskView(user, taskId);
                 authorizedTaskIds.add(taskId);
             }
-            case MEASUREMENTQUERY -> requireBatchMeasurementAccess(user, param, authorizedTaskIds, pendingEngineIds);
+            case MEASUREMENTQUERY -> requireBatchMeasurementAccess(
+                    user, param, authorizedTaskIds, pendingEngineIds, blankEngineSanitizers);
+            default -> throw new BizException(NOT_AUTHORIZED);
         }
     }
 
     private void requireBatchMeasurementAccess(UserDetail user, Object param,
                                                Set<String> authorizedTaskIds,
-                                               Set<String> pendingEngineIds) {
+                                               Set<String> pendingEngineIds,
+                                               List<Runnable> blankEngineSanitizers) {
         if (param instanceof Map<?, ?> paramMap && paramMap.get("samples") instanceof Map<?, ?> samplesMap && !samplesMap.isEmpty()) {
-            for (Object sample : samplesMap.values()) {
+            for (Map.Entry<?, ?> sampleEntry : samplesMap.entrySet()) {
+                Object sample = sampleEntry.getValue();
                 java.util.concurrent.atomic.AtomicBoolean sampleChecked = new java.util.concurrent.atomic.AtomicBoolean(false);
                 requireBatchAccess(user, sample, sampleChecked, authorizedTaskIds, pendingEngineIds);
                 if (!sampleChecked.get()) {
-                    requireOverviewOrClusterView(user);
+                    if (sample instanceof Map<?, ?> sampleMap && isBlankEngineSampleMap(sampleMap)) {
+                        Object sampleKey = sampleEntry.getKey();
+                        blankEngineSanitizers.add(() -> sanitizeBatchSampleBlankEngine(samplesMap, sampleKey, sampleMap));
+                    } else {
+                        requireOverviewOrClusterView(user);
+                    }
                 }
             }
             return;
@@ -194,7 +216,7 @@ public class MeasureController extends BaseController {
                     checkedAny.set(true);
                 } else if ("connectionId".equals(key) && val instanceof String s && StringUtils.isNotBlank(s)) {
                     if (objectAccessGuard == null) {
-                        throw new BizException("NotAuthorized");
+                        throw new BizException(NOT_AUTHORIZED);
                     }
                     objectAccessGuard.requireConnectionView(user, s);
                     checkedAny.set(true);
@@ -211,8 +233,9 @@ public class MeasureController extends BaseController {
 
     private void requireEngineMetricsAccess(UserDetail user,
                                             Collection<String> pendingEngineIds,
+                                            Collection<Runnable> blankEngineSanitizers,
                                             Collection<String> authorizedTaskIds) {
-        if (CollectionUtils.isEmpty(pendingEngineIds)) {
+        if (CollectionUtils.isEmpty(pendingEngineIds) && CollectionUtils.isEmpty(blankEngineSanitizers)) {
             return;
         }
         if (hasOverviewOrClusterView(user)) {
@@ -221,7 +244,57 @@ public class MeasureController extends BaseController {
         for (String engineId : pendingEngineIds) {
             if (objectAccessGuard == null
                     || !objectAccessGuard.canViewEngineViaTasks(user, engineId, authorizedTaskIds)) {
-                throw new BizException("NotAuthorized");
+                throw new BizException(NOT_AUTHORIZED);
+            }
+        }
+        if (CollectionUtils.isNotEmpty(blankEngineSanitizers)) {
+            if (CollectionUtils.isEmpty(authorizedTaskIds)) {
+                throw new BizException(NOT_AUTHORIZED);
+            }
+            blankEngineSanitizers.forEach(Runnable::run);
+        }
+    }
+
+    private static boolean isBlankEngineTags(Map<?, ?> tags) {
+        if (tags == null || !"engine".equals(tags.get("type"))) {
+            return false;
+        }
+        Object engineId = tags.get("engineId");
+        return engineId == null || (engineId instanceof String s && StringUtils.isBlank(s));
+    }
+
+    private static boolean isBlankEngineSampleMap(Map<?, ?> sampleMap) {
+        Object tagsObj = sampleMap.get("tags");
+        return tagsObj instanceof Map<?, ?> tags && isBlankEngineTags(tags);
+    }
+
+    private static void sanitizeQuerySampleBlankEngine(MeasurementQueryParam.MeasurementQuerySample sample) {
+        if (sample == null) {
+            return;
+        }
+        Map<String, String> tags = sample.getTags();
+        Map<String, String> copy = tags == null ? new HashMap<>() : new HashMap<>(tags);
+        copy.put("engineId", UNBOUND_ENGINE_PLACEHOLDER);
+        sample.setTags(copy);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void sanitizeBatchSampleBlankEngine(Map<?, ?> samplesMap, Object sampleKey, Map<?, ?> sampleMap) {
+        Object tagsObj = sampleMap.get("tags");
+        if (!(tagsObj instanceof Map<?, ?> tags)) {
+            return;
+        }
+        try {
+            ((Map<Object, Object>) tags).put("engineId", UNBOUND_ENGINE_PLACEHOLDER);
+        } catch (UnsupportedOperationException ex) {
+            Map<Object, Object> tagsCopy = new HashMap<>(tags);
+            tagsCopy.put("engineId", UNBOUND_ENGINE_PLACEHOLDER);
+            try {
+                ((Map<Object, Object>) sampleMap).put("tags", tagsCopy);
+            } catch (UnsupportedOperationException outerEx) {
+                Map<Object, Object> sampleCopy = new HashMap<>(sampleMap);
+                sampleCopy.put("tags", tagsCopy);
+                ((Map<Object, Object>) samplesMap).put(sampleKey, sampleCopy);
             }
         }
     }

@@ -19,12 +19,12 @@ public class ModuleAccess {
         this.settingsService = settingsService;
     }
 
-    /** 能否使用模块：与角色、集群等模块一致，云版放行，企业版按权限点 */
+    /** 能否使用模块：与角色、集群等模块一致，云版和 root 放行，企业版按权限点 */
     public boolean allowed(UserDetail user, String permission) {
         if (user == null) {
             return false;
         }
-        return settingsService.isCloud() || permissionService.checkCurrentUserHasPermission(permission, user.getUserId());
+        return settingsService.isCloud() || user.isRoot() || permissionService.checkCurrentUserHasPermission(permission, user.getUserId());
     }
 
     public void require(UserDetail user, String permission) {

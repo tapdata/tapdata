@@ -1151,6 +1151,18 @@ class ApiCallServiceTest {
                     org.mockito.ArgumentMatchers.eq(com.tapdata.tm.permissions.constants.DataPermissionActionEnums.View),
                     any(), any(), any(), any());
         }
+
+        @Test
+        void findNormalizesNullWhereOnFilterWithoutNpe() {
+            Filter filter = new Filter();
+            filter.setWhere(null);
+            when(mongoTemplate.aggregate(any(Aggregation.class), anyString(), any(Class.class)))
+                    .thenReturn(new AggregationResults<>(List.of(Map.of("total", 0L)), new Document()));
+
+            Page<ApiCallDetailVo> page = apiCallService.find(filter);
+            assertEquals(0L, page.getTotal());
+            Assertions.assertNotNull(filter.getWhere());
+        }
     }
 
     public Filter parseFilter(String filterJson) {

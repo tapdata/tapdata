@@ -53,10 +53,22 @@ public class ChartViewService {
     }
 
     public List<TaskDto> getAllDashboardTaskDtos() {
-        return Optional.ofNullable(taskService.findAll(buildDashboardTaskQuery())).orElseGet(ArrayList::new);
+        return getAllDashboardTaskDtos(true);
+    }
+
+    public List<TaskDto> getAllDashboardTaskDtosWithoutDag() {
+        return getAllDashboardTaskDtos(false);
+    }
+
+    protected List<TaskDto> getAllDashboardTaskDtos(boolean includeDag) {
+        return Optional.ofNullable(taskService.findAll(buildDashboardTaskQuery(includeDag))).orElseGet(ArrayList::new);
     }
 
     protected static Query buildDashboardTaskQuery() {
+        return buildDashboardTaskQuery(true);
+    }
+
+    protected static Query buildDashboardTaskQuery(boolean includeDag) {
         Criteria criteria = new Criteria()
                 .and(TaskServiceImpl.IS_DELETED).ne(true)
                 .and(TaskServiceImpl.SYNC_TYPE).in(TaskDto.SYNC_TYPE_MIGRATE, TaskDto.SYNC_TYPE_SYNC)
@@ -64,7 +76,11 @@ public class ChartViewService {
                 //共享缓存的任务设计的有点问题
                 .and("shareCache").ne(true);
         Query query = Query.query(criteria);
-        query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name", "dag");
+        if (includeDag) {
+            query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name", "dag");
+        } else {
+            query.fields().include(TaskServiceImpl.SYNC_TYPE, TaskServiceImpl.STATUS, "statuses", "name");
+        }
         return query;
     }
 

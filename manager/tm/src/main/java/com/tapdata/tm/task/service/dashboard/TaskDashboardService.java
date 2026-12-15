@@ -118,7 +118,13 @@ public class TaskDashboardService {
     private ApiMetricsChartQuery apiMetricsChartQuery;
     private ClusterStateService clusterStateService;
     private ModuleAccess moduleAccess;
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
     private Clock clock = Clock.systemUTC();
+
+    @Autowired(required = false)
+    public void setObjectAccessGuard(com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard) {
+        this.objectAccessGuard = objectAccessGuard;
+    }
 
     @Autowired(required = false)
     public void setClock(Clock clock) {
@@ -146,14 +152,19 @@ public class TaskDashboardService {
         boolean needLatestSamples = dt.needActiveTasks() || dt.needTops();
         boolean needTaskTrend = dt.needThroughput();
 
-        List<TaskDto> tasks = needTaskList
-                ? Optional.ofNullable(fullScope
-                        ? chartViewService.getAllDashboardTaskDtos()
-                        : chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new)
-                : new ArrayList<>();
-
-        // 查询系统连接 ID（MDM/FDM），用于过滤系统任务
+        // 先查询系统连接 ID（MDM/FDM），无系统连接时全量任务查询无需投影大体积 dag
         Set<String> systemConnectionIds = needTaskList ? findSystemConnectionIds() : Set.of();
+        List<TaskDto> tasks;
+        if (!needTaskList) {
+            tasks = new ArrayList<>();
+        } else if (fullScope) {
+            List<TaskDto> fetched = systemConnectionIds.isEmpty()
+                    ? chartViewService.getAllDashboardTaskDtosWithoutDag()
+                    : chartViewService.getAllDashboardTaskDtos();
+            tasks = Optional.ofNullable(fetched).orElseGet(ArrayList::new);
+        } else {
+            tasks = Optional.ofNullable(chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new);
+        }
         List<TaskDto> runningTasks = tasks.stream()
                 .filter(task -> TaskDto.STATUS_RUNNING.equals(task.getStatus()))
                 .collect(Collectors.toList());
@@ -212,7 +223,7 @@ public class TaskDashboardService {
             }
         }
         if (dt.needTops()) {
-            Set<String> visibleTaskIds = resolveVisibleTaskIds(user, fullScope);
+            Set<String> visibleTaskIds = resolveVisibleTaskIds(user, fullScope, runningTasks);
             fillTops(result.getTops(), runningTasks, latestSamples, dashboardQuery.top, visibleTaskIds);
         }
 
@@ -230,9 +241,18 @@ public class TaskDashboardService {
         return moduleAccess != null && moduleAccess.allData(user, DataPermissionEnumsName.V2_DASHBOARD);
     }
 
-    private Set<String> resolveVisibleTaskIds(UserDetail user, boolean fullScope) {
+    private Set<String> resolveVisibleTaskIds(UserDetail user, boolean fullScope, List<TaskDto> runningTasks) {
         if (!fullScope || (user != null && user.isRoot())) {
             return null;
+        }
+        if (CollectionUtils.isEmpty(runningTasks)) {
+            return Collections.emptySet();
+        }
+        if (objectAccessGuard != null) {
+            return objectAccessGuard.filterVisibleTaskIds(user, runningTasks).stream()
+                    .filter(Objects::nonNull)
+                    .map(Object::toString)
+                    .collect(Collectors.toSet());
         }
         List<TaskDto> visibleTasks = Optional.ofNullable(chartViewService.getViewTaskDtoByUser(user)).orElseGet(ArrayList::new);
         return visibleTasks.stream()

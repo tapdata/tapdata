@@ -331,4 +331,67 @@ class ObjectAccessGuardTest {
         assertFalse(guard.canViewEngineViaTasks(null, "engine-bound", List.of(allowedTaskId.toHexString())));
         assertTrue(guard.canViewEngineViaTasks(admin, "engine-any", List.of(allowedTaskId.toHexString())));
     }
+
+    @Test
+    void requireTaskViewAndFilterVisibleTaskIdsClearRequestAttributesToBlockAgentUserAgentBypass() {
+        com.tapdata.tm.permissions.IDataPermissionHelper helper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
+        new com.tapdata.tm.permissions.DataPermissionHelper(helper);
+
+        ObjectId secretTaskId = new ObjectId();
+        TaskDto secretTask = new TaskDto();
+        secretTask.setId(secretTaskId);
+        secretTask.setUserId("other-owner");
+        secretTask.setCustomId("cust-1");
+        secretTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
+
+        // Simulate enterprise DataPermissionHelperImpl.isAgentReq(): bypasses check if RequestAttributes carries User-Agent: Java/FlowEngine
+        when(helper.checkOfQuery(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            org.springframework.web.context.request.RequestAttributes attrs =
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+            if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra) {
+                String ua = sra.getRequest().getHeader("user-agent");
+                if (ua != null && (ua.contains("Java") || ua.contains("Node") || ua.contains("FlowEngine"))) {
+                    return ((java.util.function.Supplier<?>) inv.getArgument(5)).get();
+                }
+            }
+            return ((java.util.function.Supplier<?>) inv.getArgument(6)).get();
+        });
+        when(helper.check(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            assertNull(org.springframework.web.context.request.RequestContextHolder.getRequestAttributes(),
+                    "RequestAttributes must be cleared inside data permission check");
+            return ((java.util.function.Supplier<?>) inv.getArgument(5)).get();
+        });
+        when(taskService.findAllDto(any(Query.class), eq(user))).thenReturn(List.of());
+
+        org.springframework.mock.web.MockHttpServletRequest req = new org.springframework.mock.web.MockHttpServletRequest();
+        req.addHeader("User-Agent", "Java/17 FlowEngine");
+        org.springframework.web.context.request.ServletRequestAttributes originalAttrs =
+                new org.springframework.web.context.request.ServletRequestAttributes(req);
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(originalAttrs);
+        try {
+            BizException ex = assertThrows(BizException.class,
+                    () -> guard.requireTaskView(user, secretTaskId.toHexString()));
+            assertEquals("NotAuthorized", ex.getErrorCode());
+            assertEquals(originalAttrs,
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes(),
+                    "RequestAttributes must be restored after requireTaskView");
+
+            Set<ObjectId> visible = guard.filterVisibleTaskIds(user, List.of(secretTask));
+            assertTrue(visible.isEmpty());
+            assertEquals(originalAttrs,
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes(),
+                    "RequestAttributes must be restored after filterVisibleTaskIds");
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes();
+        }
+    }
+
+    @Test
+    void moduleAccessAllowedConsistentlyPermitsRootUser() {
+        ModuleAccess moduleAccess = new ModuleAccess(permissionService, settingsService);
+        when(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_DASHBOARD, "admin")).thenReturn(false);
+        assertTrue(moduleAccess.allowed(admin, DataPermissionEnumsName.V2_DASHBOARD));
+        assertDoesNotThrow(() -> moduleAccess.require(admin, DataPermissionEnumsName.V2_DASHBOARD));
+    }
 }

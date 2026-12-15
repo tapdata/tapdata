@@ -241,4 +241,76 @@ public class MeasureControllerTest {
         when(batchService.batch(eq(standaloneEngineBatch), any())).thenReturn(expectedBatch);
         assertEquals(expectedBatch, controller.batch(standaloneEngineBatch, req).getData());
     }
+
+    @Test
+    void testBlankEngineSampleAllowedWithAuthorizedTaskAndSanitizedButBlockedStandalone() throws Exception {
+        MeasureController controller = spy(new MeasureController());
+        UserDetail minimalViewer = new UserDetail("u-min", "cust-1", "u-min", "pwd", java.util.List.of());
+        doReturn(minimalViewer).when(controller).getLoginUser();
+
+        ObjectAccessGuard guard = mock(ObjectAccessGuard.class);
+        ModuleAccess moduleAccess = mock(ModuleAccess.class);
+        BatchService batchService = mock(BatchService.class);
+        MeasurementServiceV2 measurementService = mock(MeasurementServiceV2.class);
+        ReflectionTestUtils.setField(controller, "objectAccessGuard", guard);
+        ReflectionTestUtils.setField(controller, "moduleAccess", moduleAccess);
+        ReflectionTestUtils.setField(controller, "batchService", batchService);
+        ReflectionTestUtils.setField(controller, "measurementServiceV2", measurementService);
+
+        String allowedTaskId = "66616f30c7a14d46120ef0a1";
+        doNothing().when(guard).requireTaskView(minimalViewer, allowedTaskId);
+        when(moduleAccess.allowedAny(eq(minimalViewer), any(String[].class))).thenReturn(false);
+
+        HttpServletRequest req = mock(HttpServletRequest.class);
+        when(req.getLocale()).thenReturn(Locale.CHINA);
+
+        // 1. Batch for never-started task: agentData has {type: "engine"} with no engineId alongside authorized task
+        Map<String, Object> agentTags = new LinkedHashMap<>();
+        agentTags.put("type", "engine");
+        Map<String, Object> agentSample = new LinkedHashMap<>();
+        agentSample.put("tags", agentTags);
+        Map<String, Object> samplesMap = new LinkedHashMap<>();
+        samplesMap.put("agentData", agentSample);
+        samplesMap.put("totalData", Map.of("tags", Map.of("type", "task", "taskId", allowedTaskId)));
+        BatchRequestDto okBatch = new BatchRequestDto();
+        okBatch.put("samples", Map.of("uri", "/api/measurement/query/v2", "param", Map.of("samples", samplesMap)));
+        when(batchService.batch(eq(okBatch), any())).thenReturn(Map.of("samples", Map.of("code", "ok")));
+
+        controller.batch(okBatch, req);
+        assertEquals("__TAPDATA_UNASSIGNED_ENGINE__", agentTags.get("engineId"),
+                "blank engineId sample must be pinned to placeholder so it cannot scan all engines");
+
+        // 2. Standalone blank engine sample without authorized task is still rejected
+        BatchRequestDto standaloneBlankBatch = new BatchRequestDto();
+        standaloneBlankBatch.put("samples", Map.of(
+                "uri", "/api/measurement/query/v2",
+                "param", Map.of("samples", Map.of("agentData", Map.of("tags", Map.of("type", "engine"))))));
+        BizException exStandalone = assertThrows(BizException.class, () -> controller.batch(standaloneBlankBatch, req));
+        assertEquals("NotAuthorized", exStandalone.getErrorCode());
+
+        // 3. queryV2 mirrors the same rule: allowed + sanitized with authorized task, rejected standalone
+        com.tapdata.tm.monitor.param.MeasurementQueryParam queryOk = new com.tapdata.tm.monitor.param.MeasurementQueryParam();
+        com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample qEngine =
+                new com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample();
+        qEngine.setTags(Map.of("type", "engine"));
+        com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample qTask =
+                new com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample();
+        qTask.setTags(Map.of("type", "task", "taskId", allowedTaskId));
+        Map<String, com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample> qSamples = new LinkedHashMap<>();
+        qSamples.put("agentData", qEngine);
+        qSamples.put("totalData", qTask);
+        queryOk.setSamples(qSamples);
+        when(measurementService.getSamples(queryOk)).thenReturn(Map.of("ok", true));
+
+        controller.queryV2(queryOk, false);
+        assertEquals("__TAPDATA_UNASSIGNED_ENGINE__", qEngine.getTags().get("engineId"));
+
+        com.tapdata.tm.monitor.param.MeasurementQueryParam queryStandalone = new com.tapdata.tm.monitor.param.MeasurementQueryParam();
+        com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample qOnlyEngine =
+                new com.tapdata.tm.monitor.param.MeasurementQueryParam.MeasurementQuerySample();
+        qOnlyEngine.setTags(Map.of("type", "engine", "engineId", " "));
+        queryStandalone.setSamples(Map.of("agentData", qOnlyEngine));
+        BizException exQueryStandalone = assertThrows(BizException.class, () -> controller.queryV2(queryStandalone, false));
+        assertEquals("NotAuthorized", exQueryStandalone.getErrorCode());
+    }
 }

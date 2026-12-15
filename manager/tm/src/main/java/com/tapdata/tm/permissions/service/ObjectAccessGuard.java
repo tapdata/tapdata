@@ -28,6 +28,8 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Component;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -587,16 +589,32 @@ public class ObjectAccessGuard {
         return Objects.equals(user.getCustomerId(), entityCustomId);
     }
 
-    /** Temporarily clears request-level freeAuth so object-level data permissions are never bypassed. */
+    /**
+     * Temporarily clears request-level freeAuth and HTTP RequestAttributes so neither freeAuth nor
+     * User-Agent based agent shortcuts (e.g. enterprise DataPermissionHelperImpl.isAgentReq) can bypass
+     * object-level data permissions.
+     */
     private static <T> T runWithoutFreeAuth(UserDetail user, java.util.function.Supplier<T> action) {
-        if (user == null || !user.isFreeAuth()) {
+        boolean clearedFreeAuth = user != null && user.isFreeAuth();
+        RequestAttributes previousAttributes = RequestContextHolder.getRequestAttributes();
+        if (!clearedFreeAuth && previousAttributes == null) {
             return action.get();
         }
-        user.setAuth();
+        if (clearedFreeAuth) {
+            user.setAuth();
+        }
+        if (previousAttributes != null) {
+            RequestContextHolder.resetRequestAttributes();
+        }
         try {
             return action.get();
         } finally {
-            user.setFreeAuth();
+            if (previousAttributes != null) {
+                RequestContextHolder.setRequestAttributes(previousAttributes);
+            }
+            if (clearedFreeAuth) {
+                user.setFreeAuth();
+            }
         }
     }
 }
