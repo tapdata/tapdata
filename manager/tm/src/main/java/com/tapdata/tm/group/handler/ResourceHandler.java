@@ -29,6 +29,16 @@ import org.springframework.data.mongodb.core.query.Query;
 import java.io.IOException;
 import java.util.*;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslConfig;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.hasMaskedSslValue;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.withoutSslPlaceholders;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.isMaskedMongoUri;
+
 /**
  * 资源处理器接口
  * 定义分组模块中各种资源类型的统一处理规范
@@ -468,6 +478,7 @@ public interface ResourceHandler {
         Set<String> paths = new HashSet<>();
         paths.add(PRIVATE_KEY_CONFIG_PATH);
         paths.add(RAW_REDO_KEY_PASSWORD_CONFIG_PATH);
+        paths.addAll(SSL_SECRET_CONFIG_PATHS);
         Map<String, String> pathToApiKey = buildConfigPathToApiKeyMap(definition);
         for (Map.Entry<String, String> entry : pathToApiKey.entrySet()) {
             if (SENSITIVE_API_KEYS.contains(entry.getValue())) {
@@ -478,20 +489,13 @@ public interface ResourceHandler {
     }
 
     /**
-     * 顶层凭据镜像字段：{@link #SENSITIVE_API_KEYS} 那一批 secret 在 {@code config} **之外**的第二处存放点。
-     *
-     * 连接实体、以及 {@code MetadataInstances.source}（连接的整份拷贝）都各有一份，字段名完全相同。
-     * 这不是「扩敏感字段集合」（[ADR-0034] 明确不改 {@code SENSITIVE_API_KEYS} 的成员），
-     * 而是把**既有的那一组 secret** 应用到之前被漏掉的载体上 —— 只抹 config 的话，
-     * 导出包里照样躺着明文 uri/password。
-     *
-     * {@code plain_password} / {@code database_password_1} 是同一个口令的别名；
-     * {@code database_name} / {@code database_type} 等不是凭据，不动。证书材料（{@code sslPass} 等）
-     * 属 ADR 划出的「扩敏感字段集合是另一件事」，不在此列。
+     * 连接实体及 metadata.source 中位于 config 之外的凭据镜像，用于脱敏导出和回导保留。
+     * 公开证书和非凭据字段照常导出。
      */
     List<String> MIRRORED_SECRET_FIELDS = List.of(
             "database_host", "database_username", "database_port",
-            "database_uri", "database_password", "plain_password", "database_password_1");
+            "database_uri", "database_password", "plain_password", "database_password_1",
+            SSL_KEY_CONFIG_PATH, SSL_PASSPHRASE_CONFIG_PATH);
 
     /** 抹掉连接实体上的顶层凭据镜像（导出侧）。 */
     static void maskMirroredSecretFields(DataSourceEntity conn) {
@@ -505,6 +509,8 @@ public interface ResourceHandler {
         conn.setDatabase_password(null);
         conn.setPlain_password(null);
         conn.setDatabase_password_1(null);
+        conn.setSslKey(null);
+        conn.setSslPass(null);
     }
 
     /** 抹掉 metadata 里那份连接拷贝上的顶层凭据镜像（导出侧）。 */
@@ -520,6 +526,8 @@ public interface ResourceHandler {
         source.setDatabase_password(null);
         source.setPlain_password(null);
         source.setDatabase_password_1(null);
+        source.setSslKey(null);
+        source.setSslPass(null);
     }
 
     private static void maskSensitiveConfigFields(DataSourceEntity conn,
@@ -528,6 +536,8 @@ public interface ResourceHandler {
         if (MapUtils.isEmpty(config)) {
             return;
         }
+        config = redactSslConfig(config, true);
+        conn.setConfig(config);
         Set<String> maskedPaths = getMaskedConfigPaths(definition);
         for (String path : maskedPaths) {
             removeNestedValue(config, path);
@@ -1297,6 +1307,8 @@ public interface ResourceHandler {
         if (incoming == null || existing == null) {
             return preserved;
         }
+        boolean maskedConfigUri = incoming.getConfig() != null && isMaskedMongoUri(incoming.getConfig().get("uri"));
+        discardImportedPlaceholders(incoming, maskedConfigUri);
         // 顶层镜像与 config 同等对待：导出把两处一起抹了，导入就得把两处一起补回来，
         // 否则 ES-2b 只是把「凭据被抹空」从 config 挪到了顶层
         restoreMirroredField("database_host", incoming.getDatabase_host(), existing.getDatabase_host(),
@@ -1314,16 +1326,31 @@ public interface ResourceHandler {
         restoreMirroredField("database_password_1", incoming.getDatabase_password_1(),
                 existing.getDatabase_password_1(), incoming::setDatabase_password_1, preserved);
 
+        Map<String, Object> config = incoming.getConfig();
+        restoreSslMirror(SSL_KEY_CONFIG_PATH, config, incoming.getSslKey(), existing.getSslKey(),
+                incoming::setSslKey, preserved);
+        restoreSslMirror(SSL_PASSPHRASE_CONFIG_PATH, config, incoming.getSslPass(), existing.getSslPass(),
+                incoming::setSslPass, preserved);
+
         Map<String, Object> existingConfig = existing.getConfig();
         if (MapUtils.isEmpty(existingConfig)) {
             return preserved;
         }
-        Map<String, Object> config = incoming.getConfig();
-        if (config == null) {
-            config = new LinkedHashMap<>();
-            incoming.setConfig(config);
+        config = restoreSslSecrets(config == null ? Map.of() : config, existingConfig, (path, value, saved) -> {
+            if (isPresent(value) || !isPresent(saved)) {
+                return false;
+            }
+            if (!preserved.contains(path)) {
+                preserved.add(path);
+            }
+            return true;
+        });
+        incoming.setConfig(config);
+        Set<String> paths = getMaskedConfigPaths(definition);
+        if (maskedConfigUri) {
+            paths.add("uri");
         }
-        for (String path : getMaskedConfigPaths(definition)) {
+        for (String path : paths) {
             if (isPresent(getNestedValue(config, path))) {
                 continue;
             }
@@ -1332,9 +1359,60 @@ public interface ResourceHandler {
                 continue;
             }
             setNestedValue(config, path, existingValue);
-            preserved.add(path);
+            if (!SSL_SECRET_CONFIG_PATHS.contains(path) || !preserved.contains(path)) {
+                preserved.add(path);
+            }
         }
         return preserved;
+    }
+
+    private static void discardImportedPlaceholders(DataSourceConnectionDto incoming, boolean maskedConfigUri) {
+        if (SSL_KEY_MASK.equals(incoming.getSslKey())) {
+            incoming.setSslKey(null);
+        }
+        if (SSL_KEY_MASK.equals(incoming.getSslPass())) {
+            incoming.setSslPass(null);
+        }
+        if (isMaskedMongoUri(incoming.getDatabase_uri())) {
+            incoming.setDatabase_uri(null);
+        }
+        Map<String, Object> config = incoming.getConfig();
+        if (config != null && (hasMaskedSslValue(config) || maskedConfigUri)) {
+            Map<String, Object> cleaned = withoutSslPlaceholders(config);
+            if (maskedConfigUri) {
+                cleaned.remove("uri");
+            }
+            incoming.setConfig(cleaned);
+        }
+    }
+
+    private static void restoreSslMirror(String path, Map<String, Object> config, String incoming, String existing,
+            java.util.function.Consumer<String> setter, List<String> preserved) {
+        Object submitted = config == null ? null : config.get(path);
+        if (isPresent(existing) && !isPresent(incoming)) {
+            if (submitted instanceof String value && isPresent(value)) {
+                setter.accept(value);
+                return;
+            }
+            Set<String> nested = new HashSet<>();
+            collectSslValues(config, path, nested);
+            if (nested.size() == 1) {
+                setter.accept(nested.iterator().next());
+                return;
+            }
+        }
+        restoreMirroredField(path, incoming, existing, setter, preserved);
+    }
+
+    private static void collectSslValues(Object config, String field, Set<String> values) {
+        if (config instanceof Map<?, ?> fields) {
+            if (fields.get(field) instanceof String value && StringUtils.isNotBlank(value) && !SSL_KEY_MASK.equals(value)) {
+                values.add(value);
+            }
+            fields.values().forEach(child -> collectSslValues(child, field, values));
+        } else if (config instanceof List<?> items) {
+            items.forEach(item -> collectSslValues(item, field, values));
+        }
     }
 
     /** 空字符串与 null 同等对待：脱敏既可能删键，也可能留下空串。 */

@@ -23,6 +23,9 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.util.*;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslValue;
+
 public class ExcelUtil {
 
     /**
@@ -326,7 +329,7 @@ public class ExcelUtil {
                 String configKey = apiServerKeyMap.get(apiKey);
                 if (StringUtils.isNotBlank(configKey) && MapUtils.isNotEmpty(config)) {
                     Object value = getNestedValue(config, configKey);
-                    cell.setCellValue(convertToString(value));
+                    cell.setCellValue(convertToString(redactSslValue(value, true)));
                 }
                 if (layout.hiddenApiKeys.contains(apiKey)) {
                     cell.setCellStyle(dataStyleLocked);
@@ -873,7 +876,7 @@ public class ExcelUtil {
      */
     private static boolean isSensitiveKey(String key) {
         String lastPart = key.contains(".") ? key.substring(key.lastIndexOf(".") + 1) : key;
-        return GroupConstants.MASK_PROPERTIES.contains(lastPart);
+        return GroupConstants.MASK_PROPERTIES.contains(lastPart) || SSL_SECRET_CONFIG_PATHS.contains(lastPart);
     }
 
     /**
