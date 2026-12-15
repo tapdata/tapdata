@@ -91,6 +91,7 @@ class CacheInvalidationServiceTest {
             assertEquals("key-revision:new", consumerGenerations.get("cache"));
 
             cacheNode.remove("cacheKeyRevision");
+            consumerGenerations.put("cache", "key-revision:missed-latest");
             consumer.refreshCacheKeyRevisions();
             assertNull(consumerGenerations.get("cache"));
             consumerGenerations.put("cache", "active:replacement");
@@ -114,12 +115,29 @@ class CacheInvalidationServiceTest {
     void snapshotInvalidationsAreSplitBeforeTheyGrowTooLarge() {
         service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
         String key = "键".repeat(200_000);
-        service.publishSnapshotInvalidations("cache-map", List.of(key + "1", key + "2", key + "3"));
+        service.publishSnapshotInvalidations("cache-map", List.of(key + "1", key + "2", key + "3"), true);
 
         var documents = org.mockito.ArgumentCaptor.forClass(Document.class);
         verify(mongoCollection, times(3)).insertOne(documents.capture());
         assertEquals(List.of(List.of(key + "1"), List.of(key + "2"), List.of(key + "3")),
                 documents.getAllValues().stream().map(doc -> doc.getList("keys", String.class)).toList());
+    }
+
+    @Test
+    void requiredSnapshotInvalidationRetriesAndReportsExhaustion() {
+        service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
+        var transientFailure = new com.mongodb.MongoException("temporary notification write failure");
+        doThrow(transientFailure).doNothing().when(mongoCollection).insertOne(any(Document.class));
+
+        service.publishSnapshotInvalidations("cache-map", List.of("changed"), true);
+        verify(mongoCollection, times(2)).insertOne(any(Document.class));
+
+        clearInvocations(mongoCollection);
+        doThrow(transientFailure).when(mongoCollection).insertOne(any(Document.class));
+        var failure = assertThrows(IllegalStateException.class,
+                () -> service.publishSnapshotInvalidations("cache-map", List.of("changed"), true));
+        assertSame(transientFailure, failure.getCause());
+        verify(mongoCollection, times(3)).insertOne(any(Document.class));
     }
 
     private static HazelcastInstance newIsolatedCluster() {

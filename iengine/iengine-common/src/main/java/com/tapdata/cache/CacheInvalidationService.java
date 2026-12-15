@@ -165,8 +165,9 @@ public class CacheInvalidationService {
                     if (revision == null) return;
                     String live = liveRevisions.get(name);
                     String generation = KEY_REVISION_PREFIX + revision;
-                    boolean alreadyApplied = generation.equals(generations.get(name));
-                    if ((revision.equals(live) && !alreadyApplied) || (live == null && alreadyApplied)) {
+                    String applied = generations.get(name);
+                    if ((revision.equals(live) && !generation.equals(applied))
+                            || (live == null && isKeyRevisionGeneration(applied))) {
                         // Recheck TM under the key lock before changing a generation.
                         applyCacheKeyRevision(name, revision, false);
                     }
@@ -217,13 +218,15 @@ public class CacheInvalidationService {
             String current = generations.get(cacheName);
             String taskRevision = currentTaskRevision(cacheName);
             if (taskRevision == null) {
-                // Remove only this record's fence. A different generation may already be active.
-                generations.remove(cacheName, generation);
+                // A cluster may have missed the last published revision. Preserve active and destroy fences.
+                if (isKeyRevisionGeneration(current)) {
+                    generations.remove(cacheName, current);
+                }
                 return false;
             }
             if (!revision.equals(taskRevision)) return false;
             if (current != null && (current.startsWith("destroying:")
-                    || (current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0))) {
+                    || (isKeyRevisionGeneration(current) && current.compareTo(generation) > 0))) {
                 return false;
             }
             if (!generation.equals(current)) {
@@ -235,18 +238,22 @@ public class CacheInvalidationService {
         }
     }
 
-    public void publishSnapshotInvalidations(String mapName, Collection<String> keys) {
+    private static boolean isKeyRevisionGeneration(String generation) {
+        return generation != null && generation.startsWith(KEY_REVISION_PREFIX);
+    }
+
+    public void publishSnapshotInvalidations(String mapName, Collection<String> keys, boolean deliveryRequired) {
         final int maxBatchBytes = 1024 * 1024;
         List<String> batch = new ArrayList<>();
         int batchBytes = 0;
         for (String key : keys) {
             int keyBytes = key.getBytes(StandardCharsets.UTF_8).length + 32;
             if (keyBytes > maxBatchBytes) {
-                publishInvalidationDocument(new Document("mapName", mapName).append("evictAll", true));
+                publishInvalidationDocument(new Document("mapName", mapName).append("evictAll", true), deliveryRequired);
                 return;
             }
             if (batchBytes + keyBytes > maxBatchBytes) {
-                publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch));
+                publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch), deliveryRequired);
                 batch = new ArrayList<>();
                 batchBytes = 0;
             }
@@ -254,7 +261,7 @@ public class CacheInvalidationService {
             batchBytes += keyBytes;
         }
         if (!batch.isEmpty()) {
-            publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch));
+            publishInvalidationDocument(new Document("mapName", mapName).append("keys", batch), deliveryRequired);
         }
     }
 
@@ -265,25 +272,39 @@ public class CacheInvalidationService {
      * @param key 失效的 key
      */
     public void publishInvalidation(String mapName, String key) {
-        publishInvalidationDocument(new Document("mapName", mapName).append("key", key));
+        publishInvalidationDocument(new Document("mapName", mapName).append("key", key), false);
     }
 
-    private void publishInvalidationDocument(Document invalidation) {
-        try {
-            invalidation.append("nodeId", localNodeId)
-                .append("timestamp", System.currentTimeMillis())
-                .append("ttl", new Date(System.currentTimeMillis() + 60000)); // 1 分钟后自动删除
-            
-            mongoClient.getDatabase(databaseName)
-                .getCollection(COLLECTION_NAME)
-                .insertOne(invalidation);
-            
-            logger.debug("Published cache invalidation: map={}", invalidation.getString("mapName"));
-        } catch (Exception e) {
-            logger.error("Failed to publish cache invalidation: map={}", invalidation.getString("mapName"), e);
+    private void publishInvalidationDocument(Document invalidation, boolean deliveryRequired) {
+        int maxAttempts = deliveryRequired ? 3 : 1;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                long now = System.currentTimeMillis();
+                // A retry gets a fresh ObjectId so readers can observe it after advancing their cursor.
+                Document notification = new Document(invalidation).append("nodeId", localNodeId)
+                        .append("timestamp", now).append("ttl", new Date(now + 60000));
+                mongoClient.getDatabase(databaseName).getCollection(COLLECTION_NAME).insertOne(notification);
+                return;
+            } catch (RuntimeException e) {
+                if (attempt >= maxAttempts) {
+                    if (deliveryRequired) {
+                        throw new IllegalStateException("Cannot publish shared cache snapshot invalidation: "
+                                + invalidation.getString("mapName"), e);
+                    }
+                    logger.error("Failed to publish cache invalidation: map={}", invalidation.getString("mapName"), e);
+                    return;
+                }
+                try {
+                    TimeUnit.MILLISECONDS.sleep(100L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted while publishing shared cache snapshot invalidation: "
+                            + invalidation.getString("mapName"), interrupted);
+                }
+            }
         }
     }
-    
+
     /**
      * 检查并失效缓存
      *

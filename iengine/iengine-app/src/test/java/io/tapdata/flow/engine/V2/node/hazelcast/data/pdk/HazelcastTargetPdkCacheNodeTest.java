@@ -92,6 +92,23 @@ class HazelcastTargetPdkCacheNodeTest{
     }
 
     @Test
+    void mongoSnapshotFailureToPublishInvalidationFailsTheBatch() throws Exception {
+        var snapshot = new TapInsertRecordEvent();
+        snapshot.setAfter(Map.of("field1", "row"));
+        snapshot.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+        var invalidation = mock(CacheInvalidationService.class);
+        ReflectionTestUtils.setField(hazelcastTargetPdkCacheNode, "mongoBackedCache", true);
+        when(hazelcastTargetPdkCacheNode.awaitCacheInvalidationService()).thenReturn(invalidation);
+        doCallRealMethod().when(hazelcastTargetPdkCacheNode).processEvents(anyList());
+        var failure = new IllegalStateException("Notification unavailable");
+        doThrow(failure).when(invalidation).publishSnapshotInvalidations(any(), anySet(), eq(true));
+
+        assertSame(failure, assertThrows(IllegalStateException.class,
+                () -> hazelcastTargetPdkCacheNode.processEvents(List.of(snapshot))));
+        verify(dataMap).insert(eq("row-"), anyMap());
+    }
+
+    @Test
     @SneakyThrows
     void processEventsTest() {
         List<TapEvent> tapEvents = new ArrayList<>();
@@ -149,7 +166,7 @@ class HazelcastTargetPdkCacheNodeTest{
             insert.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
             first.processEvents(List.of(insert, insert));
             String legacyKey = CacheUtil.cacheKey(62001);
-            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(legacyKey));
+            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(legacyKey), true);
             verify(invalidation, never()).publishInvalidation(MAP_NAME, legacyKey);
             verify(map, never()).remove(legacyKey);
             assertEquals("alpha", getter(hazelcast, "id", null).getAndSetCache(NAME, false, 62001).get("payload"));
@@ -161,7 +178,7 @@ class HazelcastTargetPdkCacheNodeTest{
             second.processEvents(List.of(snapshotInsert, snapshotInsert));
             String obsoleteKey = CacheUtil.externalStorageKey("revision-2", CacheUtil.cacheKey("alpha"));
             assertTrue(records.containsKey(obsoleteKey));
-            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(obsoleteKey));
+            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(obsoleteKey), true);
             verify(invalidation, never()).publishInvalidation(MAP_NAME, obsoleteKey);
             clearInvocations(invalidation);
             var update = new TapUpdateRecordEvent();
@@ -206,6 +223,7 @@ class HazelcastTargetPdkCacheNodeTest{
         ReflectionTestUtils.setField(node, "dataFlowCacheConfig", config);
         ReflectionTestUtils.setField(node, "cacheKeyRevision",
                 CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage));
+        ReflectionTestUtils.setField(node, "mongoBackedCache", true);
         ReflectionTestUtils.setField(node, "dataMap",
                 new DocumentIMap<>(hazelcast, "probe-" + key, MAP_NAME));
         doCallRealMethod().when(node).processEvents(anyList());

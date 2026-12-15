@@ -1155,7 +1155,10 @@ public class TaskServiceImpl extends TaskService{
         if (!ExternalStorageType.mongodb.name().equals(storage.getType())) {
             throw new BizException("Task.ShareCacheStorageUnsupported");
         }
-        current.setCacheKeyRevision(nextCacheKeyRevision(previous.getCacheKeyRevision(), new ObjectId().toHexString()));
+        String revision = nextCacheKeyRevision(previous.getCacheKeyRevision(), new ObjectId().toHexString());
+        // MongoDB and Hazelcast generations are tracked by cache name, even across task replacements.
+        current.setCacheKeyRevision(nextCacheKeyRevision(
+                repository.findPublishedCacheKeyRevision(current.getCacheName()), revision));
         // A new physical key space must start from a snapshot rather than resume an old CDC offset.
         clearShareCacheProgress(task);
         task.setResetShareCacheTimestamps(true);

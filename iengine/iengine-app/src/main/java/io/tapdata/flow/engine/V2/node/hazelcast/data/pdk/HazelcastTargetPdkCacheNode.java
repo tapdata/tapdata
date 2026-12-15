@@ -118,11 +118,20 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 			service = mongoBackedCache ? awaitCacheInvalidationService() : HazelcastUtil.getCacheInvalidationService();
 		}
 		Set<String> snapshotKeys = new LinkedHashSet<>();
+		Throwable writeFailure = null;
 		try {
 			processEvents(tapEvents, snapshotKeys);
+		} catch (RuntimeException | Error failure) {
+			writeFailure = failure;
+			throw failure;
 		} finally {
 			if (service != null && !snapshotKeys.isEmpty()) {
-				service.publishSnapshotInvalidations(dataMap.getName(), snapshotKeys);
+				try {
+					service.publishSnapshotInvalidations(dataMap.getName(), snapshotKeys, mongoBackedCache);
+				} catch (RuntimeException notificationFailure) {
+					if (writeFailure == null) throw notificationFailure;
+					writeFailure.addSuppressed(notificationFailure);
+				}
 			}
 		}
 	}

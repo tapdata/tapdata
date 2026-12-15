@@ -87,6 +87,11 @@ class ShareCacheKeyRevisionTest {
         editedTask.setNodeCurrentEventTimestamp(Map.of("source", 200L));
         var previous = node("id", "revision-1");
         var current = node("payload", null);
+        previous.setCacheName("reused-cache");
+        current.setCacheName("reused-cache");
+        var repository = mock(TaskRepository.class);
+        ReflectionTestUtils.setField(service, "repository", repository);
+        when(repository.findPublishedCacheKeyRevision("reused-cache")).thenReturn("eeeeeeee0000000000000000");
         when(service.getCacheNode(same(oldTask))).thenReturn(previous);
         when(service.getCacheNode(same(editedTask))).thenReturn(current);
         doCallRealMethod().when(service).updateShareCacheKeyRevision(editedTask, oldTask);
@@ -94,7 +99,7 @@ class ShareCacheKeyRevisionTest {
         service.updateShareCacheKeyRevision(editedTask, oldTask);
         String revision = current.getCacheKeyRevision();
         assertNotNull(revision);
-        assertNotEquals("revision-1", revision);
+        assertEquals("eeeeeeee0000000000000001", revision);
         assertEquals(Map.of("other", "keep"), editedTask.getAttrs());
         assertNull(editedTask.getSnapshotDoneAt());
         assertNull(editedTask.getMilestones());
@@ -157,8 +162,10 @@ class ShareCacheKeyRevisionTest {
 
         currentSource.setTableName("original-table");
         current.setCacheName("renamed-cache");
+        when(repository.findPublishedCacheKeyRevision("renamed-cache")).thenReturn("ffffffff0000000000000000");
         current.setExternalStorageId("legacy-id");
         service.updateShareCacheKeyRevision(editedTask, oldTask);
+        assertEquals("ffffffff0000000000000001", current.getCacheKeyRevision());
         verify(storageService, never()).findNotCheckById("legacy-id");
         assertNotEquals("revision-1", current.getCacheKeyRevision());
         assertNotEquals(sourceRevision, current.getCacheKeyRevision());

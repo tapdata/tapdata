@@ -61,6 +61,13 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         return one.orElse(null);
     }
 
+    public String findPublishedCacheKeyRevision(String cacheName) {
+        Query query = Query.query(Criteria.where("_id").is(cacheName));
+        query.fields().include("revision");
+        Document record = getMongoOperations().findOne(query, Document.class, "CacheKeyRevisions");
+        return record == null ? null : record.getString("revision");
+    }
+
     @Override
     public Update buildUpdateSet(TaskEntity entity) {
         return buildUpdateSet(entity, null);
