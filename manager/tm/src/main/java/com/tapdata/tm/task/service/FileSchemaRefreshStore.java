@@ -168,14 +168,15 @@ public class FileSchemaRefreshStore {
         return deadline == null ? 0 : deadline.getTime();
     }
 
-    boolean beginRecovery(TaskDto task, String transformId) {
+    boolean beginPendingTransform(TaskDto task, String transformId) {
         return beginOrdinaryTransform(task, transformId, null, true);
     }
 
-    private boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources, boolean recovery) {
+    private boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources, boolean pendingOnly) {
         Criteria snapshot = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(TRANSFORM_ID).is(task.getTransformUuid());
-        if (recovery) {
+        // Autosave and startup recovery compete for the same pending edit, including delayed retries.
+        if (pendingOnly) {
             snapshot.and("transformed").ne(true);
         }
         Criteria version = new Criteria().andOperator(snapshot, inactiveOrdinary(task.getEditVersion(), new Date()));

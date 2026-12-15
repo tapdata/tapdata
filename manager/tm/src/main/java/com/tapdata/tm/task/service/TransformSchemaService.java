@@ -144,9 +144,10 @@ public class TransformSchemaService {
 
     private void transformSavedFileTask(ObjectId taskId, String editVersion, UserDetail user, Instant deadline) {
         TaskDto task = taskService.checkExistById(taskId);
-        if (Objects.equals(editVersion, task.getEditVersion()) && hasFileSource(task.getDag())) {
+        if (Objects.equals(editVersion, task.getEditVersion()) && hasFileSource(task.getDag())
+                && !Boolean.TRUE.equals(task.getTransformed())) {
             String transformId = nextFileTransformId(task, System.currentTimeMillis());
-            if (fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
+            if (fileSchemaRefreshStore.beginPendingTransform(task, transformId)) {
                 runSavedFileTransform(task, transformId, user);
             } else if (Instant.now().isBefore(deadline)) {
                 retryFileTransform(() -> transformSavedFileTask(taskId, editVersion, user, deadline),
@@ -166,7 +167,7 @@ public class TransformSchemaService {
             return false;
         }
         String transformId = nextFileTransformId(saved, System.currentTimeMillis());
-        if (!fileSchemaRefreshStore.beginRecovery(saved, transformId)) {
+        if (!fileSchemaRefreshStore.beginPendingTransform(saved, transformId)) {
             return false;
         }
         runSavedFileTransform(saved, transformId, user);

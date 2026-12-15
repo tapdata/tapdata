@@ -811,6 +811,97 @@ class TaskServiceImplTest {
             ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", transformSchemaAsyncService);
             ReflectionTestUtils.setField(taskService, "workerService", workerService);
         }
+        private DAG sources(String... types) {
+            DAG dag = mock(DAG.class);
+            List<Node> nodes = new ArrayList<>();
+            for (String type : types) {
+                TableNode node = new TableNode();
+                node.setDatabaseType(type);
+                nodes.add(node);
+            }
+            when(dag.getSourceNodes()).thenReturn(nodes);
+            return dag;
+        }
+
+        private TaskDto editSources(DAG before, DAG after) {
+            TaskDto stored = new TaskDto();
+            stored.setId(new ObjectId());
+            stored.setDag(before);
+            stored.setEditVersion("old");
+            stored.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+            stored.setTransformed(true);
+            taskDto = new TaskDto();
+            taskDto.setId(stored.getId());
+            taskDto.setDag(after);
+            taskDto.setEditVersion("old");
+            taskDto.setTransformed(true);
+            when(taskService.findById(stored.getId())).thenReturn(stored);
+            doCallRealMethod().when(taskService).checkTask(taskDto, user, false);
+            doCallRealMethod().when(taskService).updateById(taskDto, user);
+            doCallRealMethod().when(taskService).updateById(taskDto, user, false);
+            return stored;
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void immediateDatabaseCallbackAfterRemovingLastFileSourcePublishes(boolean async) {
+            DAG database = sources(async ? "oracle" : "mysql");
+            TaskDto stored = editSources(sources(async ? "excel" : "csv"), database);
+            ObjectId id = stored.getId();
+            when(workerService.checkEngineVersion(user)).thenReturn(async);
+            when(taskService.checkExistById(id, "transformUuid", "dag")).thenReturn(stored);
+            ReflectionTestUtils.setField(transformSchemaService, "taskService", taskService);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", mock(FileSchemaRefreshStore.class));
+            ReflectionTestUtils.setField(transformSchemaService, "metadataInstancesService", mock(MetadataInstancesService.class));
+            ReflectionTestUtils.setField(transformSchemaService, "ldpService", mock(LdpService.class));
+            TransformerWsMessageResult result = new TransformerWsMessageResult();
+            result.setTaskId(id.toHexString());
+            result.setTransformUuid("1001");
+            result.setDag(database);
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, result, false);
+            org.mockito.stubbing.Answer<Void> callback = call -> {
+                stored.setTransformUuid("1001");
+                transformSchemaService.transformerResult(user, result, false);
+                return null;
+            };
+            if (async) {
+                doAnswer(callback).when(transformSchemaAsyncService).transformSchema(database, user, id);
+                when(taskService.saveGetUpdateResult(taskDto, user)).thenAnswer(call -> {
+                    stored.setDag(taskDto.getDag());
+                    return UpdateResult.acknowledged(1, 1L, null);
+                });
+                taskService.updateById(taskDto, user, false);
+            } else {
+                doAnswer(callback).when(transformSchemaService).transformSchema(database, user, id);
+                when(taskService.save(taskDto, user)).thenAnswer(call -> {
+                    stored.setDag(taskDto.getDag());
+                    return taskDto;
+                });
+                taskService.updateById(taskDto, user);
+            }
+            verify(taskService).update(any(Query.class), argThat((Update change) ->
+                    Boolean.TRUE.equals(change.getUpdateObject().get("$set", Document.class).get("transformed"))));
+        }
+
+        @Test
+        void remainingFileSourceQueuesOnlyTheNewPendingEdit() {
+            editSources(sources("csv", "excel"), sources("excel"));
+            when(taskService.save(taskDto, user)).thenReturn(taskDto);
+            taskService.updateById(taskDto, user);
+            assertNotEquals("old", taskDto.getEditVersion());
+            assertEquals(Boolean.FALSE, taskDto.getTransformed());
+            verify(transformSchemaAsyncService).transformSavedFileTask(taskDto.getId(), taskDto.getEditVersion(), user);
+            verifyNoMoreInteractions(transformSchemaAsyncService);
+        }
+
+        @Test
+        void unmatchedSaveDoesNotDispatchAfterLastFileSourceRemoval() {
+            editSources(sources("csv"), sources("mysql"));
+            when(taskService.saveGetUpdateResult(taskDto, user)).thenReturn(UpdateResult.acknowledged(0, 0L, null));
+            taskService.updateById(taskDto, user, false);
+            verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
+        }
+
         @Test
         @DisplayName("test updateById method when cron expression occur error")
         void test1(){
