@@ -127,7 +127,7 @@ class CacheInvalidationServiceTest {
     void requiredSnapshotInvalidationRetriesAndReportsExhaustion() {
         service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
         var transientFailure = new com.mongodb.MongoException("temporary notification write failure");
-        doThrow(transientFailure).doNothing().when(mongoCollection).insertOne(any(Document.class));
+        doThrow(transientFailure).doReturn(null).when(mongoCollection).insertOne(any(Document.class));
 
         service.publishSnapshotInvalidations("cache-map", List.of("changed"), true);
         verify(mongoCollection, times(2)).insertOne(any(Document.class));
