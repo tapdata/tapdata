@@ -129,6 +129,7 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.internal.verification.Times;
@@ -2331,6 +2332,83 @@ class TaskServiceImplTest {
             verify(taskService).update(any(Query.class),any(Update.class));
         }
     }
+    @Test
+    void genericReplaceRejectsIncomingSharedCacheDag() {
+        var dto = new TaskDto();
+        DAG dag = mock(DAG.class);
+        CacheNode node = new CacheNode();
+        node.setCacheKeyRevision("client-revision");
+        when(dag.getNodes()).thenReturn(List.of(node));
+        dto.setDag(dag);
+        doCallRealMethod().when(taskService).replaceOrInsert(dto, user);
+
+        BizException exception = assertThrows(BizException.class, () -> taskService.replaceOrInsert(dto, user));
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
+    }
+
+    @Test
+    void replaceByIdRejectsIncomingSharedCacheDag() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        DAG dag = mock(DAG.class);
+        when(dag.getNodes()).thenReturn(List.of(new CacheNode()));
+        dto.setDag(dag);
+        doCallRealMethod().when(taskService).replaceById(id, dto, user);
+
+        BizException exception = assertThrows(BizException.class, () -> taskService.replaceById(id, dto, user));
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
+    }
+
+    @Test
+    void replaceByIdChecksExistingCacheUsingPathId() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        dto.setId(new ObjectId());
+        TaskRepository repository = mock(TaskRepository.class);
+        ReflectionTestUtils.setField(taskService, "repository", repository);
+        when(repository.count(any(Query.class), eq(user))).thenReturn(1L);
+        doCallRealMethod().when(taskService).replaceById(id, dto, user);
+
+        assertThrows(BizException.class, () -> taskService.replaceById(id, dto, user));
+        var query = ArgumentCaptor.forClass(Query.class);
+        verify(repository).count(query.capture(), eq(user));
+        assertEquals(id, query.getValue().getQueryObject().getList("$and", Document.class).get(0).get("_id"));
+        verify(repository, never()).replaceById(any(Query.class), any(TaskEntity.class), any(UserDetail.class));
+    }
+
+    @Test
+    void genericDagAndNodeUpdatesRejectAnExistingSharedCache() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        dto.setId(id);
+        TaskRepository repository = mock(TaskRepository.class);
+        ReflectionTestUtils.setField(taskService, "repository", repository);
+        when(repository.count(any(Query.class), eq(user))).thenReturn(1L);
+        when(taskService.checkExistById(id, user)).thenReturn(dto);
+        doCallRealMethod().when(taskService).updateDag(dto, user, true);
+        doCallRealMethod().when(taskService).updateNode(eq(id), eq("cache"), any(Document.class), eq(user));
+
+        assertEquals("Task.ShareCacheUseDedicatedUpdate",
+                assertThrows(BizException.class, () -> taskService.updateDag(dto, user, true)).getErrorCode());
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", assertThrows(BizException.class, () ->
+                taskService.updateNode(id, "cache", new Document("$set", new Document("name", "cache")), user))
+                .getErrorCode());
+        verifyNoInteractions(taskUpdateDagService);
+    }
+
+    @Test
+    void genericUpdateRejectsCacheNodeIdentifiedOnlyByType() {
+        Where where = mock(Where.class);
+        for (Document update : List.of(
+                new Document("$set", new Document("dag.nodes.0.type", "mem_cache")),
+                new Document("$set", new Document("dag.nodes", List.of(new Document("type", "mem_cache")))))) {
+            doCallRealMethod().when(taskService).updateByWhere(where, update, user);
+
+            BizException exception = assertThrows(BizException.class, () -> taskService.updateByWhere(where, update, user));
+            assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
+        }
+    }
+
     @Nested
     class CopyTest{
         private ObjectId id;
@@ -2357,9 +2435,18 @@ class TaskServiceImplTest {
                 when(mergeTableNode.getId()).thenReturn("222");
                 MigrateFieldRenameProcessorNode renameProcessorNode = mock(MigrateFieldRenameProcessorNode.class);
                 nodes.add(renameProcessorNode);
+                CacheNode cacheNode = new CacheNode();
+                cacheNode.setId("original-cache-node");
+                cacheNode.setCacheName("live-cache");
+                cacheNode.setCacheKeyRevision("old-revision");
+                nodes.add(cacheNode);
                 when(renameProcessorNode.getId()).thenReturn("333");
                 when(dag.getNodes()).thenReturn(nodes);
                 when(taskDto.getDag()).thenReturn(dag);
+                var taskName = new java.util.concurrent.atomic.AtomicReference<>("live-cache");
+                when(taskDto.getName()).thenAnswer(invocation -> taskName.get());
+                doAnswer(invocation -> { taskName.set(invocation.getArgument(0)); return null; })
+                        .when(taskDto).setName(anyString());
                 List<TaskDto.SyncPoint> syncPoints = new ArrayList<>();
                 syncPoints.add(mock(TaskDto.SyncPoint.class));
                 when(taskDto.getSyncPoints()).thenReturn(syncPoints);
@@ -2373,6 +2460,10 @@ class TaskServiceImplTest {
                 doCallRealMethod().when(taskService).copy(id,user);
                 TaskDto actual = taskService.copy(id, user);
                 assertEquals(taskDto,actual);
+                assertEquals("live-cache - Copy", cacheNode.getCacheName());
+                assertNull(cacheNode.getCacheKeyRevision());
+                verify(taskDto).setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+                verify(taskDto).setResetShareCacheTimestamps(true);
             }
         }
     }
@@ -4263,18 +4354,17 @@ class TaskServiceImplTest {
         @Test
         @DisplayName("test updateNode method normal")
         void test(){
-            objectId = mock(ObjectId.class);
-            param = mock(Document.class);
-            Map<String, Object> map = new HashMap<>();
-            map.put("test1","test2");
-            Document set = new Document(map);
-            when(param.get("$set")).thenReturn(set);
-            Set<String> str = new HashSet<>();
-            str.add("test");
+            objectId = new ObjectId();
+            nodeId = "node";
+            param = new Document("$set", new Document("test1", "test2"));
             user = mock(UserDetail.class);
+            ReflectionTestUtils.setField(taskService, "repository", mock(TaskRepository.class));
             doCallRealMethod().when(taskService).updateNode(objectId,nodeId,param,user);
             taskService.updateNode(objectId,nodeId,param,user);
-            verify(taskService).update(any(Query.class),any(Update.class),any(UserDetail.class));
+            var command = ArgumentCaptor.forClass(Update.class);
+            verify(taskService).update(any(Query.class), command.capture(), eq(user));
+            assertEquals(new Document("dag.nodes.$.test1", "test2"), command.getValue().getUpdateObject().get("$set"));
+            assertEquals(new Document("test1", "test2"), param.get("$set"));
         }
     }
     @Nested
@@ -5706,6 +5796,7 @@ class TaskServiceImplTest {
     class UpdateDagTest{
         @Test
         void testUpdateDagNormal(){
+            ReflectionTestUtils.setField(taskService, "repository", mock(TaskRepository.class));
             TaskUpdateDagService taskUpdateDagService = mock(TaskUpdateDagService.class);
             ReflectionTestUtils.setField(taskService,"taskUpdateDagService",taskUpdateDagService);
             boolean saveHistory = false;

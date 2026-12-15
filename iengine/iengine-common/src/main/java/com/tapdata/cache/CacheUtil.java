@@ -14,6 +14,8 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.externalStorage.ExternalStorageType;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.construct.constructImpl.ConstructIMap;
 import io.tapdata.exception.DataFlowException;
@@ -69,6 +71,18 @@ public class CacheUtil {
 		}
 
 		return sb.toString();
+	}
+
+	public static String mongoCacheKeyRevision(Node<?> node, ExternalStorageDto storage) {
+		if (node instanceof CacheNode cacheNode && storage != null
+				&& ExternalStorageType.mongodb.name().equals(storage.getType())) {
+			return cacheNode.getCacheKeyRevision();
+		}
+		return null;
+	}
+
+	public static String externalStorageKey(String revision, String key) {
+		return revision == null ? key : "share-cache-key:" + revision + ":" + key;
 	}
 
 	public static Map<String, Object> cacheFieldRow(Map<String, Object> row, Set<String> fields) {

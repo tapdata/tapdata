@@ -921,8 +921,10 @@ class TransformSchemaServiceTest {
             when(result.getTaskId()).thenReturn(taskId.toHexString());
             when(result.getTransformUuid()).thenReturn("1002");
             if ("history-v2".equals(callback)) {
-                doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, result);
-                transformSchemaService.transformerResultWithHistoryV2(user, result);
+                Runnable saveLegacyDag = mock(Runnable.class);
+                doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, result, saveLegacyDag);
+                transformSchemaService.transformerResultWithHistoryV2(user, result, saveLegacyDag);
+                verifyNoInteractions(saveLegacyDag);
             } else {
                 boolean withHistory = "history".equals(callback);
                 doCallRealMethod().when(transformSchemaService).transformerResult(user, result, withHistory);
@@ -1003,8 +1005,10 @@ class TransformSchemaServiceTest {
             doCallRealMethod().when(transformSchemaService).transformerResult(user, delta, false);
             transformSchemaService.transformerResult(user, delta, false);
             verifyNoInteractions(store, metadataInstancesService, ldpService);
-            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, delta);
-            transformSchemaService.transformerResultWithHistoryV2(user, delta);
+            Runnable saveLegacyDag = mock(Runnable.class);
+            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, delta, saveLegacyDag);
+            transformSchemaService.transformerResultWithHistoryV2(user, delta, saveLegacyDag);
+            verifyNoInteractions(saveLegacyDag);
 
             verify(store).publishRuntimeDdl(eq(id), any());
             verifyNoMoreInteractions(store);
@@ -1036,9 +1040,10 @@ class TransformSchemaServiceTest {
                 invocation.<Runnable>getArgument(2).run();
                 return true;
             }).when(store).publishOrdinary(eq(taskId), eq("1002"), any(Runnable.class));
-            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, result);
-
-            transformSchemaService.transformerResultWithHistoryV2(user, result);
+            Runnable saveLegacyDag = mock(Runnable.class);
+            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, result, saveLegacyDag);
+            transformSchemaService.transformerResultWithHistoryV2(user, result, saveLegacyDag);
+            verifyNoInteractions(saveLegacyDag);
 
             verify(metadataInstancesService).bulkSave(any(), any(), eq(user), eq(false),
                     eq(taskId.toHexString()), eq("1002"));

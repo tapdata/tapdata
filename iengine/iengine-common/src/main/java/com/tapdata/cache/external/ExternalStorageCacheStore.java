@@ -19,30 +19,34 @@ import java.util.Map;
 public class ExternalStorageCacheStore implements ICacheStore {
 	protected final Logger logger = LogManager.getLogger(ExternalStorageCacheStore.class);
 
-	private final String referenceId;
 	private final ConstructIMap<Map<String, Map<String, Object>>> dataMap;
 	private final DataFlowCacheConfig cacheConfig;
+	private final String cacheKeyRevision;
 
 
 	public ExternalStorageCacheStore(DataFlowCacheConfig config, HazelcastInstance hazelcastInstance) {
-		this.cacheConfig = config;
-		ExternalStorageDto externalStorage = ExternalStorageUtil.getExternalStorage(config.getCacheNode());
-		this.referenceId = String.format("%s", getClass().getSimpleName());
-		this.dataMap = new DocumentIMap<>(hazelcastInstance, referenceId, CacheUtil.CACHE_NAME_PREFIX + config.getCacheName(), externalStorage);
+		this(config, hazelcastInstance, ExternalStorageUtil.getExternalStorage(config.getCacheNode()));
 	}
 
-	ExternalStorageCacheStore(DataFlowCacheConfig config, ConstructIMap<Map<String, Map<String, Object>>> dataMap) {
+	private ExternalStorageCacheStore(DataFlowCacheConfig config, HazelcastInstance hazelcastInstance,
+									  ExternalStorageDto storage) {
+		this(config, new DocumentIMap<>(hazelcastInstance, ExternalStorageCacheStore.class.getSimpleName(),
+				CacheUtil.CACHE_NAME_PREFIX + config.getCacheName(), storage), storage);
+	}
+
+	ExternalStorageCacheStore(DataFlowCacheConfig config, ConstructIMap<Map<String, Map<String, Object>>> dataMap,
+							  ExternalStorageDto storage) {
 		this.cacheConfig = config;
-		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = dataMap;
+		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage);
 	}
 
 	@Override
 	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows) throws Throwable {
-
+		String storageKey = CacheUtil.externalStorageKey(cacheKeyRevision, key);
 		Map<String, Map<String, Object>> recordMap;
-		if (dataMap.exists(key)) {
-			recordMap = dataMap.find(key);
+		if (dataMap.exists(storageKey)) {
+			recordMap = dataMap.find(storageKey);
 		} else {
 			recordMap = new HashMap<>(rows.size());
 		}
@@ -50,13 +54,13 @@ public class ExternalStorageCacheStore implements ICacheStore {
 			recordMap.put(CacheUtil.getPk(cacheConfig.getPrimaryKeys(), row), row);
 		}
 		if (MapUtils.isNotEmpty(recordMap)) {
-			dataMap.insert(key, recordMap);
+			dataMap.insert(storageKey, recordMap);
 		}
 	}
 
 	@Override
 	public void removeByKey(String cacheName, String cacheKey, String pkKey) throws Throwable {
-		CacheUtil.removeRecord(dataMap, cacheKey, pkKey);
+		CacheUtil.removeRecord(dataMap, CacheUtil.externalStorageKey(cacheKeyRevision, cacheKey), pkKey);
 	}
 
 	@Override

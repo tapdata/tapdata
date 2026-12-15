@@ -833,15 +833,15 @@ public class TransformSchemaService {
         transformerResult(user, result, false);
     }
     public void transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory) {
-        transformerResult(user, result, saveHistory, false);
+        transformerResult(user, result, saveHistory, null);
     }
 
-    public void transformerResultWithHistoryV2(UserDetail user, TransformerWsMessageResult result) {
-        transformerResult(user, result, true, true);
+    void transformerResultWithHistoryV2(UserDetail user, TransformerWsMessageResult result, Runnable saveLegacyDag) {
+        transformerResult(user, result, true, saveLegacyDag);
     }
 
     private void transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory,
-                                   boolean updateLegacyDag) {
+                                   Runnable saveLegacyDag) {
         ObjectId taskId = MongoUtils.toObjectId(result.getTaskId());
         TaskDto task = taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
 
@@ -860,7 +860,7 @@ public class TransformSchemaService {
             }
             if (hasFileSource(task.getDag()) || hasFileSource(result.getDag())) {
                 if (StringUtils.isBlank(result.getTransformUuid())) {
-                    if (updateLegacyDag && hasRuntimeDelta(result)) {
+                    if (saveLegacyDag != null && hasRuntimeDelta(result)) {
                         publishRuntimeDdl(taskId, user, result);
                     }
                     return;
@@ -891,11 +891,8 @@ public class TransformSchemaService {
         }
         persistTransformResult(user, result, saveHistory);
         ldpService.afterLdpTask(result.getTaskId(), user);
-        if (updateLegacyDag) {
-            TaskDto update = new TaskDto();
-            update.setId(taskId);
-            update.setDag(result.getDag());
-            taskService.updateDag(update, user, true);
+        if (saveLegacyDag != null) {
+            saveLegacyDag.run();
         }
     }
 
