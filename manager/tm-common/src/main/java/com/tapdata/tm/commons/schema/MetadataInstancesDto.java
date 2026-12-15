@@ -95,6 +95,7 @@ public class MetadataInstancesDto extends BaseDto {
     private String database;
     private String username;
     private String transformUuid;
+    private String fileModelInputFingerprint;
 
 
     private List<MetadataInstancesDto> histories;

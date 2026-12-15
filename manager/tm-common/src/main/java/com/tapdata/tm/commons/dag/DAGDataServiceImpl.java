@@ -48,6 +48,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Stream;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
@@ -57,6 +59,11 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
     private static Logger logger = LoggerFactory.getLogger(DAGDataServiceImpl.class);
 
     private final Map<String, MetadataInstancesDto> metadataMap;
+    private final Map<String, MetadataInstancesDto> physicalFileModels = new HashMap<>();
+    private boolean preparedFileInputs;
+    private Map<String, MetadataInstancesDto> fileModelsByNode = Collections.emptyMap();
+    private String fileRefreshOperationId;
+    private final Set<String> consumedFileModels = ConcurrentHashMap.newKeySet();
     protected final Map<String, DataSourceConnectionDto> dataSourceMap;
     protected final Map<String, DataSourceDefinitionDto> definitionDtoMap;
 
@@ -81,8 +88,24 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     public DAGDataServiceImpl(TransformerWsMessageDto transformerWsMessageDto) {
         this.metadataMap = new HashMap<>();
+        this.fileRefreshOperationId = transformerWsMessageDto.getFileRefreshOperationId();
+        if (transformerWsMessageDto.getFileModelsByNode() != null) {
+            this.fileModelsByNode = transformerWsMessageDto.getFileModelsByNode();
+            this.preparedFileInputs = true;
+        }
         for (MetadataInstancesDto metadataInstancesDto : transformerWsMessageDto.getMetadataInstancesDtoList()) {
             setMetaDataMap(metadataInstancesDto);
+            if (preparedFileInputs && StringUtils.isBlank(metadataInstancesDto.getTaskId())
+                    && !"database".equals(metadataInstancesDto.getMetaType())
+                    && metadataInstancesDto.getSource() != null) {
+                String connectionId = metadataInstancesDto.getSource().get_id();
+                if (StringUtils.isBlank(connectionId) && metadataInstancesDto.getSource().getId() != null) {
+                    connectionId = metadataInstancesDto.getSource().getId().toHexString();
+                }
+                if (StringUtils.isNotBlank(connectionId)) {
+                    physicalFileModels.put(connectionId + metadataInstancesDto.getName(), metadataInstancesDto);
+                }
+            }
         }
         this.dataSourceMap = transformerWsMessageDto.getDataSourceMap();
         this.definitionDtoMap = transformerWsMessageDto.getDefinitionDtoMap();
@@ -148,6 +171,51 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
         // 这里需要 执行字段映射，将 data_type 转换为 通用字段类型，设置到 data_type 字段（不要回写原模型）
         // 修改后的字段类型保存在schema里面
         processFieldFromDB(metadataInstances, schema);
+        return schema;
+    }
+
+
+    boolean rejectPartialSchema() {
+        return fileRefreshOperationId != null;
+    }
+
+    protected String fileRefreshOperationId() {
+        return fileRefreshOperationId;
+    }
+
+    public List<String> transformedFileNodes() {
+        return Stream.concat(batchInsertMetaDataList.stream(), batchMetadataUpdateMap.values().stream())
+                .filter(model -> model.getNodeId() != null && consumedFileModels.contains(model.getNodeId()))
+                .filter(model -> CollectionUtils.isNotEmpty(model.getFields()))
+                .map(MetadataInstancesDto::getNodeId)
+                .distinct()
+                .toList();
+    }
+
+    Schema loadScopedFileSchema(TableNode node) {
+        MetadataInstancesDto scopedModel = fileModelsByNode.get(node.getId());
+        if (scopedModel == null || CollectionUtils.isEmpty(scopedModel.getFields())) {
+            return null;
+        }
+        Schema schema = convertToSchema(scopedModel);
+        if (schema == null || CollectionUtils.isEmpty(schema.getFields())) {
+            return null;
+        }
+        consumedFileModels.add(node.getId());
+        schema.setSourceNodeDatabaseType(node.getDatabaseType());
+        return schema;
+    }
+
+    boolean hasPreparedFileInputs(TableNode node) {
+        return preparedFileInputs && ("excel".equalsIgnoreCase(node.getDatabaseType())
+                || "csv".equalsIgnoreCase(node.getDatabaseType()));
+    }
+
+    Schema loadPhysicalFileSchema(TableNode node) {
+        Schema schema = convertToSchema(physicalFileModels.get(node.getConnectionId() + node.getTableName()));
+        if (schema != null) {
+            schema.setSourceNodeDatabaseType(node.getDatabaseType());
+        }
         return schema;
     }
 

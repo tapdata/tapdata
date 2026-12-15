@@ -22,6 +22,7 @@ import io.tapdata.services.util.ConnectionNodeUtil;
 import org.bson.Document;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -49,6 +50,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -56,6 +58,39 @@ import static org.mockito.Mockito.when;
 import static org.mockito.Answers.RETURNS_DEEP_STUBS;
 
 class DiscoverSchemaServiceTest {
+
+    @Test
+    void fileDiscoveryUsesReadOnlyConnectorConfigAndReleasesResourcesOnFailure() throws Throwable {
+        DiscoverSchemaService service = new DiscoverSchemaService();
+        ClientMongoOperator mongo = mock(ClientMongoOperator.class);
+        ConnectionNode connection = mock(ConnectionNode.class);
+        Map<String, Object> originalConfig = Map.of("writeFilePath", "/target", "modelName", "model");
+        Map<String, Object> discoveryConfig = Map.of("writeFilePath", "", "modelName", "model");
+        try (MockedStatic<BeanUtil> beans = Mockito.mockStatic(BeanUtil.class);
+             MockedStatic<ConnectionNodeUtil> connections = Mockito.mockStatic(ConnectionNodeUtil.class);
+             MockedStatic<LoadSchemaRunner> discovery = Mockito.mockStatic(LoadSchemaRunner.class);
+             MockedStatic<PDKInvocationMonitor> monitor = Mockito.mockStatic(PDKInvocationMonitor.class);
+             MockedStatic<PDKIntegration> integration = Mockito.mockStatic(PDKIntegration.class)) {
+            beans.when(() -> BeanUtil.getBean(ClientMongoOperator.class)).thenReturn(mongo);
+            connections.when(() -> ConnectionNodeUtil.createConnectionNode(
+                    eq(mongo), eq("connection"), anyString(), eq(discoveryConfig))).thenReturn(connection);
+            IllegalStateException failure = new IllegalStateException("discovery failed");
+            discovery.when(() -> LoadSchemaRunner.pdkDiscoverSchema(eq(connection), eq(List.of("model")), any()))
+                    .thenThrow(failure);
+
+            Assertions.assertSame(failure, assertThrows(IllegalStateException.class, () ->
+                    service.discoverFileModel("operation", "task", "node", "connection", "model", originalConfig)));
+
+            ArgumentCaptor<String> associateId = ArgumentCaptor.forClass(String.class);
+            connections.verify(() -> ConnectionNodeUtil.createConnectionNode(
+                    eq(mongo), eq("connection"), associateId.capture(), eq(discoveryConfig)));
+            monitor.verify(() -> PDKInvocationMonitor.invoke(
+                    eq(connection), eq(PDKMethod.INIT), any(CommonUtils.AnyError.class), anyString(), anyString()), never());
+            monitor.verify(() -> PDKInvocationMonitor.invoke(
+                    eq(connection), eq(PDKMethod.STOP), any(CommonUtils.AnyError.class), anyString(), anyString()));
+            integration.verify(() -> PDKIntegration.releaseAssociateId(associateId.getValue()));
+        }
+    }
 
     @Test
     void testDiscoverSchemaPdkUtilsNull() {
