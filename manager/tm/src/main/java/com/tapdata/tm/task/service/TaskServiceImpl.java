@@ -743,8 +743,9 @@ public class TaskServiceImpl extends TaskService{
 
         //校验dag
         DAG dag = taskDto.getDag();
+        boolean hasFileSource = TransformSchemaService.hasFileSource(dag);
         int dagHash = 0;
-        if (dag != null && !TransformSchemaService.hasFileSource(dag)) {
+        if (dag != null && !hasFileSource) {
             if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
                 if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
                     transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
@@ -760,7 +761,7 @@ public class TaskServiceImpl extends TaskService{
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
-        if (!isAgentReq() && !importTask) {
+        if ((!agentReq && !importTask) || hasFileSource) {
             String editVersion = buildEditVersion(taskDto);
             taskDto.setEditVersion(editVersion);
         }
@@ -6538,17 +6539,22 @@ public class TaskServiceImpl extends TaskService{
             wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
         }
 
-        // 清理逻辑模型
-        if (isRefreshTaskSchema) {
-            metadataInstancesService.deleteTaskMetadata(taskId, userDetail);
-        } else {
-            for (String nodeId : nodeIdList) {
-                metadataInstancesService.deleteLogicModel(taskId, nodeId);
+        boolean clearTaskModels = isRefreshTaskSchema;
+        Runnable clearOldModels = () -> {
+            if (clearTaskModels) {
+                metadataInstancesService.deleteTaskMetadata(taskId, userDetail);
+            } else {
+                for (String nodeId : nodeIdList) {
+                    metadataInstancesService.deleteLogicModel(taskId, nodeId);
+                }
             }
+        };
+        if (TransformSchemaService.hasFileSource(taskDto.getDag())) {
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, clearOldModels);
+        } else {
+            clearOldModels.run();
+            transformSchemaService.transformSchema(taskDto, userDetail);
         }
-
-        // 执行推演
-        transformSchemaService.transformSchema(taskDto, userDetail);
     }
     @Override
     public void wait2ConnectionsLoadFinished(String taskId, ObjectId connId, long beginTime, int timeout, UserDetail userDetail) {

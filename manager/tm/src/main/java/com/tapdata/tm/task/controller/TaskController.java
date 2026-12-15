@@ -1160,11 +1160,12 @@ public class TaskController extends BaseController {
         }
 
         ObjectId taskDtoId = taskDto.getId();
+        TaskDto saved = null;
         if (Objects.nonNull(taskDtoId)) {
-            TaskDto dto = taskService.findById(taskDtoId);
-            if (Objects.nonNull(dto)) {
-                taskDto.setSyncType(dto.getSyncType());
-                taskDto.setType(dto.getType());
+            saved = taskService.findById(taskDtoId);
+            if (saved != null) {
+                taskDto.setSyncType(saved.getSyncType());
+                taskDto.setType(saved.getType());
             }
         }
 
@@ -1193,6 +1194,9 @@ public class TaskController extends BaseController {
         }
 
         UserDetail user = getLoginUser();
+        if (TransformSchemaService.hasFileSource(dag)) {
+            return success(transformSchemaService.previewFileTask(taskDto, saved, user));
+        }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
             transformSchemaAsyncService.transformSchema(taskDto, user, taskDtoId);
         } else {

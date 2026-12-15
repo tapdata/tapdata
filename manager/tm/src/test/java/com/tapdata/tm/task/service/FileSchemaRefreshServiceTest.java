@@ -88,6 +88,16 @@ class FileSchemaRefreshServiceTest {
     }
 
     @Test
+    void invalidDiscoveryJsonFailsWithoutStartingTransform() {
+        when(store.expire(operation)).thenReturn(operation);
+
+        service.discovered(operation, user, "{", null);
+
+        verify(store).stopDiscovery(operation, "FAILED", "DISCOVERY_FAILED");
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
     void mismatchedDiscoveryNeverReachesTransform() {
         when(store.expire(operation)).thenReturn(operation);
         String result = JsonUtil.toJsonUseJackson(new Discovery(operation.getId(), new ObjectId().toHexString(),

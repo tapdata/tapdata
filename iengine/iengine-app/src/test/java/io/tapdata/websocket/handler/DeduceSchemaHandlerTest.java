@@ -12,6 +12,8 @@ import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.logCollector.LogCollectorNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.task.dto.Dag;
+import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
+import com.tapdata.tm.commons.schema.TransformerWsMessageResult;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
 import io.tapdata.observable.logging.ObsLogger;
@@ -22,6 +24,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -49,7 +52,7 @@ public class DeduceSchemaHandlerTest {
         }
         @Test
         void test(){
-            DeduceSchemaHandler.DeduceSchemaRequest request = new DeduceSchemaHandler.DeduceSchemaRequest();
+            TransformerWsMessageDto request = new TransformerWsMessageDto();
             TaskDto taskDto = new TaskDto();
             taskDto.setId(new ObjectId());
             List<Node> nodeList = new ArrayList<>();
@@ -78,6 +81,7 @@ public class DeduceSchemaHandlerTest {
             request.setTransformerDtoMap(new HashMap<>());
             request.setUserId("userId");
             request.setUserName("name");
+            request.setFileRefreshOperationId("refresh-operation");
             String jsonResult = JsonUtil.toJsonUseJackson(request);
             byte[] gzip = GZIPUtil.gzip(jsonResult.getBytes());
             byte[] encode = Base64.getEncoder().encode(gzip);
@@ -94,6 +98,12 @@ public class DeduceSchemaHandlerTest {
                 when(configurationCenter.getConfig(any())).thenReturn("agentId");
                 WebSocketEventResult result = deduceSchemaHandler.handle(event);
                 Assertions.assertTrue((Boolean) result.getResult());
+                ArgumentCaptor<String> published = ArgumentCaptor.forClass(String.class);
+                verify(clientMongoOperator).insertOne(published.capture(), endsWith("/transformer/resultV2"));
+                byte[] response = GZIPUtil.unGzip(Base64.getDecoder().decode(published.getValue()));
+                TransformerWsMessageResult transformResult = JsonUtil.parseJsonUseJackson(
+                        new String(response, StandardCharsets.UTF_8), TransformerWsMessageResult.class);
+                Assertions.assertEquals("refresh-operation", transformResult.getFileRefreshOperationId());
             }
 
 

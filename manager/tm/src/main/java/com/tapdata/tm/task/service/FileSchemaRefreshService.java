@@ -1,5 +1,6 @@
 package com.tapdata.tm.task.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
@@ -157,6 +158,7 @@ public class FileSchemaRefreshService {
         Map<String, Object> config = node.getNodeConfig() == null ? new HashMap<>() : new HashMap<>(node.getNodeConfig());
         config.put("file", "file");
         config.put("nodeId", node.getId());
+        config.put("modelName", node.getTableName());
         ServiceCaller request = ServiceCaller.create(operation.getId()).className("DiscoverSchemaService")
                 .method("discoverFileModel").args(new Object[]{operation.getId(), operation.getTaskId().toHexString(),
                         node.getId(), node.getConnectionId(), node.getTableName(), config});
@@ -188,7 +190,14 @@ public class FileSchemaRefreshService {
             store.stopDiscovery(current, "FAILED", "DISCOVERY_FAILED");
             return;
         }
-        Discovery response = JsonUtil.parseJsonUseJackson(json, Discovery.class);
+        Discovery response;
+        try {
+            response = JsonUtil.parseJsonUseJacksonOrThrow(json, Discovery.class);
+        } catch (JsonProcessingException | RuntimeException failure) {
+            log.warn("Invalid file model discovery response for operation {}", current.getId());
+            store.stopDiscovery(current, "FAILED", "DISCOVERY_FAILED");
+            return;
+        }
         if (response == null || !Objects.equals(response.operationId(), current.getId())
                 || !Objects.equals(response.taskId(), current.getTaskId().toHexString())
                 || !Objects.equals(response.nodeId(), current.getNodeId())) {
