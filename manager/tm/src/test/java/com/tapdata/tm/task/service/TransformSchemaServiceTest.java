@@ -189,11 +189,13 @@ class TransformSchemaServiceTest {
             DAG dag = mock(DAG.class);
             task.setDag(dag);
             TableNode file = new TableNode();
+            file.setDag(dag);
             file.setId("file");
             file.setDatabaseType("csv");
             file.setConnectionId(new ObjectId().toHexString());
             file.setTableName("raw_name");
             TableNode sibling = new TableNode();
+            sibling.setDag(dag);
             sibling.setId("sibling");
             sibling.setConnectionId(file.getConnectionId());
             sibling.setTableName(file.getTableName());
