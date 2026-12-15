@@ -89,12 +89,18 @@ public class FileSchemaRefreshStore {
         }
     }
 
-    void recordLegacyInput(ObjectId taskId, TableNode node) {
+    static Criteria legacyFileModel(TableNode node) {
+        String connectionId = node.getConnectionId();
+        return new Criteria().andOperator(
+                where("nodeId").is(null).and("original_name").is(node.getTableName()),
+                new Criteria().orOperator(where("source._id").is(connectionId),
+                        where("source.id").is(new ObjectId(connectionId))));
+    }
+
+    void recordLegacyInput(ObjectId taskId, TableNode node, boolean uniqueSource) {
         Criteria model = where("nodeId").is(node.getId());
-        if (node.getConnectionId() != null && node.getTableName() != null) {
-            model = new Criteria().orOperator(model, where("nodeId").is(null)
-                    .and("original_name").is(node.transformTableName(node.getTableName()))
-                    .and("source._id").is(node.getConnectionId()));
+        if (uniqueSource) {
+            model = new Criteria().orOperator(model, legacyFileModel(node));
         }
         mongo.updateMulti(Query.query(new Criteria().andOperator(
                         where("taskId").is(taskId.toHexString()).and("fileModelInputFingerprint").is(null), model)),

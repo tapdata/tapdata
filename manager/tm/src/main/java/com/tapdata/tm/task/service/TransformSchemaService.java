@@ -417,6 +417,9 @@ public class TransformSchemaService {
                     if (input == null) {
                         input = legacyTaskModels.get(fileSourceQualifiedNames.get(nodeId));
                     }
+                    if (input == null) {
+                        input = findLegacyFileInput(taskDto.getId(), table, dag, savedDag, savedFileSources.get(nodeId), user);
+                    }
                     if (input == null && reusePublishedFileModel) {
                         input = publishedFileModel(taskDto.getId(), table, publishedFileModels)
                                 .map(FileSchemaRefreshStore.Operation::getPublishedModel).orElse(null);
@@ -450,9 +453,40 @@ public class TransformSchemaService {
             TableNode old = previous.get(edited.getId());
             if (old != null && !FileSchemaRefreshStore.inputFingerprint(old)
                     .equals(FileSchemaRefreshStore.inputFingerprint(edited))) {
-                fileSchemaRefreshStore.recordLegacyInput(saved.getId(), old);
+                fileSchemaRefreshStore.recordLegacyInput(saved.getId(), old, uniqueLegacyFileSource(saved.getDag(), old));
             }
         }
+    }
+
+    private static boolean uniqueLegacyFileSource(DAG dag, TableNode source) {
+        String connectionId = source.getConnectionId();
+        String tableName = source.getTableName();
+        return dag != null && connectionId != null && ObjectId.isValid(connectionId) && StringUtils.isNotBlank(tableName)
+                && dag.getNodes().stream().noneMatch(node -> node instanceof TableNode table
+                        && !Objects.equals(source.getId(), table.getId())
+                        && connectionId.equals(table.getConnectionId()) && tableName.equals(table.getTableName()));
+    }
+
+    private MetadataInstancesDto findLegacyFileInput(ObjectId taskId, TableNode source, DAG dag, DAG savedDag,
+            TableNode saved, UserDetail user) {
+        if (saved == null || !uniqueLegacyFileSource(dag, source) || !uniqueLegacyFileSource(savedDag, saved)) {
+            return null;
+        }
+        String fingerprint = FileSchemaRefreshStore.inputFingerprint(source);
+        if (!fingerprint.equals(FileSchemaRefreshStore.inputFingerprint(saved))) {
+            return null;
+        }
+        Query query = Query.query(new Criteria().andOperator(
+                Criteria.where("taskId").is(taskId.toHexString()).and(IS_DELETED).ne(true),
+                FileSchemaRefreshStore.legacyFileModel(source))).limit(2);
+        query.fields().exclude("histories");
+        List<MetadataInstancesDto> candidates = metadataInstancesService.findAllDto(query, user);
+        if (candidates.size() != 1) {
+            return null;
+        }
+        MetadataInstancesDto model = candidates.get(0);
+        String storedFingerprint = model.getFileModelInputFingerprint();
+        return storedFingerprint == null || storedFingerprint.equals(fingerprint) ? model : null;
     }
 
     private List<MetadataInstancesDto> currentFileInputs(List<MetadataInstancesDto> inputs, ObjectId taskId,
@@ -558,6 +592,10 @@ public class TransformSchemaService {
     }
 
     public List<SchemaTransformerResult> previewFileTask(TaskDto draft, UserDetail user, DAG savedDag) {
+        if (checkTaskContainJs(draft)) {
+            throw new FileSchemaRefreshService.RefreshRequestException(
+                    HttpStatus.BAD_REQUEST, "FILE_SCHEMA_PREVIEW_REQUIRES_ENGINE");
+        }
         if (draft.getId() == null) {
             draft.setId(new ObjectId());
         }
