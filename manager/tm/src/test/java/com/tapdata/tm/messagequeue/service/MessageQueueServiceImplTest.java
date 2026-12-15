@@ -18,6 +18,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -37,6 +38,10 @@ class MessageQueueServiceImplTest {
         delivery.setReceiver("agent");
         delivery.setSender("browser");
 
+        Logger logger = (Logger) LoggerFactory.getLogger(MessageQueueServiceImpl.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
         try (MockedStatic<WebSocketManager> sockets = mockStatic(WebSocketManager.class)) {
             sockets.when(() -> WebSocketManager.containsSession("agent")).thenReturn(true);
             sockets.when(() -> WebSocketManager.sendMessage(eq("agent"), anyString()))
@@ -48,6 +53,17 @@ class MessageQueueServiceImplTest {
             assertTrue(error.getMessage().contains("IOException"), error.getMessage());
             assertFalse(error.getMessage().contains("{0}"));
             assertFalse(error.getMessage().contains("synthetic-sensitive-detail"));
+            assertNotNull(error.getCause());
+            assertFalse(error.getCause().toString().contains("synthetic-sensitive-detail"));
+            assertTrue(error.getCause().getStackTrace().length > 0);
+            ILoggingEvent failure = appender.list.stream().filter(event -> event.getThrowableProxy() != null)
+                    .findFirst().orElseThrow();
+            assertFalse(failure.getFormattedMessage().contains("synthetic-sensitive-detail"));
+            assertEquals(IOException.class.getName(), failure.getThrowableProxy().getMessage());
+            assertTrue(failure.getThrowableProxy().getStackTraceElementProxyArray().length > 0);
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
         }
     }
 

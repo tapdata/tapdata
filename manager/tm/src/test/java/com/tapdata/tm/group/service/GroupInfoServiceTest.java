@@ -1565,6 +1565,19 @@ public class GroupInfoServiceTest {
         }
 
         @Test
+        void nestedSslChangeKeepsPublicValuesInPreview() {
+            DataSourceConnectionDto file = buildConn("test", "source", "MySQL",
+                    Map.of("tls", Map.of("sslKey", "new-key", "sslCert", "public")), null);
+            DataSourceConnectionDto target = buildConn("test", "source", "MySQL",
+                    Map.of("tls", Map.of("sslKey", "old-key", "sslCert", "public")), null);
+            List<FieldChange> changes = ReflectionTestUtils.invokeMethod(
+                    groupInfoService, "getConnectionChangedFields", file, target);
+            assertEquals(1, changes.size());
+            assertEquals(Map.of("sslKey", "******", "sslCert", "public"), changes.get(0).getFrom());
+            assertEquals(Map.of("sslKey", "******", "sslCert", "public"), changes.get(0).getTo());
+        }
+
+        @Test
         @DisplayName("Config.database change should produce precise FieldChange")
         void testConfigDatabaseChange() {
             Map<String, Object> config1 = new HashMap<>();

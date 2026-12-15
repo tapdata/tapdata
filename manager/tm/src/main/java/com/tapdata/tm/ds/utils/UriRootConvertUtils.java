@@ -25,6 +25,10 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 
 /**
  * @Author: Zed
@@ -35,6 +39,37 @@ public class UriRootConvertUtils {
 
   private final static String mongoPrefix = "mongodb://";
   public final static String mongoHiddenPwd = "*********";
+
+  private static final Pattern MONGO_URI_USER_INFO = Pattern.compile("^mongodb(?:\\+srv)?://[^:@/?#]*:([^@/?#]*)@", Pattern.CASE_INSENSITIVE);
+
+  public static boolean isMaskedMongoUri(Object value) {
+    if (!(value instanceof String uri)) {
+      return false;
+    }
+    Matcher matcher = MONGO_URI_USER_INFO.matcher(uri);
+    return matcher.find() && isMongoUriPasswordMask(matcher.group(1));
+  }
+
+  private static boolean isMongoUriPasswordMask(String value) {
+    return SSL_KEY_MASK.equals(value) || mongoHiddenPwd.equals(value);
+  }
+
+  public static String restoreMaskedMongoUri(String submitted, String stored) {
+    if (submitted == null) {
+      return null;
+    }
+    Matcher submittedPassword = MONGO_URI_USER_INFO.matcher(submitted);
+    if (!submittedPassword.find() || !isMongoUriPasswordMask(submittedPassword.group(1))) {
+      return submitted;
+    }
+    Matcher oldPassword = MONGO_URI_USER_INFO.matcher(StringUtils.defaultString(stored));
+    if (!oldPassword.find() || oldPassword.group(1).isEmpty() || isMongoUriPasswordMask(oldPassword.group(1))) {
+      throw new BizException("Datasource.MongoUriPasswordRequired");
+    }
+
+    return submitted.substring(0, submittedPassword.start(1)) + oldPassword.group(1)
+        + submitted.substring(submittedPassword.end(1));
+  }
 
   public static String hidePassword(String uri) {
     if (StringUtils.isBlank(uri)) {

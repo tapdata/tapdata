@@ -4,6 +4,9 @@ import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.config.security.UserDetail;
 
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -22,19 +25,95 @@ public class DataSourceServiceUtil {
         return AuthType.ACCESS_CODE.getValue().equals(user.getAuthType());
     }
 
-    public static void restoreSslSecrets(Map<? super String, Object> config, Map<String, Object> storedConfig,
-                                         Iterable<String> paths) {
-        for (String path : paths) {
-            Object submitted = config.get(path);
-            if (submitted == null || SSL_KEY_MASK.equals(submitted)) {
-                Object stored = storedConfig == null ? null : storedConfig.get(path);
-                if (stored != null) {
-                    config.put(path, stored);
-                } else if (config.containsKey(path)) {
-                    config.remove(path);
+    public static boolean isSslField(String path) {
+        return SSL_SECRET_CONFIG_PATHS.contains(path.substring(path.lastIndexOf('.') + 1));
+    }
+
+    public static boolean hasMaskedSslValue(Object value) {
+        if (value instanceof Map<?, ?> fields) {
+            return fields.entrySet().stream().anyMatch(entry ->
+                    (isSslField(entry.getKey().toString()) && SSL_KEY_MASK.equals(entry.getValue()))
+                            || hasMaskedSslValue(entry.getValue()));
+        }
+        return value instanceof Collection<?> values && values.stream().anyMatch(DataSourceServiceUtil::hasMaskedSslValue);
+    }
+
+    public static Map<String, Object> redactSslConfig(Map<?, ?> fields, boolean remove) {
+        Map<String, Object> copy = new LinkedHashMap<>();
+        fields.forEach((key, value) -> {
+            String name = key.toString();
+            if (!isSslField(name)) {
+                copy.put(name, redactSslValue(value, remove));
+            } else if (!remove) {
+                copy.put(name, value == null || (value instanceof String text && text.isBlank()) ? value : SSL_KEY_MASK);
+            }
+        });
+        return copy;
+    }
+
+    public static Object redactSslValue(Object value, boolean remove) {
+        if (value instanceof Map<?, ?> fields) {
+            return redactSslConfig(fields, remove);
+        }
+        if (value instanceof Collection<?> values) {
+            return values.stream().map(item -> redactSslValue(item, remove)).toList();
+        }
+        return value;
+    }
+
+    // Work on copies so resolving a marker for an agent never modifies the browser's request.
+    public static Map<String, Object> restoreSslSecrets(Map<?, ?> submitted, Map<?, ?> stored) {
+        return restoreSslSecrets(submitted, stored, "", (path, value, saved) ->
+                saved != null && (value == null || SSL_KEY_MASK.equals(value)));
+    }
+
+    @FunctionalInterface
+    public interface SslRestoreRule {
+        boolean shouldRestore(String path, Object submitted, Object stored);
+    }
+
+    public static Map<String, Object> restoreSslSecrets(Map<?, ?> submitted, Map<?, ?> stored, SslRestoreRule rule) {
+        return restoreSslSecrets(submitted, stored, "", rule);
+    }
+
+    private static Map<String, Object> restoreSslSecrets(Map<?, ?> submitted, Map<?, ?> stored,
+                                                         String prefix, SslRestoreRule rule) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        submitted.forEach((key, value) -> result.put(key.toString(), value));
+        if (stored == null) {
+            return result;
+        }
+        stored.forEach((key, saved) -> {
+            String name = key.toString();
+            Object value = submitted.get(key);
+            String path = prefix + name;
+            if (isSslField(name)) {
+                if (rule.shouldRestore(path, value, saved)) {
+                    result.put(name, saved);
                 }
+            } else if (saved instanceof Map<?, ?> nested && (value == null || value instanceof Map)) {
+                Map<?, ?> fields = value instanceof Map<?, ?> map ? map : Map.of();
+                Map<String, Object> restored = restoreSslSecrets(fields, nested, path + ".", rule);
+                if (!restored.isEmpty()) {
+                    result.put(name, restored);
+                }
+            } else if (saved instanceof List<?> oldItems && value instanceof List<?> items) {
+                result.put(name, restoreSslList(items, oldItems, path, rule));
+            }
+        });
+        return result;
+    }
+
+    private static List<Object> restoreSslList(List<?> items, List<?> stored, String path, SslRestoreRule rule) {
+        List<Object> copy = new ArrayList<>(items);
+        for (int i = 0; i < Math.min(items.size(), stored.size()); i++) {
+            if (items.get(i) instanceof Map<?, ?> item && stored.get(i) instanceof Map<?, ?> saved) {
+                copy.set(i, restoreSslSecrets(item, saved, path + "." + i + ".", rule));
+            } else if (items.get(i) instanceof List<?> nested && stored.get(i) instanceof List<?> oldItems) {
+                copy.set(i, restoreSslList(nested, oldItems, path + "." + i, rule));
             }
         }
+        return copy;
     }
 
     public static void setAccessNodeInfoFromOldConnectionDto(DataSourceConnectionDto oldConnection, DataSourceConnectionDto update) {

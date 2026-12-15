@@ -125,15 +125,16 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.hasMaskedSslValue;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isSslField;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.isMaskedMongoUri;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.restoreMaskedMongoUri;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.group;
 import static org.springframework.data.mongodb.core.aggregation.Aggregation.match;
@@ -214,7 +215,6 @@ public class DataSourceServiceImpl extends DataSourceService{
     @Autowired
     private ConnectionPoolInfoRepository connectionPoolInfoRepository;
 
-    private static final Pattern MONGO_URI_USER_INFO = Pattern.compile("^mongodb(?:\\+srv)?://[^:@/?#]+:([^@/?#]*)@");
 
     public DataSourceServiceImpl(@NonNull DataSourceRepository repository) {
         super(repository);
@@ -655,11 +655,12 @@ public class DataSourceServiceImpl extends DataSourceService{
         updateDto.setDatabase_uri(uri);
 
 
-        Map<String, Object> config = updateDto.getConfig();
-        if (config != null) {
+        if (updateDto.getConfig() != null) {
             Map<String, Object> storedConfig = connectionDto.getConfig();
+            Map<String, Object> config = restoreSslSecrets(updateDto.getConfig(), storedConfig);
             synchronizeSubmittedSslMirrors(config, updateDto, connectionDto);
-            restoreSslSecrets(config, storedConfig, SSL_SECRET_CONFIG_PATHS);
+            requireUnmaskedSslValues(null, null, config);
+            updateDto.setConfig(config);
             generatePasswordTag(updateDto, user);
             if (storedConfig != null && CollectionUtils.isNotEmpty(updateDto.getPasswordTag())) {
                 updateDto.getPasswordTag().forEach(v -> {
@@ -757,10 +758,7 @@ public class DataSourceServiceImpl extends DataSourceService{
     public DataSourceConnectionDto replaceOrInsert(DataSourceConnectionDto dto, UserDetail user) {
         ObjectId id = dto.getId();
         if (id == null) {
-            requireUnmaskedConnectionCredentials(dto);
-            DataSourceEntity entity = repository.insert(convertToEntity(DataSourceEntity.class, dto), user);
-            repository.decryptConfig(entity);
-            return convertToDto(entity, DataSourceConnectionDto.class);
+            return insertConnection(dto, user);
         }
         if (isAccessCodeSession(user)) {
             DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
@@ -770,14 +768,19 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
         return DataPermissionHelper.check(user, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.Edit,
                 DataPermissionMenuEnums.Connections.getDataType(), id.toHexString(),
-                () -> replaceBrowserConnection(dto, user), () -> insertBrowserConnection(dto, user));
+                () -> replaceBrowserConnection(dto, user), () -> {
+                    throw new BizException("NotAuthorized");
+                });
     }
 
     private DataSourceConnectionDto replaceBrowserConnection(DataSourceConnectionDto dto, UserDetail user) {
         ObjectId id = dto.getId();
         DataSourceConnectionDto existing = findById(id, user);
         if (existing == null) {
-            return insertBrowserConnection(dto, user);
+            if (repository.existsById(id)) {
+                throw new BizException("Datasource.NotFound");
+            }
+            return insertConnection(dto, user);
         }
 
         Map<String, Object> submitted = dto.getConfig();
@@ -785,9 +788,9 @@ public class DataSourceServiceImpl extends DataSourceService{
             Map<String, Object> updatedConfig = copyConfigWithChangedSslMirrors(dto, existing);
             dto.setConfig(updatedConfig == null ? existing.getConfig() : updatedConfig);
         } else {
-            Map<String, Object> config = new LinkedHashMap<>(submitted);
+            Map<String, Object> config = restoreSslSecrets(submitted, existing.getConfig());
             synchronizeSubmittedSslMirrors(config, dto, existing);
-            restoreSslSecrets(config, existing.getConfig(), SSL_SECRET_CONFIG_PATHS);
+            requireUnmaskedSslValues(null, null, config);
             restoreMongoConfigUri(config, existing.getConfig());
             dto.setConfig(config);
         }
@@ -805,14 +808,12 @@ public class DataSourceServiceImpl extends DataSourceService{
         return convertToDto(repository.replaceById(query, entity, user), DataSourceConnectionDto.class);
     }
 
-    private DataSourceConnectionDto insertBrowserConnection(DataSourceConnectionDto dto, UserDetail user) {
-        if (repository.existsById(dto.getId())) {
-            throw new BizException("Datasource.NotFound");
-        }
+    private DataSourceConnectionDto insertConnection(DataSourceConnectionDto dto, UserDetail user) {
         requireUnmaskedConnectionCredentials(dto);
         // Insert only: a connection created concurrently must not be overwritten.
-        DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
-        return convertToDto(repository.insert(entity, user), DataSourceConnectionDto.class);
+        DataSourceEntity entity = repository.insert(convertToEntity(DataSourceEntity.class, dto), user);
+        repository.decryptConfig(entity);
+        return convertToDto(entity, DataSourceConnectionDto.class);
     }
 
     private static void requireUnmaskedConnectionCredentials(DataSourceConnectionDto connection) {
@@ -822,7 +823,7 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     private static void requireUnmaskedSslValues(Object key, Object passphrase, Map<?, ?> config) {
         if (SSL_KEY_MASK.equals(key) || SSL_KEY_MASK.equals(passphrase)
-                || (config != null && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path))))) {
+                || hasMaskedSslValue(config)) {
             throw new BizException("Datasource.SslCredentialRequired");
         }
     }
@@ -843,9 +844,12 @@ public class DataSourceServiceImpl extends DataSourceService{
             if (update.get(operator) instanceof Map<?, ?> fields) {
                 Map<?, ?> config = fields.get("config") instanceof Map<?, ?> nested ? nested : null;
                 requireUnmaskedSslValues(fields.get(SSL_KEY_CONFIG_PATH), fields.get(SSL_PASSPHRASE_CONFIG_PATH), config);
-                if (SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(fields.get("config." + path)))) {
-                    throw new BizException("Datasource.SslCredentialRequired");
-                }
+                fields.forEach((key, value) -> {
+                    if (key instanceof String path && path.startsWith("config.")
+                            && ((isSslField(path) && SSL_KEY_MASK.equals(value)) || hasMaskedSslValue(value))) {
+                        throw new BizException("Datasource.SslCredentialRequired");
+                    }
+                });
                 requireUnmaskedMongoUris(fields.get("database_uri"), config);
                 requireUnmaskedMongoUris(fields.get("config.uri"), null);
             }
@@ -854,37 +858,8 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     private static void requireUnmaskedMongoUris(Object databaseUri, Map<?, ?> config) {
         if (isMaskedMongoUri(databaseUri) || (config != null && isMaskedMongoUri(config.get("uri")))) {
-            throw new BizException("Datasource.IllegalUserNameOrPasswd");
+            throw new BizException("Datasource.MongoUriPasswordRequired");
         }
-    }
-
-    private static boolean isMaskedMongoUri(Object value) {
-        if (!(value instanceof String uri)) {
-            return false;
-        }
-        Matcher matcher = MONGO_URI_USER_INFO.matcher(uri);
-        return matcher.find() && isMongoUriPasswordMask(matcher.group(1));
-    }
-
-    private static boolean isMongoUriPasswordMask(String value) {
-        return SSL_KEY_MASK.equals(value) || UriRootConvertUtils.mongoHiddenPwd.equals(value);
-    }
-
-    private static String restoreMaskedMongoUri(String submitted, String stored) {
-        if (submitted == null) {
-            return null;
-        }
-        Matcher submittedPassword = MONGO_URI_USER_INFO.matcher(submitted);
-        if (!submittedPassword.find() || !isMongoUriPasswordMask(submittedPassword.group(1))) {
-            return submitted;
-        }
-        Matcher oldPassword = MONGO_URI_USER_INFO.matcher(StringUtils.defaultString(stored));
-        if (!oldPassword.find() || isMongoUriPasswordMask(oldPassword.group(1))) {
-            throw new BizException("Datasource.IllegalUserNameOrPasswd");
-        }
-
-        return submitted.substring(0, submittedPassword.start(1)) + oldPassword.group(1)
-                + submitted.substring(submittedPassword.end(1));
     }
 
     private static void restoreMongoConfigUri(Map<String, Object> config, Map<String, Object> storedConfig) {
@@ -897,13 +872,11 @@ public class DataSourceServiceImpl extends DataSourceService{
     private static Map<String, Object> copyConfigWithChangedSslMirrors(DataSourceConnectionDto submitted,
                                                                        DataSourceConnectionDto stored) {
         Map<String, Object> config = stored.getConfig();
-        if (config == null || !((config.containsKey(SSL_KEY_CONFIG_PATH)
-                && isExplicitSslMirrorChange(submitted.getSslKey(), stored.getSslKey()))
-                || (config.containsKey(SSL_PASSPHRASE_CONFIG_PATH)
-                && isExplicitSslMirrorChange(submitted.getSslPass(), stored.getSslPass())))) {
+        if (config == null || !(isExplicitSslMirrorChange(submitted.getSslKey(), stored.getSslKey())
+                || isExplicitSslMirrorChange(submitted.getSslPass(), stored.getSslPass()))) {
             return null;
         }
-        Map<String, Object> updated = new LinkedHashMap<>(config);
+        Map<String, Object> updated = restoreSslSecrets(config, config);
         synchronizeSubmittedSslMirrors(updated, submitted, stored);
         return updated;
     }
@@ -916,10 +889,38 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     private static void synchronizeSubmittedSslMirror(Map<String, Object> config, Map<String, Object> storedConfig,
                                                        String path, String submitted, String stored) {
-        if (isExplicitSslMirrorChange(submitted, stored)
-                && (config.containsKey(path) || (storedConfig != null && storedConfig.containsKey(path)))) {
-            config.put(path, submitted);
+        if (isExplicitSslMirrorChange(submitted, stored)) {
+            Map<String, Object> fields = sslMirrorFields(config, storedConfig, path, stored);
+            if (fields != null) {
+                fields.put(path, submitted);
+            }
         }
+    }
+
+    // A nested field mirrors the legacy value only when the stored values agree at a unique path.
+    private static Map<String, Object> sslMirrorFields(Map<String, Object> config, Map<String, Object> storedConfig,
+                                                        String field, String stored) {
+        if (config == null || config.containsKey(field) || (storedConfig != null && storedConfig.containsKey(field))) {
+            return config;
+        }
+        if (storedConfig == null || StringUtils.isBlank(stored)) {
+            return null;
+        }
+        List<Map<String, Object>> matches = new ArrayList<>();
+        findNestedMirrors(config, storedConfig, field, stored, matches);
+        return matches.size() == 1 ? matches.get(0) : null;
+    }
+
+    private static void findNestedMirrors(Map<?, ?> config, Map<?, ?> saved, String field, String stored,
+                                          List<Map<String, Object>> matches) {
+        saved.forEach((name, oldValue) -> {
+            if (oldValue instanceof Map<?, ?> previous && config.get(name) instanceof Map<?, ?> current) {
+                if (stored.equals(previous.get(field))) {
+                    matches.add((Map<String, Object>) current);
+                }
+                findNestedMirrors(current, previous, field, stored, matches);
+            }
+        });
     }
 
     private static boolean isExplicitSslMirrorChange(String submitted, String stored) {
@@ -928,18 +929,19 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     private static void restoreSslMirrors(DataSourceConnectionDto submitted, DataSourceConnectionDto stored) {
         Map<String, Object> config = submitted.getConfig();
-        submitted.setSslKey(restoreSslMirror(config, SSL_KEY_CONFIG_PATH, submitted.getSslKey(), stored.getSslKey()));
-        submitted.setSslPass(restoreSslMirror(config, SSL_PASSPHRASE_CONFIG_PATH, submitted.getSslPass(), stored.getSslPass()));
+        submitted.setSslKey(restoreSslMirror(config, stored.getConfig(), SSL_KEY_CONFIG_PATH,
+                submitted.getSslKey(), stored.getSslKey()));
+        submitted.setSslPass(restoreSslMirror(config, stored.getConfig(), SSL_PASSPHRASE_CONFIG_PATH,
+                submitted.getSslPass(), stored.getSslPass()));
     }
 
-    private static String restoreSslMirror(Map<String, Object> config, String path, String submitted, String stored) {
+    private static String restoreSslMirror(Map<String, Object> config, Map<String, Object> storedConfig,
+                                           String path, String submitted, String stored) {
         if (isExplicitSslMirrorChange(submitted, stored)) {
             return submitted;
         }
-        if (stored != null && config != null && config.containsKey(path)) {
-            return Objects.toString(config.get(path), "");
-        }
-        return stored;
+        Map<String, Object> fields = sslMirrorFields(config, storedConfig, path, stored);
+        return stored != null && fields != null && fields.containsKey(path) ? Objects.toString(fields.get(path), "") : stored;
     }
 
     private void checkUser(UserDetail user, String id) {

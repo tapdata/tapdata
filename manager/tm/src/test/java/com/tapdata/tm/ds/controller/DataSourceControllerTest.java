@@ -64,7 +64,8 @@ class DataSourceControllerTest {
         connection.setSslKey("stored-key");
         connection.setSslPass("stored-passphrase");
         connection.setConfig(new HashMap<>(Map.of("sslKey", "stored-key", "sslCert", "public-cert",
-                "sslPass", "stored-passphrase", "sslKeyPassword", "stored-key-password")));
+                "sslPass", "stored-passphrase", "sslKeyPassword", "stored-key-password",
+                "tls", Map.of("sslKey", "nested-key", "sslCert", "public"))));
         when(userDetail.getAuthType()).thenReturn(AuthType.USERNAME_LOGIN.getValue());
 
         try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
@@ -143,6 +144,7 @@ class DataSourceControllerTest {
                 assertEquals("******", response.getConfig().get("sslPass"));
                 assertEquals("******", response.getConfig().get("sslKeyPassword"));
                 assertEquals("public-cert", response.getConfig().get("sslCert"));
+                assertEquals(Map.of("sslKey", "******", "sslCert", "public"), response.getConfig().get("tls"));
             }
         }
     }

@@ -79,6 +79,14 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 			WebSocketManager.cacheReturnCallback(receive, messageInfo, returnCallback);
 		}
 	}
+
+	// Transport and serialization exceptions can include credential-bearing payloads in their messages.
+	private static Exception deliveryDiagnostic(Exception error) {
+		Exception diagnostic = new Exception(error.getClass().getName());
+		diagnostic.setStackTrace(error.getStackTrace());
+		return diagnostic;
+	}
+
 	public void sendMessage(MessageQueueDto messageDto){
 		if (messageDto == null){
 			throw new BizException("MessageQueue is null");
@@ -89,14 +97,15 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 			try {
 				WebSocketManager.sendMessage(messageDto.getReceiver(), JsonUtil.toJsonUseJackson(messageDto));
 			} catch (Exception e) {
-				log.error("WebSocket handle message failed, messageQueue: {}, errorType: {}", logMessage, e.getClass().getSimpleName());
+				Exception diagnostic = deliveryDiagnostic(e);
+				log.error("WebSocket handle message failed, messageQueue: {}", logMessage, diagnostic);
 				try {
 					WebSocketManager.sendMessage(messageDto.getSender(), WebSocketResult.fail("WebSocket handle message failed"));
 				} catch (IOException notificationFailure) {
-					log.error("WebSocket send failure notification failed, sender: {}, errorType: {}",
-							messageDto.getSender(), notificationFailure.getClass().getSimpleName());
+					log.error("WebSocket send failure notification failed, sender: {}",
+							messageDto.getSender(), deliveryDiagnostic(notificationFailure));
 				}
-				throw new BizException("SystemError", e.getClass().getSimpleName());
+				throw new BizException("SystemError", diagnostic, e.getClass().getSimpleName());
 			}
 		} else if (StringUtils.isNotBlank(messageDto.getReceiver())){
 			log.info("SessionId not found, save message data to db, messageQueue: {}", logMessage);

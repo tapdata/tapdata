@@ -119,6 +119,16 @@ public class ResourceHandlerExportMaskTest {
     }
 
     @Test
+    void maskedExportRemovesNestedCredentialsEvenWithoutDefinition() {
+        DataSourceEntity entity = connectionWithRealUri();
+        entity.getConfig().put("tls", Map.of("sslKey", "nested-key", "sslPass", "nested-pass", "sslCert", "nested-cert"));
+        String json = exportedConnectionJson(entity, true, null);
+        assertFalse(json.contains("nested-key"));
+        assertFalse(json.contains("nested-pass"));
+        assertTrue(json.contains("nested-cert"));
+    }
+
+    @Test
     void masksSslKeyAndKeepsPublicCertificate() {
         String json = exportedConnectionJson(connectionWithRealUri(), true);
         assertFalse(json.contains("\"sslKey\""));
