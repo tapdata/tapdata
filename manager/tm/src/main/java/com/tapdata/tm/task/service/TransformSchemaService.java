@@ -859,6 +859,9 @@ public class TransformSchemaService {
             }
             if (hasFileSource(task.getDag()) || hasFileSource(result.getDag())) {
                 if (StringUtils.isBlank(result.getTransformUuid())) {
+                    if (updateLegacyDag && hasRuntimeDelta(result)) {
+                        publishRuntimeDdl(taskId, user, result);
+                    }
                     return;
                 }
                 if (MapUtils.isNotEmpty(result.getTransformSchema())) {
@@ -939,21 +942,27 @@ public class TransformSchemaService {
         }
     }
 
-    private void persistTransformResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory) {
+    private static boolean hasRuntimeDelta(TransformerWsMessageResult result) {
+        return MapUtils.isEmpty(result.getTransformSchema())
+                && (CollectionUtils.isNotEmpty(result.getBatchInsertMetaDataList())
+                || MapUtils.isNotEmpty(result.getBatchMetadataUpdateMap())
+                || CollectionUtils.isNotEmpty(result.getBatchRemoveMetaDataList()));
+    }
+
+    private void publishRuntimeDdl(ObjectId taskId, UserDetail user, TransformerWsMessageResult result) {
+        fileSchemaRefreshStore.publishRuntimeDdl(taskId, () -> {
+            persistMetadataChanges(user, result, true);
+            // The engine snapshot may predate an edit. Record history against the currently saved DAG.
+            TaskDto current = taskService.checkExistById(taskId, "dag");
+            taskService.updateDag(current, user, true);
+        });
+        ldpService.afterLdpTask(result.getTaskId(), user);
+    }
+
+    private void persistMetadataChanges(UserDetail user, TransformerWsMessageResult result, boolean saveHistory) {
         String taskId = result.getTaskId();
-
-        Map<String, List<Message>> msgMap = result.getTransformSchema();
-        if (MapUtils.isNotEmpty(msgMap)) {
-            log.warn("transformerResult msgMap:" + JSON.toJSONString(msgMap));
-            // add transformer task log
-            List<String> taskIds = Lists.newArrayList();
-            taskIds.addAll(msgMap.keySet());
-
-            taskService.update(new Query(Criteria.where("_id").is(taskIds.get(0))), Update.update("transformDagHash", 0));
-        }
-
-        stampFileModels(result);
-        metadataInstancesService.bulkSave(result.getBatchInsertMetaDataList(), result.getBatchMetadataUpdateMap(), user, saveHistory, result.getTaskId(), result.getTransformUuid());
+        metadataInstancesService.bulkSave(result.getBatchInsertMetaDataList(), result.getBatchMetadataUpdateMap(),
+                user, saveHistory, taskId, result.getTransformUuid());
 
         List<String> batchRemoveMetaDataList = result.getBatchRemoveMetaDataList();
         List<String> newBatchRemoveMetaDataList = new ArrayList<>();
@@ -972,6 +981,22 @@ public class TransformSchemaService {
             Query query = new Query(criteria);
             metadataInstancesService.deleteAll(query, user);
         }
+    }
+
+    private void persistTransformResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory) {
+
+        Map<String, List<Message>> msgMap = result.getTransformSchema();
+        if (MapUtils.isNotEmpty(msgMap)) {
+            log.warn("transformerResult msgMap:" + JSON.toJSONString(msgMap));
+            // add transformer task log
+            List<String> taskIds = Lists.newArrayList();
+            taskIds.addAll(msgMap.keySet());
+
+            taskService.update(new Query(Criteria.where("_id").is(taskIds.get(0))), Update.update("transformDagHash", 0));
+        }
+
+        stampFileModels(result);
+        persistMetadataChanges(user, result, saveHistory);
 
         if (CollectionUtils.isNotEmpty(result.getUpsertItems())) {
             metadataTransformerItemService.bulkUpsert(result.getUpsertItems());

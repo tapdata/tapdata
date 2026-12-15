@@ -5141,8 +5141,7 @@ public class TaskServiceImpl extends TaskService{
             boolean recoveryStarted = false;
             long waitMillis = getStartTransformWaitSeconds() * 1000L;
             long startedAt = System.currentTimeMillis();
-            long leaseEnd = fileTask ? transformSchemaService.ordinaryFileLeaseEnd(taskDto) : 0;
-            TransformWait wait = new TransformWait(startedAt, leaseEnd, waitMillis);
+            TransformWait wait = new TransformWait(startedAt, 0, waitMillis);
             int i = 1;
             while (true) {
                 TaskDto transformedCheck = findByTaskId(taskDto.getId(), "transformed");
@@ -5150,18 +5149,26 @@ public class TaskServiceImpl extends TaskService{
                     run(taskDto, user);
                     return;
                 }
-                long delay = wait.nextDelay(System.currentTimeMillis(), (1L << i) * 1000L);
-                if (delay <= 0) {
+                if (System.currentTimeMillis() >= wait.deadline()) {
                     break;
                 }
-                if (!recoveryStarted && fileTask && transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
-                    recoveryStarted = true;
-                    wait = new TransformWait(System.currentTimeMillis(), 0, waitMillis);
-                    i = 1;
-                    continue;
+                if (!recoveryStarted && fileTask) {
+                    if (transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
+                        recoveryStarted = true;
+                        long latest = startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS;
+                        wait = new TransformWait(Math.min(System.currentTimeMillis(), latest), 0, waitMillis);
+                        i = 1;
+                        continue;
+                    }
+                    // Read the winning autosave's lease only after the first failed recovery claim.
+                    if (i == 1) {
+                        long leaseEnd = transformSchemaService.ordinaryFileLeaseEnd(taskDto);
+                        wait = new TransformWait(startedAt, leaseEnd, waitMillis);
+                    }
                 }
                 try {
-                    Thread.sleep(delay);
+                    long delay = wait.nextDelay(System.currentTimeMillis(), (1L << i) * 1000L);
+                    Thread.sleep(Math.max(0, delay));
                 } catch (InterruptedException e) {
                     throw new BizException("SystemError", "Wait transformed schema timeout");
                 }
@@ -5185,9 +5192,13 @@ public class TaskServiceImpl extends TaskService{
 
     // Budget the existing lease once. Wake at expiry even when exponential backoff would skip it.
     record TransformWait(long startedAt, long leaseEnd, long waitMillis) {
+        long deadline() {
+            long latest = startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS;
+            return Math.min(Math.max(startedAt, leaseEnd), latest) + waitMillis;
+        }
+
         long nextDelay(long now, long backoff) {
-            long expiry = Math.min(leaseEnd, startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS);
-            long next = now < expiry ? expiry : Math.max(startedAt, expiry) + waitMillis;
+            long next = now < leaseEnd ? Math.min(leaseEnd, deadline()) : deadline();
             return Math.min(backoff, next - now);
         }
     }
