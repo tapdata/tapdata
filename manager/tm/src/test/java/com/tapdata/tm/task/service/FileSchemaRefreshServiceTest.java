@@ -120,6 +120,7 @@ class FileSchemaRefreshServiceTest {
 
     @Test
     void exactReadReturnsPublishedModelForThisTaskAndNode() {
+        when(store.expire(operation)).thenReturn(operation);
         operation.setState("SUCCEEDED");
         operation.setTransformId("1796952000450");
         MetadataInstancesDto published = new MetadataInstancesDto();
@@ -134,6 +135,21 @@ class FileSchemaRefreshServiceTest {
         assertThatThrownBy(() -> service.publishedModel(task, "node-b", operation.getId()))
                 .isInstanceOfSatisfying(RefreshRequestException.class,
                         error -> assertThat(error.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND));
+    }
+
+    @Test
+    void readingSnapshotChecksExpiryBeforeReportingUnavailable() {
+        operation.setState("RUNNING");
+        when(store.expire(operation)).thenAnswer(invocation -> {
+            operation.setState("FAILED");
+            operation.setErrorCode("REFRESH_TIMEOUT");
+            return operation;
+        });
+
+        assertThatThrownBy(() -> service.publishedModel(task, "node-a", operation.getId()))
+                .isInstanceOfSatisfying(RefreshRequestException.class,
+                        error -> assertThat(error.getReason()).isEqualTo("REFRESH_MODEL_UNAVAILABLE"));
+        verify(store).expire(operation);
     }
 
     @Test

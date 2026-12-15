@@ -1175,7 +1175,7 @@ public class TaskController extends BaseController {
 
         UserDetail user = getLoginUser();
         if (TransformSchemaService.hasFileSource(dag)) {
-            return success(transformSchemaService.previewFileTask(taskDto, user));
+            return success(transformSchemaService.previewFileTask(taskDto, user, saved == null ? null : saved.getDag()));
         }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
             transformSchemaAsyncService.transformSchema(taskDto, user, taskDtoId);

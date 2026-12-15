@@ -99,6 +99,9 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
                     && !"database".equals(metadataInstancesDto.getMetaType())
                     && metadataInstancesDto.getSource() != null) {
                 String connectionId = metadataInstancesDto.getSource().get_id();
+                if (StringUtils.isBlank(connectionId) && metadataInstancesDto.getSource().getId() != null) {
+                    connectionId = metadataInstancesDto.getSource().getId().toHexString();
+                }
                 if (StringUtils.isNotBlank(connectionId)) {
                     physicalFileModels.put(connectionId + metadataInstancesDto.getName(), metadataInstancesDto);
                 }

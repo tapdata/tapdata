@@ -4,6 +4,7 @@ import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
 import com.tapdata.tm.task.entity.TaskEntity;
 import lombok.Data;
 import org.bson.types.ObjectId;
@@ -86,6 +87,18 @@ public class FileSchemaRefreshStore {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    void recordLegacyInput(ObjectId taskId, TableNode node) {
+        Criteria model = where("nodeId").is(node.getId());
+        if (node.getConnectionId() != null && node.getTableName() != null) {
+            model = new Criteria().orOperator(model, where("nodeId").is(null)
+                    .and("original_name").is(node.transformTableName(node.getTableName()))
+                    .and("source._id").is(node.getConnectionId()));
+        }
+        mongo.updateMulti(Query.query(new Criteria().andOperator(
+                        where("taskId").is(taskId.toHexString()).and("fileModelInputFingerprint").is(null), model)),
+                Update.update("fileModelInputFingerprint", inputFingerprint(node)), MetadataInstancesEntity.class);
     }
 
     public boolean begin(Operation operation, String transformId, MetadataInstancesDto model) {

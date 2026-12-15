@@ -14,6 +14,7 @@ import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
+import com.tapdata.tm.commons.task.dto.Message;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
@@ -120,7 +121,7 @@ class TransformSchemaServiceTest {
     @Nested
     class FilePreviewTest {
         @ParameterizedTest
-        @ValueSource(strings = {"detached", "stale", "missing-version", "matching-version"})
+        @ValueSource(strings = {"detached", "stale", "missing-version", "matching-version", "error"})
         void filePreviewDeductsSubmittedDagWithoutPublishing(String scenario) {
             TaskDto draft = new TaskDto();
             DAG dag = mock(DAG.class);
@@ -140,9 +141,16 @@ class TransformSchemaServiceTest {
             when(dag.getSourceNodes()).thenReturn(List.of(source));
             FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
             ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
-            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, user);
-
-            transformSchemaService.previewFileTask(draft, user);
+            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, user, null);
+            if ("error".equals(scenario)) {
+                when(dag.transformSchema(isNull(), any(), any())).thenReturn(
+                        Map.of("node", List.of(new Message("error", "bad config", null, null))));
+                ResponseStatusException error = Assertions.assertThrows(ResponseStatusException.class,
+                        () -> transformSchemaService.previewFileTask(draft, user, null));
+                Assertions.assertEquals("FILE_SCHEMA_PREVIEW_FAILED", error.getReason());
+            } else {
+                transformSchemaService.previewFileTask(draft, user, null);
+            }
 
             verify(dag).transformSchema(isNull(), any(), any());
             verifyNoInteractions(store, taskService);
@@ -152,8 +160,9 @@ class TransformSchemaServiceTest {
 
     @Nested
     class getTransformParamTest {
-        @Test
-        void preservesPersistedFileFieldsAndOnlyFallsBackToPublishedOutput() {
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void preservesPersistedFileFieldsAndOnlyFallsBackToPublishedOutput(boolean hasFingerprint) {
             TaskDto task = new TaskDto();
             task.setId(new ObjectId());
             DAG dag = mock(DAG.class);
@@ -173,7 +182,9 @@ class TransformSchemaServiceTest {
             MetadataInstancesDto savedModel = new MetadataInstancesDto();
             savedModel.setTaskId(task.getId().toHexString());
             savedModel.setNodeId(savedNode.getId());
-            savedModel.setFileModelInputFingerprint(FileSchemaRefreshStore.inputFingerprint(savedNode));
+            if (hasFingerprint) {
+                savedModel.setFileModelInputFingerprint(FileSchemaRefreshStore.inputFingerprint(savedNode));
+            }
             MetadataInstancesDto staleModel = new MetadataInstancesDto();
             staleModel.setTaskId(task.getId().toHexString());
             staleModel.setNodeId(edited.getId());
