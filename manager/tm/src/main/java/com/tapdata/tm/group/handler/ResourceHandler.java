@@ -35,6 +35,9 @@ import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFI
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslConfig;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.hasMaskedSslValue;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.withoutSslPlaceholders;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.isMaskedMongoUri;
 
 /**
  * 资源处理器接口
@@ -1304,6 +1307,8 @@ public interface ResourceHandler {
         if (incoming == null || existing == null) {
             return preserved;
         }
+        boolean maskedConfigUri = incoming.getConfig() != null && isMaskedMongoUri(incoming.getConfig().get("uri"));
+        discardImportedPlaceholders(incoming, maskedConfigUri);
         // 顶层镜像与 config 同等对待：导出把两处一起抹了，导入就得把两处一起补回来，
         // 否则 ES-2b 只是把「凭据被抹空」从 config 挪到了顶层
         restoreMirroredField("database_host", incoming.getDatabase_host(), existing.getDatabase_host(),
@@ -1341,7 +1346,11 @@ public interface ResourceHandler {
             return true;
         });
         incoming.setConfig(config);
-        for (String path : getMaskedConfigPaths(definition)) {
+        Set<String> paths = getMaskedConfigPaths(definition);
+        if (maskedConfigUri) {
+            paths.add("uri");
+        }
+        for (String path : paths) {
             if (isPresent(getNestedValue(config, path))) {
                 continue;
             }
@@ -1357,6 +1366,26 @@ public interface ResourceHandler {
         return preserved;
     }
 
+    private static void discardImportedPlaceholders(DataSourceConnectionDto incoming, boolean maskedConfigUri) {
+        if (SSL_KEY_MASK.equals(incoming.getSslKey())) {
+            incoming.setSslKey(null);
+        }
+        if (SSL_KEY_MASK.equals(incoming.getSslPass())) {
+            incoming.setSslPass(null);
+        }
+        if (isMaskedMongoUri(incoming.getDatabase_uri())) {
+            incoming.setDatabase_uri(null);
+        }
+        Map<String, Object> config = incoming.getConfig();
+        if (config != null && (hasMaskedSslValue(config) || maskedConfigUri)) {
+            Map<String, Object> cleaned = withoutSslPlaceholders(config);
+            if (maskedConfigUri) {
+                cleaned.remove("uri");
+            }
+            incoming.setConfig(cleaned);
+        }
+    }
+
     private static void restoreSslMirror(String path, Map<String, Object> config, String incoming, String existing,
             java.util.function.Consumer<String> setter, List<String> preserved) {
         Object submitted = config == null ? null : config.get(path);
@@ -1367,11 +1396,8 @@ public interface ResourceHandler {
             }
             Set<String> nested = new HashSet<>();
             collectSslValues(config, path, nested);
-            if (!nested.isEmpty()) {
-                // Independent endpoints can have different credentials. Avoid selecting one arbitrarily.
-                if (nested.size() == 1) {
-                    setter.accept(nested.iterator().next());
-                }
+            if (nested.size() == 1) {
+                setter.accept(nested.iterator().next());
                 return;
             }
         }

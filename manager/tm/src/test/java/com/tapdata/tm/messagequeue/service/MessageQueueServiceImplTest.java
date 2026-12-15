@@ -4,6 +4,8 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.commons.websocket.MessageInfo;
+import com.tapdata.tm.commons.websocket.ReturnCallback;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
@@ -12,6 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.slf4j.LoggerFactory;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
 import java.util.Map;
@@ -31,6 +34,22 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 
 class MessageQueueServiceImplTest {
+    @Test
+    void callbackReceivesOnlyTheDeliveryErrorType() {
+        MessageQueueServiceImpl service = new MessageQueueServiceImpl(mock(MessageQueueRepository.class));
+        MessageInfo message = mock(MessageInfo.class);
+        ReturnCallback<?> callback = mock(ReturnCallback.class);
+        try (MockedStatic<WebSocketManager> sockets = mockStatic(WebSocketManager.class)) {
+            sockets.when(() -> WebSocketManager.containsSession("agent")).thenReturn(true);
+            sockets.when(() -> WebSocketManager.sendMessage("agent", message, callback))
+                    .thenThrow(new IllegalStateException("synthetic-payload"));
+
+            ReflectionTestUtils.invokeMethod(service, "sendMessage", "agent", message, callback);
+
+            verify(callback).error("PushMessageFailed", "IllegalStateException");
+        }
+    }
+
     @Test
     void formatsDeliveryFailureWithOnlyTheSafeExceptionType() {
         MessageQueueServiceImpl service = new MessageQueueServiceImpl(mock(MessageQueueRepository.class));
