@@ -302,6 +302,29 @@ class ExternalStorageCacheServiceTest {
     }
 
     @Test
+    void rejectsConfigurationFromBeforeSharedKeyRevision() {
+        SharedHazelcast hazelcast = new SharedHazelcast();
+        String cacheName = "stale-config";
+        DataFlowCacheConfig oldConfig = config(cacheName, "oldPk");
+        var oldNode = new com.tapdata.tm.commons.dag.nodes.CacheNode();
+        oldNode.setCacheKeyRevision("old");
+        oldConfig.setCacheNode(oldNode);
+        var remote = new AtomicReference<>(oldConfig);
+        var service = new TestService(hazelcast.instance, remote, new java.util.ArrayList<>());
+        service.registerCache(oldConfig);
+        hazelcast.instance.<String, String>getMap(CacheUtil.CACHE_NAME_PREFIX + "generation")
+                .put(cacheName, "key-revision:new");
+
+        assertNull(service.getConfig(cacheName));
+        DataFlowCacheConfig newConfig = config(cacheName, "newPk");
+        var newNode = new com.tapdata.tm.commons.dag.nodes.CacheNode();
+        newNode.setCacheKeyRevision("new");
+        newConfig.setCacheNode(newNode);
+        remote.set(newConfig);
+        assertSame(newConfig, service.getConfig(cacheName));
+    }
+
+    @Test
     void productionExternalStoreUsesNewPrimaryKeyAfterSameNameRegistration() throws Throwable {
         SharedHazelcast hazelcast = new SharedHazelcast();
         String cacheName = "external-same-name-reregister";

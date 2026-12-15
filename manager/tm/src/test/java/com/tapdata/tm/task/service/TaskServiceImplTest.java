@@ -2238,6 +2238,20 @@ class TaskServiceImplTest {
             verify(taskService).update(any(Query.class),any(Update.class));
         }
     }
+    @Test
+    void genericReplaceRejectsIncomingSharedCacheDag() {
+        var dto = new TaskDto();
+        DAG dag = mock(DAG.class);
+        CacheNode node = new CacheNode();
+        node.setCacheKeyRevision("client-revision");
+        when(dag.getNodes()).thenReturn(List.of(node));
+        dto.setDag(dag);
+        doCallRealMethod().when(taskService).replaceOrInsert(dto, user);
+
+        assertThrows(BizException.class, () -> taskService.replaceOrInsert(dto, user));
+        verifyNoInteractions(repository);
+    }
+
     @Nested
     class CopyTest{
         private ObjectId id;
@@ -2292,6 +2306,7 @@ class TaskServiceImplTest {
                 assertEquals("live-cache - Copy", cacheNode.getCacheName());
                 assertNull(cacheNode.getCacheKeyRevision());
                 verify(taskDto).setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+                verify(taskDto).setResetShareCacheTimestamps(true);
             }
         }
     }

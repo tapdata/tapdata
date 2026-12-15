@@ -1013,6 +1013,83 @@ public class TaskServiceImpl extends TaskService{
     }
 
 
+    @Override
+    public TaskDto replaceOrInsert(TaskDto task, UserDetail user) {
+        Query query = Query.query(Criteria.where("_id").is(task.getId()));
+        rejectGenericShareCacheDagWrite(task, query, user);
+        return super.replaceOrInsert(task, user);
+    }
+
+    @Override
+    public TaskDto upsertByWhere(Where where, TaskDto task, UserDetail user) {
+        if (task.getDag() != null) {
+            rejectGenericShareCacheDagWrite(task, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.upsertByWhere(where, task, user);
+    }
+
+    @Override
+    public long updateByWhere(Where where, TaskDto task, UserDetail user) {
+        if (task.getDag() != null) {
+            rejectGenericShareCacheDagWrite(task, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.updateByWhere(where, task, user);
+    }
+
+    @Override
+    public long updateByWhere(Where where, Document update, UserDetail user) {
+        boolean editsDag = false;
+        for (Map.Entry<String, Object> operator : update.entrySet()) {
+            if (!(operator.getValue() instanceof Document fields)) continue;
+            for (Map.Entry<String, Object> field : fields.entrySet()) {
+                String path = field.getKey();
+                Object value = field.getValue();
+                if ("$set".equals(operator.getKey()) && "dag.nodes.$.needCreateIndex".equals(path)
+                        && value instanceof List<?> indexes && indexes.stream().allMatch(String.class::isInstance)) {
+                    continue;
+                }
+                if (isDagPath(path) || ("$rename".equals(operator.getKey())
+                        && value instanceof String destination && isDagPath(destination))) {
+                    editsDag = true;
+                    if (path.endsWith(".cacheKeyRevision") || containsRawCacheNode(value)
+                            || (path.endsWith(".catalog") && "memCache".equals(value))) {
+                        throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+                    }
+                }
+            }
+        }
+        if (editsDag) {
+            rejectGenericShareCacheDagWrite(null, repository.filterToQuery(new Filter(where)), user);
+        }
+        return super.updateByWhere(where, update, user);
+    }
+
+    private static boolean isDagPath(String path) {
+        return "dag".equals(path) || path.startsWith("dag.");
+    }
+
+    private static boolean containsRawCacheNode(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            return "memCache".equals(map.get(CATALOG)) || map.values().stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
+        }
+        if (value instanceof Collection<?> values) {
+            return values.stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
+        }
+        return false;
+    }
+
+    private void rejectGenericShareCacheDagWrite(TaskDto incoming, Query query, UserDetail user) {
+        boolean incomingCache = incoming != null && incoming.getDag() != null
+                && CollectionUtils.isNotEmpty(incoming.getDag().getNodes())
+                && incoming.getDag().getNodes().stream().anyMatch(CacheNode.class::isInstance);
+        var cacheFilter = Criteria.where(DAG_NODES).elemMatch(Criteria.where(CATALOG).is("memCache")).getCriteriaObject();
+        Query existingCache = new org.springframework.data.mongodb.core.query.BasicQuery(
+                new Document("$and", List.of(query.getQueryObject(), cacheFilter)));
+        if (incomingCache || repository.count(existingCache, user) > 0) {
+            throw new BizException("Task.ShareCacheUseDedicatedUpdate");
+        }
+    }
+
     private static void clearIncomingCacheKeyRevisions(TaskDto task) {
         DAG dag = task.getDag();
         if (dag != null && CollectionUtils.isNotEmpty(dag.getNodes())) {
@@ -1087,6 +1164,9 @@ public class TaskServiceImpl extends TaskService{
         attrs.remove(SYNC_PROGRESS);
         attrs.remove("SNAPSHOT_ORDER_LIST");
         attrs.remove(EDGE_MILESTONES);
+        attrs.remove("milestone");
+        attrs.remove("nodeMilestones");
+        AutoInspectUtil.removeProgress(attrs);
         attrs.remove(HeartbeatWatchdog.CONFIG);
         attrs.remove(HeartbeatWatchdog.HEALTH);
         attrs.remove(HeartbeatWatchdog.RECOVERY);
@@ -1130,6 +1210,7 @@ public class TaskServiceImpl extends TaskService{
             }
         }
         if (hasCache) {
+            task.setResetShareCacheTimestamps(true);
             task.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
             clearShareCacheProgress(task);
             task.setSnapshotDoneAt(null);
