@@ -90,10 +90,15 @@ public class MetadataInstancesController extends BaseController {
         MetadataInstancesDto response = BeanUtil.copyProperties(metadata, MetadataInstancesDto.class);
         response.setHistories(withoutSourceCredentials(metadata.getHistories(), user));
         response.setCollections(withoutSourceCredentials(metadata.getCollections(), user));
-        if (metadata.getSource() == null) {
-            return response;
+        response.setSource(withoutSourceCredentials(metadata.getSource()));
+        return response;
+    }
+
+    private static SourceDto withoutSourceCredentials(SourceDto original) {
+        if (original == null) {
+            return null;
         }
-        SourceDto source = BeanUtil.copyProperties(metadata.getSource(), SourceDto.class);
+        SourceDto source = BeanUtil.copyProperties(original, SourceDto.class);
         source.setSslKey(null);
         source.setSslPass(null);
         source.setDatabase_password(null);
@@ -105,8 +110,7 @@ public class MetadataInstancesController extends BaseController {
         source.setConnectionUrl(null);
         source.setUrl_info(null);
         source.setEditorData(null);
-        response.setSource(source);
-        return response;
+        return source;
     }
 
     private static List<MetadataInstancesDto> withoutSourceCredentials(List<MetadataInstancesDto> metadata, UserDetail user) {
@@ -371,7 +375,15 @@ public class MetadataInstancesController extends BaseController {
     @GetMapping("findTablesById/{id}")
     public ResponseMessage<TableListVo> findTablesById(@PathVariable("id") String id,
                                                        @RequestParam(value = "fields", required = false) String fieldsJson) {
-        return success(metadataInstancesService.findTablesById(id));
+        UserDetail user = getLoginUser();
+        TableListVo tables = metadataInstancesService.findTablesById(id);
+        if (tables == null || isAccessCodeSession(user)) {
+            return success(tables);
+        }
+        TableListVo response = BeanUtil.copyProperties(tables, TableListVo.class);
+        response.setSource(withoutSourceCredentials(tables.getSource()));
+        response.setHistories(withoutSourceCredentials(tables.getHistories(), user));
+        return success(response);
     }
 
     /**
