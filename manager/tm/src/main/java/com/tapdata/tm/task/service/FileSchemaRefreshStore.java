@@ -6,7 +6,6 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.task.entity.TaskEntity;
 import lombok.Data;
-import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.domain.Sort;
@@ -124,7 +123,7 @@ public class FileSchemaRefreshStore {
         return Boolean.TRUE.equals(transaction.execute(status -> {
             Query query = Query.query(new Criteria().andOperator(version, olderTransform(transformId)));
             query.fields().include(FENCE);
-            Document row = mongo.findOne(query, Document.class, mongo.getCollectionName(TaskEntity.class));
+            var row = mongo.findOne(query, org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
             if (row == null) {
                 return false;
             }
