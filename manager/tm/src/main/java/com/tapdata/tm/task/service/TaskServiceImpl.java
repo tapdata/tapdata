@@ -6451,25 +6451,22 @@ public class TaskServiceImpl extends TaskService{
             wait2ConnectionsLoadFinished(taskId, MongoUtils.toObjectId(connId), beginTime, timeout, userDetail);
         }
 
-        boolean clearTaskModels = isRefreshTaskSchema;
-        Runnable clearOldModels = () -> {
-            if (clearTaskModels) {
-                metadataInstancesService.deleteTaskMetadata(taskId, userDetail);
-            } else {
-                for (String nodeId : nodeIdList) {
-                    metadataInstancesService.deleteLogicModel(taskId, nodeId);
-                }
-            }
-        };
         if (hasFileSource) {
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, () -> {
-                markRunning.run();
-                clearOldModels.run();
-            });
-        } else {
-            clearOldModels.run();
-            transformSchemaService.transformSchema(taskDto, userDetail);
+            Set<String> reloadedNodes = isRefreshTaskSchema
+                    ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
+                    : nodeIdList;
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning);
+            return;
         }
+
+        if (isRefreshTaskSchema) {
+            metadataInstancesService.deleteTaskMetadata(taskId, userDetail);
+        } else {
+            for (String nodeId : nodeIdList) {
+                metadataInstancesService.deleteLogicModel(taskId, nodeId);
+            }
+        }
+        transformSchemaService.transformSchema(taskDto, userDetail);
     }
     @Override
     public void wait2ConnectionsLoadFinished(String taskId, ObjectId connId, long beginTime, int timeout, UserDetail userDetail) {

@@ -118,7 +118,9 @@ public class FileSchemaRefreshStore {
             }
             if (mongo.updateFirst(Query.query(new Criteria().andOperator(
                             where("_id").is(operation.getTaskId()).and("editVersion").is(operation.getEditVersion()),
-                            olderTransform(transformId), inactiveFence(now))),
+                            olderTransform(transformId), inactiveFence(now),
+                            new Criteria().norOperator(where(ORDINARY_EDIT_VERSION).is(operation.getEditVersion())
+                                    .and("transformed").is(false)))),
                     new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
                             .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION),
                     TaskEntity.class).getMatchedCount() != 1) {
@@ -173,8 +175,14 @@ public class FileSchemaRefreshStore {
                 return false;
             }
             publication.run();
+            finishOrdinaryTransform(taskId, transformId);
             return true;
         }));
+    }
+
+    void finishOrdinaryTransform(ObjectId taskId, String transformId) {
+        mongo.updateFirst(Query.query(where("_id").is(taskId).and(TRANSFORM_ID).is(transformId)),
+                new Update().unset(ORDINARY_EDIT_VERSION), TaskEntity.class);
     }
 
     public boolean publish(Operation operation, Supplier<MetadataInstancesDto> publication) {

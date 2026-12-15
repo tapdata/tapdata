@@ -94,29 +94,29 @@ class TransformSchemaServiceTest {
         FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
         Runnable clearModels = mock(Runnable.class);
-        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, clearModels);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), clearModels);
 
         ResponseStatusException error = Assertions.assertThrows(ResponseStatusException.class,
-                () -> transformSchemaService.transformReloadedFileSchema(task, user, clearModels));
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), clearModels));
 
         Assertions.assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
         verifyNoInteractions(clearModels);
     }
 
     @Test
-    void expiredRefreshThatCannotStartReportsTimeoutInsteadOfSuperseded() {
+    void waitingRefreshDoesNotLoadModelsBeforeAcquiringTheTaskFence() {
         TaskDto task = new TaskDto();
         task.setId(new ObjectId());
         task.setDag(mock(DAG.class));
         FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
         FileSchemaRefreshStore.Operation operation = new FileSchemaRefreshStore.Operation();
-        operation.setDeadline(new Date(0));
         doCallRealMethod().when(transformSchemaService).transformRefreshedFileModel(task, operation, user);
 
-        transformSchemaService.transformRefreshedFileModel(task, operation, user);
+        Assertions.assertFalse(transformSchemaService.transformRefreshedFileModel(task, operation, user));
 
-        verify(store).stopDiscovery(operation, "FAILED", "REFRESH_TIMEOUT");
+        verify(store).begin(eq(operation), anyString(), isNull());
+        verifyNoInteractions(metadataInstancesService, taskService);
         verify(transformSchemaService, never()).sendTransformer(any(), any());
     }
 
@@ -808,6 +808,31 @@ class TransformSchemaServiceTest {
             doCallRealMethod().when(transformSchemaService).transformerResult(user, result, saveHistory);
             transformSchemaService.transformerResult(user, result, saveHistory);
             verify(ldpService, new Times(1)).afterLdpTask(anyString(), any(UserDetail.class));
+        }
+
+        @Test
+        void failedFileReloadCallbackReleasesTheOrdinaryClaimWithoutPublishingModels() {
+            ObjectId taskId = new ObjectId();
+            DAG dag = mock(DAG.class);
+            TableNode source = new TableNode();
+            source.setDatabaseType("csv");
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            TaskDto task = new TaskDto();
+            task.setDag(dag);
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            when(taskService.checkExistById(taskId, "transformUuid", "dag")).thenReturn(task);
+            when(result.getTaskId()).thenReturn(taskId.toHexString());
+            when(result.getTransformUuid()).thenReturn("1002");
+            when(result.getTransformSchema()).thenReturn(Map.of(taskId.toHexString(),
+                    List.of(new Message("error", "file reload failed", null, null))));
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, result, false);
+
+            transformSchemaService.transformerResult(user, result, false);
+
+            verify(store).finishOrdinaryTransform(taskId, "1002");
+            verifyNoMoreInteractions(store);
+            verifyNoInteractions(metadataInstancesService, ldpService);
         }
 
         @Test
