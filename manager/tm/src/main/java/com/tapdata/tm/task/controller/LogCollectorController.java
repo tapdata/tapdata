@@ -54,6 +54,8 @@ public class LogCollectorController extends BaseController {
     private LogCollectorService logCollectorService;
     private LogCollectorExtendService logCollectorExtendService;
     private TaskService taskService;
+    @Autowired(required = false)
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
     @lombok.Setter(lombok.AccessLevel.NONE)
     @Autowired(required = false)
     private com.tapdata.tm.throttle.service.TaskThrottleTelemetryAndRankingService taskThrottleTelemetryAndRankingService;
@@ -194,6 +196,9 @@ public class LogCollectorController extends BaseController {
                     return logCollectorService.findByConnectionName(taskName, connectionName, userDetail, taskFilter.getSkip(), taskFilter.getLimit(), taskFilter.getSort());
                 }
         );
+        if (page != null && objectAccessGuard != null && StringUtils.isBlank(connectionName)) {
+            page.setNodeTotal(objectAccessGuard.countNodeTasksIfAuthorized(userDetail, taskWhere, "logCollector", null));
+        }
         return success(page);
     }
 
@@ -281,6 +286,12 @@ public class LogCollectorController extends BaseController {
                                                                           @RequestParam String type,
                                                                           @RequestParam(defaultValue = "1") Integer page,
                                                                           @RequestParam(defaultValue = "20") Integer size) {
+        UserDetail userDetail = getLoginUser();
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireTaskView(userDetail, taskId);
+        } else {
+            dataPermissionCheckOfId(userDetail, taskId, DataPermissionActionEnums.View, () -> Boolean.TRUE);
+        }
         return success(logCollectorExtendService.getRelationTask(taskId, type, page, size));
     }
 

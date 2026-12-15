@@ -1,5 +1,6 @@
 package com.tapdata.tm.base.dto;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.*;
 
 import java.util.ArrayList;
@@ -15,12 +16,24 @@ import java.util.Optional;
 @Setter
 @EqualsAndHashCode
 @ToString
-@AllArgsConstructor
 @NoArgsConstructor
 public class Page<T>{
 
     protected long total;
     protected List<T> items;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    protected Long nodeTotal;
+
+    public Page(long total, List<T> items) {
+        this.total = total;
+        this.items = items;
+    }
+
+    public Page(long total, List<T> items, Long nodeTotal) {
+        this.total = total;
+        this.items = items;
+        this.nodeTotal = nodeTotal;
+    }
 
     public static <T> Page<T> page(List<T> list, Number total) {
         Page<T> page = new Page<>();

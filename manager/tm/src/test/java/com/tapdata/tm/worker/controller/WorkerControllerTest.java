@@ -1,9 +1,12 @@
 package com.tapdata.tm.worker.controller;
 
 import com.tapdata.manager.common.utils.JsonUtil;
+import com.tapdata.tm.Permission.service.PermissionService;
 import com.tapdata.tm.Settings.service.SettingsService;
 import com.tapdata.tm.base.dto.Filter;
+import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.base.security.LoginUserResolver;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.userLog.constant.Modular;
@@ -33,6 +36,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 class WorkerControllerTest {
@@ -44,6 +48,9 @@ class WorkerControllerTest {
         void testQueryAllBindWorkerSimple(){
             workerService = mock(WorkerService.class);
             workerController = spy(new WorkerController(workerService,mock(UserLogService.class),mock(SettingsService.class)));
+            UserDetail adminUser = mock(UserDetail.class);
+            when(adminUser.isRoot()).thenReturn(true);
+            doReturn(adminUser).when(workerController).getLoginUser();
             List<Worker> workers = mock(ArrayList.class);
             when(workerService.queryAllBindWorker()).thenReturn(workers);
             ResponseMessage<List<Worker>> actual = workerController.queryAllBindWorker();
@@ -56,6 +63,9 @@ class WorkerControllerTest {
         void testUnbindByProcessId(){
             workerService = mock(WorkerService.class);
             workerController = spy(new WorkerController(workerService,mock(UserLogService.class),mock(SettingsService.class)));
+            UserDetail adminUser = mock(UserDetail.class);
+            when(adminUser.isRoot()).thenReturn(true);
+            doReturn(adminUser).when(workerController).getLoginUser();
             String processId ="111";
             when(workerService.unbindByProcessId(processId)).thenReturn(true);
             ResponseMessage<Boolean> actual = workerController.unbindByProcessId(processId);
@@ -106,6 +116,7 @@ class WorkerControllerTest {
        void before(){
            workerService = mock(WorkerService.class);
            mockUserDetail = mock(UserDetail.class);
+           when(mockUserDetail.isRoot()).thenReturn(true);
            workerController = spy(new WorkerController(workerService,userLogService,mock(SettingsService.class)));
            ReflectionTestUtils.setField(workerController, "loginUserResolver", loginUserResolver);
            when(loginUserResolver.resolve(any(HttpServletRequest.class), nullable(String.class))).thenReturn(mockUserDetail);
@@ -223,5 +234,34 @@ class WorkerControllerTest {
         }
 
 
+    }
+
+    @Nested
+    class TestFindApiServerStatusPermission {
+        @Test
+        void allowsApiServerStatusProjectionForApiDeveloper() {
+            workerService = mock(WorkerService.class);
+            SettingsService settingsService = mock(SettingsService.class);
+            when(settingsService.isCloud()).thenReturn(false);
+            PermissionService permissionService = mock(PermissionService.class);
+            when(permissionService.checkCurrentUserHasPermission("v2_data-server-list", "api-dev")).thenReturn(true);
+            workerController = spy(new WorkerController(workerService, mock(UserLogService.class), settingsService));
+            ReflectionTestUtils.setField(workerController, "permissionService", permissionService);
+            UserDetail apiDev = new UserDetail("api-dev", "cust", "api-dev", "pwd", List.of());
+            doReturn(apiDev).when(workerController).getLoginUser();
+            when(workerService.find(any(Filter.class), eq(apiDev))).thenReturn(Page.empty());
+
+            String statusFilter = "{\"where\":{\"worker_type\":\"api-server\"},\"fields\":{\"worker_status\":true},\"limit\":1}";
+            ResponseMessage<Page<WorkerDto>> resp = workerController.find(statusFilter);
+            assertEquals("ok", resp.getCode());
+
+            String fullFieldFilter = "{\"where\":{\"worker_type\":\"api-server\"},\"fields\":{\"worker_status\":true,\"systemInfo\":true}}";
+            BizException ex1 = assertThrows(BizException.class, () -> workerController.find(fullFieldFilter));
+            assertEquals("NotAuthorized", ex1.getErrorCode());
+
+            String connectorFilter = "{\"where\":{\"worker_type\":\"connector\"},\"fields\":{\"worker_status\":true}}";
+            BizException ex2 = assertThrows(BizException.class, () -> workerController.find(connectorFilter));
+            assertEquals("NotAuthorized", ex2.getErrorCode());
+        }
     }
 }

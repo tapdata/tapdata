@@ -38,6 +38,8 @@ public class LogController extends BaseController {
 
     @Autowired
     private LogService logService;
+    @Autowired
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 
     /**
      * Create a new instance of the model and persist it into the data source
@@ -86,6 +88,13 @@ public class LogController extends BaseController {
             response.setContentType("application/json");
             response.getWriter().println("{\"code\": \"MissingParameter\", \"message\": \"dataFlowId can't be empty.\"}");
             return;
+        }
+        com.tapdata.tm.config.security.UserDetail loginUser = getLoginUser();
+        if (loginUser == null || (!loginUser.isRoot() && objectAccessGuard == null)) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        if (objectAccessGuard != null) {
+            objectAccessGuard.requireTaskView(loginUser, dataFlowId);
         }
 
         String date = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(new Date());

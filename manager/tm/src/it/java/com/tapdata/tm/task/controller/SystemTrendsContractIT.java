@@ -10,6 +10,8 @@ import com.tapdata.tm.config.security.LoginUserInterceptor;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.chart.ChartViewService;
 import com.tapdata.tm.task.service.dashboard.TaskDashboardService;
@@ -77,6 +79,10 @@ class SystemTrendsContractIT {
         ReflectionTestUtils.setField(resolver, "productComponent", productComponent);
 
         dashboardService = new TaskDashboardService();
+        ModuleAccess moduleAccess = mock(ModuleAccess.class);
+        when(moduleAccess.allowed(any(), org.mockito.ArgumentMatchers.eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(true);
+        when(moduleAccess.allData(any(), org.mockito.ArgumentMatchers.eq(DataPermissionEnumsName.V2_DASHBOARD))).thenReturn(false);
+        ReflectionTestUtils.setField(dashboardService, "moduleAccess", moduleAccess);
         ReflectionTestUtils.setField(dashboardService, "clock", Clock.fixed(Instant.ofEpochSecond(NOW_SECONDS), ZoneOffset.UTC));
         ReflectionTestUtils.setField(dashboardService, "chartViewService", mock(ChartViewService.class));
         ReflectionTestUtils.setField(dashboardService, "measurementServiceV2", mock(MeasurementServiceV2.class));

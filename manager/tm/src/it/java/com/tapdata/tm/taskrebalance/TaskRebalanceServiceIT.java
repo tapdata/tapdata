@@ -120,6 +120,9 @@ class TaskRebalanceServiceIT {
         context.registerBean(TaskRebalanceService.class, () -> {
             TaskRebalanceService rebalanceService = new TaskRebalanceService(repository, jobs, tasks,
                     workers, mock(UserService.class), settings, lock, context.getBean(TaskRebalanceRuleService.class), context.getBean(AgentGroupService.class));
+            com.tapdata.tm.Permission.service.PermissionService permService = mock(com.tapdata.tm.Permission.service.PermissionService.class);
+            when(permService.checkCurrentUserHasPermission(any(), any())).thenReturn(true);
+            org.springframework.test.util.ReflectionTestUtils.setField(rebalanceService, "permissionService", permService);
             return rebalanceService;
         });
         context.refresh();
