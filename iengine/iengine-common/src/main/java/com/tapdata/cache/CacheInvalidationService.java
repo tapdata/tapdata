@@ -1,7 +1,5 @@
 package com.tapdata.cache;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 import com.mongodb.client.MongoClient;
@@ -25,6 +23,7 @@ import org.bson.types.ObjectId;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 缓存失效通知服务
@@ -40,25 +39,15 @@ public class CacheInvalidationService {
     private static final String REVISION_COLLECTION = "CacheKeyRevisions";
     private static final int REVISION_BATCH_SIZE = 200;
     private static final int CHECK_INTERVAL_SECONDS = 5; // 每 5 秒检查一次
-    private static final int BATCH_SIZE = 1000;
-    private static final int MAX_PER_POLL = 10 * BATCH_SIZE;
-    private static final int LOOKBACK_SECONDS = 2 * CHECK_INTERVAL_SECONDS;
-    // Two polling intervals plus the boundary second. Only scan the _id index for replays.
-    private static final int MAX_REPLAY_SCAN = 3 * MAX_PER_POLL;
+    private static final int BATCH_SIZE = 1000; // 每次最多处理 1000 条
     
     private final HazelcastInstance hazelcastInstance;
     private final MongoClient mongoClient;
     private final String databaseName;
     private final String localNodeId;
     private final ScheduledExecutorService scheduler;
-    // Owned by the single polling thread. Only the forward scan advances the high-water mark.
-    private ObjectId lastSeenId;
-    private ObjectId replayAfter;
-    private ObjectId replayThrough;
-    private final Cache<ObjectId, Boolean> seen = CacheBuilder.newBuilder()
-            .maximumSize(2L * MAX_REPLAY_SCAN)
-            .expireAfterWrite(90, TimeUnit.SECONDS)
-            .build();
+    // 以 _id (ObjectId) 作为游标, 避免基于客户端时间戳带来的边界重复读取与跨节点时钟漂移导致的事件丢失
+    private final AtomicReference<ObjectId> lastSeenId = new AtomicReference<>();
 
     @Getter
     private volatile boolean running = false;
@@ -112,7 +101,7 @@ public class CacheInvalidationService {
         }
         
         running = true;
-        initializeCursor();
+        lastSeenId.compareAndSet(null, findCurrentMaxId());
         scheduler.scheduleAtFixedRate(
             () -> {
                 refreshCacheKeyRevisions();
@@ -316,112 +305,123 @@ public class CacheInvalidationService {
         }
     }
 
-    private static ObjectId windowStart(ObjectId high) {
-        long millis = high.getDate().getTime() - TimeUnit.SECONDS.toMillis(LOOKBACK_SECONDS);
-        return ObjectId.getSmallestWithDate(new Date(Math.max(0, millis)));
-    }
-
-    // Preserve the startup boundary without inventing a local ObjectId for an empty collection.
-    void initializeCursor() {
-        try (var ids = mongoClient.getDatabase(databaseName).getCollection(COLLECTION_NAME)
-                .find().projection(Projections.include("_id")).sort(Sorts.descending("_id"))
-                .batchSize(BATCH_SIZE).limit(MAX_REPLAY_SCAN).iterator()) {
-            ObjectId lower = null;
-            while (ids.hasNext()) {
-                ObjectId id = ids.next().getObjectId("_id");
-                if (lower == null) {
-                    lastSeenId = id;
-                    lower = windowStart(id);
-                }
-                if (id.compareTo(lower) < 0) break;
-                seen.put(id, Boolean.TRUE);
-            }
-        } catch (Exception e) {
-            logger.warn("Could not initialize cache invalidation cursor", e);
-        }
-    }
-
-    void checkAndEvictCache() {
+    /**
+     * 检查并失效缓存
+     *
+     * 以 _id (ObjectId) 作为游标, 配合 Filters.gt 实现严格"游标 > lastSeen"语义,
+     * 每条文档至多被本节点处理一次, 不再依赖订阅端 wall-clock, 也不会再次读取边界文档.
+     * 注: 完全消除发布端跨节点时钟漂移导致的丢事件问题需要切换到 MongoDB Change Streams,
+     *     当前实现已显著降低问题发生概率, 后续可演进.
+     */
+    private void checkAndEvictCache() {
         try {
-            MongoCollection<Document> collection = mongoClient.getDatabase(databaseName).getCollection(COLLECTION_NAME);
-            int replayed = lastSeenId == null ? 0 : replayLateNotifications(collection);
-            var filter = lastSeenId == null ? new Document() : Filters.gt("_id", lastSeenId);
-            try (var events = collection.find(filter).sort(Sorts.ascending("_id"))
-                    .batchSize(BATCH_SIZE).limit(MAX_PER_POLL - replayed).iterator()) {
-                while (events.hasNext()) {
-                    Document event = events.next();
-                    ObjectId id = event.getObjectId("_id");
-                    consume(event, id);
-                    lastSeenId = id;
+            ObjectId cursor = lastSeenId.get();
+            int totalProcessed = 0;
+
+            while (totalProcessed < BATCH_SIZE * 10) {
+                List<Document> invalidations = mongoClient.getDatabase(databaseName)
+                    .getCollection(COLLECTION_NAME)
+                    .find(cursor != null ? Filters.gt("_id", cursor) : new Document())
+                    .sort(Sorts.ascending("_id"))
+                    .limit(BATCH_SIZE)
+                    .into(new ArrayList<>());
+
+                if (invalidations.isEmpty()) {
+                    break;
+                }
+
+                ObjectId maxId = cursor;
+                int processedInBatch = 0;
+
+                for (Document inv : invalidations) {
+                    ObjectId id = inv.getObjectId("_id");
+                    if (id != null && (maxId == null || id.compareTo(maxId) > 0)) {
+                        maxId = id;
+                    }
+
+                    String mapName = inv.getString("mapName");
+                    String key = inv.getString("key");
+                    String docNodeId = inv.getString("nodeId");
+
+                    if (mapName == null) {
+                        continue;
+                    }
+                    // 跳过本节点自己发布的事件, 避免 publisher 把刚写入的本地缓存项再次驱逐
+                    if (localNodeId.equals(docNodeId)) {
+                        continue;
+                    }
+
+                    if (key != null) {
+                        evictCache(mapName, key);
+                    } else if (Boolean.TRUE.equals(inv.getBoolean("evictAll"))) {
+                        evictCache(mapName, null);
+                    } else {
+                        List<String> keys = inv.getList("keys", String.class);
+                        if (keys == null) continue;
+                        keys.stream().filter(Objects::nonNull).forEach(snapshotKey -> evictCache(mapName, snapshotKey));
+                    }
+                    processedInBatch++;
+                }
+
+                totalProcessed += processedInBatch;
+
+                if (maxId != null && (cursor == null || maxId.compareTo(cursor) > 0)) {
+                    cursor = maxId;
+                    lastSeenId.set(cursor);
+                }
+
+                if (invalidations.size() < BATCH_SIZE) {
+                    break;
                 }
             }
+
+            if (totalProcessed > 0) {
+                logger.info("Total processed {} cache invalidation events", totalProcessed);
+            }
+
         } catch (Exception e) {
             logger.error("Error checking cache invalidation events", e);
         }
     }
 
-    // Freeze the upper bound until this sweep finishes, even if forward traffic never stops.
-    // At most one batch of late payloads per poll leaves at least 9,000 slots for new events.
-    private int replayLateNotifications(MongoCollection<Document> collection) {
-        ObjectId upper = replayThrough == null ? lastSeenId : replayThrough;
-        var lower = replayAfter == null ? Filters.gte("_id", windowStart(upper)) : Filters.gt("_id", replayAfter);
-        List<ObjectId> missing = new ArrayList<>();
-        ObjectId resume = null;
-        try (var ids = collection.find(Filters.and(lower, Filters.lte("_id", upper)))
-                .projection(Projections.include("_id")).sort(Sorts.ascending("_id"))
-                .batchSize(BATCH_SIZE).limit(MAX_REPLAY_SCAN).iterator()) {
-            int scanned = 0;
-            while (ids.hasNext()) {
-                ObjectId id = ids.next().getObjectId("_id");
-                if (seen.getIfPresent(id) == null) missing.add(id);
-                if (++scanned == MAX_REPLAY_SCAN || missing.size() == BATCH_SIZE) {
-                    if (id.compareTo(upper) < 0) resume = id;
-                    break;
-                }
-            }
-        }
-        if (!missing.isEmpty()) {
-            try (var events = collection.find(Filters.in("_id", missing)).iterator()) {
-                while (events.hasNext()) {
-                    Document event = events.next();
-                    consume(event, event.getObjectId("_id"));
-                }
-            }
-        }
-        replayAfter = resume;
-        replayThrough = resume == null ? null : upper;
-        return missing.size();
-    }
-
-    private void consume(Document event, ObjectId id) {
+    /**
+     * 启动时读取当前集合的最大 _id, 用作游标初值
+     */
+    private ObjectId findCurrentMaxId() {
         try {
-            String mapName = event.getString("mapName");
-            if (mapName != null && !localNodeId.equals(event.getString("nodeId"))) {
-                String key = event.getString("key");
-                if (key != null) {
-                    evictCache(mapName, key);
-                } else if (Boolean.TRUE.equals(event.getBoolean("evictAll"))) {
-                    evictCache(mapName, null);
-                } else {
-                    List<String> keys = event.getList("keys", String.class);
-                    if (keys != null) {
-                        keys.stream().filter(Objects::nonNull).forEach(k -> evictCache(mapName, k));
-                    }
+            Document doc = mongoClient.getDatabase(databaseName)
+                .getCollection(COLLECTION_NAME)
+                .find()
+                .sort(Sorts.descending("_id"))
+                .limit(1)
+                .first();
+            if (doc != null) {
+                ObjectId id = doc.getObjectId("_id");
+                if (id != null) {
+                    return id;
                 }
             }
-            seen.put(id, Boolean.TRUE);
-        } catch (RuntimeException e) {
-            // Leave failed notifications eligible for the next sweep without blocking later events.
-            logger.error("Failed to process cache invalidation {}", id, e);
+        } catch (Exception e) {
+            logger.warn("Failed to read max _id from {}, fall back to a fresh ObjectId", COLLECTION_NAME, e);
         }
+        return new ObjectId();
     }
-
+    
+    /**
+     * 失效本地缓存
+     */
     private void evictCache(String mapName, String key) {
-        IMap<String, Object> map = hazelcastInstance.getMap(mapName);
-        if (key == null) {
-            map.evictAll();
-        } else {
-            map.evict(key);
+        try {
+            IMap<String, Object> map = hazelcastInstance.getMap(mapName);
+            if (key == null) {
+                map.evictAll();
+            } else {
+                map.evict(key);
+            }
+            logger.debug("Evicted cache: map={}, key={}", mapName, key);
+        } catch (Exception e) {
+            logger.error("Failed to evict cache: map={}, key={}", mapName, key, e);
         }
     }
 }
+

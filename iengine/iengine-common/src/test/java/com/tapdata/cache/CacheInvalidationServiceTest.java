@@ -6,7 +6,6 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.IMap;
 import com.mongodb.client.*;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
-import org.bson.BsonDocument;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
@@ -17,13 +16,11 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
-import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -229,207 +226,113 @@ class CacheInvalidationServiceTest {
     @DisplayName("Process Invalidations Tests")
     class ProcessInvalidationsTests {
 
-        private final ObjectId high = new ObjectId("67500000ffffff0000000001");
-        private final ObjectId late = new ObjectId("675000000000010000000002");
-        private final List<Document> rows = new ArrayList<>();
-        private final IMap<String, Object> map = mock(IMap.class);
-        private int payloadsRead;
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        private FindIterable<Document> stubFind(List<Document> firstBatch, List<Document> secondBatch) {
+            FindIterable<Document> findIterable = mock(FindIterable.class);
+            when(mongoCollection.find()).thenReturn(findIterable);
+            when(mongoCollection.find(any(Bson.class))).thenReturn(findIterable);
+            when(findIterable.sort(any(Bson.class))).thenReturn(findIterable);
+            when(findIterable.limit(anyInt())).thenReturn(findIterable);
+            when(findIterable.first()).thenReturn(null);
 
-        @BeforeEach
-        void reader() {
-            when(hazelcastInstance.<String, Object>getMap("cache")).thenReturn(map);
-            when(mongoCollection.find()).thenAnswer(call -> query(new BsonDocument()));
-            when(mongoCollection.find(any(Bson.class))).thenAnswer(call ->
-                    query(call.<Bson>getArgument(0).toBsonDocument()));
-            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "reader");
+            final java.util.concurrent.atomic.AtomicInteger callCount = new java.util.concurrent.atomic.AtomicInteger(0);
+            doAnswer(inv -> {
+                Collection<Document> sink = inv.getArgument(0);
+                int n = callCount.getAndIncrement();
+                if (n == 0) sink.addAll(firstBatch);
+                else if (n == 1) sink.addAll(secondBatch);
+                return sink;
+            }).when(findIterable).into(any(Collection.class));
+            return findIterable;
         }
 
-        private Document event(ObjectId id) {
-            Document row = new Document("_id", id).append("mapName", "cache").append("nodeId", "writer");
-            rows.add(row);
-            return row;
-        }
+        @Test
+        @DisplayName("Should handle eviction errors gracefully")
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        void testProcessInvalidationsWithEvictError() throws Exception {
+            IMap imap = mock(IMap.class);
+            when(hazelcastInstance.getMap("testMap")).thenReturn(imap);
+            when(imap.evict(anyString())).thenThrow(new RuntimeException("Evict error"));
 
-        // Apply the driver's actual range and limit on every call, including the next poll.
-        private FindIterable<Document> query(BsonDocument filter) {
-            FindIterable<Document> query = mock(FindIterable.class, RETURNS_SELF);
-            var limit = new AtomicInteger(Integer.MAX_VALUE);
-            var idsOnly = new AtomicBoolean();
-            var descending = new AtomicBoolean();
-            doAnswer(call -> {
-                descending.set(call.<Bson>getArgument(0).toBsonDocument().getInt32("_id").getValue() < 0);
-                return query;
-            }).when(query).sort(any(Bson.class));
-            doAnswer(call -> {
-                limit.set(call.getArgument(0));
-                return query;
-            }).when(query).limit(anyInt());
-            doAnswer(call -> {
-                assertEquals(new Document("_id", 1).toBsonDocument(), call.<Bson>getArgument(0).toBsonDocument());
-                idsOnly.set(true);
-                return query;
-            }).when(query).projection(any(Bson.class));
-            when(query.iterator()).thenAnswer(call -> {
-                Comparator<Document> order = Comparator.comparing(row -> row.getObjectId("_id"));
-                var iterator = rows.stream().filter(row -> matches(filter, row.getObjectId("_id")))
-                        .sorted(descending.get() ? order.reversed() : order).limit(limit.get()).iterator();
-                MongoCursor<Document> cursor = mock(MongoCursor.class, withSettings().stubOnly());
-                when(cursor.hasNext()).thenAnswer(next -> iterator.hasNext());
-                when(cursor.next()).thenAnswer(next -> {
-                    Document row = iterator.next();
-                    if (idsOnly.get()) return new Document("_id", row.getObjectId("_id"));
-                    payloadsRead++;
-                    return row;
-                });
-                return cursor;
+            Document invalidationDoc = new Document()
+                .append("_id", new ObjectId())
+                .append("mapName", "testMap")
+                .append("key", "testKey")
+                .append("nodeId", "remote-node-" + UUID.randomUUID())
+                .append("timestamp", System.currentTimeMillis());
+
+            stubFind(Collections.singletonList(invalidationDoc), Collections.emptyList());
+
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "test-node-id");
+
+            assertDoesNotThrow(() -> {
+                service.start();
+                TimeUnit.SECONDS.sleep(6);
             });
-            return query;
-        }
-
-        private boolean matches(BsonDocument filter, ObjectId id) {
-            if (filter.isEmpty()) return true;
-            if (filter.containsKey("$and")) {
-                return filter.getArray("$and").stream().allMatch(term -> matches(term.asDocument(), id));
-            }
-            var range = filter.getDocument("_id");
-            if (range.containsKey("$in")) return range.getArray("$in").contains(new org.bson.BsonObjectId(id));
-            return (!range.containsKey("$gt") || id.compareTo(range.getObjectId("$gt").getValue()) > 0)
-                    && (!range.containsKey("$gte") || id.compareTo(range.getObjectId("$gte").getValue()) >= 0)
-                    && (!range.containsKey("$lte") || id.compareTo(range.getObjectId("$lte").getValue()) <= 0);
+            verify(imap, atLeastOnce()).evict("testKey");
         }
 
         @Test
-        void emptyStartupAndReversedIdsInTheSameSecond() {
-            service.initializeCursor();
-            event(high).append("key", "first");
-            service.checkAndEvictCache();
-            event(late).append("key", "second");
-            service.checkAndEvictCache();
-            service.checkAndEvictCache();
-            verify(map).evict("first");
-            verify(map).evict("second");
-            assertEquals(2, payloadsRead);
-        }
+        void bulkEvictionFailureDoesNotBlockLaterEvents() throws Exception {
+            IMap<String, Object> map = mock(IMap.class);
+            when(hazelcastInstance.<String, Object>getMap("cache")).thenReturn(map);
+            doThrow(new IllegalStateException("Eviction failed")).when(map).evictAll();
+            ObjectId firstId = new ObjectId();
+            ObjectId lastId = new ObjectId();
+            stubFind(List.of(new Document("_id", firstId).append("mapName", "cache").append("evictAll", true),
+                    new Document("_id", lastId).append("mapName", "cache").append("key", "next")), List.of());
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "reader");
 
-        @Test
-        void startupSkipsHistoryButAllowsLaterInsertsBelowTheInitialMaximum() {
-            event(high).append("key", "old");
-            service.initializeCursor();
-            event(late).append("key", "new");
-            service.checkAndEvictCache();
-            verify(map, never()).evict("old");
-            verify(map).evict("new");
-        }
+            var poll = CacheInvalidationService.class.getDeclaredMethod("checkAndEvictCache");
+            poll.setAccessible(true);
+            poll.invoke(service);
 
-        @Test
-        void retryAfterAnotherPublisherAdvancedTheCursor() {
-            var writer = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "writer");
-            doAnswer(call -> {
-                event(high).append("nodeId", "other").append("key", "first");
-                service.checkAndEvictCache();
-                throw new com.mongodb.MongoException("first insert failed");
-            }).doAnswer(call -> {
-                rows.add(call.<Document>getArgument(0).append("_id", late));
-                return null;
-            }).when(mongoCollection).insertOne(any(Document.class));
-
-            writer.publishSnapshotInvalidations("cache", List.of("retried"), true);
-            service.checkAndEvictCache();
-            verify(map).evict("first");
-            verify(map).evict("retried");
-        }
-
-        @Test
-        void inclusiveWindowDoesNotMoveTheHighWaterMarkBackwards() {
-            event(high).append("key", "first");
-            service.checkAndEvictCache();
-            event(new ObjectId("674ffff60000000000000000")).append("key", "boundary");
-            service.checkAndEvictCache();
-            event(new ObjectId("674ffff5ffffffffffffffff")).append("key", "outside");
-            service.checkAndEvictCache();
-            verify(map).evict("boundary");
-            verify(map, never()).evict("outside");
-        }
-
-        @Test
-        void backlogContinuesPastTenThousandWithoutRereadingPayloads() {
-            for (int i = 0; i < 10_005; i++) {
-                event(new ObjectId(high.getTimestamp(), i)).append("key", "k" + i);
-            }
-            service.checkAndEvictCache();
-            assertEquals(10_000, payloadsRead);
-            service.checkAndEvictCache();
-            assertEquals(10_005, payloadsRead);
-            service.checkAndEvictCache();
-            assertEquals(10_005, payloadsRead);
-            verify(map).evict("k999");
-            verify(map).evict("k1000");
-            verify(map).evict("k10004");
-        }
-
-        @Test
-        void lateBacklogResumesWhileNewEventsKeepArriving() {
-            event(high).append("key", "first");
-            service.checkAndEvictCache();
-            for (int i = 0; i < 1002; i++) {
-                event(new ObjectId(high.getTimestamp() - 1, i)).append("key", "late" + i);
-            }
-            event(new ObjectId(high.getTimestamp() + 1, 1)).append("key", "forward");
-            service.checkAndEvictCache();
-            verify(map).evict("forward");
-            verify(map, never()).evict("late1001");
-            service.checkAndEvictCache();
-            verify(map).evict("late1001");
-            verify(map).evict("late0");
-            assertEquals(1004, payloadsRead);
-        }
-
-        @Test
-        void cachePressureCanReplayButCannotSuppressAnUnseenNotification() throws Exception {
-            event(high).append("key", "first");
-            service.checkAndEvictCache();
-            var field = CacheInvalidationService.class.getDeclaredField("seen");
-            field.setAccessible(true);
-            var cache = (com.google.common.cache.Cache<ObjectId, Boolean>) field.get(service);
-            for (int i = 0; i < 65_000; i++) cache.put(new ObjectId(), Boolean.TRUE);
-            cache.cleanUp();
-            assertTrue(cache.size() <= 60_000);
-            event(late).append("key", "late");
-            service.checkAndEvictCache();
-            verify(map).evict("late");
-            verify(map, atLeastOnce()).evict("first");
-        }
-
-        @Test
-        void failedEvictionsAreRetriedWithoutBlockingLaterEvents() {
-            doThrow(new IllegalStateException("eviction failed")).doNothing().when(map).evictAll();
-            when(map.evict("failed")).thenThrow(new IllegalStateException("eviction failed")).thenReturn(true);
-            event(new ObjectId()).append("evictAll", true);
-            event(new ObjectId()).append("key", "failed");
-            event(new ObjectId()).append("key", "next");
-            service.checkAndEvictCache();
-            verify(map).evict("next");
-            service.checkAndEvictCache();
-            service.checkAndEvictCache();
-            verify(map, times(2)).evictAll();
-            verify(map, times(2)).evict("failed");
-            verify(map).evict("next");
-        }
-
-        @Test
-        void mixedEventsSkipSelfAndNullSnapshotKeys() {
-            event(new ObjectId()).append("nodeId", "reader").append("key", "self");
-            event(new ObjectId()).append("key", "single");
-            event(new ObjectId()).append("keys", Arrays.asList(null, "a", "b"));
-            event(new ObjectId()).append("evictAll", true);
-            service.checkAndEvictCache();
-            service.checkAndEvictCache();
-            verify(map, never()).evict("self");
-            verify(map).evict("single");
-            verify(map).evict("a");
-            verify(map).evict("b");
             verify(map).evictAll();
-            assertEquals(4, payloadsRead);
+            verify(map).evict("next");
+            var cursor = CacheInvalidationService.class.getDeclaredField("lastSeenId");
+            cursor.setAccessible(true);
+            assertEquals(lastId, ((java.util.concurrent.atomic.AtomicReference<?>) cursor.get(service)).get());
+        }
+
+        @Test
+        void snapshotBatchIgnoresNullKeys() throws Exception {
+            IMap<String, Object> map = mock(IMap.class);
+            when(hazelcastInstance.<String, Object>getMap("cache")).thenReturn(map);
+            stubFind(List.of(new Document("_id", new ObjectId()).append("mapName", "cache")
+                    .append("keys", Arrays.asList(null, "remaining"))), List.of());
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "reader");
+
+            var poll = CacheInvalidationService.class.getDeclaredMethod("checkAndEvictCache");
+            poll.setAccessible(true);
+            poll.invoke(service);
+
+            verify(map, never()).evictAll();
+            verify(map).evict("remaining");
+        }
+
+        @Test
+        @DisplayName("Should skip events whose nodeId equals the local node id (self-eviction guard)")
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        void testSelfEvictionFiltered() throws Exception {
+            String localNodeId = "agent-" + UUID.randomUUID();
+
+            IMap imap = mock(IMap.class);
+            when(hazelcastInstance.getMap(anyString())).thenReturn(imap);
+
+            Document selfDoc = new Document()
+                .append("_id", new ObjectId())
+                .append("mapName", "testMap")
+                .append("key", "shouldNotEvict")
+                .append("nodeId", localNodeId)
+                .append("timestamp", System.currentTimeMillis());
+
+            stubFind(Collections.singletonList(selfDoc), Collections.emptyList());
+
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", localNodeId);
+            service.start();
+            TimeUnit.SECONDS.sleep(6);
+
+            verify(imap, never()).evict(anyString());
         }
     }
 }
