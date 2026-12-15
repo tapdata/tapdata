@@ -4213,18 +4213,17 @@ class TaskServiceImplTest {
         @Test
         @DisplayName("test updateNode method normal")
         void test(){
-            objectId = mock(ObjectId.class);
-            param = mock(Document.class);
-            Map<String, Object> map = new HashMap<>();
-            map.put("test1","test2");
-            Document set = new Document(map);
-            when(param.get("$set")).thenReturn(set);
-            Set<String> str = new HashSet<>();
-            str.add("test");
+            objectId = new ObjectId();
+            nodeId = "node";
+            param = new Document("$set", new Document("test1", "test2"));
             user = mock(UserDetail.class);
+            ReflectionTestUtils.setField(taskService, "repository", mock(TaskRepository.class));
             doCallRealMethod().when(taskService).updateNode(objectId,nodeId,param,user);
             taskService.updateNode(objectId,nodeId,param,user);
-            verify(taskService).update(any(Query.class),any(Update.class),any(UserDetail.class));
+            var command = ArgumentCaptor.forClass(Update.class);
+            verify(taskService).update(any(Query.class), command.capture(), eq(user));
+            assertEquals(new Document("dag.nodes.$.test1", "test2"), command.getValue().getUpdateObject().get("$set"));
+            assertEquals(new Document("test1", "test2"), param.get("$set"));
         }
     }
     @Nested
@@ -5656,6 +5655,7 @@ class TaskServiceImplTest {
     class UpdateDagTest{
         @Test
         void testUpdateDagNormal(){
+            ReflectionTestUtils.setField(taskService, "repository", mock(TaskRepository.class));
             TaskUpdateDagService taskUpdateDagService = mock(TaskUpdateDagService.class);
             ReflectionTestUtils.setField(taskService,"taskUpdateDagService",taskUpdateDagService);
             boolean saveHistory = false;
