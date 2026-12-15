@@ -36,6 +36,7 @@ import com.tapdata.tm.worker.service.WorkerService;
 import com.tapdata.tm.ws.enums.MessageType;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.math.NumberUtils;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -47,6 +48,7 @@ import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -61,6 +63,7 @@ public class TransformSchemaService {
 
     public static final String TRANSFORM_UUID = "transformUuid";
     public static final String TRANSFORMED = "transformed";
+    private static final AtomicLong LAST_FILE_TRANSFORM_ID = new AtomicLong();
     private final DAGDataService dagDataService;
     private final MetadataInstancesService metadataInstancesService;
     private final TaskService taskService;
@@ -217,7 +220,8 @@ public class TransformSchemaService {
         options.setBatchNum(transformBatchNum);
         if (StringUtils.isBlank(options.getUuid())) {
             //考虑到先后问题，采用毫秒级时间戳更好一点
-            options.setUuid(String.valueOf(System.currentTimeMillis()));
+            options.setUuid(hasFileSource(dag) ? nextFileTransformId(taskDto, System.currentTimeMillis())
+                    : String.valueOf(System.currentTimeMillis()));
         }
         if (CollectionUtils.isNotEmpty(includes)) {
             options.setIncludes(includes);
@@ -579,7 +583,7 @@ public class TransformSchemaService {
     }
 
     public void transformReloadedFileSchema(TaskDto task, UserDetail user, Runnable clearOldModels) {
-        String transformId = String.valueOf(System.currentTimeMillis());
+        String transformId = nextFileTransformId(task, System.currentTimeMillis());
         if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
             throw new FileSchemaRefreshService.RefreshRequestException(
                     HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
@@ -589,6 +593,11 @@ public class TransformSchemaService {
                 task.getDag());
         parameters.getOptions().setUuid(transformId);
         runTransform(task, parameters, true, user);
+    }
+
+    static String nextFileTransformId(TaskDto task, long now) {
+        long minimum = Math.max(now, NumberUtils.toLong(task.getTransformUuid()) + 1);
+        return String.valueOf(LAST_FILE_TRANSFORM_ID.updateAndGet(previous -> Math.max(minimum, previous + 1)));
     }
 
     public List<SchemaTransformerResult> previewFileTask(TaskDto draft, UserDetail user, DAG savedDag) {
@@ -603,7 +612,8 @@ public class TransformSchemaService {
         TransformerWsMessageDto parameters = getTransformParam(draft, user, null, false, null, false, results, savedDag);
         Map<String, List<Message>> errors = draft.getDag().transformSchema(
                 null, new DAGDataServiceImpl(parameters), parameters.getOptions());
-        if (MapUtils.isNotEmpty(errors)) {
+        if (MapUtils.isNotEmpty(errors) || fileSourcesById(draft.getDag()).values().stream()
+                .anyMatch(node -> node.getSchema() == null || CollectionUtils.isEmpty(node.getSchema().getFields()))) {
             throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_SCHEMA_PREVIEW_FAILED");
         }
         return results.values().stream().flatMap(Collection::stream).toList();

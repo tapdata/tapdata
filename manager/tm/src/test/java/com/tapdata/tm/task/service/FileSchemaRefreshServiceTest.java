@@ -1,26 +1,42 @@
 package com.tapdata.tm.task.service;
 
+import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.config.component.ProductComponent;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.task.service.FileSchemaRefreshService.Discovery;
 import com.tapdata.tm.task.service.FileSchemaRefreshService.RefreshRequestException;
 import com.tapdata.tm.task.service.FileSchemaRefreshService.Request;
 import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
+import io.tapdata.entity.utils.InstanceFactory;
+import io.tapdata.modules.api.net.service.EngineMessageExecutionService;
+import io.tapdata.pdk.apis.entity.message.ServiceCaller;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 
 import java.util.Collections;
+import java.util.ArrayDeque;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -29,7 +45,8 @@ class FileSchemaRefreshServiceTest {
     private final FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
     private final TransformSchemaService transforms = mock(TransformSchemaService.class);
     private final TaskService tasks = mock(TaskService.class);
-    private final FileSchemaRefreshService service = new FileSchemaRefreshService(store, transforms, tasks, null, null);
+    private final FileSchemaRefreshService service = new FileSchemaRefreshService(
+            store, transforms, tasks, null, null, null, Runnable::run);
     private final UserDetail user = mock(UserDetail.class);
     private final TaskDto task = new TaskDto();
     private final Operation operation = new Operation();
@@ -44,6 +61,45 @@ class FileSchemaRefreshServiceTest {
         operation.setRequestId("request-a");
         operation.setState("PENDING");
         when(store.find(operation.getId())).thenReturn(operation);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void routesDiscoveryToTheTaskEnginesAndProcessesTheReplyOffTheCallback(boolean alreadyAssigned) {
+        ProductComponent product = mock(ProductComponent.class);
+        AgentGroupService groups = mock(AgentGroupService.class);
+        EngineMessageExecutionService execution = mock(EngineMessageExecutionService.class);
+        var queued = new ArrayDeque<Runnable>();
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, product, null, groups, queued::add);
+        var node = new TableNode();
+        node.setId(operation.getNodeId());
+        node.setTableName("same_model");
+        task.setAccessNodeType(AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER_AGENT_GROUP.name());
+        task.setAgentId(alreadyAssigned ? "engine-a" : null);
+        when(groups.getProcessNodeListWithGroup(task, user)).thenReturn(List.of("engine-a", "engine-b"));
+        when(store.expire(operation)).thenReturn(operation);
+        doAnswer(call -> {
+            ServiceCaller request = call.getArgument(0);
+            if (alreadyAssigned) {
+                assertThat(request.getSubscribeIds()).containsExactly("processId_engine-a");
+            } else {
+                assertThat(request.getOrSubscribeIds()).containsExactly(
+                        Set.of("processId_engine-a"), Set.of("processId_engine-b"));
+            }
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            callback.accept("{", null);
+            return null;
+        }).when(execution).call(any(), any());
+
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            routed.requestDiscovery(operation, task, node, user);
+        }
+
+        verifyNoInteractions(store);
+        assertThat(queued).hasSize(1);
+        queued.remove().run();
+        verify(store).stopDiscovery(operation, "FAILED", "DISCOVERY_FAILED");
     }
 
     @Test
