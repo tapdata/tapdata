@@ -65,7 +65,7 @@ public class MessageQueueServiceImpl extends MessageQueueService{
 			} catch (Exception e) {
 				log.error("Send message to WebSocket client failed, receive {}, errorType {}", receive, e.getClass().getSimpleName());
 				if (returnCallback != null) {
-					returnCallback.error("PushMessageFailed", e.getMessage());
+					returnCallback.error("PushMessageFailed", e.getClass().getSimpleName());
 				}
 			}
 		} else if (StringUtils.isNotBlank(receive)) {

@@ -97,6 +97,42 @@ public class ResourceHandlerImportPreserveTest {
         assertTrue(preserved.isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void preservesMaskedImportFieldsAndReportsTheirPaths(boolean hasDefinition) {
+        DataSourceConnectionDto incoming = connection(Map.of("tls", Map.of("sslKey", "******"),
+                "sslPass", "******", "uri", "mongodb://tap:*********@host/db"));
+        incoming.setSslKey("******");
+        incoming.setSslPass("******");
+        incoming.setDatabase_uri("mongodb://tap:******@host/db");
+        DataSourceConnectionDto existing = connection(Map.of("tls", Map.of("sslKey", "target-key"),
+                "sslPass", "target-pass", "uri", "mongodb://tap:saved@host/db"));
+        existing.setSslKey("target-key");
+        existing.setSslPass("target-pass");
+        existing.setDatabase_uri("mongodb://tap:saved@host/db");
+
+        List<String> preserved = ResourceHandler.restoreMissingSecretsFromExisting(
+                incoming, existing, hasDefinition ? definitionWithUri() : null);
+
+        assertEquals(existing.getConfig(), incoming.getConfig());
+        assertEquals(existing.getSslKey(), incoming.getSslKey());
+        assertEquals(existing.getSslPass(), incoming.getSslPass());
+        assertEquals(existing.getDatabase_uri(), incoming.getDatabase_uri());
+        assertTrue(preserved.containsAll(List.of("tls.sslKey", "sslKey", "sslPass", "uri", "database_uri")));
+    }
+
+    @Test
+    void distinctEndpointCredentialsKeepTheLegacyMirror() {
+        Map<String, Object> endpoints = Map.of("endpoints", List.of(Map.of("sslKey", "first"), Map.of("sslKey", "second")));
+        DataSourceConnectionDto incoming = connection(endpoints);
+        DataSourceConnectionDto existing = connection(Map.of());
+        existing.setSslKey("legacy");
+
+        assertEquals(List.of("sslKey"), ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals("legacy", incoming.getSslKey());
+        assertEquals(endpoints, incoming.getConfig());
+    }
+
     @Test
     void restoresSslKeyMirrorAndReportsTheFieldOnce() {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());

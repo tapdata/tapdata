@@ -13,7 +13,9 @@ import io.tapdata.entity.mapping.DefaultExpressionMatchingMap;
 import io.tapdata.entity.schema.TapTable;
 import com.tapdata.tm.Settings.constant.SettingUtil;
 import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.base.dto.Filter;
 import com.tapdata.tm.base.dto.Where;
+import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
@@ -3113,6 +3115,123 @@ class DataSourceServiceImplTest {
             assertEquals(Map.of("sslKey", expected, "sslCert", "public"), updateDto.getConfig().get("tls"));
             assertEquals(Map.of("sslKey", "independent-key"), updateDto.getConfig().get("other"));
             assertEquals("stored-key", ((Map<?, ?>) oldConnection.getConfig().get("tls")).get("sslKey"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void patchPreservesOmittedTlsBlockAndClearsExplicitNull(boolean clear) {
+            Map<String, Object> tls = Map.of("sslKey", "stored-key", "sslCert", "public", "sslValidate", true);
+            oldConnection.setConfig(Map.of("tls", tls));
+            updateDto.setConfig(new HashMap<>(Map.of("host", "edited")));
+            if (clear) {
+                updateDto.getConfig().put("tls", null);
+            }
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+
+            dataSourceService.updateCheck(user, updateDto);
+
+            assertEquals(clear ? null : tls, updateDto.getConfig().get("tls"));
+            assertEquals("edited", updateDto.getConfig().get("host"));
+            assertEquals(tls, oldConnection.getConfig().get("tls"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void mongoFieldEditsTakePrecedenceOverEchoedMaskedUris(boolean replacePassword) {
+            oldConnection.setDatabase_type("mongodb");
+            oldConnection.setDatabase_uri("mongodb://tap:saved%40value@old-host/db");
+            oldConnection.setConfig(Map.of("uri", oldConnection.getDatabase_uri()));
+            updateDto.setDatabase_type("mongodb");
+            updateDto.setDatabase_uri("mongodb://tap:*********@old-host/db");
+            updateDto.setConfig(Map.of("uri", "mongodb://tap:******@old-host/db"));
+            updateDto.setDatabase_host("new-host:27018");
+            updateDto.setDatabase_name("new-db");
+            updateDto.setDatabase_username("edited");
+            if (replacePassword) {
+                updateDto.setPlain_password("new@value");
+            }
+            doReturn(oldConnection).when(dataSourceService).findById(updateDto.getId(), user);
+            doNothing().when(dataSourceService).generatePasswordTag(updateDto, user);
+
+            dataSourceService.updateCheck(user, updateDto);
+
+            String password = replacePassword ? "new%40value" : "saved%40value";
+            String expected = "mongodb://edited:" + password + "@new-host:27018/new-db";
+            assertEquals(expected, updateDto.getDatabase_uri());
+            assertEquals(expected, updateDto.getConfig().get("uri"));
+            assertEquals("", updateDto.getPlain_password());
+        }
+
+        @Test
+        void accessCodeDtoUpsertResolvesPlaceholdersUsingWhere() {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+            Where where = Where.where("name", "test-connection");
+            updateDto.setConfig(Map.of("host", "edited", "sslKey", "******"));
+            DataSourceEntity stored = new DataSourceEntity();
+            stored.setConfig(Map.of("sslKey", "saved-key"));
+            when(dataSourceRepository.findOne(where, user)).thenReturn(Optional.of(stored));
+            doNothing().when(dataSourceService).beforeSave(updateDto, user);
+            when(dataSourceRepository.filterToQuery(any(Filter.class))).thenReturn(new Query());
+
+            dataSourceService.upsertByWhere(where, updateDto, user);
+
+            ArgumentCaptor<DataSourceEntity> write = ArgumentCaptor.forClass(DataSourceEntity.class);
+            verify(dataSourceRepository).upsert(any(Query.class), write.capture(), eq(user));
+            assertEquals(Map.of("host", "edited", "sslKey", "saved-key"), write.getValue().getConfig());
+        }
+
+        @Test
+        void accessCodeUpdateWithOnlyPlaceholdersIsANoOp() {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+            Where where = Where.where("_id", updateDto.getId().toHexString());
+            Document update = new Document("$set", new Document("config.tls.sslKey", "******"))
+                    .append("$setOnInsert", new Document("sslPass", "******"));
+
+            assertEquals(0, dataSourceService.upsertByWhere(where, update, null, user));
+            verify(dataSourceRepository, never()).update(any(Query.class), any(Update.class), any());
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"dotted", "nested", "insert", "empty"})
+        void accessCodeModuleUpdateOmitsMaskedWritesOnly(String mode) {
+            when(user.getAuthType()).thenReturn(AuthType.ACCESS_CODE.getValue());
+            Where where = Where.where("_id", updateDto.getId().toHexString());
+            Document fields = switch (mode) {
+                case "nested" -> new Document("config", Map.of("tls", Map.of("sslKey", "******", "sslCert", "public")));
+                case "insert" -> new Document("sslPass", "******");
+                default -> new Document("config.tls.sslKey", "******");
+            };
+            if (!"empty".equals(mode)) {
+                fields.put("name", "edited");
+            }
+            String operator = "insert".equals(mode) ? "$setOnInsert" : "$set";
+            Document update = new Document(operator, fields);
+            UserService users = mock(UserService.class);
+            ReflectionTestUtils.setField(dataSourceService, "userService", users);
+            oldConnection.setUserId(new ObjectId().toHexString());
+            when(users.loadUserById(any(ObjectId.class))).thenReturn(user);
+            doReturn(oldConnection).when(dataSourceService).findOne(any(Query.class));
+            when(dataSourceRepository.filterToQuery(any(Filter.class))).thenReturn(new Query());
+            when(dataSourceRepository.update(any(Query.class), any(Update.class), eq(user)))
+                    .thenReturn(UpdateResult.acknowledged(1, 1L, null));
+
+            long count = dataSourceService.refreshModel(where, update, null, user);
+
+            if ("empty".equals(mode)) {
+                assertEquals(0, count);
+                verify(dataSourceRepository, never()).update(any(Query.class), any(Update.class), eq(user));
+                return;
+            }
+            ArgumentCaptor<Update> write = ArgumentCaptor.forClass(Update.class);
+            verify(dataSourceRepository).update(any(Query.class), write.capture(), eq(user));
+            Map<?, ?> saved = (Map<?, ?>) write.getValue().getUpdateObject().get(operator);
+            assertEquals("edited", saved.get("name"));
+            assertFalse(saved.toString().contains("******"));
+            if ("nested".equals(mode)) {
+                assertEquals("public", saved.get("config.tls.sslCert"));
+                assertFalse(saved.containsKey("config"));
+            }
         }
 
         @Test

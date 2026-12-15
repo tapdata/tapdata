@@ -383,7 +383,8 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
-        @CsvSource({"******, both", "*********, both", "nested, both", "******, blankConfig", "*********, noTopPassword"})
+        @CsvSource({"******, both", "*********, both", "nested, both", "******, blankConfig", "*********, noTopPassword",
+                "******, gridfs", "*********, gridfs", "******, agentOnly"})
         void restoresOnlyTheMatchingSecretsForAgentTests(String marker, String source) throws Exception {
             ObjectId id = new ObjectId();
             UserDetail user = mock(UserDetail.class);
@@ -398,7 +399,8 @@ public class TestConnectionHandlerTest {
                 config.put("tls", Map.of("sslKey", "******"));
             }
             Map<String, Object> data = new HashMap<>(Map.of(
-                    "id", id.toHexString(), "database_type", "mongodb", "database_uri", uri,
+                    "id", id.toHexString(), "database_type", "gridfs".equals(source) ? "gridfs" : "mongodb",
+                    "database_uri", uri,
                     "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
             messageInfo.setData(data);
             DataSourceConnectionDto stored = new DataSourceConnectionDto();
@@ -416,7 +418,12 @@ public class TestConnectionHandlerTest {
                 permission.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
                         eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
                         .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
-                handler.handleMessage(new WebSocketContext("session", "browser", id.toHexString(), messageInfo));
+                WebSocketContext request = new WebSocketContext("session", "browser", id.toHexString(), messageInfo);
+                if ("agentOnly".equals(source)) {
+                    handler.handleData("agent", request, user, id);
+                } else {
+                    handler.handleMessage(request);
+                }
             }
             ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
             verify(messageQueueService).sendMessage(message.capture());
