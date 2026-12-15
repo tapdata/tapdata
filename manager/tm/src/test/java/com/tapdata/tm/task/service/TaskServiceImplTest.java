@@ -2248,8 +2248,8 @@ class TaskServiceImplTest {
         dto.setDag(dag);
         doCallRealMethod().when(taskService).replaceOrInsert(dto, user);
 
-        assertThrows(BizException.class, () -> taskService.replaceOrInsert(dto, user));
-        verifyNoInteractions(repository);
+        BizException exception = assertThrows(BizException.class, () -> taskService.replaceOrInsert(dto, user));
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
     }
 
     @Nested
