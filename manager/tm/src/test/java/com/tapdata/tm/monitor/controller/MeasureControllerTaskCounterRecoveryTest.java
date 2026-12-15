@@ -1,13 +1,16 @@
 package com.tapdata.tm.monitor.controller;
 
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.monitor.param.MeasurementQueryParam;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -18,7 +21,10 @@ class MeasureControllerTaskCounterRecoveryTest {
 
     @BeforeEach
     void setUp() {
-        controller = new MeasureController();
+        controller = spy(new MeasureController());
+        UserDetail adminUser = mock(UserDetail.class);
+        when(adminUser.isRoot()).thenReturn(true);
+        doReturn(adminUser).when(controller).getLoginUser();
         service = mock(MeasurementServiceV2.class);
         query = mock(MeasurementQueryParam.class);
         ReflectionTestUtils.setField(controller, "measurementServiceV2", service);

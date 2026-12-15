@@ -94,6 +94,12 @@ class ModuleAccessIT {
         user.setFreeAuth(true);
         assertThat(access.allowed(user, DataPermissionEnumsName.V2_NOTIFICATION_RECORD)).isFalse();
         assertThat(access.allData(user, DataPermissionEnumsName.V2_NOTIFICATION_RECORD)).isFalse();
+
+        // root 管理员在 allowed / require / allowedAny / allData 上保持一致放行
+        UserDetail root = new UserDetail("admin", "customer", "admin", "unused",
+                List.of(new com.tapdata.tm.config.security.SimpleGrantedAuthority("ADMIN")));
+        assertThat(access.allowed(root, DataPermissionEnumsName.V2_DASHBOARD)).isTrue();
+        access.require(root, DataPermissionEnumsName.V2_DASHBOARD);
     }
 
     @Test

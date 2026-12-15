@@ -214,22 +214,14 @@ public class DataSourceController extends BaseController {
             }
         }
 
-        UserDetail caller = getLoginUser();
-        UserDetail userDetail;
-        if (filter.getWhere().containsKey("_id") && filter.getWhere().get("_id") instanceof String) {
-            DataSourceConnectionDto connectionDto = dataSourceService.findById(toObjectId(filter.getWhere().get("_id").toString()), "userId");
-            Assert.notNull(connectionDto, "connection is null");
-            userDetail = userService.loadUserById(MongoUtils.toObjectId(connectionDto.getUserId()));
-        } else {
-            userDetail = caller;
-        }
+        UserDetail userDetail = getLoginUser();
 
         NoSchemaFilter finalFilter = filter;
         boolean finalNoSchema = noSchema;
         Page<DataSourceConnectionDto> result = DataPermissionMenuEnums.Connections.checkAndSetFilter(
                 userDetail, DataPermissionActionEnums.View,
                 () -> dataSourceService.list(finalFilter, finalNoSchema, userDetail));
-        maskSslSecrets(result.getItems(), caller);
+        maskSslSecrets(result.getItems(), userDetail);
         return success(result);
     }
 
@@ -263,11 +255,14 @@ public class DataSourceController extends BaseController {
             where.put("createType", createTypeMap);
         }
 
-        UserDetail user = getLoginUser();
-        List<DataSourceConnectionDto> dataSourceConnectionDtoList = dataSourceService.findAll(filter.getWhere(), user);
-        maskSslSecrets(dataSourceConnectionDtoList, user);
+        //隐藏密码
+        UserDetail userDetail = getLoginUser();
+        Where finalWhere = filter.getWhere();
+        List<DataSourceConnectionDto> dataSourceConnectionDtoList = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.findAll(finalWhere, userDetail));
+        maskSslSecrets(dataSourceConnectionDtoList, userDetail);
         List<AllDataSourceConnectionVo> allDataSourceConnectionVoList = BeanUtil.deepCloneList(dataSourceConnectionDtoList, AllDataSourceConnectionVo.class);
-        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, user);
+        dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, userDetail);
         return success(allDataSourceConnectionVoList);
     }
 
@@ -295,9 +290,11 @@ public class DataSourceController extends BaseController {
             where.put("createType", createTypeMap);
         }
 
-        UserDetail user = getLoginUser();
-        List<DataSourceConnectionDto> connections = dataSourceService.listAll(filter, user);
-        maskSslSecrets(connections, user);
+        UserDetail userDetail = getLoginUser();
+        NoSchemaFilter finalFilter = filter;
+        List<DataSourceConnectionDto> connections = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.listAll(finalFilter, userDetail));
+        maskSslSecrets(connections, userDetail);
         return success(connections);
     }
 
@@ -494,7 +491,9 @@ public class DataSourceController extends BaseController {
         createTypeMap.put("$ne", CreateTypeEnum.System);
         where.put("createType", createTypeMap);
 
-        long count = dataSourceService.count(where, getLoginUser());
+        UserDetail userDetail = getLoginUser();
+        long count = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.count(where, userDetail));
 
 
         HashMap<String, Long> returnMap = new HashMap<>();
@@ -532,8 +531,12 @@ public class DataSourceController extends BaseController {
             noSchema = (schema == null);
         }
 
-        UserDetail user = getLoginUser();
-        return success(maskSslSecrets(dataSourceService.findOne(filter, user, noSchema), user));
+        UserDetail userDetail = getLoginUser();
+        NoSchemaFilter finalFilter = filter;
+        boolean finalNoSchema = noSchema;
+        DataSourceConnectionDto connection = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.findOne(finalFilter, userDetail, finalNoSchema));
+        return success(maskSslSecrets(connection, userDetail));
     }
 
     /**

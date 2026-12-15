@@ -29,6 +29,7 @@ import com.tapdata.tm.cluster.params.OracleLogParserConfigParam;
 import com.tapdata.tm.cluster.service.ClusterStateService;
 import com.tapdata.tm.cluster.service.OracleLogParserService;
 import com.tapdata.tm.cluster.service.RawServerStateService;
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.utils.MongoUtils;
 import io.swagger.v3.oas.annotations.Operation;
@@ -78,6 +79,35 @@ public class ClusterStateController extends BaseController {
     private SettingsService settingsService;
     private OracleLogParserService oracleLogParserService;
 
+    private void requireClusterView() {
+        UserDetail user = getLoginUser();
+        if (settingsService != null && settingsService.isCloud()) {
+            return;
+        }
+        if (user != null && user.isRoot()) {
+            return;
+        }
+        if (user == null || permissionService == null
+                || (!Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, user.getUserId()))
+                && !Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_DASHBOARD, user.getUserId())))) {
+            throw new BizException("NotAuthorized");
+        }
+    }
+
+    private void requireClusterOperation() {
+        UserDetail user = getLoginUser();
+        if (settingsService != null && settingsService.isCloud()) {
+            return;
+        }
+        if (user != null && user.isRoot()) {
+            return;
+        }
+        if (user == null || permissionService == null
+                || !Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION, user.getUserId()))) {
+            throw new BizException("NotAuthorized");
+        }
+    }
+
     /**
      * Create a new instance of the model and persist it into the data source
      * @param clusterState clusterState
@@ -86,6 +116,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Create a new instance of the model and persist it into the data source")
     @PostMapping
     public ResponseMessage<ClusterStateDto> save(@RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         clusterState.setId(null);
         return success(clusterStateService.save(clusterState, getLoginUser()));
     }
@@ -94,6 +125,7 @@ public class ClusterStateController extends BaseController {
             + "flips cluster status immediately and for engine also fails tasks over without waiting for heartbeat timeout.")
     @PostMapping("componentStopped")
     public ResponseMessage<Map<String, Object>> componentStopped(@RequestBody ComponentStoppedRequest req) {
+        requireClusterOperation();
         return success(clusterComponentStopService.componentStopped(req, getLoginUser()));
     }
 
@@ -105,6 +137,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Patch an existing model instance or insert a new one into the data source")
     @PatchMapping()
     public ResponseMessage<ClusterStateDto> update(@RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         return success(clusterStateService.save(clusterState, getLoginUser()));
     }
 
@@ -121,6 +154,7 @@ public class ClusterStateController extends BaseController {
                     description = "Filter defining fields, where, sort, skip, and limit - must be a JSON-encoded string (`{\"where\":{\"something\":\"value\"},\"fields\":{\"something\":true|false},\"sort\": [\"name desc\"],\"page\":1,\"size\":20}`)."
             )
             @RequestParam(value = "filter", required = false) String filterJson) {
+        requireClusterView();
         Filter filter = parseFilter(filterJson);
         if (filter == null) {
             filter = new Filter();
@@ -136,12 +170,8 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Replace an existing model instance or insert a new one into the data source")
     @PutMapping
     public ResponseMessage<ClusterStateDto> put(@RequestBody ClusterStateDto clusterState) {
-        if (settingsService.isCloud() || Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, getLoginUser().getUserId()))) {
-            return success(clusterStateService.replaceOrInsert(clusterState, getLoginUser()));
-        }else{
-            throw new BizException("NotAuthorized");
-        }
-
+        requireClusterOperation();
+        return success(clusterStateService.replaceOrInsert(clusterState, getLoginUser()));
     }
 
 
@@ -152,6 +182,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Check whether a model instance exists in the data source")
     @RequestMapping(value = "{id}", method = RequestMethod.HEAD)
     public ResponseMessage<HashMap<String, Boolean>> checkById(@PathVariable("id") String id) {
+        requireClusterView();
         long count = clusterStateService.count(Where.where("_id", MongoUtils.toObjectId(id)), getLoginUser());
         HashMap<String, Boolean> existsValue = new HashMap<>();
         existsValue.put("exists", count > 0);
@@ -166,6 +197,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Patch attributes for a model instance and persist it into the data source")
     @PatchMapping("{id}")
     public ResponseMessage<ClusterStateDto> updateById(@PathVariable("id") String id, @RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         clusterState.setId(MongoUtils.toObjectId(id));
         return success(clusterStateService.save(clusterState, getLoginUser()));
     }
@@ -180,6 +212,7 @@ public class ClusterStateController extends BaseController {
     @GetMapping("{id}")
     public ResponseMessage<ClusterStateDto> findById(@PathVariable("id") String id,
             @RequestParam("fields") String fieldsJson) {
+        requireClusterView();
         Field fields = parseField(fieldsJson);
         return success(clusterStateService.findById(MongoUtils.toObjectId(id),  fields, getLoginUser()));
     }
@@ -192,6 +225,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PutMapping("{id}")
     public ResponseMessage<ClusterStateDto> replceById(@PathVariable("id") String id, @RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         return success(clusterStateService.replaceById(MongoUtils.toObjectId(id), clusterState, getLoginUser()));
     }
 
@@ -203,6 +237,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PostMapping("{id}/replace")
     public ResponseMessage<ClusterStateDto> replaceById2(@PathVariable("id") String id, @RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         return success(clusterStateService.replaceById(MongoUtils.toObjectId(id), clusterState, getLoginUser()));
     }
 
@@ -217,11 +252,8 @@ public class ClusterStateController extends BaseController {
     @DeleteMapping("{id}")
     @Audited(value = AuditAction.CLUSTER_NODE_REMOVE, objectId = "#id")
     public ResponseMessage<Boolean> delete(@PathVariable("id") String id) {
-        if (settingsService.isCloud() || Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, getLoginUser().getUserId()))) {
-            return success(clusterStateService.deleteCluster(MongoUtils.toObjectId(id), getLoginUser()));
-        } else {
-            throw new BizException("NotAuthorized");
-        }
+        requireClusterOperation();
+        return success(clusterStateService.deleteCluster(MongoUtils.toObjectId(id), getLoginUser()));
     }
 
     /**
@@ -232,6 +264,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Check whether a model instance exists in the data source")
     @GetMapping("{id}/exists")
     public ResponseMessage<HashMap<String, Boolean>> checkById1(@PathVariable("id") String id) {
+        requireClusterView();
         long count = clusterStateService.count(Where.where("_id", MongoUtils.toObjectId(id)), getLoginUser());
         HashMap<String, Boolean> existsValue = new HashMap<>();
         existsValue.put("exists", count > 0);
@@ -246,6 +279,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Count instances of the model matched by where from the data source")
     @GetMapping("count")
     public ResponseMessage<HashMap<String, Long>> count(@RequestParam("where") String whereJson) {
+        requireClusterView();
         Where where = parseWhere(whereJson);
         if (where == null) {
             where = new Where();
@@ -268,6 +302,7 @@ public class ClusterStateController extends BaseController {
                     description = "Filter defining fields, where, sort, skip, and limit - must be a JSON-encoded string (`{\"where\":{\"something\":\"value\"},\"field\":{\"something\":true|false},\"sort\": [\"name desc\"],\"page\":1,\"size\":20}`)."
             )
             @RequestParam(value = "filter", required = false) String filterJson) {
+        requireClusterView();
         Filter filter = parseFilter(filterJson);
         if (filter == null) {
             filter = new Filter();
@@ -283,6 +318,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Update instances of the model matched by {{where}} from the data source")
     @PostMapping("update")
     public ResponseMessage<Map<String, Long>> updateByWhere(@RequestParam("where") String whereJson, @RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         Where where = parseWhere(whereJson);
         long count = clusterStateService.updateByWhere(where, clusterState, getLoginUser());
         HashMap<String, Long> countValue = new HashMap<>();
@@ -298,6 +334,7 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "Update an existing model instance or insert a new one into the data source based on the where criteria.")
     @PostMapping("upsertWithWhere")
     public ResponseMessage<ClusterStateDto> upsertByWhere(@RequestParam("where") String whereJson, @RequestBody ClusterStateDto clusterState) {
+        requireClusterOperation();
         Where where = parseWhere(whereJson);
         return success(clusterStateService.upsertByWhere(where, clusterState, getLoginUser()));
     }
@@ -310,13 +347,15 @@ public class ClusterStateController extends BaseController {
     @Operation(summary = "更新agent版本")
     @PostMapping("updataAgent")
     public ResponseMessage<String> updateAgent(@RequestBody UpdateAgentVersionParam updateAgentVersionParam) {
-       String result= clusterStateService.updateAgent(updateAgentVersionParam,getLoginUser());
+        requireClusterOperation();
+        String result = clusterStateService.updateAgent(updateAgentVersionParam, getLoginUser());
         return success(result);
     }
 
     @Operation(summary = "update status")
     @PostMapping("/updataStatus")
     public ResponseMessage<Map<String, Long>> updataStatus(@RequestBody @Validated UpdataStatusRequest updataStatusRequest) {
+        requireClusterOperation();
         Long result = clusterStateService.updateStatus(updataStatusRequest, getLoginUser());
         return success(new HashMap<String, Long>(){{put("greeting", result);}});
     }
@@ -325,42 +364,31 @@ public class ClusterStateController extends BaseController {
     @PostMapping("/addMonitor")
     @Audited(value = AuditAction.CLUSTER_MONITOR_UPDATE, summary = "'add monitor'")
     public ResponseMessage<Map<String, Integer>> addMonitor(@RequestBody @Validated(ClusterStateMonitorRequest.ValidationType.AddMonitor.class) ClusterStateMonitorRequest editMonitorRequest) {
-        if (settingsService.isCloud() || Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, getLoginUser().getUserId()))) {
-            Integer result = clusterStateService.addMonitor(editMonitorRequest,getLoginUser());
-            return success(new HashMap<String, Integer>(){{put("status", result);}});
-        }else{
-            throw new BizException("NotAuthorized");
-        }
-
+        requireClusterOperation();
+        Integer result = clusterStateService.addMonitor(editMonitorRequest, getLoginUser());
+        return success(new HashMap<String, Integer>(){{put("status", result);}});
     }
 
     @Operation(summary = "edit monitor")
     @PostMapping("/editMonitor")
     @Audited(value = AuditAction.CLUSTER_MONITOR_UPDATE, summary = "'edit monitor'")
     public ResponseMessage<Map<String, Integer>> editMonitor(@RequestBody @Validated(ClusterStateMonitorRequest.ValidationType.EditMonitor.class) ClusterStateMonitorRequest editMonitorRequest) {
-        if (settingsService.isCloud() || Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, getLoginUser().getUserId()))) {
-            Integer result = clusterStateService.editMonitor(editMonitorRequest);
-            return success(new HashMap<String, Integer>() {{
-                put("status", result);
-            }});
-        } else {
-            throw new BizException("NotAuthorized");
-        }
+        requireClusterOperation();
+        Integer result = clusterStateService.editMonitor(editMonitorRequest);
+        return success(new HashMap<String, Integer>() {{
+            put("status", result);
+        }});
     }
 
     @Operation(summary = "remove monitor")
     @PostMapping("/removeMonitor")
     @Audited(value = AuditAction.CLUSTER_MONITOR_UPDATE, summary = "'remove monitor'")
     public ResponseMessage<Map<String, Integer>> removeMonitor(@RequestBody @Validated(ClusterStateMonitorRequest.ValidationType.RemoveMonitor.class) ClusterStateMonitorRequest editMonitorRequest) {
-        if (settingsService.isCloud() || Boolean.TRUE.equals(permissionService.checkCurrentUserHasPermission(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT, getLoginUser().getUserId()))) {
-            Integer result = clusterStateService.removeMonitor(editMonitorRequest, getLoginUser());
-            return success(new HashMap<String, Integer>() {{
-                put("status", result);
-            }});
-        } else {
-            throw new BizException("NotAuthorized");
-        }
-
+        requireClusterOperation();
+        Integer result = clusterStateService.removeMonitor(editMonitorRequest, getLoginUser());
+        return success(new HashMap<String, Integer>() {{
+            put("status", result);
+        }});
     }
 
     @Operation(summary = "get simple flow engine info list")
@@ -376,6 +404,7 @@ public class ClusterStateController extends BaseController {
                     description = "Filter defining fields, where, sort, skip, and limit - must be a JSON-encoded string (`{\"where\":{\"something\":\"value\"},\"fields\":{\"something\":true|false},\"sort\": [\"name desc\"],\"page\":1,\"size\":20}`)."
             )
             @RequestParam(value = "filter", required = false) String filterJson) {
+        requireClusterView();
         Filter filter = parseFilter(filterJson);
         if (filter == null) {
             filter = new Filter();
@@ -394,6 +423,7 @@ public class ClusterStateController extends BaseController {
     public ResponseMessage<OracleLogParserCommandExecResult> executeCommand(
             @RequestParam(value = "serverId") String serverId,
             @RequestParam(value = "command") String command) {
+        requireClusterOperation();
         return success(oracleLogParserService.executeCommand(serverId, command));
     }
 
@@ -404,6 +434,7 @@ public class ClusterStateController extends BaseController {
     public ResponseMessage<OracleLogParserUpgradeSNResult> upgradeOracleLogParserSN(
             @RequestParam(value = "serverId") String serverId,
             @RequestParam("file") MultipartFile file) {
+        requireClusterOperation();
         try {
             if (file.isEmpty()) {
                 throw new BizException("oracle.log.parser.sn.file.empty");
@@ -436,6 +467,7 @@ public class ClusterStateController extends BaseController {
     @GetMapping("/oracle-log-parser/sn")
     public ResponseMessage<OracleLogParserSNResult> findOracleLogParserSN(
             @RequestParam(value = "serverId") String serverId) {
+        requireClusterView();
         return success(oracleLogParserService.findOracleLogParserSN(serverId));
     }
 
@@ -445,6 +477,7 @@ public class ClusterStateController extends BaseController {
     public ResponseMessage<OracleLogParserUpdateConfigResult> updateOracleLogParserConfig(
             @RequestParam(value = "serverId") String serverId,
             @RequestBody OracleLogParserConfigParam parma) {
+        requireClusterOperation();
         return success(oracleLogParserService.updateOracleLogParserConfig(serverId, parma));
     }
 
@@ -453,6 +486,7 @@ public class ClusterStateController extends BaseController {
     @Audited(value = AuditAction.CLUSTER_NODE_REMOVE, objectId = "#serverId", summary = "'oracle log parser'")
     public ResponseMessage<Boolean> removeUselessServerInfo(
             @RequestParam(value = "serverId") String serverId) {
+        requireClusterOperation();
         return success(oracleLogParserService.removeUselessServerInfo(serverId));
     }
 }

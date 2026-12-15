@@ -106,6 +106,8 @@ public class TaskDashboardVo {
     public static class TaskRankItem {
         private String taskId;
         private String taskName;
+        private String syncType;
+        private boolean restricted;
         private long latency;
         private double throughput;
     }

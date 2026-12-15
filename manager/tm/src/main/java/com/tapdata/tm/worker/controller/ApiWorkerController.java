@@ -5,6 +5,9 @@ import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.ResponseMessage;
 import com.tapdata.tm.commons.ping.PingDto;
 import com.tapdata.tm.commons.ping.PingType;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.worker.dto.ApiServerInfo;
 import com.tapdata.tm.worker.service.ApiWorkerServer;
 import lombok.extern.slf4j.Slf4j;
@@ -30,12 +33,15 @@ import java.util.List;
 public class ApiWorkerController extends BaseController {
     @Autowired
     private ApiWorkerServer apiWorkerServer;
+    @Autowired
+    private ModuleAccess moduleAccess;
 
     /**
      * get worker's info by processId
      * */
     @GetMapping()
     public ResponseMessage<ApiServerInfo> getWorkers(@RequestParam(name = "processId", required = true) String processId) {
+        requireReadAccess();
         return success(apiWorkerServer.getWorkers(processId));
     }
 
@@ -44,11 +50,13 @@ public class ApiWorkerController extends BaseController {
      * */
     @GetMapping("/cpu-mem")
     public ResponseMessage<List<ApiServerInfo>> getAllWorkers() {
+        requireReadAccess();
         return success(apiWorkerServer.getApiServerWorkerInfo());
     }
 
     @DeleteMapping("/delete")
     public ResponseMessage<Void> delete(@RequestParam(name = "processId", required = true) String processId) {
+        requireWriteAccess();
         apiWorkerServer.delete(processId, null);
         return success();
     }
@@ -56,8 +64,27 @@ public class ApiWorkerController extends BaseController {
     @DeleteMapping("/delete-worker")
     public ResponseMessage<Void> deleteWorker(@RequestParam(name = "processId", required = true) String processId,
                                            @RequestParam(name = "processId", required = true) String workerOid) {
+        requireWriteAccess();
         apiWorkerServer.delete(processId, workerOid);
         return success();
+    }
+
+    private void requireReadAccess() {
+        if (moduleAccess == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        UserDetail user = getLoginUser();
+        moduleAccess.requireAny(user,
+                DataPermissionEnumsName.V2_DASHBOARD,
+                DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT,
+                DataPermissionEnumsName.V2_API_MONITOR);
+    }
+
+    private void requireWriteAccess() {
+        if (moduleAccess == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        moduleAccess.require(getLoginUser(), DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION);
     }
 
     @IgnoreLogin

@@ -3,6 +3,12 @@ package com.tapdata.tm.v2.api.monitor.controller;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
+import com.tapdata.tm.permissions.service.ModuleAccess;
+import com.tapdata.tm.permissions.service.ObjectAccessGuard;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiDetail;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiItem;
 import com.tapdata.tm.v2.api.monitor.main.dto.ApiOfEachServer;
@@ -55,6 +61,23 @@ public class ApiServerMonitorController extends BaseController {
     ApiMetricsChartQuery apiMetricsChartQuery;
     @Resource(name = "apiMetricsRawMergeService")
     ApiMetricsRawMergeService apiMetricsRawMergeService;
+    @Autowired
+    private ModuleAccess moduleAccess;
+    @Autowired
+    private ObjectAccessGuard objectAccessGuard;
+
+    private UserDetail requireApiMonitorAccess(boolean allowDashboard) {
+        UserDetail user = getLoginUser();
+        if (moduleAccess == null) {
+            throw new BizException("NotAuthorized");
+        }
+        if (allowDashboard) {
+            moduleAccess.requireAny(user, DataPermissionEnumsName.V2_API_MONITOR, DataPermissionEnumsName.V2_DASHBOARD);
+        } else {
+            moduleAccess.require(user, DataPermissionEnumsName.V2_API_MONITOR);
+        }
+        return user;
+    }
 
     /**
      * Server Top column on the homepage
@@ -65,6 +88,7 @@ public class ApiServerMonitorController extends BaseController {
                                                                     @RequestParam(required = false, name = "endAt") Long endAt,
                                                                     @RequestParam(required = false, name = "type") String type,
                                                                     @RequestParam(required = false, name = "step") Long step) {
+        requireApiMonitorAccess(true);
         QueryBase param = new QueryBase();
         param.setStartAt(startAt);
         param.setEndAt(endAt);
@@ -83,6 +107,7 @@ public class ApiServerMonitorController extends BaseController {
                                                                 @RequestParam(required = false) Long endAt,
                                                                 @RequestParam(required = false, name = "type") String type,
                                                                 @RequestParam(required = false, name = "step") Long step) {
+        requireApiMonitorAccess(false);
         ServerListParam param = new ServerListParam();
         param.setServerName(serverName);
         param.setStartAt(startAt);
@@ -102,6 +127,7 @@ public class ApiServerMonitorController extends BaseController {
                                                                       @RequestParam(required = false) Long endAt,
                                                                       @RequestParam(required = false, name = "type") String type,
                                                                       @RequestParam(required = false, name = "step") Long step) {
+        requireApiMonitorAccess(false);
         ServerDetail param = new ServerDetail();
         param.setServerId(serverId);
         param.setStartAt(startAt);
@@ -123,6 +149,7 @@ public class ApiServerMonitorController extends BaseController {
                                                     @RequestParam(required = false) Long endAt,
                                                     @RequestParam(required = false, name = "type") String type,
                                                     @RequestParam(required = false, name = "step") Long step) {
+        requireApiMonitorAccess(false);
         ServerChartParam param = new ServerChartParam();
         param.setServerId(serverId);
         param.setStartAt(startAt);
@@ -147,16 +174,35 @@ public class ApiServerMonitorController extends BaseController {
                                                                 @RequestParam(required = false, name = "step") Long step,
                                                                 @RequestParam(required = false, defaultValue = "0") Integer skip,
                                                                 @RequestParam(required = false, defaultValue = "10") Integer limit) {
+        UserDetail user = requireApiMonitorAccess(false);
+        int safeSkip = skip == null || skip < 0 ? 0 : skip;
+        int safeLimit = limit == null || limit < 0 ? 10 : limit;
         TopApiInServerParam param = new TopApiInServerParam();
         param.setServerId(serverId);
         param.setSortInfo(QueryBase.SortInfo.parse(orderBy));
         param.setStartAt(startAt);
         param.setEndAt(endAt);
-        param.setSkip(skip);
-        param.setLimit(limit);
         param.setType(type);
         param.setStep(step);
-        return success(apiMetricsRawMergeService.topApiInServer(param));
+        if (user.isRoot()) {
+            param.setSkip(safeSkip);
+            param.setLimit(safeLimit);
+            return success(apiMetricsRawMergeService.topApiInServer(param));
+        }
+        if (objectAccessGuard == null) {
+            throw new BizException("NotAuthorized");
+        }
+        java.util.Set<String> visible = objectAccessGuard.findAllVisibleApiIdentifiers(user);
+        if (visible.isEmpty()) {
+            return success(Page.empty());
+        }
+        param.setSkip(0);
+        param.setLimit(Integer.MAX_VALUE);
+        Page<TopApiInServer> all = apiMetricsRawMergeService.topApiInServer(param);
+        List<TopApiInServer> filtered = (all == null || all.getItems() == null) ? List.of() : all.getItems().stream()
+                .filter(item -> item != null && objectAccessGuard.matchesVisibleApi(item.getApiId(), item.getApiPath(), visible))
+                .toList();
+        return success(Page.page(filtered.stream().skip(safeSkip).limit(safeLimit).toList(), filtered.size()));
     }
 
 
@@ -172,16 +218,35 @@ public class ApiServerMonitorController extends BaseController {
                                                           @RequestParam(required = false, name = "step") Long step,
                                                           @RequestParam(required = false, defaultValue = "0") Integer skip,
                                                           @RequestParam(required = false, defaultValue = "10") Integer limit) {
+        UserDetail user = requireApiMonitorAccess(false);
+        int safeSkip = skip == null || skip < 0 ? 0 : skip;
+        int safeLimit = limit == null || limit < 0 ? 10 : limit;
         ApiListParam param = new ApiListParam();
         param.setOrderBy(QueryBase.SortInfo.parse(orderBy));
         param.setStartAt(startAt);
         param.setSortInfo(QueryBase.SortInfo.parse(orderBy));
         param.setEndAt(endAt);
-        param.setSkip(skip);
-        param.setLimit(limit);
         param.setType(type);
         param.setStep(step);
-        return success(apiMetricsRawMergeService.apiOverviewList(param));
+        if (user.isRoot()) {
+            param.setSkip(safeSkip);
+            param.setLimit(safeLimit);
+            return success(apiMetricsRawMergeService.apiOverviewList(param));
+        }
+        if (objectAccessGuard == null) {
+            throw new BizException("NotAuthorized");
+        }
+        java.util.Set<String> visible = objectAccessGuard.findAllVisibleApiIdentifiers(user);
+        if (visible.isEmpty()) {
+            return success(Page.empty());
+        }
+        param.setSkip(0);
+        param.setLimit(Integer.MAX_VALUE);
+        Page<ApiItem> all = apiMetricsRawMergeService.apiOverviewList(param);
+        List<ApiItem> filtered = (all == null || all.getItems() == null) ? List.of() : all.getItems().stream()
+                .filter(item -> item != null && objectAccessGuard.matchesVisibleApi(item.getApiId(), item.getApiPath(), visible))
+                .toList();
+        return success(Page.page(filtered.stream().skip(safeSkip).limit(safeLimit).toList(), filtered.size()));
     }
 
     /**
@@ -194,6 +259,13 @@ public class ApiServerMonitorController extends BaseController {
                                                         @RequestParam(required = false) Long endAt,
                                                         @RequestParam(required = false, name = "type") String type,
                                                         @RequestParam(required = false, name = "step") Long step) {
+        UserDetail user = requireApiMonitorAccess(false);
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new BizException("NotAuthorized");
+            }
+            objectAccessGuard.requireApiMonitorView(user, apiId);
+        }
         ApiDetailParam param = new ApiDetailParam();
         param.setReqPath(apiId);
         param.setStartAt(startAt);
@@ -213,6 +285,13 @@ public class ApiServerMonitorController extends BaseController {
                                                                   @RequestParam(required = false) Long endAt,
                                                                   @RequestParam(required = false, name = "type") String type,
                                                                   @RequestParam(required = false, name = "step") Long step) {
+        UserDetail user = requireApiMonitorAccess(false);
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new BizException("NotAuthorized");
+            }
+            objectAccessGuard.requireApiMonitorView(user, apiId);
+        }
         ApiWithServerDetail param = new ApiWithServerDetail();
         param.setReqPath(apiId);
         param.setStartAt(startAt);
@@ -232,6 +311,13 @@ public class ApiServerMonitorController extends BaseController {
                                                           @RequestParam(required = false) Long endAt,
                                                           @RequestParam(required = false, name = "type") String type,
                                                           @RequestParam(required = false, name = "step") Long step) {
+        UserDetail user = requireApiMonitorAccess(false);
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new BizException("NotAuthorized");
+            }
+            objectAccessGuard.requireApiMonitorView(user, apiId);
+        }
         ApiChart param = new ApiChart();
         param.setReqPath(apiId);
         param.setStartAt(startAt);

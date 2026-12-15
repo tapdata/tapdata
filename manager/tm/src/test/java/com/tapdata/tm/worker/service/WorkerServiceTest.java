@@ -341,6 +341,7 @@ class WorkerServiceTest {
 
     @Test
     void test_getProcessInfo_normalUserFiltersUserId() {
+        when(settingsService.isCloud()).thenReturn(true);
         when(dataPermissionHelper.setFilterConditions(anyBoolean(), any(Query.class), any(UserDetail.class))).thenReturn(false);
         stubProcessInfoWorkersAndTasks(mockRunningTasks());
         UserDetail user = mock(UserDetail.class);
@@ -350,6 +351,37 @@ class WorkerServiceTest {
         when(taskService.findAll(captor.capture())).thenReturn(mockRunningTasks());
         workerService.getProcessInfo(Arrays.asList("test"), user);
         Assertions.assertTrue(captor.getValue().getQueryObject().toJson().contains("user-1"));
+    }
+
+    @Test
+    void test_getProcessInfo_daasCountsAllAndFiltersDataFlowsByPermission() {
+        when(settingsService.isCloud()).thenReturn(false);
+        TaskDto ownTask = new TaskDto();
+        ownTask.setId(new org.bson.types.ObjectId());
+        ownTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        ownTask.setName("own-task");
+        ownTask.setUserId("user-1");
+        TaskDto otherTask = new TaskDto();
+        otherTask.setId(new org.bson.types.ObjectId());
+        otherTask.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+        otherTask.setName("secret-task");
+        otherTask.setUserId("user-2");
+        List<TaskDto> allTasks = List.of(ownTask, otherTask);
+        stubProcessInfoWorkersAndTasks(allTasks);
+
+        UserDetail user = mock(UserDetail.class);
+        when(user.isRoot()).thenReturn(false);
+        when(user.getUserId()).thenReturn("user-1");
+        ArgumentCaptor<Query> captor = ArgumentCaptor.forClass(Query.class);
+        when(taskService.findAll(captor.capture())).thenReturn(allTasks);
+
+        Map<String, WorkerProcessInfoDto> result = workerService.getProcessInfo(Arrays.asList("test"), user);
+        Assertions.assertFalse(captor.getValue().getQueryObject().toJson().contains("user_id"));
+        assertEquals(2, result.get("test").getRunningNum());
+        assertEquals(1L, result.get("test").getRunningTaskNum().get(TaskDto.SYNC_TYPE_MIGRATE));
+        assertEquals(1L, result.get("test").getRunningTaskNum().get(TaskDto.SYNC_TYPE_SYNC));
+        assertEquals(1, result.get("test").getDataFlows().size());
+        assertEquals("own-task", result.get("test").getDataFlows().get(0).getName());
     }
 
     @Test

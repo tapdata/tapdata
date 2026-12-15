@@ -2795,6 +2795,16 @@ class TaskServiceImplTest {
             Page<TaskDto> actual = taskService.findDataCopyList(filter, user);
             assertEquals(id,actual.getItems().get(0).getId());
         }
+
+        @Test
+        @DisplayName("test findDataCopyList returns empty page when userDetail is null")
+        void testNullUserReturnsEmptyPage() {
+            Filter filter = new Filter();
+            doCallRealMethod().when(taskService).findDataCopyList(filter, null);
+            Page<TaskDto> actual = taskService.findDataCopyList(filter, null);
+            assertEquals(0L, actual.getTotal());
+            assertTrue(actual.getItems().isEmpty());
+        }
     }
     @Nested
     class GetSourceNodeTest{

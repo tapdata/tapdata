@@ -50,6 +50,8 @@ public class CacheTaskController extends BaseController {
 
     @Autowired
     private TaskService taskService;
+    @Autowired(required = false)
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 
     /**
      * 创建共享缓存依赖任务
@@ -97,11 +99,15 @@ public class CacheTaskController extends BaseController {
         }
         Filter taskFilter = filter;
         UserDetail userDetail = getLoginUser();
-        return success(DataPermissionMenuEnums.MemCacheTack.checkAndSetFilter(
+        Page<ShareCacheVo> result = DataPermissionMenuEnums.MemCacheTack.checkAndSetFilter(
                 userDetail,
                 DataPermissionActionEnums.View,
                 () -> taskService.findShareCache(taskFilter, userDetail)
-        ));
+        );
+        if (result != null && objectAccessGuard != null) {
+            result.setNodeTotal(objectAccessGuard.countNodeTasksIfAuthorized(userDetail, where, null, true));
+        }
+        return success(result);
     }
 
     /**

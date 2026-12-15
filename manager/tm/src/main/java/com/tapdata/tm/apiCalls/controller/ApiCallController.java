@@ -43,6 +43,8 @@ public class ApiCallController extends BaseController {
 
     @Autowired
     private ApiCallService apiCallService;
+    @Autowired
+    private com.tapdata.tm.permissions.service.ObjectAccessGuard objectAccessGuard;
 
 
     @Operation(summary = "api 没发送一次调用，都会调用该接口，网apicalls表新增一条记录")
@@ -62,6 +64,44 @@ public class ApiCallController extends BaseController {
         Filter filter = parseFilter(filterJson);
         if (filter == null) {
             filter = new Filter();
+        }
+        com.tapdata.tm.config.security.UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+            }
+            List<String> visibleModuleIds = objectAccessGuard.findAllVisibleModuleIds(user);
+            if (visibleModuleIds.isEmpty()) {
+                return success(Page.empty());
+            }
+            Where where = filter.getWhere();
+            if (where == null) {
+                where = new Where();
+                filter.setWhere(where);
+            }
+            Object requestedAllPathId = where.get("allPathId");
+            if (requestedAllPathId instanceof String s && org.apache.commons.lang3.StringUtils.isNotBlank(s)) {
+                if (!visibleModuleIds.contains(s)) {
+                    return success(Page.empty());
+                }
+            } else if (requestedAllPathId instanceof java.util.Map<?, ?> reqMap
+                    && reqMap.get("$in") instanceof java.util.Collection<?> reqIds) {
+                List<String> allowed = reqIds.stream()
+                        .filter(java.util.Objects::nonNull)
+                        .map(String::valueOf)
+                        .filter(visibleModuleIds::contains)
+                        .distinct()
+                        .toList();
+                if (allowed.isEmpty()) {
+                    return success(Page.empty());
+                }
+                where.put("allPathId", java.util.Map.of("$in", allowed));
+            } else {
+                where.put("allPathId", java.util.Map.of("$in", visibleModuleIds));
+            }
         }
         return success(apiCallService.find(filter));
     }
@@ -88,7 +128,24 @@ public class ApiCallController extends BaseController {
     @Operation(summary = "Find a model instance by {{id}} from the data source")
     @GetMapping("{id}")
     public ResponseMessage<ApiCallDetailVo> findById(@PathVariable("id") String id) {
-        return success(apiCallService.findById(id, getLoginUser()));
+        com.tapdata.tm.config.security.UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        ApiCallDetailVo detail = apiCallService.findById(id, user);
+        if (detail != null && !user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+            }
+            if (org.apache.commons.lang3.StringUtils.isNotBlank(detail.getApiId())) {
+                objectAccessGuard.requireModuleView(user, detail.getApiId());
+            } else if (org.apache.commons.lang3.StringUtils.isNotBlank(detail.getApiPath())) {
+                objectAccessGuard.requireApiMonitorView(user, detail.getApiPath());
+            } else {
+                throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+            }
+        }
+        return success(detail);
     }
 
 
@@ -138,8 +195,23 @@ public class ApiCallController extends BaseController {
     @GetMapping("findClients")
     public ResponseMessage getClients(@RequestBody(required = false) GetClientParam getClientParam) {
         List<String> moduleIds = new ArrayList<>();
-        if (null != getClientParam) {
+        if (null != getClientParam && getClientParam.getModuleIdList() != null) {
             moduleIds = getClientParam.getModuleIdList();
+        }
+        com.tapdata.tm.config.security.UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+            }
+            moduleIds = moduleIds.isEmpty()
+                    ? objectAccessGuard.findAllVisibleModuleIds(user)
+                    : new ArrayList<>(objectAccessGuard.canViewModuleIds(user, moduleIds));
+            if (moduleIds.isEmpty()) {
+                return success(new ArrayList<>());
+            }
         }
         return success(apiCallService.findClients(moduleIds));
     }
@@ -174,6 +246,16 @@ public class ApiCallController extends BaseController {
     public ResponseMessage<ApiPercentile> getAllApiName(@PathVariable(name = "apiId") String apiId,
                                                         @RequestParam(name = "from", required = false) Long from,
                                                         @RequestParam(name = "end", required = false) Long end) {
+        com.tapdata.tm.config.security.UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+        }
+        if (!user.isRoot()) {
+            if (objectAccessGuard == null) {
+                throw new com.tapdata.tm.base.exception.BizException("NotAuthorized");
+            }
+            objectAccessGuard.requireModuleView(user, apiId);
+        }
         return success(apiCallService.getApiPercentile(apiId, from, end));
     }
 }

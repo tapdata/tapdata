@@ -832,6 +832,57 @@ class ModulesServiceTest {
 			assertEquals(54, apiListVoPage.getTotal());
 			assertEquals(5, apiListVoPage.getItems().size());
 		}
+
+		@Test
+		@DisplayName("client where _id/user_id cannot overwrite authorization $match stage")
+		void testClientWhereCannotOverwriteAuthMatch() {
+			ObjectId visibleId = new ObjectId();
+			Filter filter = new Filter();
+			com.tapdata.tm.base.dto.Where where = new com.tapdata.tm.base.dto.Where();
+			where.put("_id", Map.of("$ne", "anything"));
+			where.put("user_id", Map.of("$ne", "nobody"));
+			where.put("clientId", "client-1");
+			filter.setWhere(where);
+
+			UserDetail userDetail = mock(UserDetail.class);
+			when(userDetail.isRoot()).thenReturn(false);
+			when(userDetail.getUserId()).thenReturn("user1");
+
+			com.tapdata.tm.permissions.service.ObjectAccessGuard guard = mock(com.tapdata.tm.permissions.service.ObjectAccessGuard.class);
+			when(guard.findAllVisibleModuleIds(userDetail)).thenReturn(List.of(visibleId.toHexString()));
+			ReflectionTestUtils.setField(modulesService, "objectAccessGuard", guard);
+
+			MongoCollection<Document> mongoCollection = mock(MongoCollection.class);
+			MongoTemplate mongoTemplate = mock(MongoTemplate.class);
+			when(mongoTemplate.getCollection("ApiCallStats")).thenReturn(mongoCollection);
+			ModulesRepository repository = mock(ModulesRepository.class);
+			when(repository.getMongoOperations()).thenReturn(mongoTemplate);
+			ReflectionTestUtils.setField(modulesService, "repository", repository);
+			MongoCursor<Document> mongoCursor = mock(MongoCursor.class);
+			when(mongoCursor.hasNext()).thenReturn(false);
+			AggregateIterable<Document> aggregateIterable = mock(AggregateIterable.class);
+			when(aggregateIterable.allowDiskUse(any(Boolean.class))).thenReturn(aggregateIterable);
+			when(aggregateIterable.iterator()).thenReturn(mongoCursor);
+
+			@SuppressWarnings("unchecked")
+			ArgumentCaptor<List<Document>> pipelineCaptor = ArgumentCaptor.forClass(List.class);
+			when(mongoCollection.aggregate(pipelineCaptor.capture())).thenReturn(aggregateIterable);
+
+			modulesService.apiList(filter, userDetail);
+
+			List<Document> pipeline = pipelineCaptor.getValue();
+			assertEquals(6, pipeline.size());
+			Document authMatchStage = pipeline.get(3).get("$match", Document.class);
+			assertNotNull(authMatchStage);
+			assertEquals(new Document("$in", List.of(visibleId)), authMatchStage.get("modules._id"));
+			assertFalse(authMatchStage.containsKey("modules.user_id"));
+
+			Document clientMatchStage = pipeline.get(4).get("$match", Document.class);
+			assertNotNull(clientMatchStage);
+			assertEquals(Map.of("$ne", "anything"), clientMatchStage.get("modules._id"));
+			assertEquals(Map.of("$ne", "nobody"), clientMatchStage.get("modules.user_id"));
+			assertEquals("client-1", clientMatchStage.get("clientIds"));
+		}
 	}
 
 	@Nested
