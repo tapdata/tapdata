@@ -1,5 +1,9 @@
 package com.tapdata.tm.task.service;
 
+import com.mongodb.client.FindIterable;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import com.mongodb.client.MongoDatabase;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -9,8 +13,12 @@ import com.tapdata.tm.externalStorage.service.ExternalStorageService;
 import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.repository.TaskRepository;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
@@ -24,6 +32,29 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ShareCacheKeyRevisionTest {
+    @ParameterizedTest
+    @ValueSource(strings = {"cache-1", "abcdef123456abcdef123456"})
+    @SuppressWarnings("unchecked")
+    void publishedRevisionLookupKeepsCacheNameAsBsonString(String cacheName) {
+        var client = mock(MongoClient.class);
+        var database = mock(MongoDatabase.class);
+        MongoCollection<Document> collection = mock(MongoCollection.class);
+        FindIterable<Document> results = mock(FindIterable.class, RETURNS_SELF);
+        when(client.getDatabase("test")).thenReturn(database);
+        when(database.getCollection("CacheKeyRevisions", Document.class)).thenReturn(collection);
+        when(collection.find(any(Bson.class), eq(Document.class))).thenReturn(results);
+        String history = "eeeeeeee0000000000000000";
+        when(results.first()).thenReturn(new Document("revision", history));
+        var repository = mock(TaskRepository.class, CALLS_REAL_METHODS);
+        doReturn(new MongoTemplate(client, "test")).when(repository).getMongoOperations();
+
+        assertEquals(history, repository.findPublishedCacheKeyRevision(cacheName));
+
+        var filter = ArgumentCaptor.forClass(Bson.class);
+        verify(collection).find(filter.capture(), eq(Document.class));
+        assertEquals(cacheName, filter.getValue().toBsonDocument().getString("_id").getValue());
+    }
+
     @Test
     void groupImportWithMissingTaskIdResetsCopiedCacheBeforeInsert() {
         var repository = mock(TaskRepository.class);

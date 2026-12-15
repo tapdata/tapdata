@@ -1,5 +1,7 @@
 package com.tapdata.tm.task.repository;
 
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Projections;
 import com.mongodb.client.result.UpdateResult;
 import com.tapdata.manager.common.annotation.SetOnInsert;
 import com.tapdata.manager.common.utils.ReflectionUtils;
@@ -62,9 +64,11 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
     }
 
     public String findPublishedCacheKeyRevision(String cacheName) {
-        Query query = Query.query(Criteria.where("_id").is(cacheName));
-        query.fields().include("revision");
-        Document record = getMongoOperations().findOne(query, Document.class, "CacheKeyRevisions");
+        // Engine stores cache names as strings, even when Spring Data would map the _id to an ObjectId.
+        Document record = getMongoOperations().getCollection("CacheKeyRevisions")
+                .find(Filters.eq("_id", cacheName), Document.class)
+                .projection(Projections.include("revision"))
+                .first();
         return record == null ? null : record.getString("revision");
     }
 

@@ -280,7 +280,7 @@ public class CacheInvalidationService {
         for (int attempt = 1; ; attempt++) {
             try {
                 long now = System.currentTimeMillis();
-                // A retry gets a fresh ObjectId so readers can observe it after advancing their cursor.
+                // Each attempt gets a fresh ObjectId. ObjectIds do not guarantee insertion order across publishers.
                 Document notification = new Document(invalidation).append("nodeId", localNodeId)
                         .append("timestamp", now).append("ttl", new Date(now + 60000));
                 mongoClient.getDatabase(databaseName).getCollection(COLLECTION_NAME).insertOne(notification);
