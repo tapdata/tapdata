@@ -27,6 +27,8 @@ import java.time.Instant;
 import java.util.Date;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -40,6 +42,8 @@ public class FileSchemaRefreshStore {
     private static final String DEADLINE = "fileModelRefreshDeadline";
     private static final String TRANSFORM_ID = "transformUuid";
     private static final String ORDINARY_EDIT_VERSION = "fileModelOrdinaryEditVersion";
+    private static final String ORDINARY_DEADLINE = "fileModelOrdinaryDeadline";
+    private static final String RELOAD_SOURCES = "fileModelReloadSources";
     private final MongoTemplate mongo;
     private final TransactionTemplate transaction;
 
@@ -135,9 +139,10 @@ public class FileSchemaRefreshStore {
                             where("_id").is(operation.getTaskId()).and("editVersion").is(operation.getEditVersion()),
                             olderTransform(transformId), inactiveFence(now),
                             new Criteria().norOperator(where(ORDINARY_EDIT_VERSION).is(operation.getEditVersion())
-                                    .and("transformed").is(false)))),
+                                    .and(ORDINARY_DEADLINE).gt(now)))),
                     new Update().set(FENCE, operation.getId()).set(DEADLINE, operation.getDeadline())
-                            .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION),
+                            .set(TRANSFORM_ID, transformId).unset(ORDINARY_EDIT_VERSION)
+                            .unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES),
                     TaskEntity.class).getMatchedCount() != 1) {
                 status.setRollbackOnly();
                 return false;
@@ -147,10 +152,21 @@ public class FileSchemaRefreshStore {
     }
 
     public boolean beginOrdinaryTransform(TaskDto task, String transformId) {
+        return beginOrdinaryTransform(task, transformId, null);
+    }
+
+    boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources) {
         Criteria version = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(TRANSFORM_ID).is(task.getTransformUuid());
         Update begin = new Update().set(TRANSFORM_ID, transformId)
-                .set(ORDINARY_EDIT_VERSION, task.getEditVersion()).set("transformed", false);
+                .set(ORDINARY_EDIT_VERSION, task.getEditVersion())
+                .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusSeconds(90)));
+        if (reloadSources == null) {
+            begin.unset(RELOAD_SOURCES).set("transformed", false);
+        } else {
+            // Reload keeps the current edit and its published readiness until the atomic replacement.
+            begin.set(RELOAD_SOURCES, reloadSources);
+        }
         if (mongo.updateFirst(Query.query(new Criteria().andOperator(version, olderTransform(transformId),
                 inactiveFence(new Date()))), begin, TaskEntity.class).getMatchedCount() == 1) {
             return true;
@@ -180,24 +196,60 @@ public class FileSchemaRefreshStore {
     }
 
     public boolean publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
+        try {
+            return publishClaimedOrdinary(taskId, transformId, publication);
+        } catch (RuntimeException failure) {
+            finishOrdinaryTransform(taskId, transformId);
+            throw failure;
+        }
+    }
+
+    private boolean publishClaimedOrdinary(ObjectId taskId, String transformId, Runnable publication) {
         return Boolean.TRUE.equals(transaction.execute(status -> {
             // A real write locks the task row for the transaction before any model writes.
-            if (mongo.updateFirst(Query.query(new Criteria().andOperator(
-                            where("_id").is(taskId).and(TRANSFORM_ID).is(transformId),
-                            inactiveFence(new Date()),
-                            sameOrdinaryEditVersion())),
-                    new Update().inc("fileModelPublishFence", 1), TaskEntity.class).getMatchedCount() != 1) {
+            Query claim = Query.query(new Criteria().andOperator(
+                    where("_id").is(taskId).and(TRANSFORM_ID).is(transformId).and(ORDINARY_DEADLINE).gt(new Date()),
+                    inactiveFence(new Date()), sameOrdinaryEditVersion()));
+            claim.fields().include(RELOAD_SOURCES);
+            var row = mongo.findAndModify(claim, new Update().inc("fileModelPublishFence", 1),
+                    org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
+            if (row == null) {
                 return false;
             }
+            List<String> sources = row.getList(RELOAD_SOURCES, String.class);
+            List<MetadataInstancesEntity> previous = sources == null ? List.of() : models(taskId, null);
             publication.run();
+            if (sources != null) {
+                verifyReload(previous, models(taskId, transformId), sources);
+            }
             finishOrdinaryTransform(taskId, transformId);
             return true;
         }));
     }
 
+    private List<MetadataInstancesEntity> models(ObjectId taskId, String transformId) {
+        Criteria criteria = where("taskId").is(taskId.toHexString()).and("is_deleted").ne(true)
+                .and("fields.0").exists(true);
+        if (transformId != null) {
+            criteria.and(TRANSFORM_ID).is(transformId);
+        }
+        Query query = Query.query(criteria);
+        query.fields().include("qualified_name").include("nodeId");
+        return mongo.find(query, MetadataInstancesEntity.class);
+    }
+
+    private static void verifyReload(List<MetadataInstancesEntity> previous, List<MetadataInstancesEntity> current,
+                                     List<String> sources) {
+        Set<String> names = current.stream().map(MetadataInstancesEntity::getQualifiedName).collect(Collectors.toSet());
+        Set<String> nodes = current.stream().map(MetadataInstancesEntity::getNodeId).collect(Collectors.toSet());
+        if (!nodes.containsAll(sources) || previous.stream().anyMatch(model -> !names.contains(model.getQualifiedName()))) {
+            throw new IllegalStateException("Incomplete file task model reload");
+        }
+    }
+
     void finishOrdinaryTransform(ObjectId taskId, String transformId) {
         mongo.updateFirst(Query.query(where("_id").is(taskId).and(TRANSFORM_ID).is(transformId)),
-                new Update().unset(ORDINARY_EDIT_VERSION), TaskEntity.class);
+                new Update().unset(ORDINARY_EDIT_VERSION).unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES), TaskEntity.class);
     }
 
     public boolean publish(Operation operation, Supplier<MetadataInstancesDto> publication) {
