@@ -1,5 +1,6 @@
 package com.tapdata.tm.task.service;
 
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
 import com.tapdata.tm.metadatainstance.repository.MetadataInstancesRepository;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesServiceImpl;
@@ -22,7 +23,9 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Instant;
 import java.util.Date;
@@ -35,6 +38,7 @@ import java.util.concurrent.Executors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.*;
 import static org.springframework.data.mongodb.core.query.Criteria.where;
 import static org.springframework.data.mongodb.core.query.Query.query;
 import static org.springframework.data.mongodb.core.query.Update.update;
@@ -57,6 +61,40 @@ class FileSchemaRefreshStoreIT {
     void tearDown() {
         mongo.getDb().drop();
         client.close();
+    }
+
+    @Test
+    void queuedAutosaveCannotRedispatchAfterStartupRecoveryPublishes() {
+        TaskDto task = task();
+        DAG dag = mock(DAG.class);
+        TableNode source = node("A.xlsx");
+        source.setDatabaseType("excel");
+        when(dag.getSourceNodes()).thenReturn(List.of(source));
+        task.setDag(dag);
+        TaskService tasks = mock(TaskService.class);
+        when(tasks.checkExistById(task.getId())).thenReturn(task);
+        TransformSchemaService transforms = mock(TransformSchemaService.class);
+        ReflectionTestUtils.setField(transforms, "taskService", tasks);
+        ReflectionTestUtils.setField(transforms, "fileSchemaRefreshStore", store);
+        UserDetail user = mock(UserDetail.class);
+        when(transforms.getTransformParam(task, user)).thenThrow(new AssertionError("Recovered edit dispatched twice"));
+        doCallRealMethod().when(transforms).transformSavedFileTask(task.getId(), task.getEditVersion(), user);
+
+        assertThat(store.beginPendingTransform(task, "1001")).isTrue();
+        task.setTransformUuid("1001");
+        task.setTransformed(false);
+        transforms.transformSavedFileTask(task.getId(), task.getEditVersion(), user);
+        ArgumentCaptor<Runnable> retry = ArgumentCaptor.forClass(Runnable.class);
+        verify(transforms).retryFileTransform(retry.capture(), any());
+        publishReady(task, "1001");
+        // The retry read the pending snapshot just before the recovery transaction committed.
+        retry.getValue().run();
+        task.setTransformed(true);
+        transforms.transformSavedFileTask(task.getId(), task.getEditVersion(), user);
+        verify(transforms, never()).getTransformParam(task, user);
+        TaskEntity saved = mongo.findById(task.getId(), TaskEntity.class);
+        assertThat(saved.getTransformed()).isTrue();
+        assertThat(saved.getTransformUuid()).isEqualTo("1001");
     }
 
     @Test
@@ -116,9 +154,9 @@ class FileSchemaRefreshStoreIT {
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
         task.setTransformUuid("1001");
         assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isFalse();
-        assertThat(store.beginRecovery(task, "1002")).isFalse();
+        assertThat(store.beginPendingTransform(task, "1002")).isFalse();
         publishReady(task, "1001");
-        assertThat(store.beginRecovery(task, "1002")).isFalse();
+        assertThat(store.beginPendingTransform(task, "1002")).isFalse();
         assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isTrue();
         task.setTransformUuid("1002");
         assertThat(store.beginOrdinaryTransform(task, "1003")).isFalse();
@@ -135,7 +173,7 @@ class FileSchemaRefreshStoreIT {
         task.setTransformUuid("1001");
         long leaseEnd = store.ordinaryLeaseEnd(task);
         assertThat(leaseEnd).isBetween(beforeClaim + 90_000, System.currentTimeMillis() + 90_000);
-        assertThat(store.beginRecovery(task, "1002")).isFalse();
+        assertThat(store.beginPendingTransform(task, "1002")).isFalse();
         if (lostCallback) {
             mongo.updateFirst(query(where("_id").is(task.getId())), update("fileModelOrdinaryDeadline", new Date(0)),
                     TaskEntity.class);
@@ -143,7 +181,7 @@ class FileSchemaRefreshStoreIT {
             store.finishOrdinaryTransform(task.getId(), "1001");
         }
         assertThat(store.ordinaryLeaseEnd(task)).isZero();
-        assertThat(store.beginRecovery(task, "1002")).isTrue();
+        assertThat(store.beginPendingTransform(task, "1002")).isTrue();
         assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
         publishReady(task, "1002");
     }
