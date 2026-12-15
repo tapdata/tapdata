@@ -113,7 +113,7 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 				String afterPk = CacheUtil.getPk(dataFlowCacheConfig.getPrimaryKeys(), after);
 				Map<String, Object> cacheFieldRow = CacheUtil.cacheFieldRow(after, dataFlowCacheConfig.getFields());
 				if (tapEvent instanceof TapUpdateRecordEvent || tapEvent instanceof TapInsertRecordEvent) {
-					boolean snapshotInsert = cacheKeyRevision != null && tapEvent instanceof TapInsertRecordEvent
+					boolean snapshotInsert = tapEvent instanceof TapInsertRecordEvent
 							&& "INITIAL_SYNC".equals(tapEvent.getInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE));
 					if (!snapshotInsert) {
 						CacheUtil.removeRecord(dataMap, beforeCacheKey, beforePk);

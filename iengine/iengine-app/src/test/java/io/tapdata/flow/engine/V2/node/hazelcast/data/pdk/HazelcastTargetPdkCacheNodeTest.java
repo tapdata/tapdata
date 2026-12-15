@@ -94,7 +94,12 @@ class HazelcastTargetPdkCacheNodeTest{
             var first = writer(hazelcast, "id", null);
             var insert = new TapInsertRecordEvent();
             insert.setAfter(row(62001, "alpha"));
-            first.processEvents(List.of(insert));
+            insert.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
+            first.processEvents(List.of(insert, insert));
+            String legacyKey = CacheUtil.cacheKey(62001);
+            verify(invalidation).publishSnapshotInvalidations(MAP_NAME, Set.of(legacyKey));
+            verify(invalidation, never()).publishInvalidation(MAP_NAME, legacyKey);
+            verify(map, never()).remove(legacyKey);
             assertEquals("alpha", getter(hazelcast, "id", null).getAndSetCache(NAME, false, 62001).get("payload"));
 
             var second = writer(hazelcast, "payload", "revision-2");
@@ -110,6 +115,7 @@ class HazelcastTargetPdkCacheNodeTest{
             var update = new TapUpdateRecordEvent();
             update.setBefore(row(62001, "alpha"));
             update.setAfter(row(62001, "bravo"));
+            update.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
             second.processEvents(List.of(update));
 
             var reader = getter(hazelcast, "payload", "revision-2");
