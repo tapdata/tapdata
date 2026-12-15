@@ -12,7 +12,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.BeanUtils;
-import org.springframework.data.mongodb.core.MongoOperations;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -29,7 +29,7 @@ class ShareCacheKeyRevisionTest {
         var repository = mock(TaskRepository.class);
         var service = mock(TaskServiceImpl.class);
         ReflectionTestUtils.setField(service, "repository", repository);
-        when(repository.getMongoOperations()).thenReturn(mock(MongoOperations.class));
+        when(repository.getMongoOperations()).thenReturn(mock(MongoTemplate.class));
         var task = new TaskDto();
         task.setId(new ObjectId());
         task.setName("imported");
