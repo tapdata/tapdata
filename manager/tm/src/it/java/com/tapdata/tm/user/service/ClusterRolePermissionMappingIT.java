@@ -45,11 +45,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * L2: real {@link UserServiceImpl#updatePermissionRoleMapping} linkage over the 4.26-1 cluster permission seed.
+ * L2: real {@link UserServiceImpl#updatePermissionRoleMapping} linkage over the 4.26-2 cluster permission seed.
  */
 @Timeout(10)
 class ClusterRolePermissionMappingIT {
-    private static final String SEED_VERSION = "4.26-1";
+    private static final String SEED_VERSION = "4.26-2";
     private static final String ADMIN_ROLE = "5b9a0a383fcba02649524bf1";
     private static final String DEFAULT_USER_ROLE = "5d31ae1ab953565ded04badd";
     private static final String SYSTEM_MGMT = "v2_system-management";
@@ -107,7 +107,7 @@ class ClusterRolePermissionMappingIT {
     }
 
     @Test
-    @DisplayName("TAP-13390 4.26-1 种子：版本 >= 4.26-1，新增集群操作权限挂在集群管理下且仅默认授予内置 admin 角色")
+    @DisplayName("TAP-13390 4.26-2 种子：版本 >= 4.26-2，新增集群操作权限挂在集群管理下且仅默认授予内置 admin 角色")
     void should_seed_cluster_operation_only_for_admin() throws IOException {
         String version = readText("init/idaas/version").trim();
         assertThat(PatchVersion.valueOf(version)).isGreaterThanOrEqualTo(PatchVersion.valueOf(SEED_VERSION));

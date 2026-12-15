@@ -385,14 +385,16 @@ class PatchesRunnerIT {
     }
 
     @Test
-    @DisplayName("4.25-5 升级到 4.26-1：幂等写入 v2_cluster-management_operation 且仅默认授予内置 admin 角色")
-    void shouldApplyAndReRun4_26_1ClusterOperationPatchIdempotently() throws Exception {
+    @DisplayName("4.26-1 升级到 4.26-2：幂等写入 v2_cluster-management_operation 且仅默认授予内置 admin 角色")
+    void shouldApplyAndReRun4_26_2ClusterOperationPatchIdempotently() throws Exception {
+        String patch4261Id = "java:com.tapdata.tm.init.patches.daas.V4_26_1_OracleLogParserAgentProcessSync:4.26-1";
         withIsolatedMongo((uri, defaultTemplate, obsTemplate) -> {
             defaultTemplate.getCollection("Version").insertOne(new Document()
                     .append("type", "daas_script_version")
-                    .append("version", "4.25-5"));
+                    .append("version", "4.26-1")
+                    .append("executedPatches", List.of(patch4261Id)));
 
-            PatchesRunner runner = buildRunner(uri, defaultTemplate, PatchVersion.valueOf("4.26-1"));
+            PatchesRunner runner = buildRunner(uri, defaultTemplate, PatchVersion.valueOf("4.26-2"));
             try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
                 initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
                 runner.run(null);
@@ -401,10 +403,10 @@ class PatchesRunnerIT {
             Document versionDoc = defaultTemplate.getCollection("Version")
                     .find(new Document("type", "daas_script_version")).first();
             assertNotNull(versionDoc);
-            assertEquals("4.26-1", versionDoc.getString("version"));
+            assertEquals("4.26-2", versionDoc.getString("version"));
             List<String> executed = versionDoc.getList("executedPatches", String.class);
             assertNotNull(executed);
-            assertTrue(executed.contains("script:4.26-1.json"));
+            assertTrue(executed.contains("script:4.26-2.json"));
 
             Document permFilter = new Document("name", "v2_cluster-management_operation");
             assertEquals(1L, defaultTemplate.getCollection("Permission").countDocuments(permFilter));
@@ -420,10 +422,10 @@ class PatchesRunnerIT {
             assertNotNull(adminMapping);
             assertEquals(new ObjectId(ADMIN_ROLE_OID), adminMapping.getObjectId("roleId"));
 
-            // 模拟未记录 executedPatches 时重放 4.26-1.json，验证 upsert 幂等
+            // 模拟未记录 script:4.26-2.json 时重放 4.26-2.json，验证 upsert 幂等
             defaultTemplate.getCollection("Version").updateOne(
                     new Document("type", "daas_script_version"),
-                    new Document("$set", new Document("version", "4.25-5").append("executedPatches", Collections.emptyList())));
+                    new Document("$set", new Document("version", "4.26-1").append("executedPatches", List.of(patch4261Id))));
             try (MockedStatic<InitLogMap> initLogMap = mockStatic(InitLogMap.class)) {
                 initLogMap.when(() -> InitLogMap.complete(any())).then(invocation -> null);
                 runner.run(null);
