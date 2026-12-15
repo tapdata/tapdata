@@ -739,10 +739,15 @@ public class TransformSchemaService {
             return false;
         }
         operation.setTransformId(transformId);
-        TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, operation);
+        TaskDto latest = taskService.checkExistById(task.getId(), user);
+        if (!Objects.equals(latest.getEditVersion(), operation.getEditVersion())) {
+            fileSchemaRefreshStore.stop(operation, "SUPERSEDED", "TASK_VERSION_CHANGED");
+            return true;
+        }
+        TransformerWsMessageDto parameters = getTransformParam(latest, user, null, false, operation);
         parameters.getOptions().setUuid(transformId);
         parameters.setFileRefreshOperationId(operation.getId());
-        runTransform(task, parameters, true, user);
+        runTransform(latest, parameters, true, user);
         return true;
     }
 
