@@ -172,7 +172,16 @@ public class TaskController extends BaseController {
 			Supplier<T> supplier,
 			Supplier<T> unAuthSupplier
 		) {
-			id = Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString())).map(MongoUtils::toObjectId).orElse(id);
+			return dataPermissionCheckOfId(userDetail, resolvePermissionTaskId(request, id), actionEnums, supplier, unAuthSupplier);
+		}
+
+		private ObjectId resolvePermissionTaskId(HttpServletRequest request, ObjectId id) {
+			return Optional.ofNullable(DataPermissionHelper.signDecode(request, id.toHexString()))
+				.map(MongoUtils::toObjectId).orElse(id);
+		}
+
+		private <T> T dataPermissionCheckOfId(UserDetail userDetail, ObjectId id, DataPermissionActionEnums actionEnums,
+				Supplier<T> supplier, Supplier<T> unAuthSupplier) {
 			return DataPermissionHelper.checkOfQuery(
 				userDetail,
 				DataPermissionDataTypeEnums.Task,
@@ -580,8 +589,9 @@ public class TaskController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PutMapping("{id}")
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
-    public ResponseMessage<TaskDto> replceById(@PathVariable("id") String id, @RequestBody TaskDto task) {
-        return success(taskService.replaceById(MongoUtils.toObjectId(id), task, getLoginUser()));
+    public ResponseMessage<TaskDto> replceById(HttpServletRequest request, @PathVariable("id") String id,
+            @RequestBody TaskDto task) {
+        return replaceTaskWithEditPermission(request, id, task);
     }
 
     /**
@@ -593,10 +603,19 @@ public class TaskController extends BaseController {
     @Operation(summary = "Replace attributes for a model instance and persist it into the data source.")
     @PostMapping("{id}/replace")
     @Audited(value = AuditAction.TASK_UPDATE, objectId = "#id")
-    public ResponseMessage<TaskDto> replaceById2(@PathVariable("id") String id, @RequestBody TaskDto task) {
-        return success(taskService.replaceById(MongoUtils.toObjectId(id), task, getLoginUser()));
+    public ResponseMessage<TaskDto> replaceById2(HttpServletRequest request, @PathVariable("id") String id,
+            @RequestBody TaskDto task) {
+        return replaceTaskWithEditPermission(request, id, task);
     }
 
+
+    private ResponseMessage<TaskDto> replaceTaskWithEditPermission(HttpServletRequest request, String id, TaskDto task) {
+        UserDetail user = getLoginUser();
+        ObjectId taskId = resolvePermissionTaskId(request, MongoUtils.toObjectId(id));
+        var action = DataPermissionActionEnums.Edit;
+        return success(dataPermissionCheckOfId(user, taskId, action, () -> taskService.replaceById(taskId, task, user),
+                () -> dataPermissionUnAuth(action, Collections.singletonList(action))));
+    }
 
     /**
      * Delete a model instance by {{id}} from the data source
