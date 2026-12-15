@@ -652,13 +652,8 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         String submittedUri = updateDto.getDatabase_uri();
         boolean maskedUri = isMaskedMongoUri(submittedUri);
-        if (maskedUri && configUri(updateDto) instanceof String connectorUri && isMaskedMongoUri(connectorUri)
-                && !UriRootConvertUtils.sameMongoAddress(connectorUri, configUri(connectionDto))) {
-            updateDto.setDatabase_uri(connectorUri);
-        }
         String uri = maskedUri
-                ? UriRootConvertUtils.applyMongoEdits(updateDto, configUri(updateDto),
-                        connectionDto.getDatabase_uri(), configUri(connectionDto))
+                ? resolveMongoEdits(updateDto, connectionDto)
                 : patchDataFilter(updateDto, connectionDto.getDatabase_password());
 
         updateDto.setPlain_password("");
@@ -753,6 +748,39 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
     }
 
+
+    private static String resolveMongoEdits(DataSourceConnectionDto submitted, DataSourceConnectionDto stored) {
+        Object storedUri = configUri(stored);
+        Object connectorUri = configUri(submitted);
+        DataSourceConnectionDto edits = new DataSourceConnectionDto();
+        edits.setDatabase_uri(submitted.getDatabase_uri());
+        if (connectorUri instanceof String uri && isMaskedMongoUri(uri)
+                && !UriRootConvertUtils.sameMongoAddress(uri, storedUri)) {
+            edits.setDatabase_uri(uri);
+        }
+
+        // Derive the same defaults as GET, including the implicit MongoDB port.
+        DataSourceConnectionDto echoed = new DataSourceConnectionDto();
+        echoed.setDatabase_type(submitted.getDatabase_type());
+        echoed.setDatabase_uri(storedUri instanceof String uri && StringUtils.isNotBlank(uri)
+                ? uri : stored.getDatabase_uri());
+        desensitizeMongoConnection(echoed);
+
+        edits.setPlain_password(submitted.getPlain_password());
+        if (!Objects.equals(submitted.getDatabase_host(), echoed.getDatabase_host())) {
+            edits.setDatabase_host(submitted.getDatabase_host());
+        }
+        if (!Objects.equals(submitted.getDatabase_username(), echoed.getDatabase_username())) {
+            edits.setDatabase_username(submitted.getDatabase_username());
+        }
+        if (!Objects.equals(submitted.getDatabase_name(), echoed.getDatabase_name())) {
+            edits.setDatabase_name(submitted.getDatabase_name());
+        }
+        if (!Objects.equals(submitted.getAdditionalString(), echoed.getAdditionalString())) {
+            edits.setAdditionalString(submitted.getAdditionalString());
+        }
+        return UriRootConvertUtils.applyMongoEdits(edits, connectorUri, stored.getDatabase_uri(), storedUri);
+    }
 
     private String patchDataFilter(DataSourceConnectionDto updateDto, String databasePassword) {
         log.debug("build mongo uri, connectionId = {}", updateDto.getId());
