@@ -1014,6 +1014,12 @@ public class TaskServiceImpl extends TaskService{
 
 
     @Override
+    public TaskDto replaceById(ObjectId id, TaskDto task, UserDetail user) {
+        rejectGenericShareCacheDagWrite(task, Query.query(Criteria.where("_id").is(id)), user);
+        return super.replaceById(id, task, user);
+    }
+
+    @Override
     public TaskDto replaceOrInsert(TaskDto task, UserDetail user) {
         Query query = Query.query(Criteria.where("_id").is(task.getId()));
         rejectGenericShareCacheDagWrite(task, query, user);
@@ -1052,7 +1058,8 @@ public class TaskServiceImpl extends TaskService{
                         && value instanceof String destination && isDagPath(destination))) {
                     editsDag = true;
                     if (path.endsWith(".cacheKeyRevision") || containsRawCacheNode(value)
-                            || (path.endsWith(".catalog") && "memCache".equals(value))) {
+                            || (path.endsWith(".catalog") && "memCache".equals(value))
+                            || (path.endsWith(".type") && "mem_cache".equals(value))) {
                         throw new BizException("Task.ShareCacheUseDedicatedUpdate");
                     }
                 }
@@ -1070,7 +1077,8 @@ public class TaskServiceImpl extends TaskService{
 
     private static boolean containsRawCacheNode(Object value) {
         if (value instanceof Map<?, ?> map) {
-            return "memCache".equals(map.get(CATALOG)) || map.values().stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
+            return "memCache".equals(map.get(CATALOG)) || "mem_cache".equals(map.get("type"))
+                    || map.values().stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
         }
         if (value instanceof Collection<?> values) {
             return values.stream().anyMatch(TaskServiceImpl::containsRawCacheNode);
@@ -1082,7 +1090,8 @@ public class TaskServiceImpl extends TaskService{
         boolean incomingCache = incoming != null && incoming.getDag() != null
                 && CollectionUtils.isNotEmpty(incoming.getDag().getNodes())
                 && incoming.getDag().getNodes().stream().anyMatch(CacheNode.class::isInstance);
-        var cacheFilter = Criteria.where(DAG_NODES).elemMatch(Criteria.where(CATALOG).is("memCache")).getCriteriaObject();
+        var cacheFilter = Criteria.where(DAG_NODES).elemMatch(new Criteria().orOperator(
+                Criteria.where(CATALOG).is("memCache"), Criteria.where("type").is("mem_cache"))).getCriteriaObject();
         Query existingCache = new org.springframework.data.mongodb.core.query.BasicQuery(
                 new Document("$and", List.of(query.getQueryObject(), cacheFilter)));
         if (incomingCache || repository.count(existingCache, user) > 0) {

@@ -2252,6 +2252,49 @@ class TaskServiceImplTest {
         assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
     }
 
+    @Test
+    void replaceByIdRejectsIncomingSharedCacheDag() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        DAG dag = mock(DAG.class);
+        when(dag.getNodes()).thenReturn(List.of(new CacheNode()));
+        dto.setDag(dag);
+        doCallRealMethod().when(taskService).replaceById(id, dto, user);
+
+        BizException exception = assertThrows(BizException.class, () -> taskService.replaceById(id, dto, user));
+        assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
+    }
+
+    @Test
+    void replaceByIdChecksExistingCacheUsingPathId() {
+        ObjectId id = new ObjectId();
+        TaskDto dto = new TaskDto();
+        dto.setId(new ObjectId());
+        TaskRepository repository = mock(TaskRepository.class);
+        ReflectionTestUtils.setField(taskService, "repository", repository);
+        when(repository.count(any(Query.class), eq(user))).thenReturn(1L);
+        doCallRealMethod().when(taskService).replaceById(id, dto, user);
+
+        assertThrows(BizException.class, () -> taskService.replaceById(id, dto, user));
+        var query = ArgumentCaptor.forClass(Query.class);
+        verify(repository).count(query.capture(), eq(user));
+        assertEquals(id, query.getValue().getQueryObject().getList("$and", Document.class).get(0).get("_id"));
+        verify(repository, never()).replaceById(any(Query.class), any(TaskEntity.class), any(UserDetail.class));
+    }
+
+    @Test
+    void genericUpdateRejectsCacheNodeIdentifiedOnlyByType() {
+        Where where = mock(Where.class);
+        for (Document update : List.of(
+                new Document("$set", new Document("dag.nodes.0.type", "mem_cache")),
+                new Document("$set", new Document("dag.nodes", List.of(new Document("type", "mem_cache")))))) {
+            doCallRealMethod().when(taskService).updateByWhere(where, update, user);
+
+            BizException exception = assertThrows(BizException.class, () -> taskService.updateByWhere(where, update, user));
+            assertEquals("Task.ShareCacheUseDedicatedUpdate", exception.getErrorCode());
+        }
+    }
+
     @Nested
     class CopyTest{
         private ObjectId id;
