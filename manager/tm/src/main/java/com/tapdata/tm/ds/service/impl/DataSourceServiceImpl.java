@@ -651,8 +651,9 @@ public class DataSourceServiceImpl extends DataSourceService{
         setAgentTag(updateDto);
 
         String submittedUri = updateDto.getDatabase_uri();
-        String uri = isMaskedMongoUri(submittedUri)
-                ? restoreMaskedMongoUri(submittedUri, configUri(updateDto), connectionDto.getDatabase_uri(), configUri(connectionDto))
+        boolean maskedUri = isMaskedMongoUri(submittedUri);
+        String uri = maskedUri
+                ? UriRootConvertUtils.applyMongoEdits(updateDto, configUri(updateDto), connectionDto.getDatabase_uri(), configUri(connectionDto))
                 : patchDataFilter(updateDto, connectionDto.getDatabase_password());
 
         updateDto.setPlain_password("");
@@ -677,7 +678,11 @@ public class DataSourceServiceImpl extends DataSourceService{
                 });
             }
 
-            restoreMongoConfigUri(config, submittedUri, connectionDto);
+            if (maskedUri && isMaskedMongoUri(config.get("uri"))) {
+                config.put("uri", uri);
+            } else {
+                restoreMongoConfigUri(config, submittedUri, connectionDto);
+            }
         } else {
             updateDto.setConfig(copyConfigWithChangedSslMirrors(updateDto, connectionDto));
         }
@@ -841,27 +846,69 @@ public class DataSourceServiceImpl extends DataSourceService{
     public DataSourceConnectionDto upsertByWhere(Where where, DataSourceConnectionDto dto, UserDetail user) {
         if (!isAccessCodeSession(user)) {
             requireUnmaskedConnectionCredentials(dto);
+        } else if (hasCredentialPlaceholder(dto)) {
+            DataSourceConnectionDto stored = repository.findOne(where, user)
+                    .map(entity -> convertToDto(entity, DataSourceConnectionDto.class)).orElse(null);
+            ignoreAccessCodePlaceholders(dto, stored);
         }
         return super.upsertByWhere(where, dto, user);
     }
 
-    private static void requireUnmaskedConnectionUpdate(Document update, UserDetail user) {
-        if (update == null || isAccessCodeSession(user)) {
+    private static boolean prepareConnectionUpdate(Document update, UserDetail user) {
+        if (update == null) {
+            return true;
+        }
+        boolean accessCode = isAccessCodeSession(user);
+        for (String operator : List.of("$set", "$setOnInsert")) {
+            if (!(update.get(operator) instanceof Map<?, ?> fields)) {
+                continue;
+            }
+            if (accessCode) {
+                Document cleaned = new Document();
+                fields.forEach((key, value) -> appendUnmaskedField(cleaned, key.toString(), value));
+                if (cleaned.isEmpty()) {
+                    update.remove(operator);
+                } else {
+                    update.put(operator, cleaned);
+                }
+            } else {
+                requireUnmaskedConnectionUpdate(fields);
+            }
+        }
+        return !update.isEmpty();
+    }
+
+    private static void requireUnmaskedConnectionUpdate(Map<?, ?> fields) {
+        Map<?, ?> config = fields.get("config") instanceof Map<?, ?> nested ? nested : null;
+        requireUnmaskedSslValues(fields.get(SSL_KEY_CONFIG_PATH), fields.get(SSL_PASSPHRASE_CONFIG_PATH), config);
+        fields.forEach((key, value) -> {
+            if (key instanceof String path && path.startsWith("config.")
+                    && ((isSslField(path) && SSL_KEY_MASK.equals(value)) || hasMaskedSslValue(value))) {
+                throw new BizException("Datasource.SslCredentialRequired");
+            }
+        });
+        requireUnmaskedMongoUris(fields.get("database_uri"), config);
+        requireUnmaskedMongoUris(fields.get("config.uri"), null);
+    }
+
+    // Split masked containers into individual updates so replacing a parent cannot erase a skipped credential.
+    private static void appendUnmaskedField(Document fields, String path, Object value) {
+        boolean config = "config".equals(path) || path.startsWith("config.");
+        if ((isSslField(path) && SSL_KEY_MASK.equals(value))
+                || (("database_uri".equals(path) || "config.uri".equals(path)) && isMaskedMongoUri(value))) {
             return;
         }
-        for (String operator : List.of("$set", "$setOnInsert")) {
-            if (update.get(operator) instanceof Map<?, ?> fields) {
-                Map<?, ?> config = fields.get("config") instanceof Map<?, ?> nested ? nested : null;
-                requireUnmaskedSslValues(fields.get(SSL_KEY_CONFIG_PATH), fields.get(SSL_PASSPHRASE_CONFIG_PATH), config);
-                fields.forEach((key, value) -> {
-                    if (key instanceof String path && path.startsWith("config.")
-                            && ((isSslField(path) && SSL_KEY_MASK.equals(value)) || hasMaskedSslValue(value))) {
-                        throw new BizException("Datasource.SslCredentialRequired");
-                    }
-                });
-                requireUnmaskedMongoUris(fields.get("database_uri"), config);
-                requireUnmaskedMongoUris(fields.get("config.uri"), null);
+        boolean maskedUri = "config".equals(path) && value instanceof Map<?, ?> map && isMaskedMongoUri(map.get("uri"));
+        if (config && (maskedUri || hasMaskedSslValue(value))) {
+            if (value instanceof Map<?, ?> map) {
+                map.forEach((key, child) -> appendUnmaskedField(fields, path + "." + key, child));
+            } else if (value instanceof List<?> list) {
+                for (int i = 0; i < list.size(); i++) {
+                    appendUnmaskedField(fields, path + "." + i, list.get(i));
+                }
             }
+        } else {
+            fields.put(path, value);
         }
     }
 
@@ -1924,7 +1971,9 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     public long upsertByWhere(Where where, Document update, DataSourceConnectionDto connectionDto, UserDetail user) {
-        requireUnmaskedConnectionUpdate(update, user);
+        if (!prepareConnectionUpdate(update, user)) {
+            return 0L;
+        }
 
         Boolean submit = null;
         if (where != null && where.get("_id") != null) {
@@ -2090,7 +2139,9 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     @Override
     public long refreshModel(Where where, Document update, DataSourceConnectionDto connectionDto, UserDetail user) {
-        requireUnmaskedConnectionUpdate(update, user);
+        if (!prepareConnectionUpdate(update, user)) {
+            return 0L;
+        }
         Boolean submit = null;
         if (where == null || where.get("_id") == null) {
             return 0L;

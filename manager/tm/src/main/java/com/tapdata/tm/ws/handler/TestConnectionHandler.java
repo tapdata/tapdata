@@ -151,7 +151,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 			JSONObject config1 = JsonUtil.parseJsonUseJackson(JsonUtil.toJsonUseJackson(config), JSONObject.class);
 			assert config1 != null;
 			String uri = config1.getString("uri");
-			if (StringUtils.isNotBlank(database_type) && database_type.toLowerCase(Locale.ROOT).contains("mongo") && StringUtils.isNotBlank(uri)) {
+			boolean mongoType = "gridfs".equalsIgnoreCase(database_type)
+					|| (StringUtils.isNotBlank(database_type) && database_type.toLowerCase(Locale.ROOT).contains("mongo"));
+			if (mongoType && StringUtils.isNotBlank(uri)) {
 				if (isMaskedMongoUri(uri)) {
 					DataSourceConnectionDto saved = connectionId == null ? null
 							: findViewableConnection(connectionId, null, userDetail);
@@ -355,11 +357,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 		Map<String, Object> data = context.getMessageInfo().getData();
 		Map<?, ?> config = data.get("config") instanceof Map<?, ?> fields ? fields : Collections.emptyMap();
 		boolean maskedConfig = hasMaskedSslValue(config);
+		boolean restoreConfigUri = isMaskedMongoUri(config.get("uri"));
 		String databaseUri = data.get("database_uri") instanceof String uri ? uri : null;
 		boolean restoreUri = isMaskedMongoUri(databaseUri);
 		boolean restoreKey = SSL_KEY_MASK.equals(data.get(SSL_KEY_CONFIG_PATH));
 		boolean restorePassphrase = SSL_KEY_MASK.equals(data.get(SSL_PASSPHRASE_CONFIG_PATH));
-		if (!maskedConfig && !restoreKey && !restorePassphrase && !restoreUri) {
+		if (!maskedConfig && !restoreKey && !restorePassphrase && !restoreUri && !restoreConfigUri) {
 			sendMessage(receiver, context);
 			return;
 		}
@@ -400,14 +403,20 @@ public class TestConnectionHandler implements WebSocketHandler {
 		if (maskedConfig) {
 			agentData.put("config", agentConfig);
 		}
-		if (restoreUri) {
-			try {
+		try {
+			if (restoreConfigUri) {
+				Map<Object, Object> resolved = new LinkedHashMap<>(maskedConfig ? agentConfig : config);
+				resolved.put("uri", restoreMaskedMongoUri((String) config.get("uri"), databaseUri,
+						storedConfig.get("uri"), saved.getDatabase_uri()));
+				agentData.put("config", resolved);
+			}
+			if (restoreUri) {
 				agentData.put("database_uri", restoreMaskedMongoUri(databaseUri, config.get("uri"),
 						saved.getDatabase_uri(), storedConfig.get("uri")));
-			} catch (BizException error) {
-				sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
-				return;
 			}
+		} catch (BizException error) {
+			sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
+			return;
 		}
 		if (restoreKey) {
 			agentData.put(SSL_KEY_CONFIG_PATH, key);

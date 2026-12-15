@@ -108,12 +108,13 @@ public class DataSourceServiceUtil {
                 if (rule.shouldRestore(path, value, saved)) {
                     result.put(name, saved);
                 }
-            } else if (saved instanceof Map<?, ?> nested && (value == null || value instanceof Map)) {
-                Map<?, ?> fields = value instanceof Map<?, ?> map ? map : Map.of();
-                Map<String, Object> restored = restoreSslSecrets(fields, nested, path + ".", rule);
-                if (!restored.isEmpty()) {
-                    result.put(name, restored);
+            } else if (saved instanceof Map<?, ?> nested && !submitted.containsKey(key)) {
+                // An omitted TLS block keeps its certificate and options together with its credentials.
+                if (!restoreSslSecrets(Map.of(), nested, path + ".", rule).isEmpty()) {
+                    result.put(name, withoutSslPlaceholders(nested));
                 }
+            } else if (saved instanceof Map<?, ?> nested && value instanceof Map<?, ?> fields) {
+                result.put(name, restoreSslSecrets(fields, nested, path + ".", rule));
             } else if (saved instanceof List<?> oldItems && value instanceof List<?> items) {
                 result.put(name, restoreSslList(items, oldItems, path, rule));
             }
