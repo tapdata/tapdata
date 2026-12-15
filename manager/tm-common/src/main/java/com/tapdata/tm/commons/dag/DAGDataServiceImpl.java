@@ -59,6 +59,8 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
     private static Logger logger = LoggerFactory.getLogger(DAGDataServiceImpl.class);
 
     private final Map<String, MetadataInstancesDto> metadataMap;
+    private final Map<String, MetadataInstancesDto> physicalFileModels = new HashMap<>();
+    private boolean preparedFileInputs;
     private Map<String, MetadataInstancesDto> fileModelsByNode = Collections.emptyMap();
     private String fileRefreshOperationId;
     private final Set<String> consumedFileModels = ConcurrentHashMap.newKeySet();
@@ -89,9 +91,18 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
         this.fileRefreshOperationId = transformerWsMessageDto.getFileRefreshOperationId();
         if (transformerWsMessageDto.getFileModelsByNode() != null) {
             this.fileModelsByNode = transformerWsMessageDto.getFileModelsByNode();
+            this.preparedFileInputs = true;
         }
         for (MetadataInstancesDto metadataInstancesDto : transformerWsMessageDto.getMetadataInstancesDtoList()) {
             setMetaDataMap(metadataInstancesDto);
+            if (preparedFileInputs && StringUtils.isBlank(metadataInstancesDto.getTaskId())
+                    && !"database".equals(metadataInstancesDto.getMetaType())
+                    && metadataInstancesDto.getSource() != null) {
+                String connectionId = metadataInstancesDto.getSource().get_id();
+                if (StringUtils.isNotBlank(connectionId)) {
+                    physicalFileModels.put(connectionId + metadataInstancesDto.getName(), metadataInstancesDto);
+                }
+            }
         }
         this.dataSourceMap = transformerWsMessageDto.getDataSourceMap();
         this.definitionDtoMap = transformerWsMessageDto.getDefinitionDtoMap();
@@ -180,14 +191,28 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
     Schema loadScopedFileSchema(TableNode node) {
         MetadataInstancesDto scopedModel = fileModelsByNode.get(node.getId());
-        if (scopedModel == null) {
+        if (scopedModel == null || CollectionUtils.isEmpty(scopedModel.getFields())) {
             return null;
         }
         Schema schema = convertToSchema(scopedModel);
-        if (CollectionUtils.isNotEmpty(schema.getFields())) {
-            consumedFileModels.add(node.getId());
+        if (schema == null || CollectionUtils.isEmpty(schema.getFields())) {
+            return null;
         }
+        consumedFileModels.add(node.getId());
         schema.setSourceNodeDatabaseType(node.getDatabaseType());
+        return schema;
+    }
+
+    boolean hasPreparedFileInputs(TableNode node) {
+        return preparedFileInputs && ("excel".equalsIgnoreCase(node.getDatabaseType())
+                || "csv".equalsIgnoreCase(node.getDatabaseType()));
+    }
+
+    Schema loadPhysicalFileSchema(TableNode node) {
+        Schema schema = convertToSchema(physicalFileModels.get(node.getConnectionId() + node.getTableName()));
+        if (schema != null) {
+            schema.setSourceNodeDatabaseType(node.getDatabaseType());
+        }
         return schema;
     }
 

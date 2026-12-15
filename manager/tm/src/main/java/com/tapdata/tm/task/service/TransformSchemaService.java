@@ -42,7 +42,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -287,6 +289,8 @@ public class TransformSchemaService {
 
         final List<String> fileSource = Lists.newArrayList("xml", "json", "excel", "csv");
         Map<String, String> fileSourceQualifiedNames = new HashMap<>();
+        Map<String, TableNode> fileSources = fileSourcesById(dag);
+        Map<String, Optional<FileSchemaRefreshStore.Operation>> publishedFileModels = new HashMap<>();
         Set<String> sourceNodeIds = dag.getSourceNodes().stream().map(Node::getId).collect(Collectors.toSet());
         if (!allParam) {
             List<String> qualifiedNames = new ArrayList<>();
@@ -322,10 +326,14 @@ public class TransformSchemaService {
 
             if (CollectionUtils.isNotEmpty(qualifiedNames)) {
                 //优先获取逻辑表，没有找到的话，取物理表的。
-                metadataList = metadataInstancesService.findByQualifiedNameNotDelete(qualifiedNames, user, "histories");
+                metadataList = currentFileInputs(metadataInstancesService.findByQualifiedNameNotDelete(
+                        qualifiedNames, user, "histories"), taskDto.getId(), fileSources, fileSourceQualifiedNames,
+                        publishedFileModels);
                 Map<String, MetadataInstancesDto> qualifiedMap = metadataList.stream().collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, m -> m, (m1, m2) -> m1));
                 qualifiedNames.removeAll(qualifiedMap.keySet());
-                qualifiedNames = qualifiedNames.stream().map(q -> {
+                Set<String> physicalNames = new LinkedHashSet<>(qualifiedNames);
+                physicalNames.addAll(fileSourceQualifiedNames.values());
+                qualifiedNames = physicalNames.stream().map(q -> {
                     int i = q.lastIndexOf("_");
                     return q.substring(0, i);
                 }).collect(Collectors.toList());
@@ -347,7 +355,8 @@ public class TransformSchemaService {
                     .and("sourceType").is(SourceTypeEnum.VIRTUAL.name());
             Query query1 = new Query(criteria);
             query1.fields().exclude("histories");
-            metadataList = metadataInstancesService.findAllDto(query1, user);
+            metadataList = currentFileInputs(metadataInstancesService.findAllDto(query1, user),
+                    taskDto.getId(), fileSources, fileSourceQualifiedNames, publishedFileModels);
 
         }
         getLogCollectorMetadataInstancesDto(dag,user,metadataList);
@@ -361,7 +370,7 @@ public class TransformSchemaService {
 
         TransformerWsMessageDto transformerWsMessageDto = new TransformerWsMessageDto(taskDto, options, metadataList, dataSourceMap, definitionDtoMap, user.getUserId()
                 , user.getUsername(), metadataTransformerDtoMap, MessageType.TRANSFORMER.getType(),getTableNodeSameMetadataInstances(taskDto,user));
-        if (fileSchemaRefreshStore != null && hasFileSource(taskDto.getDag())) {
+        if (fileSchemaRefreshStore != null && !fileSources.isEmpty()) {
             Map<String, MetadataInstancesDto> models = new HashMap<>();
             Map<String, MetadataInstancesDto> taskModelsByNode = new HashMap<>();
             Map<String, MetadataInstancesDto> legacyTaskModels = new HashMap<>();
@@ -374,10 +383,7 @@ public class TransformSchemaService {
                     }
                 }
             }
-            for (Node<?> source : dag.getSourceNodes()) {
-                if (!(source instanceof TableNode table) || !fileSource(table)) {
-                    continue;
-                }
+            for (TableNode table : fileSources.values()) {
                 String nodeId = table.getId();
                 MetadataInstancesDto input;
                 if (refresh != null && refresh.getNodeId().equals(nodeId)) {
@@ -388,10 +394,8 @@ public class TransformSchemaService {
                         input = legacyTaskModels.get(fileSourceQualifiedNames.get(nodeId));
                     }
                     if (input == null && reusePublishedFileModel) {
-                        FileSchemaRefreshStore.Operation published = fileSchemaRefreshStore.published(taskDto.getId(), table);
-                        if (published != null) {
-                            input = published.getPublishedModel();
-                        }
+                        input = publishedFileModel(taskDto.getId(), table, publishedFileModels)
+                                .map(FileSchemaRefreshStore.Operation::getPublishedModel).orElse(null);
                     }
                 }
                 if (input != null) {
@@ -402,6 +406,55 @@ public class TransformSchemaService {
         }
         return transformerWsMessageDto;
 
+    }
+
+    private static Map<String, TableNode> fileSourcesById(DAG dag) {
+        Map<String, TableNode> result = new HashMap<>();
+        if (dag != null) {
+            for (Node<?> source : dag.getSourceNodes()) {
+                if (source instanceof TableNode table && fileSource(table)) {
+                    result.put(table.getId(), table);
+                }
+            }
+        }
+        return result;
+    }
+
+    private List<MetadataInstancesDto> currentFileInputs(List<MetadataInstancesDto> inputs, ObjectId taskId,
+            Map<String, TableNode> sources, Map<String, String> qualifiedNames,
+            Map<String, Optional<FileSchemaRefreshStore.Operation>> published) {
+        List<MetadataInstancesDto> models = new ArrayList<>(inputs);
+        if (fileSchemaRefreshStore != null && !sources.isEmpty()) {
+            models.removeIf(model -> taskId.toHexString().equals(model.getTaskId())
+                    && !matchesFileInput(model, taskId, sources, qualifiedNames, published));
+        }
+        return models;
+    }
+
+    private boolean matchesFileInput(MetadataInstancesDto model, ObjectId taskId, Map<String, TableNode> sources,
+            Map<String, String> qualifiedNames, Map<String, Optional<FileSchemaRefreshStore.Operation>> published) {
+        TableNode source = sources.get(model.getNodeId());
+        if (source == null) {
+            // Legacy file metadata without a node identity cannot distinguish sibling file sources.
+            return model.getNodeId() != null || !qualifiedNames.containsValue(model.getQualifiedName());
+        }
+        String qualifiedName = qualifiedNames.get(source.getId());
+        if (qualifiedName != null && !qualifiedName.equals(model.getQualifiedName())) {
+            return false;
+        }
+        String fingerprint = model.getFileModelInputFingerprint();
+        if (fingerprint != null) {
+            return fingerprint.equals(FileSchemaRefreshStore.inputFingerprint(source));
+        }
+        // The published operation supplies provenance for snapshots from older builds.
+        return model.getTransformUuid() != null && publishedFileModel(taskId, source, published)
+                .filter(operation -> model.getTransformUuid().equals(operation.getTransformId())).isPresent();
+    }
+
+    private Optional<FileSchemaRefreshStore.Operation> publishedFileModel(ObjectId taskId, TableNode source,
+            Map<String, Optional<FileSchemaRefreshStore.Operation>> published) {
+        return published.computeIfAbsent(source.getId(),
+                nodeId -> Optional.ofNullable(fileSchemaRefreshStore.published(taskId, source)));
     }
 
     private void updateTransformerVersions(TaskDto taskDto, String transformId) {
@@ -439,8 +492,7 @@ public class TransformSchemaService {
     public void transformReloadedFileSchema(TaskDto task, UserDetail user, Runnable clearOldModels) {
         String transformId = String.valueOf(System.currentTimeMillis());
         if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
-            log.debug("Skipped stale or fenced connection schema reload for task {}", task.getId());
-            return;
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
         }
         clearOldModels.run();
         TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, null, false, new HashMap<>());
@@ -448,24 +500,13 @@ public class TransformSchemaService {
         runTransform(task, parameters, true, user);
     }
 
-    public List<SchemaTransformerResult> previewFileTask(TaskDto draft, TaskDto saved, UserDetail user) {
-        boolean canPublish = false;
-        if (saved != null && draft.getEditVersion() != null
-                && draft.getEditVersion().equals(saved.getEditVersion())) {
-            canPublish = true;
-            draft.setEditVersion(saved.getEditVersion());
-            draft.setTransformUuid(saved.getTransformUuid());
-        } else if (draft.getId() == null) {
+    public List<SchemaTransformerResult> previewFileTask(TaskDto draft, UserDetail user) {
+        if (draft.getId() == null) {
             draft.setId(new ObjectId());
         }
         Map<String, List<SchemaTransformerResult>> results = new HashMap<>();
         TransformerWsMessageDto parameters = getTransformParam(draft, user, null, false, null, false, results);
-        if (canPublish && startSavedFileTransform(draft, parameters)) {
-            runTransform(draft, parameters, true, user);
-        } else {
-            // A preview without a publication slot still deduces the submitted DAG in memory.
-            draft.getDag().transformSchema(null, new DAGDataServiceImpl(parameters), parameters.getOptions());
-        }
+        draft.getDag().transformSchema(null, new DAGDataServiceImpl(parameters), parameters.getOptions());
         return results.values().stream().flatMap(Collection::stream).toList();
     }
 
@@ -529,7 +570,11 @@ public class TransformSchemaService {
         String transformId = parameters.getOptions().getUuid();
         operation.setTransformId(transformId);
         if (!fileSchemaRefreshStore.begin(operation, transformId, operation.getModel())) {
-            fileSchemaRefreshStore.stopDiscovery(operation, "SUPERSEDED", "REFRESH_SUPERSEDED");
+            if (FileSchemaRefreshStore.isExpired(operation)) {
+                fileSchemaRefreshStore.stopDiscovery(operation, "FAILED", "REFRESH_TIMEOUT");
+            } else {
+                fileSchemaRefreshStore.stopDiscovery(operation, "SUPERSEDED", "REFRESH_SUPERSEDED");
+            }
             return;
         }
         runTransform(task, parameters, true, user);
@@ -588,22 +633,28 @@ public class TransformSchemaService {
         transformerResult(user, result, false);
     }
     public void transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory) {
+        transformerResult(user, result, saveHistory, false);
+    }
 
+    public void transformerResultWithHistoryV2(UserDetail user, TransformerWsMessageResult result) {
+        transformerResult(user, result, true, true);
+    }
+
+    private void transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory,
+                                   boolean updateLegacyDag) {
         ObjectId taskId = MongoUtils.toObjectId(result.getTaskId());
-        TaskDto task = saveHistory
-                ? taskService.checkExistById(taskId, TRANSFORM_UUID)
-                : taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
+        TaskDto task = taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
 
         if (task == null) {
             return;
         }
-        if (!saveHistory && fileSchemaRefreshStore != null) {
+        if (fileSchemaRefreshStore != null) {
             String operationId = result.getFileRefreshOperationId();
             if (operationId != null) {
                 FileSchemaRefreshStore.Operation operation = fileSchemaRefreshStore.find(operationId);
                 if (operation != null && taskId.equals(operation.getTaskId())
                         && Objects.equals(result.getTransformUuid(), operation.getTransformId())) {
-                    completeFileRefresh(user, result, task, operation);
+                    completeFileRefresh(user, result, task, operation, saveHistory);
                 }
                 return;
             }
@@ -613,7 +664,7 @@ public class TransformSchemaService {
                 }
                 boolean published = fileSchemaRefreshStore.publishOrdinary(taskId, result.getTransformUuid(), () -> {
                     updateTransformerVersions(task, result.getTransformUuid());
-                    persistTransformResult(user, result, false);
+                    persistTransformResult(user, result, saveHistory);
                 });
                 if (published) {
                     ldpService.afterLdpTask(result.getTaskId(), user);
@@ -632,10 +683,16 @@ public class TransformSchemaService {
         }
         persistTransformResult(user, result, saveHistory);
         ldpService.afterLdpTask(result.getTaskId(), user);
+        if (updateLegacyDag) {
+            TaskDto update = new TaskDto();
+            update.setId(taskId);
+            update.setDag(result.getDag());
+            taskService.updateDag(update, user, true);
+        }
     }
 
     private void completeFileRefresh(UserDetail user, TransformerWsMessageResult result, TaskDto task,
-                                     FileSchemaRefreshStore.Operation operation) {
+                                     FileSchemaRefreshStore.Operation operation, boolean saveHistory) {
         if (!"RUNNING".equals(operation.getState())) {
             return;
         }
@@ -652,7 +709,7 @@ public class TransformSchemaService {
         try {
             published = fileSchemaRefreshStore.publish(operation, () -> {
                 updateTransformerVersions(task, result.getTransformUuid());
-                persistTransformResult(user, result, false);
+                persistTransformResult(user, result, saveHistory);
                 Query query = Query.query(Criteria.where("taskId").is(result.getTaskId())
                         .and("nodeId").is(operation.getNodeId())
                         .and(TRANSFORM_UUID).is(result.getTransformUuid())
@@ -691,6 +748,7 @@ public class TransformSchemaService {
             taskService.update(new Query(Criteria.where("_id").is(taskIds.get(0))), Update.update("transformDagHash", 0));
         }
 
+        stampFileModels(result);
         metadataInstancesService.bulkSave(result.getBatchInsertMetaDataList(), result.getBatchMetadataUpdateMap(), user, saveHistory, result.getTaskId(), result.getTransformUuid());
 
         List<String> batchRemoveMetaDataList = result.getBatchRemoveMetaDataList();
@@ -741,6 +799,30 @@ public class TransformSchemaService {
             taskService.update(new Query(criteria), set);
         }
 
+    }
+
+    private static void stampFileModels(TransformerWsMessageResult result) {
+        Map<String, String> fingerprints = new HashMap<>();
+        fileSourcesById(result.getDag()).forEach((id, node) ->
+                fingerprints.put(id, FileSchemaRefreshStore.inputFingerprint(node)));
+        if (fingerprints.isEmpty()) {
+            return;
+        }
+        if (result.getBatchInsertMetaDataList() != null) {
+            stampFileModels(result.getBatchInsertMetaDataList(), fingerprints);
+        }
+        if (result.getBatchMetadataUpdateMap() != null) {
+            stampFileModels(result.getBatchMetadataUpdateMap().values(), fingerprints);
+        }
+    }
+
+    private static void stampFileModels(Collection<MetadataInstancesDto> models, Map<String, String> fingerprints) {
+        for (MetadataInstancesDto model : models) {
+            String fingerprint = fingerprints.get(model.getNodeId());
+            if (fingerprint != null) {
+                model.setFileModelInputFingerprint(fingerprint);
+            }
+        }
     }
 
     protected void sendTransformer(TransformerWsMessageDto wsMessageDto, UserDetail user) {

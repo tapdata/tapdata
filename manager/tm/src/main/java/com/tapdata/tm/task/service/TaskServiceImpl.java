@@ -6388,11 +6388,14 @@ public class TaskServiceImpl extends TaskService{
 
     @Override
     public void refreshSchemas(TaskDto taskDto, String nodeIds, String keys, UserDetail userDetail) {
-        // 更新任务加载状态，使前端能自动刷新界面模型
-        updateById(taskDto.getId()
+        Runnable markRunning = () -> updateById(taskDto.getId()
             , Update.update(TaskDto.FIELD_TRANSFORM_STATUS, MetadataTransformerDto.StatusEnum.running.name())
             , userDetail
         );
+        boolean hasFileSource = TransformSchemaService.hasFileSource(taskDto.getDag());
+        if (!hasFileSource) {
+            markRunning.run();
+        }
 
         String taskId = taskDto.getId().toHexString();
         boolean isRefreshTaskSchema = false;
@@ -6455,8 +6458,11 @@ public class TaskServiceImpl extends TaskService{
                 }
             }
         };
-        if (TransformSchemaService.hasFileSource(taskDto.getDag())) {
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, clearOldModels);
+        if (hasFileSource) {
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, () -> {
+                markRunning.run();
+                clearOldModels.run();
+            });
         } else {
             clearOldModels.run();
             transformSchemaService.transformSchema(taskDto, userDetail);

@@ -138,7 +138,7 @@ public class FileSchemaRefreshService {
     }
 
     private static Result result(Operation operation) {
-        String url = UriComponentsBuilder.newInstance().pathSegment("api", "task", operation.getTaskId().toHexString(),
+        String url = UriComponentsBuilder.fromPath("/api/task").pathSegment(operation.getTaskId().toHexString(),
                 "nodes", operation.getNodeId(), "file-schema-refresh", operation.getId()).build().encode().toUriString();
         String version = "SUCCEEDED".equals(operation.getState()) ? operation.getTransformId() : null;
         return new Result(operation.getRequestId(), operation.getId(), url, operation.getState(),

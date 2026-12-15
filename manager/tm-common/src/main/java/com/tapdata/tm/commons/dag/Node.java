@@ -180,7 +180,14 @@ public abstract class Node<S> extends Element{
             try {
                 Schema scoped = transformData != null && this instanceof TableNode table
                         ? transformData.loadScopedFileSchema(table) : null;
-                schema = scoped == null ? loadSchema(options) : (S) scoped;
+                if (scoped != null) {
+                    schema = (S) scoped;
+                } else if (transformData != null && this instanceof TableNode table
+                        && CollectionUtils.isEmpty(predNodes) && transformData.hasPreparedFileInputs(table)) {
+                    schema = (S) transformData.loadPhysicalFileSchema(table);
+                } else {
+                    schema = loadSchema(options);
+                }
                 log.info("load schema complete");
             } catch (Exception e) {
                 if (transformData != null && transformData.rejectPartialSchema()) {

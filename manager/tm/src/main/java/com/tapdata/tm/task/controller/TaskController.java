@@ -1175,7 +1175,7 @@ public class TaskController extends BaseController {
 
         UserDetail user = getLoginUser();
         if (TransformSchemaService.hasFileSource(dag)) {
-            return success(transformSchemaService.previewFileTask(taskDto, saved, user));
+            return success(transformSchemaService.previewFileTask(taskDto, user));
         }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
             transformSchemaAsyncService.transformSchema(taskDto, user, taskDtoId);
@@ -1373,11 +1373,7 @@ public class TaskController extends BaseController {
         byte[] resultByte = GZIPUtil.unGzip(Base64.getDecoder().decode(result));
         String json = new String(resultByte, StandardCharsets.UTF_8);
         TransformerWsMessageResult transformerWsMessageResult = JsonUtil.parseJsonUseJackson(json, TransformerWsMessageResult.class);
-        transformSchemaService.transformerResult(getLoginUser(), transformerWsMessageResult, true);
-        TaskDto taskDto = new TaskDto();
-        taskDto.setDag(transformerWsMessageResult.getDag());
-        taskDto.setId(MongoUtils.toObjectId(transformerWsMessageResult.getTaskId()));
-        taskService.updateDag(taskDto, getLoginUser(), true);
+        transformSchemaService.transformerResultWithHistoryV2(getLoginUser(), transformerWsMessageResult);
         return success();
     }
 
