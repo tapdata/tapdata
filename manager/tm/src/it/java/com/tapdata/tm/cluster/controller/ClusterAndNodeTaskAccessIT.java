@@ -102,6 +102,7 @@ class ClusterAndNodeTaskAccessIT {
     private ApiMetricsRawMergeService apiMetricsRawMergeService;
     private ApiMetricsChartQuery apiMetricsChartQuery;
     private ObjectId secretTaskId;
+    private ObjectId secretMigrateTaskId;
     private ObjectId allowedTaskId;
     private ObjectId visibleModuleId;
     private ObjectId secretModuleId;
@@ -113,6 +114,13 @@ class ClusterAndNodeTaskAccessIT {
         when(dpHelper.check(any(), any(), any(), any(), any(), any(), any()))
                 .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
         when(dpHelper.checkOfQuery(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+            org.springframework.web.context.request.RequestAttributes attrs = RequestContextHolder.getRequestAttributes();
+            if (attrs instanceof org.springframework.web.context.request.ServletRequestAttributes sra) {
+                String ua = sra.getRequest().getHeader("user-agent");
+                if (ua != null && (ua.contains("Java") || ua.contains("Node") || ua.contains("FlowEngine"))) {
+                    return ((java.util.function.Supplier<?>) inv.getArgument(5)).get();
+                }
+            }
             UserDetail ud = inv.getArgument(0);
             @SuppressWarnings("unchecked")
             java.util.function.Supplier<TaskDto> sup = inv.getArgument(3);
@@ -160,6 +168,7 @@ class ClusterAndNodeTaskAccessIT {
         ModuleAccess moduleAccess = new ModuleAccess(permissionService, settingsService);
 
         secretTaskId = new ObjectId();
+        secretMigrateTaskId = new ObjectId();
         allowedTaskId = new ObjectId();
         visibleModuleId = new ObjectId();
         secretModuleId = new ObjectId();
@@ -171,6 +180,12 @@ class ClusterAndNodeTaskAccessIT {
         secretTask.setCustomId("cust-1");
         secretTask.setSyncType("unknown_type");
         when(taskService.dataPermissionFindById(eq(secretTaskId), any(Field.class))).thenReturn(() -> secretTask);
+        TaskDto secretMigrateTask = new TaskDto();
+        secretMigrateTask.setId(secretMigrateTaskId);
+        secretMigrateTask.setUserId(OTHER_OWNER);
+        secretMigrateTask.setCustomId("cust-1");
+        secretMigrateTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        when(taskService.dataPermissionFindById(eq(secretMigrateTaskId), any(Field.class))).thenReturn(() -> secretMigrateTask);
         TaskDto allowedTask = new TaskDto();
         allowedTask.setId(allowedTaskId);
         allowedTask.setUserId(OTHER_OWNER);
@@ -600,6 +615,37 @@ class ClusterAndNodeTaskAccessIT {
                         .header("user_id", NO_PERM)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\",\"engineId\":\"engine-bound\"}}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // 4. 未启动任务（agentData 仅含 {type: "engine"} 无 engineId）：同批有授权任务时放行并将 engineId 锁死为占位符，单独请求仍拒绝
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"samples\":{\"uri\":\"/api/measurement/query/v2\",\"param\":{\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\"}},\"totalData\":{\"tags\":{\"type\":\"task\",\"taskId\":\"" + allowedTaskId.toHexString() + "\"}}}}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(post("/api/measurement/query/v2")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"startAt\":1,\"endAt\":2,\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\"}},\"totalData\":{\"tags\":{\"type\":\"task\",\"taskId\":\"" + allowedTaskId.toHexString() + "\"}}}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value("ok"));
+        mvc.perform(post("/api/measurement/batch")
+                        .header("user_id", NO_PERM)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"samples\":{\"uri\":\"/api/measurement/query/v2\",\"param\":{\"samples\":{\"agentData\":{\"tags\":{\"type\":\"engine\"}}}}}}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+
+        // 5. 伪造 User-Agent: Java/FlowEngine 不得绕过 ObjectAccessGuard.requireTaskView（走 checkOfQuery 路径的 migrate 任务同样拒绝）
+        mvc.perform(post("/api/MonitoringLogs/query")
+                        .header("user_id", VIEWER)
+                        .header("User-Agent", "Java/17 FlowEngine")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"taskId\":\"" + secretMigrateTaskId.toHexString() + "\"}"))
+                .andExpect(jsonPath("$.code").value("NotAuthorized"));
+        mvc.perform(get("/api/Task/records/" + secretMigrateTaskId.toHexString())
+                        .header("user_id", VIEWER)
+                        .header("User-Agent", "Node/20"))
                 .andExpect(jsonPath("$.code").value("NotAuthorized"));
     }
 }

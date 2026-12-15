@@ -120,6 +120,7 @@ class DashboardAccessAndScopeIT {
 
         ChartViewService chartViewService = mock(ChartViewService.class);
         when(chartViewService.getAllDashboardTaskDtos()).thenReturn(List.of(task1, task2, taskError));
+        when(chartViewService.getAllDashboardTaskDtosWithoutDag()).thenReturn(List.of(task1, task2, taskError));
         when(chartViewService.getViewTaskDtoByUser(detailA)).thenReturn(List.of(task1));
         when(chartViewService.getViewTaskDtoByUser(detailB)).thenReturn(List.of());
 
