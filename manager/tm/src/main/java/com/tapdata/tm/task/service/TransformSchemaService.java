@@ -363,22 +363,39 @@ public class TransformSchemaService {
                 , user.getUsername(), metadataTransformerDtoMap, MessageType.TRANSFORMER.getType(),getTableNodeSameMetadataInstances(taskDto,user));
         if (fileSchemaRefreshStore != null && hasFileSource(taskDto.getDag())) {
             Map<String, MetadataInstancesDto> models = new HashMap<>();
-            Map<String, MetadataInstancesDto> taskModels = metadataList.stream()
-                    .filter(model -> taskDto.getId().toHexString().equals(model.getTaskId()))
-                    .filter(model -> model.getQualifiedName() != null)
-                    .collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, model -> model, (first, second) -> first));
+            Map<String, MetadataInstancesDto> taskModelsByNode = new HashMap<>();
+            Map<String, MetadataInstancesDto> legacyTaskModels = new HashMap<>();
+            for (MetadataInstancesDto model : metadataList) {
+                if (taskDto.getId().toHexString().equals(model.getTaskId())) {
+                    if (model.getNodeId() != null) {
+                        taskModelsByNode.putIfAbsent(model.getNodeId(), model);
+                    } else if (model.getQualifiedName() != null) {
+                        legacyTaskModels.putIfAbsent(model.getQualifiedName(), model);
+                    }
+                }
+            }
             for (Node<?> source : dag.getSourceNodes()) {
-                if (fileSource(source)) {
-                    FileSchemaRefreshStore.Operation model = refresh;
-                    if (refresh == null || !refresh.getNodeId().equals(source.getId())) {
-                        model = reusePublishedFileModel
-                                ? fileSchemaRefreshStore.published(taskDto.getId(), (TableNode) source) : null;
+                if (!(source instanceof TableNode table) || !fileSource(table)) {
+                    continue;
+                }
+                String nodeId = table.getId();
+                MetadataInstancesDto input;
+                if (refresh != null && refresh.getNodeId().equals(nodeId)) {
+                    input = refresh.getModel();
+                } else {
+                    input = taskModelsByNode.get(nodeId);
+                    if (input == null) {
+                        input = legacyTaskModels.get(fileSourceQualifiedNames.get(nodeId));
                     }
-                    MetadataInstancesDto input = model == null
-                            ? taskModels.get(fileSourceQualifiedNames.get(source.getId())) : model.getModel();
-                    if (input != null) {
-                        models.put(source.getId(), input);
+                    if (input == null && reusePublishedFileModel) {
+                        FileSchemaRefreshStore.Operation published = fileSchemaRefreshStore.published(taskDto.getId(), table);
+                        if (published != null) {
+                            input = published.getPublishedModel();
+                        }
                     }
+                }
+                if (input != null) {
+                    models.put(nodeId, input);
                 }
             }
             transformerWsMessageDto.setFileModelsByNode(models);
@@ -433,8 +450,8 @@ public class TransformSchemaService {
 
     public List<SchemaTransformerResult> previewFileTask(TaskDto draft, TaskDto saved, UserDetail user) {
         boolean canPublish = false;
-        if (saved != null && (draft.getEditVersion() == null
-                || Objects.equals(draft.getEditVersion(), saved.getEditVersion()))) {
+        if (saved != null && draft.getEditVersion() != null
+                && draft.getEditVersion().equals(saved.getEditVersion())) {
             canPublish = true;
             draft.setEditVersion(saved.getEditVersion());
             draft.setTransformUuid(saved.getTransformUuid());
@@ -594,11 +611,13 @@ public class TransformSchemaService {
                 if (StringUtils.isBlank(result.getTransformUuid())) {
                     return;
                 }
-                fileSchemaRefreshStore.publishOrdinary(taskId, result.getTransformUuid(), () -> {
+                boolean published = fileSchemaRefreshStore.publishOrdinary(taskId, result.getTransformUuid(), () -> {
                     updateTransformerVersions(task, result.getTransformUuid());
                     persistTransformResult(user, result, false);
                 });
-                ldpService.afterLdpTask(result.getTaskId(), user);
+                if (published) {
+                    ldpService.afterLdpTask(result.getTaskId(), user);
+                }
                 return;
             }
         }
@@ -618,6 +637,10 @@ public class TransformSchemaService {
     private void completeFileRefresh(UserDetail user, TransformerWsMessageResult result, TaskDto task,
                                      FileSchemaRefreshStore.Operation operation) {
         if (!"RUNNING".equals(operation.getState())) {
+            return;
+        }
+        if (FileSchemaRefreshStore.isExpired(operation)) {
+            fileSchemaRefreshStore.stop(operation, "FAILED", "REFRESH_TIMEOUT");
             return;
         }
         if (MapUtils.isNotEmpty(result.getTransformSchema()) || result.getTransformedFileNodes() == null
@@ -648,6 +671,8 @@ public class TransformSchemaService {
         }
         if (published) {
             ldpService.afterLdpTask(result.getTaskId(), user);
+        } else if (FileSchemaRefreshStore.isExpired(operation)) {
+            fileSchemaRefreshStore.stop(operation, "FAILED", "REFRESH_TIMEOUT");
         } else {
             fileSchemaRefreshStore.stop(operation, "SUPERSEDED", "REFRESH_SUPERSEDED");
         }

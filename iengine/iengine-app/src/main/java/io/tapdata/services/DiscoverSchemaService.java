@@ -65,8 +65,10 @@ public class DiscoverSchemaService {
 		String associateId = "FileModel_" + UUID.randomUUID();
 		ConnectionNode connectionNode = null;
 		try {
-			connectionNode = ConnectionNodeUtil.createConnectionNode(mongo, connectionId, associateId, nodeConfig);
-			PDKInvocationMonitor.invoke(connectionNode, PDKMethod.INIT, connectionNode::connectorInit, "Init PDK", TAG);
+			Map<String, Object> discoveryConfig = nodeConfig == null ? new HashMap<>() : new HashMap<>(nodeConfig);
+			discoveryConfig.put("writeFilePath", "");
+			connectionNode = ConnectionNodeUtil.createConnectionNode(mongo, connectionId, associateId, discoveryConfig);
+			// Excel and CSV open and close their own storage during schema discovery.
 			List<MetadataInstancesDto> models = new ArrayList<>();
 			LoadSchemaRunner.pdkDiscoverSchema(connectionNode, List.of(modelName), table -> {
 				if (table != null && (modelName.equals(table.getId()) || modelName.equals(table.getName()))) {
