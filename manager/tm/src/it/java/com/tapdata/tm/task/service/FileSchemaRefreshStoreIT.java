@@ -1,5 +1,9 @@
 package com.tapdata.tm.task.service;
 
+import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
+import com.tapdata.tm.metadatainstance.repository.MetadataInstancesRepository;
+import com.tapdata.tm.metadatainstance.service.MetadataInstancesServiceImpl;
+import com.tapdata.tm.config.security.UserDetail;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -24,6 +28,7 @@ import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -52,6 +57,82 @@ class FileSchemaRefreshStoreIT {
     void tearDown() {
         mongo.getDb().drop();
         client.close();
+    }
+
+    @Test
+    void expiredOrdinaryClaimCannotPublishOrBlockTheNextRefresh() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        mongo.updateFirst(query(where("_id").is(task.getId())), update("fileModelOrdinaryDeadline", new Date(0)),
+                TaskEntity.class);
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
+        assertThat(store.begin(pending(task, node("A.xlsx")), "1002", model("new"))).isTrue();
+        assertThat(fields(task.getId())).isEqualTo("old");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void incompleteReloadRollsBackAllModelsAndPreservesReadiness(boolean ready) {
+        TaskDto task = task();
+        mongo.updateFirst(query(where("_id").is(task.getId())), update("transformed", ready), TaskEntity.class);
+        String taskId = task.getId().toHexString();
+        String collection = mongo.getCollectionName(MetadataInstancesEntity.class);
+        for (String id : List.of("a", "b")) {
+            mongo.insert(new Document("taskId", taskId).append("nodeId", id).append("qualified_name", id)
+                    .append("transformUuid", "1000").append("fields", List.of(new Document("fieldName", id))), collection);
+        }
+        assertThat(store.beginOrdinaryTransform(task, "1001", Set.of("a"))).isTrue();
+        assertThatThrownBy(() -> store.publishOrdinary(task.getId(), "1001", () -> {
+            mongo.updateFirst(query(where("nodeId").is("a")), update("transformUuid", "1001"), collection);
+            mongo.remove(query(where("nodeId").is("b")), collection);
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("Incomplete");
+        assertThat(mongo.count(query(where("transformUuid").is("1000")), collection)).isEqualTo(2);
+        assertThat(mongo.findById(task.getId(), TaskEntity.class).getTransformed()).isEqualTo(ready);
+        assertThat(store.begin(pending(task, node("A.xlsx")), "1002", model("new"))).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"csv", "excel"})
+    void partialReloadCannotDeletePreviouslyPublishedFileModels(String type) {
+        var service = new MetadataInstancesServiceImpl(new MetadataInstancesRepository(mongo)) {
+            @Override
+            public void beforeCreateOrUpdate(MetadataInstancesDto data, UserDetail user) {
+                // Connection enrichment is independent of the logical model key.
+            }
+        };
+        TaskDto task = task();
+        String taskId = task.getId().toHexString();
+        String connection = new ObjectId().toHexString();
+        var user = new UserDetail(new ObjectId().toHexString(), "test", "test", "test", List.of());
+        var models = new java.util.ArrayList<MetadataInstancesDto>();
+        for (String id : List.of("a", "b")) {
+            MetadataInstancesDto model = new MetadataInstancesDto();
+            model.setNodeId(id);
+            model.setTaskId(taskId);
+            model.setLastUpdate(1L);
+            model.setQualifiedName(MetaDataBuilderUtils.generatePdkQualifiedName("table", connection,
+                    id, type, "test", "1", taskId));
+            Field field = new Field();
+            field.setFieldName(id + "_only");
+            model.setFields(List.of(field));
+            models.add(model);
+        }
+        try (var permissions = org.mockito.Mockito.mockStatic(com.tapdata.tm.permissions.DataPermissionHelper.class)) {
+            assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("a", "b"))).isTrue();
+            assertThat(store.publishOrdinary(task.getId(), "1002",
+                    () -> service.bulkSave(models, null, user, false, taskId, "1002"))).isTrue();
+            task.setTransformUuid("1002");
+            assertThat(store.beginOrdinaryTransform(task, "1003", Set.of("a", "b"))).isTrue();
+            assertThatThrownBy(() -> store.publishOrdinary(task.getId(), "1003", () ->
+                    service.bulkSave(new java.util.ArrayList<>(models.subList(0, 1)), null, user, false, taskId, "1003")))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Incomplete");
+        }
+        var persisted = mongo.findAll(MetadataInstancesEntity.class);
+        assertThat(persisted).extracting(MetadataInstancesEntity::getNodeId).containsExactlyInAnyOrder("a", "b");
+        assertThat(persisted).allSatisfy(model -> {
+            assertThat(model.getTransformUuid()).isEqualTo("1002");
+            assertThat(model.getFields().get(0).getFieldName()).isEqualTo(model.getNodeId() + "_only");
+        });
     }
 
     @ParameterizedTest
