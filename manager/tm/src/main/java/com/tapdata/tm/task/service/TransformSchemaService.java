@@ -155,6 +155,10 @@ public class TransformSchemaService {
         }
     }
 
+    long ordinaryFileLeaseEnd(TaskDto task) {
+        return fileSchemaRefreshStore.ordinaryLeaseEnd(task);
+    }
+
     boolean recoverFileTransformOnStart(TaskDto starting, UserDetail user) {
         TaskDto saved = taskService.checkExistById(starting.getId(), user);
         if (!Objects.equals(starting.getEditVersion(), saved.getEditVersion()) || Boolean.TRUE.equals(saved.getTransformed())

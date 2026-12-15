@@ -72,6 +72,11 @@ public class LoadSchemaRunner implements Runnable {
 
 	public LoadSchemaRunner(Connections connections, ClientMongoOperator clientMongoOperator, int tableCount) {
 		this(connections, clientMongoOperator, tableCount, null);
+		// TM supplies a fresh version only for a file task's connection reload.
+		Object requested = MapUtils.getObject(connections.getExtParam(), DataSourceConnectionDto.FILE_RELOAD_VERSION);
+		if (requested instanceof String version) {
+			this.schemaVersion = UUID.fromString(version).toString();
+		}
 	}
 
 	public LoadSchemaRunner(Connections connections, ClientMongoOperator clientMongoOperator, int tableCount, Map<String, Object> nodeConfig) {

@@ -127,6 +127,8 @@ import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.internal.verification.Times;
@@ -3607,6 +3609,22 @@ class TaskServiceImplTest {
             when(taskDto.getId()).thenReturn(mock(ObjectId.class));
             when(iLicenseService.checkTaskPipelineLimit(taskDto, user)).thenReturn(true);
         }
+        @ParameterizedTest
+        @ValueSource(ints = {10, 40, 80})
+        void lostCallbackLeavesTimeForRecoveryAtLeaseExpiry(int startSecond) {
+            long now = startSecond * 1000L;
+            long leaseEnd = 90_000L;
+            var wait = new TaskServiceImpl.TransformWait(now, leaseEnd, 62_000L);
+            for (long backoff = 2_000; now < leaseEnd; backoff *= 2) {
+                long delay = wait.nextDelay(now, backoff);
+                assertTrue(delay > 0);
+                now += delay;
+            }
+            assertEquals(leaseEnd, now);
+            assertEquals(62_000L, wait.nextDelay(now, Long.MAX_VALUE));
+            assertEquals(0, wait.nextDelay(now + 62_000L, Long.MAX_VALUE));
+        }
+
         @Test
         void startRetriesMissingFileTransformAndWaitsForPublication() {
             DAG dag = mock(DAG.class);
@@ -6333,7 +6351,7 @@ class TaskServiceImplTest {
 
         DAG dag;
         TaskDto taskDto;
-        DataSourceService dataSourceService;
+        DataSourceServiceImpl dataSourceService;
         MetadataInstancesService metadataInstancesService;
         TransformSchemaService transformSchemaService;
 
@@ -6365,8 +6383,16 @@ class TaskServiceImplTest {
             when(dag.getNode("file")).thenReturn((Node) source);
             DataSourceConnectionDto connection = new DataSourceConnectionDto();
             connection.setSchemaVersion("old");
-            connection.setLastUpdate(Long.MAX_VALUE);
-            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR);
+            connection.setExtParam(Map.of("existing", "preserved"));
+            doAnswer(invocation -> {
+                assertEquals("preserved", connection.getExtParam().get("existing"));
+                String version = (String) connection.getExtParam().get(DataSourceConnectionDto.FILE_RELOAD_VERSION);
+                assertNotNull(version);
+                assertNotEquals("old", version);
+                connection.setSchemaVersion(version);
+                connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR);
+                return null;
+            }).when(dataSourceService).sendTestConnection(connection, true, true, null, user);
             when(dataSourceService.findById(id)).thenReturn(connection);
             when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(connection);
             doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
@@ -6377,24 +6403,24 @@ class TaskServiceImplTest {
         }
 
         @Test
-        void onlyNewCompletedConnectionModelsCanBeReloadedBeforeTimeout() {
-            var load = new TaskServiceImpl.ConnectionLoad("old", 100, 200);
+        void connectionLoadMatchesItsOwnVersionDespiteAgentClockSkew() {
+            var first = new TaskServiceImpl.ConnectionLoad("a", 40_000);
+            var second = new TaskServiceImpl.ConnectionLoad("b", 40_000);
             DataSourceConnectionDto connection = new DataSourceConnectionDto();
             connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
-            connection.setSchemaVersion("old");
-            connection.setLastUpdate(110L);
-            assertFalse(load.finished(connection, 120));
+            connection.setSchemaVersion("a");
+            connection.setLastUpdate(5_000L); // Agent clock is 5 s behind TM at dispatch.
+            assertTrue(first.finished(connection, 12_000));
+            assertFalse(second.finished(connection, 12_000));
             var timeout = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
-                    () -> load.finished(connection, 200));
+                    () -> second.finished(connection, 40_000));
             assertEquals("FILE_SCHEMA_LOAD_TIMEOUT", timeout.getReason());
-            connection.setSchemaVersion("new");
-            connection.setLastUpdate(99L);
-            assertFalse(load.finished(connection, 120));
-            connection.setLastUpdate(110L);
+            connection.setSchemaVersion("b");
             connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_LOADING);
-            assertFalse(load.finished(connection, 120));
+            assertFalse(second.finished(connection, 13_000));
             connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
-            assertTrue(load.finished(connection, 120));
+            assertTrue(second.finished(connection, 14_000));
+            assertFalse(first.finished(connection, 14_000));
         }
 
         @Test
