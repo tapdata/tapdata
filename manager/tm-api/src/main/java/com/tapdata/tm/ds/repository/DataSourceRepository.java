@@ -8,15 +8,19 @@ import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.entity.DataSourceEntity;
 import com.tapdata.tm.ds.utils.DSConfigUtil;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Repository;
 import org.springframework.util.Assert;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -224,6 +228,68 @@ public class DataSourceRepository extends BaseRepository<DataSourceEntity, Objec
     public Update buildUpdateSet(DataSourceEntity entity, UserDetail userDetail) {
         this.encryptConfig(entity);
         return super.buildUpdateSet(entity, userDetail);
+    }
+
+    // The caller updates one connection by ID. Apply dotted changes to its decrypted config,
+    // then write the new ciphertext together with the other fields in the same MongoDB update.
+    public boolean mergeConfigUpdate(Query query, Document fields, UserDetail user) {
+        Query lookup = Query.of(query);
+        lookup.fields().include("config").include("encryptConfig");
+        DataSourceEntity stored = super.findOne(lookup, user).orElse(null);
+        if (stored == null) {
+            return false;
+        }
+        // Do not overwrite credentials changed after this read.
+        query.addCriteria(Criteria.where("encryptConfig").is(stored.getEncryptConfig()));
+        decryptConfig(stored);
+        if (stored.getConfig() == null) {
+            stored.setConfig(new LinkedHashMap<>());
+        }
+        for (String path : new ArrayList<>(fields.keySet())) {
+            if (path.startsWith("config.")) {
+                setConfigValue(stored.getConfig(), path.substring("config.".length()), fields.remove(path));
+            }
+        }
+        encryptConfig(stored);
+        fields.put("encryptConfig", stored.getEncryptConfig());
+        fields.put("config", null);
+        return true;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void setConfigValue(Object parent, String path, Object value) {
+        int separator = path.indexOf('.');
+        String key = separator < 0 ? path : path.substring(0, separator);
+        String remaining = separator < 0 ? null : path.substring(separator + 1);
+        Object child;
+        if (parent instanceof List<?> items) {
+            List<Object> list = (List<Object>) items;
+            int index = Integer.parseInt(key);
+            if (index == list.size()) {
+                list.add(null);
+            }
+            child = list.get(index);
+            if (remaining == null || child == null) {
+                child = remaining == null ? value : configContainer(remaining);
+                list.set(index, child);
+            }
+        } else {
+            Map<String, Object> fields = (Map<String, Object>) parent;
+            if (remaining == null) {
+                fields.put(key, value);
+                return;
+            }
+            child = fields.computeIfAbsent(key, ignored -> configContainer(remaining));
+        }
+        if (remaining != null) {
+            setConfigValue(child, remaining, value);
+        }
+    }
+
+    private static Object configContainer(String path) {
+        int separator = path.indexOf('.');
+        String key = separator < 0 ? path : path.substring(0, separator);
+        return !key.isEmpty() && key.chars().allMatch(Character::isDigit) ? new ArrayList<>() : new LinkedHashMap<>();
     }
 
     public void encryptConfig(DataSourceEntity entity) {

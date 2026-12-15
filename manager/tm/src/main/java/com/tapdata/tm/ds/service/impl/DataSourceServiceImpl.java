@@ -652,8 +652,13 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         String submittedUri = updateDto.getDatabase_uri();
         boolean maskedUri = isMaskedMongoUri(submittedUri);
+        if (maskedUri && configUri(updateDto) instanceof String connectorUri && isMaskedMongoUri(connectorUri)
+                && !UriRootConvertUtils.sameMongoAddress(connectorUri, configUri(connectionDto))) {
+            updateDto.setDatabase_uri(connectorUri);
+        }
         String uri = maskedUri
-                ? UriRootConvertUtils.applyMongoEdits(updateDto, configUri(updateDto), connectionDto.getDatabase_uri(), configUri(connectionDto))
+                ? UriRootConvertUtils.applyMongoEdits(updateDto, configUri(updateDto),
+                        connectionDto.getDatabase_uri(), configUri(connectionDto))
                 : patchDataFilter(updateDto, connectionDto.getDatabase_password());
 
         updateDto.setPlain_password("");
@@ -678,10 +683,16 @@ public class DataSourceServiceImpl extends DataSourceService{
                 });
             }
 
-            if (maskedUri && isMaskedMongoUri(config.get("uri"))) {
-                config.put("uri", uri);
-            } else {
-                restoreMongoConfigUri(config, submittedUri, connectionDto);
+            // generatePasswordTag can map config.uri back onto database_uri.
+            if (isMaskedMongoUri(config.get("uri"))) {
+                if (maskedUri) {
+                    config.put("uri", uri);
+                } else {
+                    restoreMongoConfigUri(config, submittedUri, connectionDto);
+                }
+                if (maskedUri || isMaskedMongoUri(updateDto.getDatabase_uri())) {
+                    updateDto.setDatabase_uri((String) config.get("uri"));
+                }
             }
         } else {
             updateDto.setConfig(copyConfigWithChangedSslMirrors(updateDto, connectionDto));
@@ -2016,6 +2027,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             Criteria criteria = Criteria.where("_id").is(new ObjectId((String) where.get("_id")));
             DataSourceConnectionDto oldConnectionDto = findOne(new Query(criteria));
 
+            boolean accessCode = isAccessCodeSession(user);
             user = userService.loadUserById(MongoUtils.toObjectId(oldConnectionDto.getUserId()));
 
             DataSourceDefinitionDto definitionDto = dataSourceDefinitionService.getByDataSourceType(oldConnectionDto.getDatabase_type(), user);
@@ -2118,6 +2130,9 @@ public class DataSourceServiceImpl extends DataSourceService{
                 filter.setLimit(0);
                 filter.setSkip(0);
                 Query query = repository.filterToQuery(filter);
+                if (accessCode && !prepareEncryptedConfigUpdate(query, update, user)) {
+                    return 0L;
+                }
                 Update datasourceUpdate = Update.fromDocument(update);
 
                 if (Objects.nonNull(status)) {
@@ -2185,7 +2200,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             updateAfter(connectionUser, oldConnectionDto, submit);
             return count;
         }
-        return updateDatasource(update, setObj, where, status, connectionUser);
+        return updateDatasource(update, setObj, where, status, connectionUser, isAccessCodeSession(user));
     }
 
     private void updateDatasourceByWhere(Document set, Document update, boolean hasSchemaTables, List<TapTable> tables, DataSourceConnectionDto oldConnectionDto, UserDetail connectionUser) {
@@ -2233,7 +2248,16 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
     }
 
-    protected long updateDatasource(Document update, Object setObj, Where where, Object status, UserDetail connectionUser) {
+    private boolean prepareEncryptedConfigUpdate(Query query, Document update, UserDetail user) {
+        Document fields = update.get("$set", Document.class);
+        if (fields == null || fields.keySet().stream().noneMatch(path -> path.startsWith("config."))) {
+            return true;
+        }
+        return repository.mergeConfigUpdate(query, fields, user);
+    }
+
+    private long updateDatasource(Document update, Object setObj, Where where, Object status,
+                                  UserDetail connectionUser, boolean accessCode) {
         if (update == null) {
             return 0L;
         }
@@ -2244,6 +2268,9 @@ public class DataSourceServiceImpl extends DataSourceService{
         filter.setSkip(0);
         filter.setLimit(0);
         Query query = repository.filterToQuery(filter);
+        if (accessCode && !prepareEncryptedConfigUpdate(query, update, connectionUser)) {
+            return 0L;
+        }
         Update datasourceUpdate = Update.fromDocument(update);
         if (Objects.nonNull(status)) {
             int inc = DataSourceEntity.STATUS_READY.equals(status.toString()) ? 0 : 1;
