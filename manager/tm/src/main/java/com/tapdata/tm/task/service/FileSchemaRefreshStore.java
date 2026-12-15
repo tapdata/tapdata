@@ -143,17 +143,19 @@ public class FileSchemaRefreshStore {
         }));
     }
 
-    public void publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
-        transaction.executeWithoutResult(status -> {
+    public boolean publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
+        return Boolean.TRUE.equals(transaction.execute(status -> {
             // A real write locks the task row for the transaction before any model writes.
             if (mongo.updateFirst(Query.query(new Criteria().andOperator(
                             where("_id").is(taskId).and(TRANSFORM_ID).is(transformId),
                             inactiveFence(new Date()),
                             sameOrdinaryEditVersion())),
-                    new Update().inc("fileModelPublishFence", 1), TaskEntity.class).getMatchedCount() == 1) {
-                publication.run();
+                    new Update().inc("fileModelPublishFence", 1), TaskEntity.class).getMatchedCount() != 1) {
+                return false;
             }
-        });
+            publication.run();
+            return true;
+        }));
     }
 
     public boolean publish(Operation operation, Supplier<MetadataInstancesDto> publication) {
@@ -177,9 +179,13 @@ public class FileSchemaRefreshStore {
         }));
     }
 
+    static boolean isExpired(Operation operation) {
+        return operation.getDeadline() != null && !operation.getDeadline().toInstant().isAfter(Instant.now());
+    }
+
     public Operation expire(Operation operation) {
         if (operation != null && ("PENDING".equals(operation.getState()) || "RUNNING".equals(operation.getState()))
-                && !operation.getDeadline().toInstant().isAfter(Instant.now())) {
+                && isExpired(operation)) {
             stop(operation, "FAILED", "REFRESH_TIMEOUT");
             return find(operation.getId());
         }
