@@ -37,6 +37,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -236,7 +237,7 @@ class FileSchemaRefreshServiceTest {
         source.setTableName("same_model");
         source.setConnectionId(new ObjectId().toHexString());
         DAG dag = mock(DAG.class);
-        when(dag.getNode(source.getId())).thenReturn(source);
+        doReturn(source).when(dag).getNode(source.getId());
         when(dag.getSourceNodes()).thenReturn(List.of(source));
         task.setDag(dag);
         operation.setEditVersion(task.getEditVersion());
