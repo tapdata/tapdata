@@ -6,6 +6,7 @@ import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
 import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
 import org.bson.Document;
@@ -89,6 +90,40 @@ class FileSchemaRefreshStoreIT {
         assertThat(reopened.published(first.getId(), secondNode)).isNull();
         assertThat(fields(first.getId())).isEqualTo("first_only");
         assertThat(fields(second.getId())).isEqualTo("second_only");
+    }
+
+    @Test
+    void recordsLegacyInputUsingTheRawTableNameAndTheTaskConnection() {
+        TableNode node = node("A.xlsx");
+        node.setConnectionId(new ObjectId().toHexString());
+        node.setTableName("raw_name");
+        node.setTablePrefix("renamed_");
+        String taskId = new ObjectId().toHexString();
+        var models = mongo.getCollection(mongo.getCollectionName(MetadataInstancesEntity.class));
+        ObjectId matching = new ObjectId();
+        ObjectId matchingLegacyConnection = new ObjectId();
+        ObjectId differentTask = new ObjectId();
+        ObjectId differentConnection = new ObjectId();
+        models.insertMany(List.of(
+                legacyModel(matching, taskId, node.getConnectionId()),
+                legacyModel(matchingLegacyConnection, taskId, node.getConnectionId())
+                        .append("source", new Document("id", new ObjectId(node.getConnectionId()))),
+                legacyModel(differentTask, new ObjectId().toHexString(), node.getConnectionId()),
+                legacyModel(differentConnection, taskId, new ObjectId().toHexString())));
+
+        store.recordLegacyInput(new ObjectId(taskId), node, true);
+
+        assertThat(models.find(new Document("_id", matching)).first())
+                .containsEntry("fileModelInputFingerprint", FileSchemaRefreshStore.inputFingerprint(node));
+        assertThat(models.find(new Document("_id", matchingLegacyConnection)).first())
+                .containsEntry("fileModelInputFingerprint", FileSchemaRefreshStore.inputFingerprint(node));
+        assertThat(models.find(new Document("_id", differentTask)).first()).doesNotContainKey("fileModelInputFingerprint");
+        assertThat(models.find(new Document("_id", differentConnection)).first()).doesNotContainKey("fileModelInputFingerprint");
+    }
+
+    private Document legacyModel(ObjectId id, String taskId, String connectionId) {
+        return new Document("_id", id).append("taskId", taskId).append("original_name", "raw_name")
+                .append("source", new Document("_id", connectionId));
     }
 
     @Test
