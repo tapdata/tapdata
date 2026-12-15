@@ -146,11 +146,11 @@ public class FileSchemaRefreshService {
 
     private static TableNode checkedNode(TaskDto task, String nodeId) {
         Node<?> node = task.getDag() == null ? null : task.getDag().getNode(nodeId);
-        if (!TransformSchemaService.fileSource(node)
+        if (!(node instanceof TableNode table) || !TransformSchemaService.fileSource(table)
                 || task.getDag().getSourceNodes().stream().noneMatch(source -> nodeId.equals(source.getId()))) {
             throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_SOURCE_NODE_REQUIRED");
         }
-        return (TableNode) node;
+        return table;
     }
 
     private void requestDiscovery(Operation operation, TableNode node, UserDetail user) {
