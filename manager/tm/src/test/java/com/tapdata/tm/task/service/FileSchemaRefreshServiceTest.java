@@ -47,6 +47,16 @@ class FileSchemaRefreshServiceTest {
     }
 
     @Test
+    void missingSourceNodeReturnsBadRequestBeforeStartingRefresh() {
+        assertThatThrownBy(() -> service.start(task, "node-a", new Request("new-request", "version-1"), user))
+                .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                    assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                    assertThat(error.getReason()).isEqualTo("FILE_SOURCE_NODE_REQUIRED");
+                });
+        verifyNoInteractions(transforms, tasks);
+    }
+
+    @Test
     void staleVersionReturnsConflictBeforeDiscovery() {
         assertThatThrownBy(() -> service.start(task, "node-a", new Request("new-request", "version-0"), user))
                 .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
