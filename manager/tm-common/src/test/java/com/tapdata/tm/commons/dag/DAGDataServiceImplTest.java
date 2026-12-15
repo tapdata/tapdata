@@ -4,6 +4,7 @@ import com.alibaba.fastjson.JSON;
 import com.tapdata.tm.commons.dag.deduction.rule.ChangeRuleStage;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.MigrateProcessorNode;
 import com.tapdata.tm.commons.dag.process.ProcessorNode;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
@@ -56,6 +57,21 @@ import static org.mockito.Mockito.when;
 
 
 class DAGDataServiceImplTest {
+    @Test
+    void emptyScopedFileModelCanFallBackToPhysicalSchemaWithoutConsumingIt() {
+        TransformerWsMessageDto message = new TransformerWsMessageDto();
+        message.setMetadataInstancesDtoList(List.of());
+        message.setFileModelsByNode(Map.of("empty-file", new MetadataInstancesDto()));
+        DAGDataServiceImpl data = new DAGDataServiceImpl(message);
+        TableNode node = new TableNode();
+        node.setId("empty-file");
+        node.setDatabaseType("csv");
+
+        Assertions.assertNull(data.loadScopedFileSchema(node));
+        Assertions.assertTrue(data.hasPreparedFileInputs(node));
+        Assertions.assertTrue(data.transformedFileNodes().isEmpty());
+    }
+
     DAGDataServiceImpl service;
     Map<String, DataSourceConnectionDto> dataSourceMap;
     Map<String, DataSourceDefinitionDto> definitionDtoMap;

@@ -18,6 +18,7 @@ import com.tapdata.tm.permissions.IDataPermissionHelper;
 import com.tapdata.tm.permissions.service.DataPermissionService;
 import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.repository.TaskRepository;
+import com.tapdata.tm.task.service.FileSchemaRefreshStore;
 import com.tapdata.tm.task.service.LdpService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.TaskUpdateDagService;
@@ -104,6 +105,16 @@ class TaskControllerTransformerHistoryTest {
             else controller.transformerResultHistory(result);
         });
         assertEquals("Task.ShareCacheUseDedicatedUpdate", error.getErrorCode());
+        assertNoWrites();
+    }
+
+    @Test
+    void skippedFileRefreshDoesNotFallThroughToLegacyDagHistory() {
+        FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+        ReflectionTestUtils.setField(transforms, "fileSchemaRefreshStore", store);
+        result.setFileRefreshOperationId("expired");
+        controller.transformerResultHistory(encode());
+        verify(store).find("expired");
         assertNoWrites();
     }
 

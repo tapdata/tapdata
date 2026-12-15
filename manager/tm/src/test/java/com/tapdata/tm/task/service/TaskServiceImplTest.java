@@ -127,6 +127,8 @@ import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -810,6 +812,97 @@ class TaskServiceImplTest {
             ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", transformSchemaAsyncService);
             ReflectionTestUtils.setField(taskService, "workerService", workerService);
         }
+        private DAG sources(String... types) {
+            DAG dag = mock(DAG.class);
+            List<Node> nodes = new ArrayList<>();
+            for (String type : types) {
+                TableNode node = new TableNode();
+                node.setDatabaseType(type);
+                nodes.add(node);
+            }
+            when(dag.getSourceNodes()).thenReturn(nodes);
+            return dag;
+        }
+
+        private TaskDto editSources(DAG before, DAG after) {
+            TaskDto stored = new TaskDto();
+            stored.setId(new ObjectId());
+            stored.setDag(before);
+            stored.setEditVersion("old");
+            stored.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+            stored.setTransformed(true);
+            taskDto = new TaskDto();
+            taskDto.setId(stored.getId());
+            taskDto.setDag(after);
+            taskDto.setEditVersion("old");
+            taskDto.setTransformed(true);
+            when(taskService.findById(stored.getId())).thenReturn(stored);
+            doCallRealMethod().when(taskService).checkTask(taskDto, user, false);
+            doCallRealMethod().when(taskService).updateById(taskDto, user);
+            doCallRealMethod().when(taskService).updateById(taskDto, user, false);
+            return stored;
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void immediateDatabaseCallbackAfterRemovingLastFileSourcePublishes(boolean async) {
+            DAG database = sources(async ? "oracle" : "mysql");
+            TaskDto stored = editSources(sources(async ? "excel" : "csv"), database);
+            ObjectId id = stored.getId();
+            when(workerService.checkEngineVersion(user)).thenReturn(async);
+            when(taskService.checkExistById(id, "transformUuid", "dag")).thenReturn(stored);
+            ReflectionTestUtils.setField(transformSchemaService, "taskService", taskService);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", mock(FileSchemaRefreshStore.class));
+            ReflectionTestUtils.setField(transformSchemaService, "metadataInstancesService", mock(MetadataInstancesService.class));
+            ReflectionTestUtils.setField(transformSchemaService, "ldpService", mock(LdpService.class));
+            TransformerWsMessageResult result = new TransformerWsMessageResult();
+            result.setTaskId(id.toHexString());
+            result.setTransformUuid("1001");
+            result.setDag(database);
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, result, false);
+            org.mockito.stubbing.Answer<Void> callback = call -> {
+                stored.setTransformUuid("1001");
+                transformSchemaService.transformerResult(user, result, false);
+                return null;
+            };
+            if (async) {
+                doAnswer(callback).when(transformSchemaAsyncService).transformSchema(database, user, id);
+                when(taskService.saveGetUpdateResult(taskDto, user)).thenAnswer(call -> {
+                    stored.setDag(taskDto.getDag());
+                    return UpdateResult.acknowledged(1, 1L, null);
+                });
+                taskService.updateById(taskDto, user, false);
+            } else {
+                doAnswer(callback).when(transformSchemaService).transformSchema(database, user, id);
+                when(taskService.save(taskDto, user)).thenAnswer(call -> {
+                    stored.setDag(taskDto.getDag());
+                    return taskDto;
+                });
+                taskService.updateById(taskDto, user);
+            }
+            verify(taskService).update(any(Query.class), argThat((Update change) ->
+                    Boolean.TRUE.equals(change.getUpdateObject().get("$set", Document.class).get("transformed"))));
+        }
+
+        @Test
+        void remainingFileSourceQueuesOnlyTheNewPendingEdit() {
+            editSources(sources("csv", "excel"), sources("excel"));
+            when(taskService.save(taskDto, user)).thenReturn(taskDto);
+            taskService.updateById(taskDto, user);
+            assertNotEquals("old", taskDto.getEditVersion());
+            assertEquals(Boolean.FALSE, taskDto.getTransformed());
+            verify(transformSchemaAsyncService).transformSavedFileTask(taskDto.getId(), taskDto.getEditVersion(), user);
+            verifyNoMoreInteractions(transformSchemaAsyncService);
+        }
+
+        @Test
+        void unmatchedSaveDoesNotDispatchAfterLastFileSourceRemoval() {
+            editSources(sources("csv"), sources("mysql"));
+            when(taskService.saveGetUpdateResult(taskDto, user)).thenReturn(UpdateResult.acknowledged(0, 0L, null));
+            taskService.updateById(taskDto, user, false);
+            verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
+        }
+
         @Test
         @DisplayName("test updateById method when cron expression occur error")
         void test1(){
@@ -3699,6 +3792,64 @@ class TaskServiceImplTest {
             when(iLicenseService.checkTaskPipelineLimit(taskDto, user)).thenReturn(true);
         }
         @Test
+        void lateAutosaveWakesAtActualExpiryWithinTheOriginalStartBudget() {
+            var wait = new TaskServiceImpl.TransformWait(0, 90_250, 62_000);
+            assertEquals(28_250, wait.nextDelay(62_000, 64_000));
+            assertEquals(61_750, wait.nextDelay(90_250, 128_000));
+            assertEquals(152_000, wait.deadline());
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = {10, 40, 80})
+        void lostCallbackLeavesTimeForRecoveryAtLeaseExpiry(int startSecond) {
+            long now = startSecond * 1000L;
+            long leaseEnd = 90_000L;
+            var wait = new TaskServiceImpl.TransformWait(now, leaseEnd, 62_000L);
+            for (long backoff = 2_000; now < leaseEnd; backoff *= 2) {
+                long delay = wait.nextDelay(now, backoff);
+                assertTrue(delay > 0);
+                now += delay;
+            }
+            assertEquals(leaseEnd, now);
+            assertEquals(62_000L, wait.nextDelay(now, Long.MAX_VALUE));
+            assertEquals(0, wait.nextDelay(now + 62_000L, Long.MAX_VALUE));
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void startRetriesMissingFileTransformAndWaitsForPublication(boolean concurrentSave) {
+            DAG dag = mock(DAG.class);
+            TableNode source = new TableNode();
+            source.setDatabaseType("excel");
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(taskDto.getDag()).thenReturn(dag);
+            when(taskDto.getStatus()).thenReturn("edit");
+            when(taskDto.getSyncType()).thenReturn(TaskDto.SYNC_TYPE_SYNC);
+            TaskDto pending = new TaskDto();
+            pending.setTransformed(false);
+            TaskDto ready = new TaskDto();
+            ready.setTransformed(true);
+            when(taskService.findByTaskId(taskDto.getId(), "transformed"))
+                    .thenReturn(pending, concurrentSave ? pending : ready, ready);
+            TransformSchemaService transforms = mock(TransformSchemaService.class);
+            ReflectionTestUtils.setField(taskService, "transformSchemaService", transforms);
+            when(transforms.recoverFileTransformOnStart(taskDto, user)).thenReturn(!concurrentSave, true);
+            when(transforms.ordinaryFileLeaseEnd(taskDto)).thenAnswer(call -> System.currentTimeMillis() + 50);
+            doCallRealMethod().when(taskService).start(taskDto, user, startFlag);
+            taskService.start(taskDto, user, startFlag);
+            var order = inOrder(transforms, taskService);
+            order.verify(transforms).recoverFileTransformOnStart(taskDto, user);
+            if (concurrentSave) {
+                order.verify(transforms).ordinaryFileLeaseEnd(taskDto);
+                order.verify(transforms).recoverFileTransformOnStart(taskDto, user);
+            } else {
+                verify(transforms, never()).ordinaryFileLeaseEnd(taskDto);
+            }
+            order.verify(taskService).findByTaskId(taskDto.getId(), "transformed");
+            order.verify(taskService).run(taskDto, user);
+        }
+
+        @Test
         @DisplayName("test start method when dag is invalid")
         void test1(){
             DAG dag = mock(DAG.class);
@@ -6399,7 +6550,7 @@ class TaskServiceImplTest {
 
         DAG dag;
         TaskDto taskDto;
-        DataSourceService dataSourceService;
+        DataSourceServiceImpl dataSourceService;
         MetadataInstancesService metadataInstancesService;
         TransformSchemaService transformSchemaService;
 
@@ -6417,6 +6568,58 @@ class TaskServiceImplTest {
             UnitTestUtils.injectField(TaskServiceImpl.class, taskService, "metadataInstancesService", metadataInstancesService);
             transformSchemaService = mock(TransformSchemaService.class);
             UnitTestUtils.injectField(TaskServiceImpl.class, taskService, "transformSchemaService", transformSchemaService);
+        }
+
+        @Test
+        void fileReloadRejectsFailedConnectionEvenWithAnExistingModel() {
+            ObjectId id = new ObjectId();
+            TableNode source = new TableNode();
+            source.setId("file");
+            source.setDatabaseType("csv");
+            source.setTableName("orders");
+            source.setConnectionId(id.toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(dag.getNode("file")).thenReturn((Node) source);
+            DataSourceConnectionDto connection = new DataSourceConnectionDto();
+            connection.setSchemaVersion("old");
+            connection.setExtParam(Map.of("existing", "preserved"));
+            doAnswer(invocation -> {
+                assertEquals("preserved", connection.getExtParam().get("existing"));
+                String version = (String) connection.getExtParam().get(DataSourceConnectionDto.FILE_RELOAD_VERSION);
+                assertNotNull(version);
+                assertNotEquals("old", version);
+                connection.setSchemaVersion(version);
+                connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR);
+                return null;
+            }).when(dataSourceService).sendTestConnection(connection, true, true, null, user);
+            when(dataSourceService.findById(id)).thenReturn(connection);
+            when(dataSourceService.findById(eq(id), any(Field.class))).thenReturn(connection);
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, "file", null, user));
+            assertEquals("FILE_SCHEMA_LOAD_FAILED", error.getReason());
+            verifyNoInteractions(metadataInstancesService, transformSchemaService);
+        }
+
+        @Test
+        void connectionLoadMatchesItsOwnVersionDespiteAgentClockSkew() {
+            var first = new TaskServiceImpl.ConnectionLoad("a", 40_000);
+            var second = new TaskServiceImpl.ConnectionLoad("b", 40_000);
+            DataSourceConnectionDto connection = new DataSourceConnectionDto();
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+            connection.setSchemaVersion("a");
+            connection.setLastUpdate(5_000L); // Agent clock is 5 s behind TM at dispatch.
+            assertTrue(first.finished(connection, 12_000));
+            assertFalse(second.finished(connection, 12_000));
+            var timeout = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> second.finished(connection, 40_000));
+            assertEquals("FILE_SCHEMA_LOAD_TIMEOUT", timeout.getReason());
+            connection.setSchemaVersion("b");
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_LOADING);
+            assertFalse(second.finished(connection, 13_000));
+            connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+            assertTrue(second.finished(connection, 14_000));
+            assertFalse(first.finished(connection, 14_000));
         }
 
         @Test

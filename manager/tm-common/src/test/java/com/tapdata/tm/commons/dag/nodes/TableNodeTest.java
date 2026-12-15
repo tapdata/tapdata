@@ -9,6 +9,7 @@ import com.tapdata.tm.commons.dag.vo.FieldPostion;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.Schema;
+import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
@@ -22,8 +23,11 @@ import java.util.List;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 class TableNodeTest {
@@ -31,6 +35,30 @@ class TableNodeTest {
     DynamicTableConfig dynamicTableRule;
     Boolean needDynamicTableName;
     Schema schema;
+
+    @Test
+    void strictFileRefreshPropagatesLoadFailure() {
+        TableNode source = spy(new TableNode());
+        source.setId("file-node");
+        source.setDatabaseType("Excel");
+        source.setTableName("model");
+        doReturn(List.of()).when(source).predecessors();
+        doReturn(true).when(source).validate();
+
+        var message = new TransformerWsMessageDto();
+        message.setMetadataInstancesDtoList(List.of());
+        message.setFileRefreshOperationId("operation");
+        source.setService(new DAGDataServiceImpl(message));
+        IllegalStateException discoveryError = new IllegalStateException("could not transform file fields");
+        doThrow(discoveryError).when(source).loadSchema(List.of());
+
+        Assertions.assertSame(discoveryError,
+                Assertions.assertThrows(IllegalStateException.class, () -> {
+                    DAG.Options options = new DAG.Options();
+                    options.setIncludes(List.of());
+                    source.transformSchema(options);
+                }));
+    }
 
     @BeforeEach
     void init() {
