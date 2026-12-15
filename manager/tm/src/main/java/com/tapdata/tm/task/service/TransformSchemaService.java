@@ -44,7 +44,6 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -492,7 +491,8 @@ public class TransformSchemaService {
     public void transformReloadedFileSchema(TaskDto task, UserDetail user, Runnable clearOldModels) {
         String transformId = String.valueOf(System.currentTimeMillis());
         if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
+            throw new FileSchemaRefreshService.RefreshRequestException(
+                    HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
         }
         clearOldModels.run();
         TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, null, false, new HashMap<>());
@@ -654,7 +654,7 @@ public class TransformSchemaService {
                 FileSchemaRefreshStore.Operation operation = fileSchemaRefreshStore.find(operationId);
                 if (operation != null && taskId.equals(operation.getTaskId())
                         && Objects.equals(result.getTransformUuid(), operation.getTransformId())) {
-                    completeFileRefresh(user, result, task, operation, saveHistory);
+                    completeFileRefresh(user, result, task, operation);
                 }
                 return;
             }
@@ -664,7 +664,8 @@ public class TransformSchemaService {
                 }
                 boolean published = fileSchemaRefreshStore.publishOrdinary(taskId, result.getTransformUuid(), () -> {
                     updateTransformerVersions(task, result.getTransformUuid());
-                    persistTransformResult(user, result, saveHistory);
+                    // Legacy history writes also update the connection model and keep the old transform ID.
+                    persistTransformResult(user, result, false);
                 });
                 if (published) {
                     ldpService.afterLdpTask(result.getTaskId(), user);
@@ -692,7 +693,7 @@ public class TransformSchemaService {
     }
 
     private void completeFileRefresh(UserDetail user, TransformerWsMessageResult result, TaskDto task,
-                                     FileSchemaRefreshStore.Operation operation, boolean saveHistory) {
+                                     FileSchemaRefreshStore.Operation operation) {
         if (!"RUNNING".equals(operation.getState())) {
             return;
         }
@@ -709,7 +710,7 @@ public class TransformSchemaService {
         try {
             published = fileSchemaRefreshStore.publish(operation, () -> {
                 updateTransformerVersions(task, result.getTransformUuid());
-                persistTransformResult(user, result, saveHistory);
+                persistTransformResult(user, result, false);
                 Query query = Query.query(Criteria.where("taskId").is(result.getTaskId())
                         .and("nodeId").is(operation.getNodeId())
                         .and(TRANSFORM_UUID).is(result.getTransformUuid())
