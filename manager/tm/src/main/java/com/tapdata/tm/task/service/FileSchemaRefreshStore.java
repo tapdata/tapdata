@@ -42,6 +42,7 @@ public class FileSchemaRefreshStore {
     private static final String DEADLINE = "fileModelRefreshDeadline";
     private static final String TRANSFORM_ID = "transformUuid";
     private static final String ORDINARY_EDIT_VERSION = "fileModelOrdinaryEditVersion";
+    static final long ORDINARY_LEASE_MILLIS = 90_000L;
     private static final String ORDINARY_DEADLINE = "fileModelOrdinaryDeadline";
     private static final String RELOAD_SOURCES = "fileModelReloadSources";
     private final MongoTemplate mongo;
@@ -158,6 +159,15 @@ public class FileSchemaRefreshStore {
         return beginOrdinaryTransform(task, transformId, reloadSources, false);
     }
 
+    long ordinaryLeaseEnd(TaskDto task) {
+        Query query = Query.query(where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+                .and(ORDINARY_EDIT_VERSION).is(task.getEditVersion()).and("transformed").ne(true));
+        query.fields().include(ORDINARY_DEADLINE);
+        var row = mongo.findOne(query, org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
+        Date deadline = row == null ? null : row.getDate(ORDINARY_DEADLINE);
+        return deadline == null ? 0 : deadline.getTime();
+    }
+
     boolean beginRecovery(TaskDto task, String transformId) {
         return beginOrdinaryTransform(task, transformId, null, true);
     }
@@ -171,7 +181,7 @@ public class FileSchemaRefreshStore {
         Criteria version = new Criteria().andOperator(snapshot, inactiveOrdinary(task.getEditVersion(), new Date()));
         Update begin = new Update().set(TRANSFORM_ID, transformId)
                 .set(ORDINARY_EDIT_VERSION, task.getEditVersion())
-                .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusSeconds(90)));
+                .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusMillis(ORDINARY_LEASE_MILLIS)));
         if (reloadSources == null) {
             begin.unset(RELOAD_SOURCES).set("transformed", false);
         } else {

@@ -5075,8 +5075,12 @@ public class TaskServiceImpl extends TaskService{
             metadataInstancesCompareService.compareAndGetMetadataInstancesCompareResult(taskDto.getDag().getTargetNodes().get(0).getId(), taskDto.getId().toHexString(), user,false);
         }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType()) || TaskDto.SYNC_TYPE_SYNC.equals(taskDto.getSyncType())) {
+            boolean fileTask = TransformSchemaService.hasFileSource(taskDto.getDag());
             boolean recoveryStarted = false;
-            long deadline = System.currentTimeMillis() + getStartTransformWaitSeconds() * 1000L;
+            long waitMillis = getStartTransformWaitSeconds() * 1000L;
+            long startedAt = System.currentTimeMillis();
+            long leaseEnd = fileTask ? transformSchemaService.ordinaryFileLeaseEnd(taskDto) : 0;
+            TransformWait wait = new TransformWait(startedAt, leaseEnd, waitMillis);
             int i = 1;
             while (true) {
                 TaskDto transformedCheck = findByTaskId(taskDto.getId(), "transformed");
@@ -5084,18 +5088,18 @@ public class TaskServiceImpl extends TaskService{
                     run(taskDto, user);
                     return;
                 }
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
+                long delay = wait.nextDelay(System.currentTimeMillis(), (1L << i) * 1000L);
+                if (delay <= 0) {
                     break;
                 }
-                if (!recoveryStarted && TransformSchemaService.hasFileSource(taskDto.getDag())
-                        && transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
+                if (!recoveryStarted && fileTask && transformSchemaService.recoverFileTransformOnStart(taskDto, user)) {
                     recoveryStarted = true;
+                    wait = new TransformWait(System.currentTimeMillis(), 0, waitMillis);
+                    i = 1;
                     continue;
                 }
                 try {
-                    long sleepTime = (1L << i) * 1000L;
-                    Thread.sleep(Math.min(sleepTime, remaining));
+                    Thread.sleep(delay);
                 } catch (InterruptedException e) {
                     throw new BizException("SystemError", "Wait transformed schema timeout");
                 }
@@ -5114,6 +5118,15 @@ public class TaskServiceImpl extends TaskService{
         if (!invalidUnits.isEmpty()) {
             log.warn("TaskHeartbeat taskId={} watchdog configured with unknown syncProgress units={}; detection will remain disabled",
                     taskDto.getId(), invalidUnits);
+        }
+    }
+
+    // Budget the existing lease once. Wake at expiry even when exponential backoff would skip it.
+    record TransformWait(long startedAt, long leaseEnd, long waitMillis) {
+        long nextDelay(long now, long backoff) {
+            long expiry = Math.min(leaseEnd, startedAt + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS);
+            long next = now < expiry ? expiry : Math.max(startedAt, expiry) + waitMillis;
+            return Math.min(backoff, next - now);
         }
     }
 
@@ -6452,7 +6465,14 @@ public class TaskServiceImpl extends TaskService{
             DataSourceConnectionDto connDto = dataSourceService.findById(MongoUtils.toObjectId(connId));
             if (null == connDto) throw new BizException(EX_TASK_NOT_FOUND_DS, connId);
             if (hasFileSource) {
-                loads.put(connId, new ConnectionLoad(connDto.getSchemaVersion(), System.currentTimeMillis(), beginTime + timeout));
+                ConnectionLoad load = new ConnectionLoad(UUID.randomUUID().toString(), beginTime + timeout);
+                loads.put(connId, load);
+                Map<String, Object> params = new HashMap<>();
+                if (connDto.getExtParam() != null) {
+                    params.putAll(connDto.getExtParam());
+                }
+                params.put(DataSourceConnectionDto.FILE_RELOAD_VERSION, load.version());
+                connDto.setExtParam(params);
             }
             dataSourceService.sendTestConnection(connDto, true, true, keys, userDetail);
         }
@@ -6484,7 +6504,7 @@ public class TaskServiceImpl extends TaskService{
         transformSchemaService.transformSchema(taskDto, userDetail);
     }
 
-    record ConnectionLoad(String previousVersion, long requestedAt, long deadline) {
+    record ConnectionLoad(String version, long deadline) {
         boolean finished(DataSourceConnectionDto current, long now) {
             if (now >= deadline) {
                 throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
@@ -6492,22 +6512,19 @@ public class TaskServiceImpl extends TaskService{
             if (current == null || DataSourceConnectionDto.STATUS_INVALID.equals(current.getStatus())) {
                 throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
             }
-            if (current.getLastUpdate() == null || current.getLastUpdate() < requestedAt) {
+            if (!version.equals(current.getSchemaVersion())) {
                 return false;
             }
             if (DataSourceConnectionDto.LOAD_FIELD_STATUS_ERROR.equals(current.getLoadFieldsStatus())) {
                 throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
             }
-            return DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED.equals(current.getLoadFieldsStatus())
-                    && StringUtils.isNotBlank(current.getSchemaVersion())
-                    && !current.getSchemaVersion().equals(previousVersion);
+            return DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED.equals(current.getLoadFieldsStatus());
         }
     }
 
     private void awaitFileTaskConnection(ObjectId id, ConnectionLoad load) {
         Field fields = new Field();
         fields.put(DataSourceConnectionDto.FIELD_LOAD_FIELDS_STATUS, 1);
-        fields.put(DataSourceConnectionDto.FIELD_LAST_UPDATE, 1);
         fields.put(DataSourceConnectionDto.FIELD_SCHEMA_VERSION, 1);
         fields.put("status", 1);
         while (!load.finished(dataSourceService.findById(id, fields), System.currentTimeMillis())) {
