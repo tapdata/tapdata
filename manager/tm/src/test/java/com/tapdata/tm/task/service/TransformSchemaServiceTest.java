@@ -968,6 +968,56 @@ class TransformSchemaServiceTest {
             verifyNoInteractions(ldpService);
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = {"insert", "update", "remove"})
+        void runtimeHistoryDeltaWithoutTransformIdKeepsTheSavedDag(String kind) {
+            ObjectId id = new ObjectId();
+            TableNode source = new TableNode();
+            source.setDatabaseType("excel");
+            DAG savedDag = mock(DAG.class);
+            when(savedDag.getSourceNodes()).thenReturn(List.of(source));
+            TaskDto saved = new TaskDto();
+            saved.setId(id);
+            saved.setDag(savedDag);
+            when(taskService.checkExistById(id, "transformUuid", "dag")).thenReturn(saved);
+            when(taskService.checkExistById(id, "dag")).thenReturn(saved);
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            doAnswer(call -> {
+                call.<Runnable>getArgument(1).run();
+                return null;
+            }).when(store).publishRuntimeDdl(eq(id), any());
+            TransformerWsMessageResult delta = new TransformerWsMessageResult();
+            delta.setTaskId(id.toHexString());
+            delta.setDag(mock(DAG.class));
+            delta.setTransformSchema(new HashMap<>());
+            delta.setBatchInsertMetaDataList(new ArrayList<>());
+            delta.setBatchMetadataUpdateMap(new HashMap<>());
+            delta.setBatchRemoveMetaDataList(new ArrayList<>());
+            switch (kind) {
+                case "insert" -> delta.getBatchInsertMetaDataList().add(new MetadataInstancesDto());
+                case "update" -> delta.getBatchMetadataUpdateMap().put("table", new MetadataInstancesDto());
+                case "remove" -> delta.getBatchRemoveMetaDataList().add("table");
+            }
+
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, delta, false);
+            transformSchemaService.transformerResult(user, delta, false);
+            verifyNoInteractions(store, metadataInstancesService, ldpService);
+            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, delta);
+            transformSchemaService.transformerResultWithHistoryV2(user, delta);
+
+            verify(store).publishRuntimeDdl(eq(id), any());
+            verifyNoMoreInteractions(store);
+            verify(metadataInstancesService).bulkSave(delta.getBatchInsertMetaDataList(),
+                    delta.getBatchMetadataUpdateMap(), user, true, id.toHexString(), null);
+            if ("remove".equals(kind)) {
+                verify(metadataInstancesService).deleteAll(any(Query.class), eq(user));
+                Assertions.assertTrue(delta.getBatchRemoveMetaDataList().contains("table_" + id.toHexString()));
+            }
+            verify(taskService).updateDag(same(saved), eq(user), eq(true));
+            verify(ldpService).afterLdpTask(id.toHexString(), user);
+        }
+
         @Test
         void fileHistoryPublicationUsesTheCurrentTransformVersion() {
             ObjectId taskId = new ObjectId();

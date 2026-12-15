@@ -3609,6 +3609,14 @@ class TaskServiceImplTest {
             when(taskDto.getId()).thenReturn(mock(ObjectId.class));
             when(iLicenseService.checkTaskPipelineLimit(taskDto, user)).thenReturn(true);
         }
+        @Test
+        void lateAutosaveWakesAtActualExpiryWithinTheOriginalStartBudget() {
+            var wait = new TaskServiceImpl.TransformWait(0, 90_250, 62_000);
+            assertEquals(28_250, wait.nextDelay(62_000, 64_000));
+            assertEquals(61_750, wait.nextDelay(90_250, 128_000));
+            assertEquals(152_000, wait.deadline());
+        }
+
         @ParameterizedTest
         @ValueSource(ints = {10, 40, 80})
         void lostCallbackLeavesTimeForRecoveryAtLeaseExpiry(int startSecond) {
@@ -3625,8 +3633,9 @@ class TaskServiceImplTest {
             assertEquals(0, wait.nextDelay(now + 62_000L, Long.MAX_VALUE));
         }
 
-        @Test
-        void startRetriesMissingFileTransformAndWaitsForPublication() {
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void startRetriesMissingFileTransformAndWaitsForPublication(boolean concurrentSave) {
             DAG dag = mock(DAG.class);
             TableNode source = new TableNode();
             source.setDatabaseType("excel");
@@ -3638,14 +3647,22 @@ class TaskServiceImplTest {
             pending.setTransformed(false);
             TaskDto ready = new TaskDto();
             ready.setTransformed(true);
-            when(taskService.findByTaskId(taskDto.getId(), "transformed")).thenReturn(pending, ready);
+            when(taskService.findByTaskId(taskDto.getId(), "transformed"))
+                    .thenReturn(pending, concurrentSave ? pending : ready, ready);
             TransformSchemaService transforms = mock(TransformSchemaService.class);
             ReflectionTestUtils.setField(taskService, "transformSchemaService", transforms);
-            when(transforms.recoverFileTransformOnStart(taskDto, user)).thenReturn(true);
+            when(transforms.recoverFileTransformOnStart(taskDto, user)).thenReturn(!concurrentSave, true);
+            when(transforms.ordinaryFileLeaseEnd(taskDto)).thenAnswer(call -> System.currentTimeMillis() + 50);
             doCallRealMethod().when(taskService).start(taskDto, user, startFlag);
             taskService.start(taskDto, user, startFlag);
             var order = inOrder(transforms, taskService);
             order.verify(transforms).recoverFileTransformOnStart(taskDto, user);
+            if (concurrentSave) {
+                order.verify(transforms).ordinaryFileLeaseEnd(taskDto);
+                order.verify(transforms).recoverFileTransformOnStart(taskDto, user);
+            } else {
+                verify(transforms, never()).ordinaryFileLeaseEnd(taskDto);
+            }
             order.verify(taskService).findByTaskId(taskDto.getId(), "transformed");
             order.verify(taskService).run(taskDto, user);
         }

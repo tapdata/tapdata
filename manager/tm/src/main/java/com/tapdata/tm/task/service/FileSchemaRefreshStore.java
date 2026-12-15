@@ -216,6 +216,29 @@ public class FileSchemaRefreshStore {
         }));
     }
 
+    void publishRuntimeDdl(ObjectId taskId, Runnable publication) {
+        transaction.executeWithoutResult(status -> {
+            // A running transform read its inputs before this DDL. Invalidate it only if the delta commits.
+            Query query = Query.query(where("_id").is(taskId));
+            query.fields().include(FENCE);
+            var row = mongo.findAndModify(query, new Update().inc("fileModelPublishFence", 1)
+                            .unset(FENCE).unset(DEADLINE).unset(ORDINARY_EDIT_VERSION)
+                            .unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES),
+                    org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
+            if (row == null) {
+                throw new IllegalStateException("Task disappeared while publishing runtime DDL");
+            }
+            String refreshId = row.getString(FENCE);
+            if (refreshId != null) {
+                Operation active = find(refreshId);
+                if (active != null) {
+                    change(active, "RUNNING", "SUPERSEDED", "REFRESH_SUPERSEDED");
+                }
+            }
+            publication.run();
+        });
+    }
+
     public boolean publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
         try {
             return publishClaimedOrdinary(taskId, transformId, publication);
