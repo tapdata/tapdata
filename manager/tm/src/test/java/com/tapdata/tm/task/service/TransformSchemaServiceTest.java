@@ -798,6 +798,34 @@ class TransformSchemaServiceTest {
         }
 
         @Test
+        void fileHistoryPublicationUsesTheCurrentTransformVersion() {
+            ObjectId taskId = new ObjectId();
+            DAG dag = mock(DAG.class);
+            TableNode source = new TableNode();
+            source.setDatabaseType("csv");
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            TaskDto task = new TaskDto();
+            task.setDag(dag);
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            when(taskService.checkExistById(taskId, "transformUuid", "dag")).thenReturn(task);
+            when(result.getTaskId()).thenReturn(taskId.toHexString());
+            when(result.getTransformUuid()).thenReturn("1002");
+            doAnswer(invocation -> {
+                invocation.<Runnable>getArgument(2).run();
+                return true;
+            }).when(store).publishOrdinary(eq(taskId), eq("1002"), any(Runnable.class));
+            doCallRealMethod().when(transformSchemaService).transformerResultWithHistoryV2(user, result);
+
+            transformSchemaService.transformerResultWithHistoryV2(user, result);
+
+            verify(metadataInstancesService).bulkSave(any(), any(), eq(user), eq(false),
+                    eq(taskId.toHexString()), eq("1002"));
+            verify(taskService, never()).updateDag(any(), any(), anyBoolean());
+            verify(ldpService).afterLdpTask(taskId.toHexString(), user);
+        }
+
+        @Test
         void testTransformerResultWithTransformUuid() {
             List<String> batchRemoveMetaDataList = new ArrayList<>();
             batchRemoveMetaDataList.add("T_mongodb_io_tapdata_1_0-SNAPSHOT_TEST_63468098c87faf3ba64fece0");
