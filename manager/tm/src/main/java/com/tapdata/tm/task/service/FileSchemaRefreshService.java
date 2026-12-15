@@ -1,6 +1,8 @@
 package com.tapdata.tm.task.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
@@ -17,6 +19,7 @@ import io.tapdata.modules.api.net.service.EngineMessageExecutionService;
 import io.tapdata.pdk.apis.entity.message.ServiceCaller;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -31,6 +34,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 
 @Service
 @Slf4j
@@ -40,14 +45,20 @@ public class FileSchemaRefreshService {
     private final TaskService tasks;
     private final ProductComponent product;
     private final WorkerService workers;
+    private final AgentGroupService agentGroups;
+    private final Executor discoveryExecutor;
 
     public FileSchemaRefreshService(FileSchemaRefreshStore store, TransformSchemaService transforms,
-                                    TaskService tasks, ProductComponent product, WorkerService workers) {
+                                    TaskService tasks, ProductComponent product, WorkerService workers,
+                                    AgentGroupService agentGroups,
+                                    @Qualifier("FileSchemaRefreshExecutor") Executor discoveryExecutor) {
         this.store = store;
         this.transforms = transforms;
         this.tasks = tasks;
         this.product = product;
         this.workers = workers;
+        this.agentGroups = agentGroups;
+        this.discoveryExecutor = discoveryExecutor;
     }
 
     public static final class RefreshRequestException extends ResponseStatusException {
@@ -100,7 +111,7 @@ public class FileSchemaRefreshService {
         }
 
         try {
-            requestDiscovery(operation, node, user);
+            requestDiscovery(operation, task, node, user);
         } catch (RuntimeException rejected) {
             log.warn("File model discovery dispatch failed for operation {}", id, rejected);
             store.stop(operation, "FAILED", "DISCOVERY_FAILED");
@@ -154,7 +165,7 @@ public class FileSchemaRefreshService {
         return table;
     }
 
-    private void requestDiscovery(Operation operation, TableNode node, UserDetail user) {
+    void requestDiscovery(Operation operation, TaskDto task, TableNode node, UserDetail user) {
         Map<String, Object> config = node.getNodeConfig() == null ? new HashMap<>() : new HashMap<>(node.getNodeConfig());
         config.put("file", "file");
         config.put("nodeId", node.getId());
@@ -169,15 +180,41 @@ public class FileSchemaRefreshService {
             if (worker != null) {
                 request.orSubscribeIdSets(Set.of("userId_" + worker.getShareTmUserId()));
             }
+        } else {
+            routeDiscovery(request, task, user);
         }
         EngineMessageExecutionService execution = InstanceFactory.instance(EngineMessageExecutionService.class, true);
         if (execution == null) {
             throw new IllegalStateException("Engine execution service is unavailable");
         }
         try {
-            execution.call(request, (payload, error) -> discovered(operation, user, payload, error));
+            execution.call(request, (payload, error) -> {
+                try {
+                    discoveryExecutor.execute(() -> discovered(operation, user, payload, error));
+                } catch (RejectedExecutionException rejected) {
+                    log.warn("File model discovery callback rejected for operation {}", operation.getId());
+                    store.stopDiscovery(operation, "FAILED", "DISCOVERY_FAILED");
+                }
+            });
         } catch (Exception error) {
             throw new IllegalStateException("File model discovery dispatch failed", error);
+        }
+    }
+
+    private void routeDiscovery(ServiceCaller request, TaskDto task, UserDetail user) {
+        String agentId = task.getAgentId();
+        if (AccessNodeTypeEnum.isManually(task.getAccessNodeType())) {
+            var candidates = agentGroups.getProcessNodeListWithGroup(task, user);
+            if (candidates == null || candidates.isEmpty()) {
+                throw new IllegalStateException("No configured engine for file model discovery");
+            }
+            if (StringUtils.isBlank(agentId) || !candidates.contains(agentId)) {
+                candidates.forEach(id -> request.orSubscribeIdSets(Set.of("processId_" + id)));
+                return;
+            }
+        }
+        if (StringUtils.isNotBlank(agentId)) {
+            request.subscribeIds("processId_" + agentId);
         }
     }
 

@@ -142,7 +142,7 @@ class TransformSchemaServiceTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"detached", "stale", "missing-version", "matching-version", "error"})
+        @ValueSource(strings = {"detached", "stale", "missing-version", "matching-version", "error", "missing-model", "empty-model"})
         void filePreviewDeductsSubmittedDagWithoutPublishing(String scenario) {
             TaskDto draft = new TaskDto();
             DAG dag = mock(DAG.class);
@@ -166,8 +166,18 @@ class TransformSchemaServiceTest {
             if ("error".equals(scenario)) {
                 when(dag.transformSchema(isNull(), any(), any())).thenReturn(
                         Map.of("node", List.of(new Message("error", "bad config", null, null))));
+            } else if (!"missing-model".equals(scenario)) {
+                Schema schema = new Schema();
+                schema.setFields("empty-model".equals(scenario) ? List.of() : List.of(new Field()));
+                when(dag.transformSchema(isNull(), any(), any())).thenAnswer(call -> {
+                    source.setSchema(schema);
+                    return Map.of();
+                });
+            }
+            if (Set.of("error", "missing-model", "empty-model").contains(scenario)) {
                 ResponseStatusException error = Assertions.assertThrows(ResponseStatusException.class,
                         () -> transformSchemaService.previewFileTask(draft, user, null));
+                Assertions.assertEquals(HttpStatus.BAD_REQUEST, error.getStatusCode());
                 Assertions.assertEquals("FILE_SCHEMA_PREVIEW_FAILED", error.getReason());
             } else {
                 transformSchemaService.previewFileTask(draft, user, null);
@@ -177,6 +187,20 @@ class TransformSchemaServiceTest {
             verifyNoInteractions(store, taskService);
             verify(transformSchemaService, never()).sendTransformer(any(), any());
         }
+    }
+
+    @Test
+    void fileTransformsUseDistinctIdsInTheSameMillisecondAndAdvancePastTheSavedId() {
+        TaskDto task = new TaskDto();
+        long now = System.currentTimeMillis();
+        String first = TransformSchemaService.nextFileTransformId(task, now);
+        String second = TransformSchemaService.nextFileTransformId(task, now);
+        long saved = Long.parseLong(second) + 10;
+        task.setTransformUuid(String.valueOf(saved));
+        String third = TransformSchemaService.nextFileTransformId(task, now);
+
+        Assertions.assertTrue(Long.parseLong(first) < Long.parseLong(second));
+        Assertions.assertTrue(saved < Long.parseLong(third));
     }
 
     @Nested
