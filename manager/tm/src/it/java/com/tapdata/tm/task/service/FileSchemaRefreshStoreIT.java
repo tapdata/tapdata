@@ -99,14 +99,19 @@ class FileSchemaRefreshStoreIT {
     @ValueSource(booleans = {true, false})
     void startCanRecoverAfterLostCallbackOrFailedDispatch(boolean lostCallback) {
         TaskDto task = task();
+        long beforeClaim = System.currentTimeMillis();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
         task.setTransformUuid("1001");
+        long leaseEnd = store.ordinaryLeaseEnd(task);
+        assertThat(leaseEnd).isBetween(beforeClaim + 90_000, System.currentTimeMillis() + 90_000);
+        assertThat(store.beginRecovery(task, "1002")).isFalse();
         if (lostCallback) {
             mongo.updateFirst(query(where("_id").is(task.getId())), update("fileModelOrdinaryDeadline", new Date(0)),
                     TaskEntity.class);
         } else {
             store.finishOrdinaryTransform(task.getId(), "1001");
         }
+        assertThat(store.ordinaryLeaseEnd(task)).isZero();
         assertThat(store.beginRecovery(task, "1002")).isTrue();
         assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
         publishReady(task, "1002");
