@@ -32,6 +32,8 @@ import java.util.*;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslConfig;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 
 /**
  * 资源处理器接口
@@ -530,6 +532,8 @@ public interface ResourceHandler {
         if (MapUtils.isEmpty(config)) {
             return;
         }
+        config = redactSslConfig(config, true);
+        conn.setConfig(config);
         Set<String> maskedPaths = getMaskedConfigPaths(definition);
         for (String path : maskedPaths) {
             removeNestedValue(config, path);
@@ -1326,10 +1330,16 @@ public interface ResourceHandler {
         if (MapUtils.isEmpty(existingConfig)) {
             return preserved;
         }
-        if (config == null) {
-            config = new LinkedHashMap<>();
-            incoming.setConfig(config);
-        }
+        config = restoreSslSecrets(config == null ? Map.of() : config, existingConfig, (path, value, saved) -> {
+            if (isPresent(value) || !isPresent(saved)) {
+                return false;
+            }
+            if (!preserved.contains(path)) {
+                preserved.add(path);
+            }
+            return true;
+        });
+        incoming.setConfig(config);
         for (String path : getMaskedConfigPaths(definition)) {
             if (isPresent(getNestedValue(config, path))) {
                 continue;

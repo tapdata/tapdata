@@ -104,7 +104,8 @@ import com.tapdata.tm.user.entity.User;
 import com.tapdata.tm.user.repository.UserRepository;
 import com.tapdata.tm.role.dto.RoleDto;
 
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isSslField;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslValue;
 
 @Service
 @Slf4j
@@ -1711,12 +1712,13 @@ public class GroupInfoService extends BaseService<GroupInfoDto, GroupInfoEntity,
             Object to = fileConfig != null ? fileConfig.get(configPath) : null;
             if (jsonEqual(from, to)) continue;
 
-            if (MASKED_DISPLAY_CONFIG_PATHS.contains(configPath) || SSL_SECRET_CONFIG_PATHS.contains(configPath)) {
+            if (MASKED_DISPLAY_CONFIG_PATHS.contains(configPath) || isSslField(configPath)) {
                 changes.add(new FieldChange("config." + configPath, "******", "******"));
             } else if (URI_DISPLAY_API_KEYS.contains(configPath)) {
                 changes.add(new FieldChange("config." + configPath, maskUriValue(from), maskUriValue(to)));
             } else {
-                changes.add(new FieldChange("config." + configPath, from, to));
+                changes.add(new FieldChange("config." + configPath,
+                        redactSslValue(from, false), redactSslValue(to, false)));
             }
         }
 

@@ -383,6 +383,52 @@ public class TestConnectionHandlerTest {
         }
 
         @ParameterizedTest
+        @ValueSource(strings = {"******", "*********", "nested"})
+        void restoresOnlyTheMatchingSecretsForAgentTests(String marker) throws Exception {
+            ObjectId id = new ObjectId();
+            UserDetail user = mock(UserDetail.class);
+            when(userService.loadUserById(id)).thenReturn(user);
+            CalculationEngineVo agent = new CalculationEngineVo();
+            agent.setProcessId("agent");
+            when(workerService.scheduleTaskToEngine(any(), eq(user), eq("testConnection"), eq("testConnection"))).thenReturn(agent);
+            boolean nested = "nested".equals(marker);
+            String uri = nested ? "mongodb://host/db" : "mongodb://user:" + marker + "@new-host/db";
+            Map<String, Object> config = new HashMap<>(Map.of("uri", uri));
+            if (nested) {
+                config.put("tls", Map.of("sslKey", "******"));
+            }
+            Map<String, Object> data = new HashMap<>(Map.of(
+                    "id", id.toHexString(), "database_type", "mongodb", "database_uri", uri,
+                    "config", config, "accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name()));
+            messageInfo.setData(data);
+            DataSourceConnectionDto stored = new DataSourceConnectionDto();
+            stored.setDatabase_uri("mongodb://user:saved%40value@old-host/db");
+            stored.setConfig(Map.of("uri", stored.getDatabase_uri(), "tls", Map.of("sslKey", "nested-key")));
+            when(dataSourceService.findById(id, user)).thenReturn(stored);
+            when(dataSourceService.findById(eq(id), any(Field.class), eq(user))).thenReturn(stored);
+            TestConnectionHandler handler = new TestConnectionHandler(agentGroupService, messageQueueService,
+                    dataSourceService, userService, workerService, dataSourceDefinitionService);
+            try (MockedStatic<DataPermissionHelper> permission = mockStatic(DataPermissionHelper.class)) {
+                permission.when(() -> DataPermissionHelper.check(eq(user), eq(DataPermissionMenuEnums.Connections),
+                        eq(DataPermissionActionEnums.View), any(), eq(id.toHexString()), any(), any()))
+                        .thenAnswer(call -> ((Supplier<?>) call.getArgument(5)).get());
+                handler.handleMessage(new WebSocketContext("session", "browser", id.toHexString(), messageInfo));
+            }
+            ArgumentCaptor<MessageQueueDto> message = ArgumentCaptor.forClass(MessageQueueDto.class);
+            verify(messageQueueService).sendMessage(message.capture());
+            assertEquals("agent", message.getValue().getReceiver());
+            Map<?, ?> outgoing = (Map<?, ?>) message.getValue().getData();
+            Map<?, ?> agentConfig = (Map<?, ?>) outgoing.get("config");
+            if (nested) {
+                assertEquals(Map.of("sslKey", "nested-key"), agentConfig.get("tls"));
+                assertEquals(Map.of("sslKey", "******"), config.get("tls"));
+            } else {
+                assertEquals("mongodb://user:saved%40value@new-host/db", agentConfig.get("uri"));
+                assertEquals(agentConfig.get("uri"), outgoing.get("database_uri"));
+            }
+        }
+
+        @ParameterizedTest
         @ValueSource(strings = {"mongo-uri", "password-tag", "legacy-fields"})
         void rejectsSavedConnectionDetailsWithoutViewPermission(String scenario) throws Exception {
             ObjectId id = new ObjectId();

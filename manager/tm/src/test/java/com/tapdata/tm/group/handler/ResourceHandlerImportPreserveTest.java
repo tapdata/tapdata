@@ -61,6 +61,27 @@ public class ResourceHandlerImportPreserveTest {
     }
 
     @Test
+    void nestedSslCredentialsArePreservedAtTheMatchingPath() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>(Map.of("tls", Map.of("sslCert", "public"))));
+        DataSourceConnectionDto existing = connection(Map.of("tls", Map.of("sslKey", "target-key")));
+        assertEquals(List.of("tls.sslKey"), ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals(Map.of("sslCert", "public", "sslKey", "target-key"), incoming.getConfig().get("tls"));
+    }
+
+    @Test
+    void restoresMaskedTlsInListEntriesAtTheSameIndex() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>(Map.of("endpoints",
+                List.of(Map.of("sslKey", "replacement"), Map.of("sslCert", "public")))));
+        DataSourceConnectionDto existing = connection(Map.of("endpoints",
+                List.of(Map.of("sslKey", "first"), Map.of("sslKey", "second"))));
+
+        assertEquals(List.of("endpoints.1.sslKey"),
+                ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals(List.of(Map.of("sslKey", "replacement"), Map.of("sslCert", "public", "sslKey", "second")),
+                incoming.getConfig().get("endpoints"));
+    }
+
+    @Test
     void restoresSslKeyMirrorAndReportsTheFieldOnce() {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
         DataSourceConnectionDto existing = connection(Map.of("sslKey", "target-key"));

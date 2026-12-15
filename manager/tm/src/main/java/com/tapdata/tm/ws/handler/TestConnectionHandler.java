@@ -11,7 +11,7 @@ import com.tapdata.tm.audit.WebSocketAudit;
 import org.springframework.beans.factory.annotation.Autowired;
 
 import com.alibaba.fastjson.JSONObject;
-import com.mongodb.ConnectionString;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.manager.common.utils.StringUtils;
@@ -56,7 +56,9 @@ import java.util.stream.Collectors;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_CONFIG_PATH;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_PASSPHRASE_CONFIG_PATH;
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.hasMaskedSslValue;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.isMaskedMongoUri;
+import static com.tapdata.tm.ds.utils.UriRootConvertUtils.restoreMaskedMongoUri;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.restoreSslSecrets;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
@@ -65,7 +67,6 @@ import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 public class TestConnectionHandler implements WebSocketHandler {
 
 	private static final String MONGODB_URI_PREFIX = "mongodb://";
-	private static final String MASK_PWD = "******";
 
 	private final MessageQueueService messageQueueService;
 
@@ -149,29 +150,21 @@ public class TestConnectionHandler implements WebSocketHandler {
 			assert config1 != null;
 			String uri = config1.getString("uri");
 			if (StringUtils.isNotBlank(database_type) && database_type.toLowerCase(Locale.ROOT).contains("mongo") && StringUtils.isNotBlank(uri)) {
-				if (uri.contains(MASK_PWD) && connectionId != null) {
-					DataSourceConnectionDto dataSourceConnectionDto = findViewableConnection(connectionId, null, userDetail);
-					if (dataSourceConnectionDto == null) {
-						sendConnectionUnavailable(context, connectionId);
+				if (isMaskedMongoUri(uri)) {
+					DataSourceConnectionDto saved = connectionId == null ? null
+							: findViewableConnection(connectionId, null, userDetail);
+					if (saved == null) {
+						sendMessage(context.getSender(), context, testConnectErrorData(id, "Connection info not found"));
 						return;
 					}
-					Map<String, Object> dataSourceConfig = dataSourceConnectionDto.getConfig();
-					if (dataSourceConfig != null && dataSourceConfig.get("uri") instanceof String) {
-						Object uriFormDataSource = dataSourceConfig.get("uri");
-						ConnectionString connectionString = new ConnectionString(uriFormDataSource.toString());
-						char[] passwordChars = connectionString.getPassword();
-						if (null != passwordChars && passwordChars.length > 0) {
-							StringBuilder password = new StringBuilder();
-							for (char passwordChar : passwordChars) {
-								password.append(passwordChar);
-							}
-							String username = connectionString.getUsername();
-							if (org.apache.commons.lang3.StringUtils.isNotBlank(username) && org.apache.commons.lang3.StringUtils.isNotBlank(password)) {
-								config1.put("uri",uri.replace(username + ":" + MASK_PWD, username + ":" + password));
-							}
-						}
-						data.put("config", config1);
+					Object stored = saved.getConfig() == null ? null : saved.getConfig().get("uri");
+					try {
+						config1.put("uri", restoreMaskedMongoUri(uri, stored instanceof String value ? value : saved.getDatabase_uri()));
+					} catch (BizException error) {
+						sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
+						return;
 					}
+					data.put("config", config1);
 				}
 			} else {
 				if (connectionId != null) {
@@ -359,10 +352,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 	private void sendToAgent(String receiver, WebSocketContext context, UserDetail userDetail, ObjectId connectionId) {
 		Map<String, Object> data = context.getMessageInfo().getData();
 		Map<?, ?> config = data.get("config") instanceof Map<?, ?> fields ? fields : Collections.emptyMap();
-		boolean maskedConfig = SSL_SECRET_CONFIG_PATHS.stream().anyMatch(path -> SSL_KEY_MASK.equals(config.get(path)));
+		boolean maskedConfig = hasMaskedSslValue(config);
+		String databaseUri = data.get("database_uri") instanceof String uri ? uri : null;
+		boolean restoreUri = isMaskedMongoUri(databaseUri);
 		boolean restoreKey = SSL_KEY_MASK.equals(data.get(SSL_KEY_CONFIG_PATH));
 		boolean restorePassphrase = SSL_KEY_MASK.equals(data.get(SSL_PASSPHRASE_CONFIG_PATH));
-		if (!maskedConfig && !restoreKey && !restorePassphrase) {
+		if (!maskedConfig && !restoreKey && !restorePassphrase && !restoreUri) {
 			sendMessage(receiver, context);
 			return;
 		}
@@ -370,13 +365,14 @@ public class TestConnectionHandler implements WebSocketHandler {
 		Field field = new Field();
 		field.put("config", 1);
 		field.put("encryptConfig", 1);
+		field.put("database_uri", 1);
 		field.put(SSL_KEY_CONFIG_PATH, 1);
 		field.put(SSL_PASSPHRASE_CONFIG_PATH, 1);
 		String id = connectionId == null ? null : connectionId.toHexString();
 		DataSourceConnectionDto saved = connectionId == null ? null : findViewableConnection(connectionId, field, userDetail);
 		if (saved == null) {
 			sendMessage(context.getSender(), context,
-					testConnectErrorData(id, "Stored SSL credential is unavailable"));
+					testConnectErrorData(id, restoreUri ? "Connection info not found" : "Stored SSL credential is unavailable"));
 			return;
 		}
 
@@ -388,8 +384,8 @@ public class TestConnectionHandler implements WebSocketHandler {
 				saved.getSslKey() == null ? storedConfig.get(SSL_KEY_CONFIG_PATH) : saved.getSslKey());
 		Object passphrase = resolveSslMirrorForTest(config.get(SSL_PASSPHRASE_CONFIG_PATH),
 				saved.getSslPass() == null ? storedConfig.get(SSL_PASSPHRASE_CONFIG_PATH) : saved.getSslPass());
-		if ((maskedConfig && SSL_SECRET_CONFIG_PATHS.stream().anyMatch(
-					path -> SSL_KEY_MASK.equals(config.get(path)) && storedConfig.get(path) == null))
+		Map<String, Object> agentConfig = maskedConfig ? restoreSslSecrets(config, storedConfig) : null;
+		if (hasMaskedSslValue(agentConfig)
 				|| (restoreKey && key == null)
 				|| (restorePassphrase && passphrase == null)) {
 			sendMessage(context.getSender(), context,
@@ -400,9 +396,19 @@ public class TestConnectionHandler implements WebSocketHandler {
 		// Only the agent payload needs the stored credentials.
 		Map<String, Object> agentData = new LinkedHashMap<>(data);
 		if (maskedConfig) {
-			Map<Object, Object> agentConfig = new LinkedHashMap<>(config);
-			restoreSslSecrets(agentConfig, storedConfig, SSL_SECRET_CONFIG_PATHS);
 			agentData.put("config", agentConfig);
+		}
+		if (restoreUri) {
+			String storedUri = saved.getDatabase_uri();
+			if (StringUtils.isBlank(storedUri) && storedConfig.get("uri") instanceof String uri) {
+				storedUri = uri;
+			}
+			try {
+				agentData.put("database_uri", restoreMaskedMongoUri(databaseUri, storedUri));
+			} catch (BizException error) {
+				sendMessage(context.getSender(), context, testConnectErrorData(id, error.getMessage()));
+				return;
+			}
 		}
 		if (restoreKey) {
 			agentData.put(SSL_KEY_CONFIG_PATH, key);

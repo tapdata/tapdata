@@ -71,7 +71,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_KEY_MASK;
-import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.SSL_SECRET_CONFIG_PATHS;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslConfig;
 import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isAccessCodeSession;
 import static com.tapdata.tm.utils.MongoUtils.toObjectId;
 
@@ -371,10 +371,7 @@ public class DataSourceController extends BaseController {
             connection.setSslPass(maskSslMirror(connection.getSslPass()));
             Map<String, Object> config = connection.getConfig();
             if (config != null) {
-                for (String field : SSL_SECRET_CONFIG_PATHS) {
-                    config.computeIfPresent(field, (path, value) ->
-                            value instanceof String secret && secret.isBlank() ? value : SSL_KEY_MASK);
-                }
+                connection.setConfig(redactSslConfig(config, false));
             }
         }
         return connection;
