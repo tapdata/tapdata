@@ -103,7 +103,7 @@ class TransformSchemaServiceTest {
         FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
         when(taskService.checkExistById(task.getId(), user)).thenReturn(task);
-        when(store.beginRecovery(eq(task), anyString())).thenReturn(false, true);
+        when(store.beginPendingTransform(eq(task), anyString())).thenReturn(false, true);
         TransformerWsMessageDto parameters = mock(TransformerWsMessageDto.class);
         when(parameters.getOptions()).thenReturn(new DAG.Options());
         when(transformSchemaService.getTransformParam(task, user)).thenReturn(parameters);
@@ -113,7 +113,7 @@ class TransformSchemaServiceTest {
         verify(transformSchemaService, never()).sendTransformer(any(), any());
         Assertions.assertTrue(transformSchemaService.recoverFileTransformOnStart(task, user));
         verify(transformSchemaService).sendTransformer(parameters, user);
-        verify(store).beginRecovery(task, parameters.getOptions().getUuid());
+        verify(store).beginPendingTransform(task, parameters.getOptions().getUuid());
     }
 
     @Test

@@ -674,16 +674,40 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return null;
         }
+        String pendingEdit = pendingTransformEdit(taskDto);
         UpdateResult updateResult = saveGetUpdateResult(taskDto, user);
         if (updateResult != null && updateResult.getMatchedCount() == 1) {
-            transformSavedFileTask(taskDto, user);
+            transformAfterSave(taskDto, pendingEdit, user);
         }
         return updateResult;
     }
 
-    private void transformSavedFileTask(TaskDto task, UserDetail user) {
+    private static String pendingTransformEdit(TaskDto task) {
+        // Capture the decision before save() copies the persisted task back into the request.
+        return Boolean.FALSE.equals(task.getTransformed()) ? task.getEditVersion() : null;
+    }
+
+    private void transformAfterSave(TaskDto task, String pendingEdit, UserDetail user) {
+        if (pendingEdit == null || !pendingEdit.equals(task.getEditVersion())) {
+            return;
+        }
         if (TransformSchemaService.hasFileSource(task.getDag())) {
-            transformSchemaAsyncService.transformSavedFileTask(task.getId(), task.getEditVersion(), user);
+            transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
+        } else {
+            transformDatabaseTask(task, user);
+        }
+    }
+
+    private void transformDatabaseTask(TaskDto task, UserDetail user) {
+        DAG dag = task.getDag();
+        if (TaskDto.SYNC_TYPE_MIGRATE.equals(task.getSyncType())) {
+            if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
+                transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+            }
+        } else if (workerService.checkEngineVersion(user)) {
+            transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+        } else {
+            transformSchemaService.transformSchema(dag, user, task.getId());
         }
     }
 
@@ -745,24 +769,14 @@ public class TaskServiceImpl extends TaskService{
         //校验dag
         DAG dag = taskDto.getDag();
         boolean hasFileSource = TransformSchemaService.hasFileSource(dag);
-        int dagHash = 0;
-        if (dag != null && !hasFileSource) {
-            if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
-                if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
-                    transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
-                }
-            }else{
-                if(workerService.checkEngineVersion(user)){
-                    transformSchemaAsyncService.transformSchema(dag, user, taskDto.getId());
-                }else{
-                    transformSchemaService.transformSchema(dag, user, taskDto.getId());
-                }
-
-            }
+        // Even an immediate database callback must see the removal of the last file source.
+        boolean transformAfterSave = dag != null && (hasFileSource || TransformSchemaService.hasFileSource(oldTaskDto.getDag()));
+        if (dag != null && !transformAfterSave) {
+            transformDatabaseTask(taskDto, user);
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
-        if ((!agentReq && !importTask) || hasFileSource) {
+        if ((!agentReq && !importTask) || transformAfterSave) {
             String editVersion = buildEditVersion(taskDto);
             taskDto.setEditVersion(editVersion);
         }
@@ -771,10 +785,10 @@ public class TaskServiceImpl extends TaskService{
 
         //更新任务
         log.debug("update task, task dto = {}", taskDto);
-        //推演的时候改的，这里必须清空掉。清空只是不会被修改。
-        taskDto.setTransformed(null);
+        // Persist readiness with the new edit. Pre-save transforms own their readiness independently.
+        taskDto.setTransformed(transformAfterSave ? Boolean.FALSE : null);
         taskDto.setTransformUuid(null);
-        taskDto.setTransformDagHash(dagHash);
+        taskDto.setTransformDagHash(0);
 
         taskDto.setWriteBatchSize(null);
         taskDto.setWriteBatchWaitMs(null);
@@ -958,8 +972,9 @@ public class TaskServiceImpl extends TaskService{
         if (result != null) {
             return result;
         }
+        String pendingEdit = pendingTransformEdit(taskDto);
         TaskDto saved = save(taskDto, user);
-        transformSavedFileTask(taskDto, user);
+        transformAfterSave(taskDto, pendingEdit, user);
         return saved;
     }
 
