@@ -12,6 +12,8 @@ import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.dag.process.CustomProcessorNode;
+import com.tapdata.tm.commons.dag.process.JsProcessorNode;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
 import com.tapdata.tm.commons.task.dto.Message;
@@ -121,6 +123,25 @@ class TransformSchemaServiceTest {
     @Nested
     class FilePreviewTest {
         @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void enginePreviewIsRejectedBeforeTransforming(boolean custom) {
+            TaskDto draft = new TaskDto();
+            DAG dag = mock(DAG.class);
+            draft.setDag(dag);
+            when(dag.getNodes()).thenReturn(List.of(custom ? new CustomProcessorNode() : new JsProcessorNode()));
+            doCallRealMethod().when(transformSchemaService).checkTaskContainJs(draft);
+            doCallRealMethod().when(transformSchemaService).previewFileTask(draft, user, null);
+
+            ResponseStatusException error = Assertions.assertThrows(ResponseStatusException.class,
+                    () -> transformSchemaService.previewFileTask(draft, user, null));
+
+            Assertions.assertEquals(HttpStatus.BAD_REQUEST, error.getStatusCode());
+            Assertions.assertEquals("FILE_SCHEMA_PREVIEW_REQUIRES_ENGINE", error.getReason());
+            verify(dag, never()).transformSchema(any(), any(), any());
+            verifyNoInteractions(taskService, messageQueueService, metadataInstancesService);
+        }
+
+        @ParameterizedTest
         @ValueSource(strings = {"detached", "stale", "missing-version", "matching-version", "error"})
         void filePreviewDeductsSubmittedDagWithoutPublishing(String scenario) {
             TaskDto draft = new TaskDto();
@@ -160,6 +181,54 @@ class TransformSchemaServiceTest {
 
     @Nested
     class getTransformParamTest {
+        @ParameterizedTest
+        @ValueSource(strings = {"unique", "stale", "ambiguous-model", "ambiguous-node"})
+        void resolvesLegacyFileInputOnlyWhenItBelongsToTheCurrentSource(String scenario) {
+            TaskDto task = new TaskDto();
+            task.setId(new ObjectId());
+            DAG dag = mock(DAG.class);
+            task.setDag(dag);
+            TableNode file = new TableNode();
+            file.setId("file");
+            file.setDatabaseType("csv");
+            file.setConnectionId(new ObjectId().toHexString());
+            file.setTableName("raw_name");
+            TableNode sibling = new TableNode();
+            sibling.setId("sibling");
+            sibling.setConnectionId(file.getConnectionId());
+            sibling.setTableName(file.getTableName());
+            when(dag.getNodes()).thenReturn("ambiguous-node".equals(scenario) ? List.of(file, sibling) : List.of(file));
+            when(dag.getSourceNodes()).thenReturn(List.of(file));
+            MetadataInstancesDto legacy = new MetadataInstancesDto();
+            legacy.setTaskId(task.getId().toHexString());
+            legacy.setOriginalName(file.getTableName());
+            legacy.setQualifiedName("historical-qualified-name");
+            if ("stale".equals(scenario)) {
+                legacy.setFileModelInputFingerprint("different-file");
+            }
+            when(metadataInstancesService.findAllDto(any(Query.class), eq(user))).thenAnswer(call -> {
+                Query query = call.getArgument(0);
+                if (query.getLimit() != 2) {
+                    return new ArrayList<>(List.of(legacy));
+                }
+                Assertions.assertTrue(query.getQueryObject().toJson().contains(task.getId().toHexString()));
+                Assertions.assertTrue(query.getQueryObject().toJson().contains(file.getConnectionId()));
+                Assertions.assertTrue(query.getQueryObject().toJson().contains(file.getTableName()));
+                return "ambiguous-model".equals(scenario) ? List.of(legacy, new MetadataInstancesDto()) : List.of(legacy);
+            });
+            FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+            doCallRealMethod().when(transformSchemaService).getTransformParam(task, user, null, true);
+
+            TransformerWsMessageDto parameters = transformSchemaService.getTransformParam(task, user, null, true);
+
+            if ("unique".equals(scenario)) {
+                Assertions.assertSame(legacy, parameters.getFileModelsByNode().get(file.getId()));
+            } else {
+                Assertions.assertFalse(parameters.getFileModelsByNode().containsKey(file.getId()));
+            }
+        }
+
         @ParameterizedTest
         @ValueSource(booleans = {true, false})
         void preservesPersistedFileFieldsAndOnlyFallsBackToPublishedOutput(boolean hasFingerprint) {
