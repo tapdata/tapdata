@@ -43,7 +43,6 @@ public class CacheInvalidationService {
     private final String databaseName;
     private final String localNodeId;
     private final ScheduledExecutorService scheduler;
-    private final Map<String, String> observedRevisions = new ConcurrentHashMap<>();
     // 以 _id (ObjectId) 作为游标, 避免基于客户端时间戳带来的边界重复读取与跨节点时钟漂移导致的事件丢失
     private final AtomicReference<ObjectId> lastSeenId = new AtomicReference<>();
 
@@ -159,8 +158,9 @@ public class CacheInvalidationService {
 
     private boolean applyCacheKeyRevision(String cacheName, String revision, boolean publishing) {
         if (revision == null) return false;
-        if (!publishing && revision.equals(observedRevisions.get(cacheName))) return true;
+        String generation = KEY_REVISION_PREFIX + revision;
         IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
+        if (!publishing && generation.equals(generations.get(cacheName))) return true;
         try {
             if (!(publishing ? generations.tryLock(cacheName, 5, TimeUnit.SECONDS) : generations.tryLock(cacheName))) {
                 return false;
@@ -171,7 +171,6 @@ public class CacheInvalidationService {
         }
         try {
             String current = generations.get(cacheName);
-            String generation = KEY_REVISION_PREFIX + revision;
             if (current != null && (current.startsWith("destroying:")
                     || (current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0))) {
                 return false;
@@ -179,7 +178,6 @@ public class CacheInvalidationService {
             if (!generation.equals(current)) {
                 generations.put(cacheName, generation);
             }
-            observedRevisions.put(cacheName, revision);
             return true;
         } finally {
             generations.unlock(cacheName);

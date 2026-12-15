@@ -40,6 +40,17 @@ class HazelcastTargetPdkCacheNodeTest{
         ReflectionTestUtils.setField(hazelcastTargetPdkCacheNode, "dataMap", dataMap);
     }
     @Test
+    void waitsForCacheInvalidationServiceDuringStartup() {
+        var service = mock(CacheInvalidationService.class);
+        try (MockedStatic<HazelcastUtil> hazelcastUtil = mockStatic(HazelcastUtil.class)) {
+            hazelcastUtil.when(HazelcastUtil::getCacheInvalidationService).thenReturn(null, service);
+            when(hazelcastTargetPdkCacheNode.awaitCacheInvalidationService()).thenCallRealMethod();
+
+            assertSame(service, hazelcastTargetPdkCacheNode.awaitCacheInvalidationService());
+        }
+    }
+
+    @Test
     @SneakyThrows
     void processEventsTest() {
         List<TapEvent> tapEvents = new ArrayList<>();

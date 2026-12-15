@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 
@@ -69,12 +70,8 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 	protected void doInit(@NotNull Context context) throws TapCodeException {
 		super.doInit(context);
 		ICacheService cacheService = this.dataProcessorContext.getCacheService();
-		CacheInvalidationService invalidation = HazelcastUtil.getCacheInvalidationService();
 		if (cacheKeyRevision != null) {
-			if (invalidation == null) {
-				throw new IllegalStateException("Cache revision notification service is unavailable: " + cacheName);
-			}
-			invalidation.publishCacheKeyRevision(cacheName, cacheKeyRevision);
+			awaitCacheInvalidationService().publishCacheKeyRevision(cacheName, cacheKeyRevision);
 		}
 		this.dataFlowCacheConfig = cacheService.getConfig(cacheName);
 		if (dataFlowCacheConfig == null || (cacheKeyRevision != null
@@ -82,6 +79,24 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 				|| !cacheKeyRevision.equals(cacheNode.getCacheKeyRevision())))) {
 			throw new IllegalStateException("Current cache configuration is unavailable: " + cacheName);
 		}
+	}
+
+	CacheInvalidationService awaitCacheInvalidationService() {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		CacheInvalidationService service;
+		while ((service = HazelcastUtil.getCacheInvalidationService()) == null) {
+			long remaining = deadline - System.nanoTime();
+			if (remaining <= 0) {
+				throw new IllegalStateException("Cache revision notification service is unavailable: " + cacheName);
+			}
+			try {
+				TimeUnit.NANOSECONDS.sleep(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)));
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("Interrupted waiting for cache revision notification service: " + cacheName, e);
+			}
+		}
+		return service;
 	}
 
 	void processEvents(List<TapEvent> tapEvents) {

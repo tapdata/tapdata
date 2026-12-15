@@ -59,7 +59,7 @@ class CacheInvalidationServiceTest {
         MongoCursor<Document> cursor = mock(MongoCursor.class);
         when(mongoCollection.find()).thenReturn(revisionQuery);
         when(revisionQuery.iterator()).thenReturn(cursor);
-        when(cursor.hasNext()).thenReturn(true, false);
+        when(cursor.hasNext()).thenReturn(true, false, true, false);
         when(cursor.next()).thenReturn(new Document("_id", "cache").append("revision", "new"));
 
         HazelcastInstance writer = newIsolatedCluster();
@@ -78,6 +78,10 @@ class CacheInvalidationServiceTest {
             assertThrows(IllegalStateException.class, () -> service.publishCacheKeyRevision("cache", "old"));
             assertEquals("key-revision:new", publisherGenerations.get("cache"));
             assertEquals("active:old", consumerGenerations.get("cache"));
+            consumer.refreshCacheKeyRevisions();
+            assertEquals("key-revision:new", consumerGenerations.get("cache"));
+
+            consumerGenerations.put("cache", "active:restarted");
             consumer.refreshCacheKeyRevisions();
             assertEquals("key-revision:new", consumerGenerations.get("cache"));
         } finally {

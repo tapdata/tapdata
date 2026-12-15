@@ -12,6 +12,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.BeanUtils;
+import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -23,6 +24,46 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ShareCacheKeyRevisionTest {
+    @Test
+    void groupImportWithMissingTaskIdResetsCopiedCacheBeforeInsert() {
+        var repository = mock(TaskRepository.class);
+        var service = mock(TaskServiceImpl.class);
+        ReflectionTestUtils.setField(service, "repository", repository);
+        when(repository.getMongoOperations()).thenReturn(mock(MongoOperations.class));
+        var task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setName("imported");
+        task.setSnapshotDoneAt(100L);
+        task.setCurrentEventTimestamp(200L);
+        task.setNodeCurrentEventTimestamp(Map.of("source", 200L));
+        task.setAttrs(Map.of("syncProgress", Map.of("edge", "old-cdc"), "other", "keep"));
+        var cache = node("id", "source-revision");
+        cache.setCacheName("source-cache");
+        var dag = mock(DAG.class);
+        when(dag.getNodes()).thenReturn(List.of(cache));
+        task.setDag(dag);
+        var entity = new TaskEntity();
+        when(service.convertToEntity(TaskEntity.class, task)).thenAnswer(call -> {
+            BeanUtils.copyProperties(task, entity);
+            return entity;
+        });
+        when(repository.importEntity(eq(entity), isNull())).thenReturn(entity);
+        when(service.convertToDto(entity, TaskDto.class)).thenReturn(task);
+        doCallRealMethod().when(service).handleGroupImportTaskMode(eq(task), isNull(), isNull(),
+                anyList(), anyMap(), anyMap(), anyMap());
+
+        service.handleGroupImportTaskMode(task, null, null, List.of(), new HashMap<>(), new HashMap<>(), new HashMap<>());
+
+        verify(repository).importEntity(eq(entity), isNull());
+        assertEquals("imported", cache.getCacheName());
+        assertNull(cache.getCacheKeyRevision());
+        assertEquals(TaskDto.TYPE_INITIAL_SYNC_CDC, entity.getType());
+        assertNull(entity.getSnapshotDoneAt());
+        assertNull(entity.getCurrentEventTimestamp());
+        assertNull(entity.getNodeCurrentEventTimestamp());
+        assertEquals(Map.of("other", "keep"), entity.getAttrs());
+    }
+
     @Test
     void changedKeysRestartFromSnapshotAndReturningToEarlierDefinitionUsesNewRevision() {
         var service = mock(TaskServiceImpl.class);

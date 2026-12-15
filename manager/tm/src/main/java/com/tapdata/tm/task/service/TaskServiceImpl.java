@@ -4540,7 +4540,7 @@ public class TaskServiceImpl extends TaskService{
                 taskDto.setListtags(tagList);
             }
 
-            clearIncomingCacheKeyRevisions(taskDto);
+            resetCopiedCache(taskDto);
             TaskEntity taskEntity = repository.importEntity(convertToEntity(TaskEntity.class, taskDto), user);
             taskDto = convertToDto(taskEntity, TaskDto.class);
 
