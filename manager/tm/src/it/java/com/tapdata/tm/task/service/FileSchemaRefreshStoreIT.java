@@ -119,6 +119,30 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
+    void newlySavedEditSupersedesActiveRefreshAndCanPublish() {
+        TaskDto task = task();
+        Operation refresh = pending(task, node("A.xlsx"));
+        assertThat(store.begin(refresh, "1001", model("refresh"))).isTrue();
+        refresh.setTransformId("1001");
+
+        mongo.updateFirst(query(where("_id").is(task.getId())), update("editVersion", "edit-2"),
+                TaskEntity.class);
+        task.setEditVersion("edit-2");
+        task.setTransformUuid("1001");
+        assertThat(store.beginOrdinaryTransform(task, "1002")).isTrue();
+
+        Operation stopped = store.find(refresh.getId());
+        assertThat(stopped.getState()).isEqualTo("SUPERSEDED");
+        assertThat(stopped.getErrorCode()).isEqualTo("TASK_VERSION_CHANGED");
+        assertThat(store.publish(refresh, () -> {
+            setFields(task.getId(), "stale refresh");
+            return model("stale refresh");
+        })).isFalse();
+        store.publishOrdinary(task.getId(), "1002", () -> setFields(task.getId(), "saved edit"));
+        assertThat(fields(task.getId())).isEqualTo("saved edit");
+    }
+
+    @Test
     void ordinaryTransformPublishesOnlyForItsSavedEditVersion() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
