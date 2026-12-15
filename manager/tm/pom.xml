@@ -771,6 +771,9 @@
 				<configuration>
 					<skipITs>${tm.skipITs}</skipITs>
 					<argLine>${tm.test.jvmArgs} ${surefireArgLine}</argLine>
+					<systemPropertyVariables>
+						<tm.test.implArtifactId>${tm.impl.artifactId}</tm.test.implArtifactId>
+					</systemPropertyVariables>
 					<includes><include>**/*IT.java</include></includes>
 					<failIfNoTests>true</failIfNoTests>
 				</configuration>

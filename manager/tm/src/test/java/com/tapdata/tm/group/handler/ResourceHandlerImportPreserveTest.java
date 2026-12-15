@@ -47,7 +47,7 @@ public class ResourceHandlerImportPreserveTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword"})
+    @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword", "sslKey", "sslPass", "sslKeyPassword"})
     void missingKeyCredentialKeepsTargetValue(String path) {
         DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
         DataSourceConnectionDto existing = connection(new LinkedHashMap<>(Map.of(path, "target-key")));
@@ -58,6 +58,95 @@ public class ResourceHandlerImportPreserveTest {
         incoming.getConfig().put(path, "replacement-key");
         assertTrue(ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null).isEmpty());
         assertEquals("replacement-key", incoming.getConfig().get(path));
+    }
+
+    @Test
+    void nestedSslCredentialsArePreservedAtTheMatchingPath() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>(Map.of("tls", Map.of("sslCert", "public"))));
+        DataSourceConnectionDto existing = connection(Map.of("tls", Map.of("sslKey", "target-key")));
+        assertEquals(List.of("tls.sslKey"), ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals(Map.of("sslCert", "public", "sslKey", "target-key"), incoming.getConfig().get("tls"));
+    }
+
+    @Test
+    void restoresMaskedTlsInListEntriesAtTheSameIndex() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>(Map.of("endpoints",
+                List.of(Map.of("sslKey", "replacement"), Map.of("sslCert", "public")))));
+        DataSourceConnectionDto existing = connection(Map.of("endpoints",
+                List.of(Map.of("sslKey", "first"), Map.of("sslKey", "second"))));
+
+        assertEquals(List.of("endpoints.1.sslKey"),
+                ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals(List.of(Map.of("sslKey", "replacement"), Map.of("sslCert", "public", "sslKey", "second")),
+                incoming.getConfig().get("endpoints"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void faithfulImportUsesNestedReplacementForLegacyMirrors(boolean list) {
+        Map<String, Object> tls = Map.of("sslKey", "new-key", "sslPass", "new-pass");
+        DataSourceConnectionDto incoming = connection(Map.of("tls", list ? List.of(tls) : tls));
+        DataSourceConnectionDto existing = connection(Map.of());
+        existing.setSslKey("old-key");
+        existing.setSslPass("old-pass");
+
+        List<String> preserved = ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null);
+
+        assertEquals("new-key", incoming.getSslKey());
+        assertEquals("new-pass", incoming.getSslPass());
+        assertTrue(preserved.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void preservesMaskedImportFieldsAndReportsTheirPaths(boolean hasDefinition) {
+        DataSourceConnectionDto incoming = connection(Map.of("tls", Map.of("sslKey", "******"),
+                "sslPass", "******", "uri", "mongodb://tap:*********@host/db"));
+        incoming.setSslKey("******");
+        incoming.setSslPass("******");
+        incoming.setDatabase_uri("mongodb://tap:******@host/db");
+        DataSourceConnectionDto existing = connection(Map.of("tls", Map.of("sslKey", "target-key"),
+                "sslPass", "target-pass", "uri", "mongodb://tap:saved@host/db"));
+        existing.setSslKey("target-key");
+        existing.setSslPass("target-pass");
+        existing.setDatabase_uri("mongodb://tap:saved@host/db");
+
+        List<String> preserved = ResourceHandler.restoreMissingSecretsFromExisting(
+                incoming, existing, hasDefinition ? definitionWithUri() : null);
+
+        assertEquals(existing.getConfig(), incoming.getConfig());
+        assertEquals(existing.getSslKey(), incoming.getSslKey());
+        assertEquals(existing.getSslPass(), incoming.getSslPass());
+        assertEquals(existing.getDatabase_uri(), incoming.getDatabase_uri());
+        assertTrue(preserved.containsAll(List.of("tls.sslKey", "sslKey", "sslPass", "uri", "database_uri")));
+    }
+
+    @Test
+    void distinctEndpointCredentialsKeepTheLegacyMirror() {
+        Map<String, Object> endpoints = Map.of("endpoints", List.of(Map.of("sslKey", "first"), Map.of("sslKey", "second")));
+        DataSourceConnectionDto incoming = connection(endpoints);
+        DataSourceConnectionDto existing = connection(Map.of());
+        existing.setSslKey("legacy");
+
+        assertEquals(List.of("sslKey"), ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals("legacy", incoming.getSslKey());
+        assertEquals(endpoints, incoming.getConfig());
+    }
+
+    @Test
+    void restoresSslKeyMirrorAndReportsTheFieldOnce() {
+        DataSourceConnectionDto incoming = connection(new LinkedHashMap<>());
+        DataSourceConnectionDto existing = connection(Map.of("sslKey", "target-key"));
+        existing.setSslKey("target-key");
+
+        assertEquals(List.of("sslKey"),
+                ResourceHandler.restoreMissingSecretsFromExisting(incoming, existing, null));
+        assertEquals("target-key", incoming.getConfig().get("sslKey"));
+        assertEquals("target-key", incoming.getSslKey());
+
+        DataSourceConnectionDto replacement = connection(Map.of("sslKey", "replacement-key"));
+        assertTrue(ResourceHandler.restoreMissingSecretsFromExisting(replacement, existing, null).isEmpty());
+        assertEquals("replacement-key", replacement.getSslKey());
     }
 
     @Test

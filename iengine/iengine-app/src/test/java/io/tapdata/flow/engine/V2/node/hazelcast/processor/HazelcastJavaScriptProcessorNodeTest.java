@@ -698,4 +698,114 @@ class HazelcastJavaScriptProcessorNodeTest extends BaseHazelcastNodeTest {
 			assertEquals(info, deleteEvent.getInfo(), "Should preserve info map");
 		}
 	}
+
+	@Nested
+	@DisplayName("Deduce/TestRun field order preservation vs normal task HashMap isolation")
+	class FieldOrderPreservationTest {
+		private javax.script.Invocable mockInvocableEngine;
+
+		@BeforeEach
+		void setUpOrderTest() {
+			mockInvocableEngine = mock(javax.script.Invocable.class, withSettings().extraInterfaces(javax.script.ScriptEngine.class));
+			hazelcastJavaScriptProcessorNode = spy(new HazelcastJavaScriptProcessorNode(processorBaseContext) {
+				@Override
+				javax.script.Invocable buildEngine() {
+					return mockInvocableEngine;
+				}
+			});
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "sharedInitDone", true);
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "standard", true);
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "processContextThreadLocal", ThreadLocal.withInitial(HashMap::new));
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "globalTaskContent", new HashMap<>());
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "engineMap", new HashMap<>(Collections.singletonMap(Thread.currentThread().getName(), mockInvocableEngine)));
+			ReflectionTestUtils.setField(hazelcastJavaScriptProcessorNode, "obsLogger", mockObsLogger);
+		}
+
+		@Test
+		@DisplayName("推演任务（SYNC_TYPE_DEDUCE_SCHEMA）保留 JS 新增字段的插入顺序并输出 LinkedHashMap")
+		void testDeduceSchemaPreservesJsInsertionOrder() throws Exception {
+			TaskDto deduceTask = new TaskDto();
+			deduceTask.setSyncType(TaskDto.SYNC_TYPE_DEDUCE_SCHEMA);
+			when(processorBaseContext.getTaskDto()).thenReturn(deduceTask);
+
+			// 模拟上游输入为普通 HashMap，且脚本按期望顺序添加 3 个字段（此前会被 HashMap 桶位打乱为 cdc_update_time, is_delete, cdc_create_time）
+			Map<String, Object> inputAfter = new HashMap<>();
+			for (int i = 1; i <= 39; i++) {
+				inputAfter.put("cf" + i, "v" + i);
+			}
+			TapInsertRecordEvent insertEvent = TapInsertRecordEvent.create().table("ods_t_imei_flow_tapdata").after(inputAfter);
+			TapdataEvent event = new TapdataEvent();
+			event.setTapEvent(insertEvent);
+
+			when(mockInvocableEngine.invokeFunction(eq(ScriptUtil.FUNCTION_NAME), any())).thenAnswer(invocation -> {
+				@SuppressWarnings("unchecked")
+				Map<String, Object> record = (Map<String, Object>) invocation.getArgument(1);
+				assertInstanceOf(LinkedHashMap.class, record, "推演任务传入 JS 的 record 应为 LinkedHashMap 以保留新增顺序");
+				record.put("cdc_create_time", "2026-12-10 10:00:00");
+				record.put("cdc_update_time", "2026-12-10 10:00:01");
+				record.put("is_delete", 0);
+				return record;
+			});
+
+			List<TapdataEvent> outputs = new ArrayList<>();
+			hazelcastJavaScriptProcessorNode.tryProcess(event, (e, r) -> outputs.add(e));
+
+			assertEquals(1, outputs.size());
+			Map<String, Object> resultAfter = ((TapInsertRecordEvent) outputs.get(0).getTapEvent()).getAfter();
+			assertInstanceOf(LinkedHashMap.class, resultAfter);
+			List<String> keys = new ArrayList<>(resultAfter.keySet());
+			assertEquals(
+					Arrays.asList("cdc_create_time", "cdc_update_time", "is_delete"),
+					keys.subList(keys.size() - 3, keys.size()));
+		}
+
+		@Test
+		@DisplayName("正常同步任务（SYNC_TYPE_MIGRATE）保持普通 HashMap 避免线上热路径额外开销")
+		void testNormalTaskKeepsHashMap() throws Exception {
+			TaskDto normalTask = new TaskDto();
+			normalTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+			when(processorBaseContext.getTaskDto()).thenReturn(normalTask);
+
+			Map<String, Object> inputAfter = new HashMap<>();
+			inputAfter.put("id", 1);
+			TapInsertRecordEvent insertEvent = TapInsertRecordEvent.create().table("t1").after(inputAfter);
+			TapdataEvent event = new TapdataEvent();
+			event.setTapEvent(insertEvent);
+
+			when(mockInvocableEngine.invokeFunction(eq(ScriptUtil.FUNCTION_NAME), any())).thenAnswer(invocation -> {
+				@SuppressWarnings("unchecked")
+				Map<String, Object> record = (Map<String, Object>) invocation.getArgument(1);
+				record.put("cdc_create_time", "t1");
+				return record;
+			});
+
+			List<TapdataEvent> outputs = new ArrayList<>();
+			hazelcastJavaScriptProcessorNode.tryProcess(event, (e, r) -> outputs.add(e));
+
+			assertEquals(1, outputs.size());
+			Map<String, Object> resultAfter = ((TapInsertRecordEvent) outputs.get(0).getTapEvent()).getAfter();
+			assertEquals(HashMap.class, resultAfter.getClass(), "正常高吞吐任务应继续使用普通 HashMap");
+		}
+
+		@Test
+		@DisplayName("JsUtil mergeData/mixedData/convertList 保留字段插入顺序")
+		void testJsUtilPreservesInsertionOrder() {
+			io.tapdata.flow.engine.V2.node.hazelcast.processor.util.JsUtil jsUtil =
+					new io.tapdata.flow.engine.V2.node.hazelcast.processor.util.JsUtil();
+			Map<String, Object> base = new LinkedHashMap<>();
+			base.put("id", 1);
+			Map<String, Object> added = new LinkedHashMap<>();
+			added.put("cdc_create_time", "t1");
+			added.put("cdc_update_time", "t2");
+			added.put("is_delete", 0);
+
+			Map<String, Object> merged = jsUtil.mergeData(base, added);
+			assertInstanceOf(LinkedHashMap.class, merged);
+			assertEquals(Arrays.asList("id", "cdc_create_time", "cdc_update_time", "is_delete"), new ArrayList<>(merged.keySet()));
+
+			Map<String, Object> mixed = jsUtil.mixedData(base, added);
+			assertInstanceOf(LinkedHashMap.class, mixed);
+			assertEquals(Arrays.asList("id", "cdc_create_time", "cdc_update_time", "is_delete"), new ArrayList<>(mixed.keySet()));
+		}
+	}
 }

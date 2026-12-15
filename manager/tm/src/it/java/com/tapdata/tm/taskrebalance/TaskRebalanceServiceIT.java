@@ -462,6 +462,7 @@ class TaskRebalanceServiceIT {
         addGroupTasks(4);
         TaskRebalancePreviewVo preview = service.preview(user);
         assertThat(preview.getTasks()).filteredOn(item -> !item.getTaskId().equals(special.getId().toHexString()))
+                .hasSize(4)
                 .allSatisfy(item -> {
                     assertThat(item.getMovable()).isTrue();
                     assertThat(item.getAllowedAgentIds()).containsExactly("a", "b");

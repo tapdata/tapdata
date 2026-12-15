@@ -285,6 +285,11 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                     }
                 }
 
+                ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                        jsSchema,
+                        ScriptNewFieldOrderHelper.collectActiveInputFieldNames(schema),
+                        getNewFieldOrder());
+
                 List<TableIndex> indices = new ArrayList<>();
                 if (CollectionUtils.isNotEmpty(schema.getIndices())) {
                     for (TableIndex index : schema.getIndices()) {
@@ -310,11 +315,34 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
         return result;
     }
 
+    protected List<String> getNewFieldOrder() {
+        return null;
+    }
+
     public void addCrateTapField(Map<String, TapField> createMap, TapTable tapTable) {
         if (MapUtils.isNotEmpty(createMap)) {
-            createMap.keySet().forEach(name ->{
-                tapTable.add(createMap.get(name));
-            });
+            int maxPos = 0;
+            LinkedHashMap<String, TapField> existingFields = tapTable.getNameFieldMap();
+            if (MapUtils.isNotEmpty(existingFields)) {
+                for (TapField existing : existingFields.values()) {
+                    if (existing != null && existing.getPos() != null && existing.getPos() > maxPos) {
+                        maxPos = existing.getPos();
+                    }
+                }
+                maxPos = Math.max(maxPos, existingFields.size());
+            }
+            for (TapField sourceField : createMap.values()) {
+                if (sourceField == null) {
+                    continue;
+                }
+                LinkedHashMap<String, TapField> currentFields = tapTable.getNameFieldMap();
+                if (currentFields != null && currentFields.containsKey(sourceField.getName())) {
+                    continue;
+                }
+                TapField copy = sourceField.clone();
+                copy.setPos(++maxPos);
+                tapTable.add(copy);
+            }
         }
     }
 
@@ -366,6 +394,10 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                         getId(), getName(), ddlEvent.getClass().getSimpleName(), input.getOriginalName());
                 result.add(input);
             } else {
+                ScriptNewFieldOrderHelper.applyNewFieldOrder(
+                        merged,
+                        ScriptNewFieldOrderHelper.collectActiveInputFieldNames(input),
+                        getNewFieldOrder());
                 result.add(merged);
             }
         }
@@ -408,6 +440,7 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                     EqField annotation = declaredField.getAnnotation(EqField.class);
                     if (annotation != null) {
                         try {
+                            declaredField.setAccessible(true);
                             Object f2 = declaredField.get(o);
                             Object f1 = declaredField.get(this);
                             boolean b = fieldEq(f1, f2);

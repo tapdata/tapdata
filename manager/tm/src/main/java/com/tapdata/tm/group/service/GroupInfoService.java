@@ -104,6 +104,9 @@ import com.tapdata.tm.user.entity.User;
 import com.tapdata.tm.user.repository.UserRepository;
 import com.tapdata.tm.role.dto.RoleDto;
 
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.isSslField;
+import static com.tapdata.tm.ds.utils.DataSourceServiceUtil.redactSslValue;
+
 @Service
 @Slf4j
 @Setter(onMethod_ = { @Autowired })
@@ -1709,12 +1712,13 @@ public class GroupInfoService extends BaseService<GroupInfoDto, GroupInfoEntity,
             Object to = fileConfig != null ? fileConfig.get(configPath) : null;
             if (jsonEqual(from, to)) continue;
 
-            if (MASKED_DISPLAY_CONFIG_PATHS.contains(configPath)) {
+            if (MASKED_DISPLAY_CONFIG_PATHS.contains(configPath) || isSslField(configPath)) {
                 changes.add(new FieldChange("config." + configPath, "******", "******"));
             } else if (URI_DISPLAY_API_KEYS.contains(configPath)) {
                 changes.add(new FieldChange("config." + configPath, maskUriValue(from), maskUriValue(to)));
             } else {
-                changes.add(new FieldChange("config." + configPath, from, to));
+                changes.add(new FieldChange("config." + configPath,
+                        redactSslValue(from, false), redactSslValue(to, false)));
             }
         }
 
@@ -3025,7 +3029,7 @@ public class GroupInfoService extends BaseService<GroupInfoDto, GroupInfoEntity,
             // database_name / database_owner 额外带上：它们不是镜像密钥字段，但格式 3 的库名与
             // schema 保留要读目标那份。⚠ 漏掉任一个，对应的保留会静默失效——顶层取到 null，
             // 而 config 那份在 schema BFS 落空时也没有落点，两头都空却不报错。
-            String[] projection = Stream.concat(Stream.of("config", "database_name", "database_owner"),
+            String[] projection = Stream.concat(Stream.of("config", "encryptConfig", "database_name", "database_owner"),
                     ResourceHandler.MIRRORED_SECRET_FIELDS.stream()).toArray(String[]::new);
             DataSourceConnectionDto existing = dataSourceService.findById(conn.getId(), projection);
             if (existing == null) {

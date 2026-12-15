@@ -52,7 +52,7 @@ public class JsUtil {
         }
     }
     public Map<String,Object> mergeData(Object margeTarget,Object using){
-        Map<String,Object> data = new HashMap<>();
+        Map<String,Object> data = new LinkedHashMap<>();
         if(margeTarget instanceof Map){
             Map<String, Object> target = (Map<String, Object>) margeTarget;
             data.putAll(target);
@@ -64,7 +64,7 @@ public class JsUtil {
         return data;
     }
     public Map<String,Object> mixedData(Object margeTarget,Object using){
-        Map<String ,Object> data = new HashMap<>();
+        Map<String ,Object> data = new LinkedHashMap<>();
         if(margeTarget instanceof Map ){
             Map<String, Object> target = (Map<String, Object>) margeTarget;
             data.putAll(target);
@@ -82,7 +82,7 @@ public class JsUtil {
             Map<String, String> match = (Map<String, String>) convertMatch;
             List<Object> afterConvert = new ArrayList<>();
             listObj.stream().filter(Objects::nonNull).forEach(map->{
-                Map<String,Object> afterConvertMap = new HashMap<>();
+                Map<String,Object> afterConvertMap = new LinkedHashMap<>();
                 match.forEach((key,afterKey)->{
                     afterConvertMap.put(afterKey, map.get(key));
                 });

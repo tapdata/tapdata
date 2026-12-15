@@ -1840,21 +1840,22 @@ class HazelcastSourcePdkBaseNodeTest extends BaseHazelcastNodeTest {
 	class doCloseTest {
 		@Test
 		@DisplayName("test main process")
-		void test1() {
+		void test1() throws InterruptedException {
 			doCallRealMethod().when(mockInstance).doClose();
 			ReflectionTestUtils.setField(mockInstance, "obsLogger", mockObsLogger);
 			when(mockInstance.getNode()).thenReturn((Node) tableNode);
 			final Object waitObj = new Object();
 			ReflectionTestUtils.setField(mockInstance, "waitObj", waitObj);
+			CountDownLatch waiting = new CountDownLatch(1);
 			Thread thread = new Thread(() -> {
 				synchronized (waitObj) {
 					try {
+						waiting.countDown();
 						waitObj.wait();
 					} catch (InterruptedException ignored) {
 					}
 				}
 			});
-			thread.start();
 			ScheduledExecutorService tableMonitorResultHandler = mock(ScheduledExecutorService.class);
 			ReflectionTestUtils.setField(mockInstance, "tableMonitorResultHandler", tableMonitorResultHandler);
 			ThreadPoolExecutorEx sourceRunner = mock(ThreadPoolExecutorEx.class);
@@ -1864,13 +1865,23 @@ class HazelcastSourcePdkBaseNodeTest extends BaseHazelcastNodeTest {
 			SimpleConcurrentProcessorImpl<List<TapdataEvent>, List<TapdataEvent>> toTapValueConcurrentProcessor = mock(SimpleConcurrentProcessorImpl.class);
 			ReflectionTestUtils.setField(mockInstance, "toTapValueConcurrentProcessor", toTapValueConcurrentProcessor);
 
-			mockInstance.doClose();
+			thread.start();
+			try {
+				assertTrue(waiting.await(5, TimeUnit.SECONDS), "Worker did not reach the wait monitor");
+				mockInstance.doClose();
+				thread.join(TimeUnit.SECONDS.toMillis(5));
 
-			verify(tableMonitorResultHandler).shutdownNow();
-			verify(sourceRunner).shutdownNow();
-			verify(toTapValueRunner).shutdownNow();
-			verify(toTapValueConcurrentProcessor).close();
-			assertFalse(thread.isAlive());
+				verify(tableMonitorResultHandler).shutdownNow();
+				verify(sourceRunner).shutdownNow();
+				verify(toTapValueRunner).shutdownNow();
+				verify(toTapValueConcurrentProcessor).close();
+				assertFalse(thread.isAlive(), "Worker did not exit after doClose");
+			} finally {
+				if (thread.isAlive()) {
+					thread.interrupt();
+					thread.join(TimeUnit.SECONDS.toMillis(5));
+				}
+			}
 		}
 	}
 

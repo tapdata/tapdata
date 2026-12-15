@@ -4,7 +4,9 @@ import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.EqField;
 import com.tapdata.tm.commons.dag.NodeType;
+import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.Schema;
+import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.utils.JavaTypesToTapTypes;
 import lombok.Getter;
@@ -13,6 +15,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
 
 
 /**
@@ -32,6 +37,9 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
 
     @Override
     public Schema mergeSchema(List<Schema> inputSchemas, Schema schema, DAG.Options options) {
+        Map<String, String> sourceTapTypes = operations != null && operations.stream().anyMatch(
+                operation -> TemporalConversionType.fromKey(operation.getOperand()) == TemporalConversionType.TIME_ONLY)
+                ? collectSourceTapTypes(inputSchemas) : Map.of();
         Schema outputSchema = superMergeSchema(inputSchemas, schema);
 
         if (operations != null && operations.size() > 0) {
@@ -45,7 +53,7 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
                 if (StringUtils.isBlank(operand) || "CONVERT".equalsIgnoreCase(operand)) {
                     outputSchema.getFields().forEach(field -> {
                         if (fieldName.equals(field.getFieldName())) {
-                            field.setTapType(calTapType(operation.getOperand()));
+                            field.setTapType(conversionTapType(operation.getOperand(), sourceTapTypes.get(fieldName)));
                             field.setDataTypeTemp(null);
                         }
                     });
@@ -86,6 +94,25 @@ public class FieldModTypeProcessorNode extends FieldProcessorNode {
         return false;
     }
 
+
+    private static Map<String, String> collectSourceTapTypes(List<Schema> inputSchemas) {
+        return inputSchemas.stream()
+                .filter(Objects::nonNull)
+                .map(Schema::getFields)
+                .filter(Objects::nonNull)
+                .flatMap(List::stream)
+                .collect(Collectors.toMap(Field::getFieldName, field -> StringUtils.defaultString(field.getTapType()),
+                        (first, second) -> first.equals(second) ? first : ""));
+    }
+
+    private static String conversionTapType(String operand, String sourceTapType) {
+        TemporalConversionType temporalType = TemporalConversionType.fromKey(operand);
+        if (temporalType == TemporalConversionType.TIME_ONLY && StringUtils.isNotBlank(sourceTapType)
+                && JsonUtil.parseJsonUseJackson(sourceTapType, TapType.class) instanceof TapTime) {
+            return sourceTapType;
+        }
+        return temporalType == null ? calTapType(operand) : JsonUtil.toJsonUseJackson(temporalType.newTapType());
+    }
 
     public static String calTapType(String javaType) {
         TapType tapType = JavaTypesToTapTypes.toTapType(javaType);

@@ -153,7 +153,7 @@ public class SchemaUtils {
                         field = getPriority(v.getSource()) >= getPriority(m.getSource()) ? v : m;
                     }
                     return field;
-                }));
+                }, LinkedHashMap::new));
 
         targetSchema.setFields(new ArrayList<>(fields.values()));
         targetSchema.setMetaType(inferModelMetaType(targetSchema.getMetaType(), inputMetaTypes));
