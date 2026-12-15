@@ -60,14 +60,63 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
-    void expiredOrdinaryClaimCannotPublishOrBlockTheNextRefresh() {
+    void expiredOrdinaryClaimCannotOverwriteItsSuccessor() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
         mongo.updateFirst(query(where("_id").is(task.getId())), update("fileModelOrdinaryDeadline", new Date(0)),
                 TaskEntity.class);
-        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
         assertThat(store.begin(pending(task, node("A.xlsx")), "1002", model("new"))).isTrue();
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
         assertThat(fields(task.getId())).isEqualTo("old");
+    }
+
+    @Test
+    void slowAutosaveCanFinishIfNoNewerTransformHasClaimedTheTask() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        mongo.updateFirst(query(where("_id").is(task.getId())),
+                update("fileModelOrdinaryDeadline", Date.from(Instant.now().minusSeconds(5))), TaskEntity.class);
+        publishReady(task, "1001");
+    }
+
+    @Test
+    void sameEditReloadCannotPreemptAutosaveAndAutosaveCannotPreemptReload() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        task.setTransformUuid("1001");
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isFalse();
+        assertThat(store.beginRecovery(task, "1002")).isFalse();
+        publishReady(task, "1001");
+        assertThat(store.beginRecovery(task, "1002")).isFalse();
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isTrue();
+        task.setTransformUuid("1002");
+        assertThat(store.beginOrdinaryTransform(task, "1003")).isFalse();
+        store.finishOrdinaryTransform(task.getId(), "1002");
+        assertThat(mongo.findById(task.getId(), TaskEntity.class).getTransformed()).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startCanRecoverAfterLostCallbackOrFailedDispatch(boolean lostCallback) {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        task.setTransformUuid("1001");
+        if (lostCallback) {
+            mongo.updateFirst(query(where("_id").is(task.getId())), update("fileModelOrdinaryDeadline", new Date(0)),
+                    TaskEntity.class);
+        } else {
+            store.finishOrdinaryTransform(task.getId(), "1001");
+        }
+        assertThat(store.beginRecovery(task, "1002")).isTrue();
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
+        publishReady(task, "1002");
+    }
+
+    private void publishReady(TaskDto task, String transformId) {
+        assertThat(store.publishOrdinary(task.getId(), transformId, () ->
+                mongo.updateFirst(query(where("_id").is(task.getId())), update("transformed", true), TaskEntity.class)))
+                .isTrue();
+        assertThat(mongo.findById(task.getId(), TaskEntity.class).getTransformed()).isTrue();
     }
 
     @ParameterizedTest
