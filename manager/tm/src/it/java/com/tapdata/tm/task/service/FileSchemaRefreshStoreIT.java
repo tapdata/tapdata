@@ -60,6 +60,37 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
+    void runtimeDdlSupersedesAnOlderTitleRefreshOnlyOnCommit() {
+        TaskDto task = task();
+        Operation refresh = pending(task, node("A.xlsx"));
+        assertThat(store.begin(refresh, "1001", model("stale"))).isTrue();
+        refresh.setTransformId("1001");
+        assertThatThrownBy(() -> store.publishRuntimeDdl(task.getId(), () -> {
+            setFields(task.getId(), "partial");
+            throw new IllegalStateException("history failed");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(fields(task.getId())).isEqualTo("old");
+        assertThat(store.find(refresh.getId()).getState()).isEqualTo("RUNNING");
+
+        store.publishRuntimeDdl(task.getId(), () -> setFields(task.getId(), "ddl"));
+        assertThat(store.find(refresh.getId()).getState()).isEqualTo("SUPERSEDED");
+        assertThat(store.publish(refresh, () -> {
+            setFields(task.getId(), "stale");
+            return model("stale");
+        })).isFalse();
+        assertThat(fields(task.getId())).isEqualTo("ddl");
+    }
+
+    @Test
+    void runtimeDdlPreventsLateOrdinaryPublication() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        store.publishRuntimeDdl(task.getId(), () -> setFields(task.getId(), "ddl"));
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "stale"))).isFalse();
+        assertThat(fields(task.getId())).isEqualTo("ddl");
+    }
+
+    @Test
     void expiredOrdinaryClaimCannotOverwriteItsSuccessor() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
