@@ -1552,7 +1552,7 @@ public class GroupInfoServiceTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword"})
+        @ValueSource(strings = {"privateKey", "rawRedoClientKeyPassword", "sslKey", "sslPass", "sslKeyPassword"})
         void changedKeyCredentialIsMaskedInPreview(String path) {
             DataSourceConnectionDto file = buildConn("test", "source", "Oracle", Map.of(path, "new-key"), null);
             DataSourceConnectionDto target = buildConn("test", "source", "Oracle", Map.of(path, "old-key"), null);
@@ -1562,6 +1562,19 @@ public class GroupInfoServiceTest {
             assertEquals("config." + path, changes.get(0).getField());
             assertEquals("******", changes.get(0).getFrom());
             assertEquals("******", changes.get(0).getTo());
+        }
+
+        @Test
+        void nestedSslChangeKeepsPublicValuesInPreview() {
+            DataSourceConnectionDto file = buildConn("test", "source", "MySQL",
+                    Map.of("tls", Map.of("sslKey", "new-key", "sslCert", "public")), null);
+            DataSourceConnectionDto target = buildConn("test", "source", "MySQL",
+                    Map.of("tls", Map.of("sslKey", "old-key", "sslCert", "public")), null);
+            List<FieldChange> changes = ReflectionTestUtils.invokeMethod(
+                    groupInfoService, "getConnectionChangedFields", file, target);
+            assertEquals(1, changes.size());
+            assertEquals(Map.of("sslKey", "******", "sslCert", "public"), changes.get(0).getFrom());
+            assertEquals(Map.of("sslKey", "******", "sslCert", "public"), changes.get(0).getTo());
         }
 
         @Test
@@ -1884,11 +1897,12 @@ public class GroupInfoServiceTest {
         }
 
         @Test
-        @DisplayName("Null definition retains the key and password masks")
+        @DisplayName("Null definition retains the private key and password masks")
         void testNullDefinition() {
             assertTrue(ResourceHandler.buildConfigPathToApiKeyMap(null).isEmpty());
             assertTrue(ResourceHandler.buildConfigPathToLabelMap(null).isEmpty());
-            assertEquals(Set.of("privateKey", "rawRedoClientKeyPassword"), ResourceHandler.getMaskedConfigPaths(null));
+            assertEquals(Set.of("privateKey", "rawRedoClientKeyPassword", "sslKey", "sslPass", "sslKeyPassword"),
+                    ResourceHandler.getMaskedConfigPaths(null));
         }
     }
 
@@ -3308,6 +3322,9 @@ public class GroupInfoServiceTest {
         /** 凭据在包里共三处载体，各给一个可区分的值——否则某一处漏抹了也测不出来 */
         private static final String SECRET_IN_DB_META = "mongodb://real-host:27017/from-database-metadata";
         private static final String SECRET_IN_TABLE_META = "mongodb://real-host:27017/from-table-metadata";
+        private static final String SSL_KEY = "synthetic-ssl-config-key";
+        private static final String SSL_KEY_MIRROR = "synthetic-ssl-mirror-key";
+        private static final String SSL_CERT = "synthetic-ssl-public-cert";
 
         private ResourceHandler registerModuleHandler() {
             // defaultAnswer=CALLS_REAL_METHODS：handleRelatedResources / buildConnectionPayload 正是被测的
@@ -3374,7 +3391,11 @@ public class GroupInfoServiceTest {
             connection.setId(new ObjectId());
             connection.setName("MDM_CUSTOMER");
             connection.setPdkHash("pdkhash-mongodb");
-            connection.setConfig(new LinkedHashMap<>(Map.of("isUri", true, "uri", SECRET_URI)));
+            connection.setConfig(new LinkedHashMap<>(Map.of(
+                    "isUri", true, "uri", SECRET_URI, "sslKey", SSL_KEY, "sslCert", SSL_CERT,
+                    "sslPass", "synthetic-ssl-export-passphrase", "sslKeyPassword", "synthetic-ssl-export-password")));
+            connection.setSslKey(SSL_KEY_MIRROR);
+            connection.setSslPass("synthetic-ssl-export-mirror");
             // 同一批 secret 在实体顶层还有一份镜像（线上确有：08-01 那次事故里 config.uri 被抹空、顶层 database_uri 仍在）
             connection.setDatabase_uri(SECRET_URI);
             connection.setDatabase_password(SECRET_PASSWORD);
@@ -3415,6 +3436,8 @@ public class GroupInfoServiceTest {
             // 不设就整份被丢掉，这套用例也就测不到 metadata 这条腿
             source.set_id(connectionId);
             source.setDatabase_uri(uri);
+            source.setSslKey(SSL_KEY_MIRROR + uri);
+            source.setSslPass("synthetic-ssl-export-metadata-passphrase");
             source.setDatabase_password(SECRET_PASSWORD);
             source.setPlain_password(SECRET_PASSWORD);
             meta.setSource(source);
@@ -3478,6 +3501,15 @@ public class GroupInfoServiceTest {
             assertTrue(pkg.contains(SECRET_URI), "连接文档那份凭据没进包，红线用例就白测了");
             assertTrue(pkg.contains(SECRET_IN_DB_META), "database 级 metadata 那份没进包，红线用例覆盖不到这条腿");
             assertTrue(pkg.contains(SECRET_IN_TABLE_META), "table 级 metadata 那份没进包，红线用例覆盖不到这条腿");
+            assertTrue(pkg.contains(SSL_KEY));
+            assertTrue(pkg.contains("\"" + SSL_KEY_MIRROR + "\""));
+            assertTrue(pkg.contains(SSL_KEY_MIRROR + SECRET_IN_DB_META));
+            assertTrue(pkg.contains(SSL_KEY_MIRROR + SECRET_IN_TABLE_META));
+            assertTrue(pkg.contains("synthetic-ssl-export-passphrase"));
+            assertTrue(pkg.contains("synthetic-ssl-export-password"));
+            assertTrue(pkg.contains("synthetic-ssl-export-mirror"));
+            assertTrue(pkg.contains("synthetic-ssl-export-metadata-passphrase"));
+            assertTrue(pkg.contains(SSL_CERT));
         }
 
         @Test
@@ -3492,6 +3524,18 @@ public class GroupInfoServiceTest {
             assertFalse(pkg.contains(SECRET_IN_TABLE_META), "table 级 metadata 里那份连接拷贝同样不能留");
             assertFalse(pkg.contains(SECRET_PASSWORD),
                     "顶层 database_password / plain_password 是同一个 secret 的另一处存放点，同样不能留");
+        }
+
+        @Test
+        void maskedFileOmitsSslKeyFromThePackageAndKeepsTheCertificate() {
+            String pkg = wholePackage(exportRequest(GroupTransferType.FILE, true));
+            assertFalse(pkg.contains(SSL_KEY));
+            assertFalse(pkg.contains(SSL_KEY_MIRROR));
+            assertFalse(pkg.contains("synthetic-ssl-export-passphrase"));
+            assertFalse(pkg.contains("synthetic-ssl-export-password"));
+            assertFalse(pkg.contains("synthetic-ssl-export-mirror"));
+            assertFalse(pkg.contains("synthetic-ssl-export-metadata-passphrase"));
+            assertTrue(pkg.contains(SSL_CERT));
         }
 
         @Test
@@ -3551,9 +3595,15 @@ public class GroupInfoServiceTest {
             existing.setId(connId);
             existing.setConfig(new LinkedHashMap<>(Map.of(
                     "isUri", true,
-                    "uri", "mongodb://real-host:27017/dmp")));
+                    "uri", "mongodb://real-host:27017/dmp",
+                    "sslKey", "stored-ssl-key",
+                    "sslPass", "stored-ssl-passphrase", "sslKeyPassword", "stored-ssl-key-password")));
+            existing.setSslPass("stored-ssl-passphrase");
 
-            when(dataSourceService.findById(eq(connId), any(String[].class))).thenReturn(existing);
+            when(dataSourceService.findById(eq(connId), any(String[].class))).thenAnswer(invocation -> {
+                String[] fields = (String[]) invocation.getRawArguments()[1];
+                return Arrays.asList(fields).contains("encryptConfig") ? existing : new DataSourceConnectionDto();
+            });
             when(dataSourceDefinitionService.findByPdkHash(eq("pdkhash-mongodb"), anyInt(), any(UserDetail.class)))
                     .thenReturn(definitionWithUri());
 
@@ -3565,7 +3615,11 @@ public class GroupInfoServiceTest {
 
             assertEquals("mongodb://real-host:27017/dmp", incoming.getConfig().get("uri"),
                     "目标既有 uri 必须留下——包里那个空缺是脱敏产物，不是用户的配置");
-            assertEquals(Map.of(connId.toHexString(), List.of("uri")), report,
+            assertEquals("stored-ssl-key", incoming.getConfig().get("sslKey"));
+            assertEquals("stored-ssl-passphrase", incoming.getConfig().get("sslPass"));
+            assertEquals("stored-ssl-passphrase", incoming.getSslPass());
+            assertEquals("stored-ssl-key-password", incoming.getConfig().get("sslKeyPassword"));
+            assertEquals(Set.of("uri", "sslKey", "sslPass", "sslKeyPassword"), Set.copyOf(report.get(connId.toHexString())),
                     "保留了哪些字段必须按连接报出来，否则用户分不清『凭据已更新』和『沿用了旧的』");
         }
     }

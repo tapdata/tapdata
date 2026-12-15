@@ -1,10 +1,15 @@
 package com.tapdata.tm.ws.endpoint;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.tapdata.tm.ws.dto.WebSocketInfo;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
@@ -16,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -53,6 +59,35 @@ public class WebSocketManagerTest {
             when(headers.get("cookie")).thenReturn(cookieString);
             String actual = WebSocketManager.formatMessageIfNeed(message, session);
             assertTrue(actual.contains("连接主机和端口失败"));
+        }
+    }
+
+    @Test
+    void sendsThePayloadWithoutWritingItToDebugLogs() throws Exception {
+        String id = "credential-log-session";
+        String sample = "synthetic-agent-ssl-material";
+        String payload = "{\"data\":{\"sslKey\":\"" + sample + "\"}}";
+        WebSocketSession session = mock(WebSocketSession.class);
+        when(session.isOpen()).thenReturn(true);
+        WebSocketManager.addSession(new WebSocketInfo(id, id, null, null, session, null));
+
+        Logger logger = (Logger) LoggerFactory.getLogger(WebSocketManager.class);
+        Level level = logger.getLevel();
+        ListAppender<ILoggingEvent> logs = new ListAppender<>();
+        logs.start();
+        logger.setLevel(Level.DEBUG);
+        logger.addAppender(logs);
+        try {
+            WebSocketManager.sendMessage(id, payload);
+
+            verify(session).sendMessage(new TextMessage(payload));
+            assertTrue(logs.list.stream().anyMatch(event -> event.getFormattedMessage().contains(id)));
+            assertFalse(logs.list.stream().anyMatch(event -> event.getFormattedMessage().contains(sample)));
+        } finally {
+            logger.detachAppender(logs);
+            logger.setLevel(level);
+            logs.stop();
+            WebSocketManager.removeSession(id);
         }
     }
 
