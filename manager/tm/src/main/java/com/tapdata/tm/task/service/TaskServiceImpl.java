@@ -1026,11 +1026,12 @@ public class TaskServiceImpl extends TaskService{
 
     void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
         task.setResetShareCacheTimestamps(false);
-        if (!Boolean.TRUE.equals(task.getShareCache())
-                || !(getCacheNode(task) instanceof CacheNode current)
+        clearIncomingCacheKeyRevisions(task);
+        if (!(getCacheNode(task) instanceof CacheNode current)
                 || !(getCacheNode(previousTask) instanceof CacheNode previous)) {
             return;
         }
+        task.setShareCache(true);
         boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
                 && Objects.equals(current.getFields(), previous.getFields())
                 && Objects.equals(current.getCacheName(), previous.getCacheName())
@@ -1042,9 +1043,8 @@ public class TaskServiceImpl extends TaskService{
         }
 
         ExternalStorageDto storage = resolveShareCacheStorage(current.getExternalStorageId());
-        if (storage == null || !ExternalStorageType.mongodb.name().equals(storage.getType())) {
-            current.setCacheKeyRevision(null);
-            return;
+        if (storage == null) {
+            throw new BizException("Task.ShareCacheStorageUnavailable");
         }
         if (sameKeySpace) {
             ExternalStorageDto previousStorage = resolveShareCacheStorage(previous.getExternalStorageId());
@@ -1059,13 +1059,27 @@ public class TaskServiceImpl extends TaskService{
                 || TaskDto.STATUS_WAIT_START.equals(previousTask.getStatus()))) {
             throw new BizException("Task.StartStatusInvalid");
         }
-        current.setCacheKeyRevision(new ObjectId().toHexString());
+        if (!ExternalStorageType.mongodb.name().equals(storage.getType())) {
+            throw new BizException("Task.ShareCacheStorageUnsupported");
+        }
+        current.setCacheKeyRevision(nextCacheKeyRevision(previous.getCacheKeyRevision(), new ObjectId().toHexString()));
         // A new physical key space must start from a snapshot rather than resume an old CDC offset.
         clearShareCacheProgress(task);
         task.setResetShareCacheTimestamps(true);
         task.setSnapshotDoneAt(null);
         task.setCurrentEventTimestamp(null);
         task.setNodeCurrentEventTimestamp(null);
+    }
+
+    static String nextCacheKeyRevision(String previous, String candidate) {
+        if (previous == null || !ObjectId.isValid(previous) || candidate.compareTo(previous) > 0) {
+            return candidate;
+        }
+        var successor = new java.math.BigInteger(previous, 16).add(java.math.BigInteger.ONE);
+        if (successor.bitLength() > 96) {
+            throw new IllegalStateException("Cache key revision space exhausted");
+        }
+        return String.format("%024x", successor);
     }
 
     private static void clearShareCacheProgress(TaskDto task) {

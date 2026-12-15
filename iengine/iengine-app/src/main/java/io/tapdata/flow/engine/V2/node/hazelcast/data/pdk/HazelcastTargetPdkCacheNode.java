@@ -70,10 +70,18 @@ public class HazelcastTargetPdkCacheNode extends HazelcastTargetPdkBaseNode {
 		super.doInit(context);
 		ICacheService cacheService = this.dataProcessorContext.getCacheService();
 		CacheInvalidationService invalidation = HazelcastUtil.getCacheInvalidationService();
-		if (cacheKeyRevision != null && invalidation != null) {
+		if (cacheKeyRevision != null) {
+			if (invalidation == null) {
+				throw new IllegalStateException("Cache revision notification service is unavailable: " + cacheName);
+			}
 			invalidation.publishCacheKeyRevision(cacheName, cacheKeyRevision);
 		}
 		this.dataFlowCacheConfig = cacheService.getConfig(cacheName);
+		if (dataFlowCacheConfig == null || (cacheKeyRevision != null
+				&& (!(dataFlowCacheConfig.getCacheNode() instanceof CacheNode cacheNode)
+				|| !cacheKeyRevision.equals(cacheNode.getCacheKeyRevision())))) {
+			throw new IllegalStateException("Current cache configuration is unavailable: " + cacheName);
+		}
 	}
 
 	void processEvents(List<TapEvent> tapEvents) {

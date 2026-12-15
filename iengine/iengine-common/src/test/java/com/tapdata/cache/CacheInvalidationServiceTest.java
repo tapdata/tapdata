@@ -231,6 +231,28 @@ class CacheInvalidationServiceTest {
         }
 
         @Test
+        void bulkEvictionFailureDoesNotBlockLaterEvents() throws Exception {
+            IMap<String, Object> map = mock(IMap.class);
+            when(hazelcastInstance.<String, Object>getMap("cache")).thenReturn(map);
+            doThrow(new IllegalStateException("Eviction failed")).when(map).evictAll();
+            ObjectId firstId = new ObjectId();
+            ObjectId lastId = new ObjectId();
+            stubFind(List.of(new Document("_id", firstId).append("mapName", "cache").append("evictAll", true),
+                    new Document("_id", lastId).append("mapName", "cache").append("key", "next")), List.of());
+            service = new CacheInvalidationService(hazelcastInstance, mongoClient, "testDB", "reader");
+
+            var poll = CacheInvalidationService.class.getDeclaredMethod("checkAndEvictCache");
+            poll.setAccessible(true);
+            poll.invoke(service);
+
+            verify(map).evictAll();
+            verify(map).evict("next");
+            var cursor = CacheInvalidationService.class.getDeclaredField("lastSeenId");
+            cursor.setAccessible(true);
+            assertEquals(lastId, ((java.util.concurrent.atomic.AtomicReference<?>) cursor.get(service)).get());
+        }
+
+        @Test
         @DisplayName("Should skip events whose nodeId equals the local node id (self-eviction guard)")
         @SuppressWarnings({"unchecked", "rawtypes"})
         void testSelfEvictionFiltered() throws Exception {

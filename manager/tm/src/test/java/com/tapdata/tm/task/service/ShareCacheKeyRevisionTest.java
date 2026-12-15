@@ -36,7 +36,6 @@ class ShareCacheKeyRevisionTest {
 
         var oldTask = new TaskDto();
         var editedTask = new TaskDto();
-        editedTask.setShareCache(true);
         editedTask.setAttrs(new HashMap<>(Map.of("syncProgress", Map.of("edge", "old-cdc"),
                 "SNAPSHOT_ORDER_LIST", "old-progress", "other", "keep",
                 "edgeMilestones", Map.of(), "heartbeatWatchdog", Map.of(),
@@ -118,6 +117,12 @@ class ShareCacheKeyRevisionTest {
         assertNotEquals("revision-1", current.getCacheKeyRevision());
         assertNotEquals(sourceRevision, current.getCacheKeyRevision());
         assertFalse(editedTask.getAttrs().containsKey("syncProgress"));
+    }
+
+    @Test
+    void nextRevisionAdvancesPastAnEarlierObjectIdCandidate() {
+        assertEquals("66700000ffffffff0000000b", TaskServiceImpl.nextCacheKeyRevision(
+                "66700000ffffffff0000000a", "667000000000000000000001"));
     }
 
     private static Document mongoUpdate(TaskDto dto) {

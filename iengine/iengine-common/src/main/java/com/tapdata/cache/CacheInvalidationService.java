@@ -141,41 +141,46 @@ public class CacheInvalidationService {
         if (accepted == null || !revision.equals(accepted.getString("revision"))) {
             throw new IllegalStateException("Cannot start with a superseded cache revision: " + cacheName);
         }
-        applyCacheKeyRevision(cacheName, revision);
+        if (!applyCacheKeyRevision(cacheName, revision, true)) {
+            throw new IllegalStateException("Cannot apply cache key revision locally: " + cacheName);
+        }
     }
 
     void refreshCacheKeyRevisions() {
         try (var revisions = mongoClient.getDatabase(databaseName).getCollection(REVISION_COLLECTION).find().iterator()) {
             while (revisions.hasNext()) {
                 Document revision = revisions.next();
-                applyCacheKeyRevision(revision.getString("_id"), revision.getString("revision"));
+                applyCacheKeyRevision(revision.getString("_id"), revision.getString("revision"), false);
             }
         } catch (Exception e) {
             logger.warn("Failed to refresh shared cache key revisions", e);
         }
     }
 
-    private void applyCacheKeyRevision(String cacheName, String revision) {
-        if (revision == null || revision.equals(observedRevisions.get(cacheName))) {
-            return;
-        }
+    private boolean applyCacheKeyRevision(String cacheName, String revision, boolean publishing) {
+        if (revision == null) return false;
+        if (!publishing && revision.equals(observedRevisions.get(cacheName))) return true;
         IMap<String, String> generations = hazelcastInstance.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
-        if (!generations.tryLock(cacheName)) {
-            return;
+        try {
+            if (!(publishing ? generations.tryLock(cacheName, 5, TimeUnit.SECONDS) : generations.tryLock(cacheName))) {
+                return false;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
         }
         try {
             String current = generations.get(cacheName);
-            if (current != null && current.startsWith("destroying:")) {
-                return;
-            }
             String generation = KEY_REVISION_PREFIX + revision;
-            if (current != null && current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0) {
-                return;
+            if (current != null && (current.startsWith("destroying:")
+                    || (current.startsWith(KEY_REVISION_PREFIX) && current.compareTo(generation) > 0))) {
+                return false;
             }
             if (!generation.equals(current)) {
                 generations.put(cacheName, generation);
             }
             observedRevisions.put(cacheName, revision);
+            return true;
         } finally {
             generations.unlock(cacheName);
         }
@@ -279,7 +284,7 @@ public class CacheInvalidationService {
                     if (key != null) {
                         evictCache(mapName, key);
                     } else if (Boolean.TRUE.equals(inv.getBoolean("evictAll"))) {
-                        hazelcastInstance.getMap(mapName).evictAll();
+                        evictCache(mapName, null);
                     } else {
                         List<String> keys = inv.getList("keys", String.class);
                         if (keys == null) continue;
@@ -338,7 +343,11 @@ public class CacheInvalidationService {
     private void evictCache(String mapName, String key) {
         try {
             IMap<String, Object> map = hazelcastInstance.getMap(mapName);
-            map.evict(key);
+            if (key == null) {
+                map.evictAll();
+            } else {
+                map.evict(key);
+            }
             logger.debug("Evicted cache: map={}, key={}", mapName, key);
         } catch (Exception e) {
             logger.error("Failed to evict cache: map={}, key={}", mapName, key, e);

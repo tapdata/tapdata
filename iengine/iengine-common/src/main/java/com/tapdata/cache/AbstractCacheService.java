@@ -613,7 +613,12 @@ public abstract class AbstractCacheService implements ICacheService {
 		String generation = sharedCacheGeneration(cacheName);
 		if (generation != null && generation.startsWith(CacheInvalidationService.KEY_REVISION_PREFIX)
 				&& !generation.equals(cacheStoreGenerationMap.get(cacheName))) {
-			invalidateLocalCacheGeneration(cacheName, generation);
+			CacheConfigEntry registered = cacheConfigMap.getIfPresent(cacheName);
+			if (registered == null || registered.config == null
+					|| !(registered.config.getCacheNode() instanceof com.tapdata.tm.commons.dag.nodes.CacheNode node)
+					|| !generation.equals(CacheInvalidationService.KEY_REVISION_PREFIX + node.getCacheKeyRevision())) {
+				invalidateLocalCacheGeneration(cacheName, generation);
+			}
 		}
 		CacheConfigEntry cached = cacheConfigMap.getIfPresent(cacheName);
 		if (cached != null && configIsFresh(cached)) {
