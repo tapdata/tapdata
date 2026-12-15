@@ -3146,7 +3146,60 @@ class DataSourceServiceImplTest {
             var properties = new LinkedHashMap<>(Map.of("uri", uri));
             var connection = new LinkedHashMap<>(Map.of("properties", properties));
             definition.setProperties(new LinkedHashMap<>(Map.of("connection", connection)));
+            definition.setType("mongodb");
+            when(definitions.getByDataSourceType(List.of("mongodb"), user)).thenReturn(List.of(definition));
             when(definitions.getByDataSourceType("mongodb", user)).thenReturn(definition);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"config", "top", "mixed", "fields"})
+        void patchDistinguishesMongoFieldEditsFromGetEchoes(String edit) {
+            useMongoUriMapping();
+            ObjectId id = oldConnection.getId();
+            String original = "mongodb://demo:saved@old/db?authSource=old";
+            oldConnection.setDatabase_type("mongodb");
+            oldConnection.setDatabase_uri(original);
+            oldConnection.setConfig(Map.of("uri", original));
+            updateDto.setDatabase_type("mongodb");
+            updateDto.setDatabase_uri(original);
+            updateDto.setConfig(new HashMap<>(oldConnection.getConfig()));
+            var fields = new com.tapdata.tm.base.dto.Field();
+            doReturn(false).when(dataSourceService).isAgentReq();
+            doReturn(updateDto).when(dataSourceService).findById(id, fields, user);
+            doReturn(oldConnection).when(dataSourceService).findById(id, user);
+
+            DataSourceConnectionDto form = dataSourceService.getById(id, fields, true, user);
+            assertEquals("old:27017", form.getDatabase_host());
+            assertEquals("db", form.getDatabase_name());
+            assertEquals("demo", form.getDatabase_username());
+            assertEquals("authSource=old", form.getAdditionalString());
+            assertEquals("mongodb://demo:*********@old/db?authSource=old", form.getDatabase_uri());
+            assertEquals("mongodb://demo:******@old/db?authSource=old", form.getConfig().get("uri"));
+
+            String editedUri = "mongodb://edited:******@new:27018/newdb?authSource=admin";
+            String expected = "mongodb://edited:saved@new:27018/newdb?authSource=admin";
+            switch (edit) {
+                case "config" -> form.getConfig().put("uri", editedUri);
+                case "top" -> form.setDatabase_uri(editedUri);
+                case "mixed" -> {
+                    form.getConfig().put("uri", editedUri);
+                    form.setDatabase_host("override:27019");
+                    form.setPlain_password("new@value");
+                    expected = "mongodb://edited:new%40value@override:27019/newdb?authSource=admin";
+                }
+                case "fields" -> {
+                    form.setDatabase_host("new:27018");
+                    form.setDatabase_username("edited");
+                    form.setDatabase_name("newdb");
+                    form.setAdditionalString("authSource=admin");
+                }
+                default -> throw new AssertionError(edit);
+            }
+            dataSourceService.updateCheck(user, form);
+
+            assertEquals(expected, form.getConfig().get("uri"));
+            assertEquals(expected, form.getDatabase_uri());
+            assertEquals(original, oldConnection.getDatabase_uri());
         }
 
         @ParameterizedTest
