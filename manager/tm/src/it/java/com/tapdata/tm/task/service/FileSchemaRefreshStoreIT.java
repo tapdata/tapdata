@@ -149,6 +149,29 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
+    void reloadAfterAutosavePublishesBothModelsInOneVersion() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        assertThat(store.savingFileEdit(task)).isTrue();
+        task.setTransformUuid("1001");
+        publishReady(task, "1001");
+        assertThat(store.savingFileEdit(task)).isFalse();
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isTrue();
+        assertThat(store.savingFileEdit(task)).isFalse();
+        String collection = mongo.getCollectionName(MetadataInstancesEntity.class);
+        for (String id : List.of("source", "target")) {
+            mongo.insert(new Document("taskId", task.getId().toHexString()).append("nodeId", id)
+                    .append("qualified_name", id).append("transformUuid", "1001")
+                    .append("fields", List.of(new Document("fieldName", "old"))), collection);
+        }
+        assertThat(store.publishOrdinary(task.getId(), "1002", () ->
+                mongo.updateMulti(query(where("taskId").is(task.getId().toHexString())),
+                        update("transformUuid", "1002").set("fields.0.fieldName", "extra"), collection))).isTrue();
+        assertThat(mongo.count(query(where("transformUuid").is("1002").and("fields.0.fieldName").is("extra")),
+                collection)).isEqualTo(2);
+    }
+
+    @Test
     void sameEditReloadCannotPreemptAutosaveAndAutosaveCannotPreemptReload() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
