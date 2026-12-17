@@ -41,6 +41,7 @@ import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -91,6 +92,9 @@ public class TransformSchemaService {
     private MetadataInstancesCompareService metadataInstancesCompareService;
     @Autowired
     private FileSchemaRefreshStore fileSchemaRefreshStore;
+    @Autowired
+    @Lazy
+    private FileSchemaRefreshService fileSchemaRefreshService;
     @Autowired
     private TaskScheduler taskScheduler;
     @Autowired
@@ -660,22 +664,67 @@ public class TransformSchemaService {
         transformSchema(taskDto, user, true);
     }
 
-    public void transformReloadedFileSchema(TaskDto task, UserDetail user, Set<String> reloadedNodes, Runnable markRunning) {
+    public void transformReloadedFileSchema(TaskDto task, UserDetail user, Set<String> reloadedNodes,
+                                            Runnable markRunning, long deadline) {
+        TaskDto current = task;
+        Map<String, TableNode> sources = fileSourcesById(task.getDag());
         String transformId = nextFileTransformId(task, System.currentTimeMillis());
-        if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId, fileSourcesById(task.getDag()).keySet())) {
-            throw new FileSchemaRefreshService.RefreshRequestException(
-                    HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
+        if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId, new HashSet<>(sources.keySet()))) {
+            // Poll a projected existence query, never a transaction or the full DAG. Only an
+            // autosave of this edit may be followed; do not take over an active node refresh.
+            if (task.getId() == null) {
+                throw reloadConflict();
+            }
+            boolean waited = false;
+            while (fileSchemaRefreshStore.savingFileEdit(task)) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    throw reloadConflict();
+                }
+                try {
+                    Thread.sleep(Math.min(150, remaining));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new FileSchemaRefreshService.RefreshRequestException(
+                            HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+                }
+                waited = true;
+            }
+            current = taskService.checkExistById(task.getId(), user);
+            if (current == null || !Objects.equals(task.getEditVersion(), current.getEditVersion())
+                    || System.currentTimeMillis() >= deadline || !Boolean.TRUE.equals(current.getTransformed())) {
+                throw reloadConflict();
+            }
+            // A save can finish between the failed claim and the first poll.
+            if (!waited && Boolean.TRUE.equals(task.getTransformed())) {
+                throw reloadConflict();
+            }
+            sources = fileSourcesById(current.getDag());
+            transformId = nextFileTransformId(current, System.currentTimeMillis());
+            if (!fileSchemaRefreshStore.beginOrdinaryTransform(current, transformId, new HashSet<>(sources.keySet()))) {
+                throw reloadConflict();
+            }
         }
         try {
-            markRunning.run();
-            TransformerWsMessageDto parameters = getTransformParam(task, user, null, false, null, false, new HashMap<>(),
-                    task.getDag(), reloadedNodes);
+            sources.keySet().retainAll(reloadedNodes);
+            Map<String, MetadataInstancesDto> inputs = sources.isEmpty() ? Map.of()
+                    : fileSchemaRefreshService.discoverReload(current, sources, user, deadline);
+            TransformerWsMessageDto parameters = getTransformParam(current, user, null, false, null, false,
+                    new HashMap<>(), current.getDag(), reloadedNodes);
+            if (!inputs.isEmpty()) {
+                parameters.getFileModelsByNode().putAll(inputs);
+            }
             parameters.getOptions().setUuid(transformId);
-            runTransform(task, parameters, true, user);
+            markRunning.run();
+            runTransform(current, parameters, true, user);
         } catch (RuntimeException error) {
             fileSchemaRefreshStore.finishOrdinaryTransform(task.getId(), transformId);
             throw error;
         }
+    }
+
+    private static FileSchemaRefreshService.RefreshRequestException reloadConflict() {
+        return new FileSchemaRefreshService.RefreshRequestException(HttpStatus.CONFLICT, "FILE_SCHEMA_RELOAD_CONFLICT");
     }
 
     static String nextFileTransformId(TaskDto task, long now) {

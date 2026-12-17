@@ -159,6 +159,12 @@ public class FileSchemaRefreshStore {
         return beginOrdinaryTransform(task, transformId, reloadSources, false);
     }
 
+    boolean savingFileEdit(TaskDto task) {
+        return mongo.exists(Query.query(where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+                .and(ORDINARY_EDIT_VERSION).is(task.getEditVersion()).and(ORDINARY_DEADLINE).gt(new Date())
+                .and(RELOAD_SOURCES).exists(false).and("transformed").ne(true)), TaskEntity.class);
+    }
+
     long ordinaryLeaseEnd(TaskDto task) {
         Query query = Query.query(where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(ORDINARY_EDIT_VERSION).is(task.getEditVersion()).and("transformed").ne(true));
@@ -291,7 +297,10 @@ public class FileSchemaRefreshStore {
         Set<String> names = current.stream().map(MetadataInstancesEntity::getQualifiedName).collect(Collectors.toSet());
         Set<String> nodes = current.stream().map(MetadataInstancesEntity::getNodeId).collect(Collectors.toSet());
         if (!nodes.containsAll(sources) || previous.stream().anyMatch(model -> !names.contains(model.getQualifiedName()))) {
-            throw new IllegalStateException("Incomplete file task model reload");
+            long missingSources = sources.stream().filter(id -> !nodes.contains(id)).count();
+            long missingModels = previous.stream().filter(model -> !names.contains(model.getQualifiedName())).count();
+            throw new IllegalStateException("Incomplete file task model reload (missing sources: " + missingSources
+                    + ", missing previous models: " + missingModels + ")");
         }
     }
 

@@ -28,6 +28,7 @@ import org.springframework.http.HttpStatus;
 import java.util.Collections;
 import java.util.ArrayDeque;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -227,6 +228,48 @@ class FileSchemaRefreshServiceTest {
 
         verify(store).stopDiscovery(operation, "SUPERSEDED", "TASK_VERSION_CHANGED");
         verifyNoInteractions(transforms);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"csv", "excel"})
+    void reloadUsesNodeConfigAndRejectsRepliesForAnotherSource(String type) {
+        ProductComponent product = mock(ProductComponent.class);
+        EngineMessageExecutionService execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, product, null, null, Runnable::run);
+        TableNode node = new TableNode();
+        node.setId("source");
+        node.setDatabaseType(type);
+        node.setTableName("file");
+        node.setConnectionId(new ObjectId().toHexString());
+        node.setNodeConfig(Map.of("header", "name,id,extra"));
+        task.setAgentId("engine-a");
+        var model = new MetadataInstancesDto();
+        Field field = new Field();
+        field.setFieldName("extra");
+        model.setFields(List.of(field));
+        var replies = new ArrayDeque<>(List.of("source", "other"));
+        doAnswer(call -> {
+            ServiceCaller request = call.getArgument(0);
+            Object[] args = request.getArgs();
+            assertThat(((Map<?, ?>) args[5]).get("header")).isEqualTo("name,id,extra");
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            callback.accept(JsonUtil.toJsonUseJackson(new Discovery((String) args[0],
+                    task.getId().toHexString(), replies.remove(), model)), null);
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            var sources = Map.of(node.getId(), node);
+            var input = routed.discoverReload(task, sources, user, Long.MAX_VALUE).get("source");
+            assertThat(input.getFields().get(0).getFieldName()).isEqualTo("extra");
+            assertThat(input.getNodeId()).isEqualTo(node.getId());
+            assertThat(input.getTaskId()).isEqualTo(task.getId().toHexString());
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, Long.MAX_VALUE))
+                    .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_FAILED");
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 0))
+                    .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_TIMEOUT");
+        }
+        verifyNoInteractions(store, transforms);
     }
 
     @Test
