@@ -11,7 +11,6 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 /**
@@ -23,6 +22,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 @EnableScheduling
 @EnableSchedulerLock(defaultLockAtMostFor = "10m")
 public class ScheduleConfig {
+	public static final String AGGREGATION_EXECUTOR = "aggregationExecutor";
 
 	@Bean
 	public TaskScheduler taskScheduler() {
@@ -34,6 +34,17 @@ public class ScheduleConfig {
 	@Bean
 	public LockProvider getLockProvider(MongoTemplate mongoTemplate) {
 		return new MongoLockProvider(mongoTemplate.getCollection("DrsScheduleLock"));
+	}
+
+	@Bean(value = AGGREGATION_EXECUTOR, defaultCandidate = false)
+	public Executor aggregationExecutor() {
+		ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+		executor.setCorePoolSize(3);
+		executor.setMaxPoolSize(3);
+		executor.setQueueCapacity(0);
+		executor.setThreadNamePrefix("AggregationScheduleV2-");
+		executor.setRejectedExecutionHandler(new ThreadPoolExecutor.DiscardPolicy());
+		return executor;
 	}
 
 	@Bean(value = "FileSchemaRefreshExecutor", defaultCandidate = false)

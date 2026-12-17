@@ -13,9 +13,11 @@ import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.metrics.MetricCons;
 import com.tapdata.tm.commons.task.constant.AlarmKeyEnum;
+import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmRuleDto;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto;
+import org.bson.types.ObjectId;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.commons.alarm.Level;
 import com.tapdata.tm.task.service.TaskService;
@@ -97,21 +99,57 @@ public class MeasureAOP {
     }
 
 
+    private static final DAG EMPTY_DAG = DAG.build(new Dag(Collections.emptyList(), Collections.emptyList()));
+
+    private static final String[] BASE_TASK_FIELDS = {
+            "_id", "user_id", "agentId", "name", FIELD_SS_VS_CURR_EVENT_TS,
+            "alarmSettings", "alarmRules", FIELD_SS_VS_SNAPSHOT_DONE_AT, FIELD_STATUS,
+            "desc", "nodeCurrentEventTimestamp", TaskDto.LASTTASKRECORDID
+    };
+    private static final String[] NODE_SAMPLE_TASK_FIELDS = {
+            "_id", "user_id", "agentId", "name", FIELD_SS_VS_CURR_EVENT_TS,
+            "alarmSettings", "alarmRules", FIELD_SS_VS_SNAPSHOT_DONE_AT, FIELD_STATUS,
+            "desc", "nodeCurrentEventTimestamp", TaskDto.LASTTASKRECORDID,
+            "dag.edges", "dag.nodes.id", "dag.nodes.type", "dag.nodes.name",
+            "dag.nodes.connectionId", "dag.nodes.alarmRules", "dag.nodes.alarmSettings"
+    };
+
     @AfterReturning("execution(* com.tapdata.tm.monitor.service.MeasurementServiceV2.addAgentMeasurement(..))")
     public void addAgentMeasurement(JoinPoint joinPoint) {
         List<SampleRequest> samples = (List<SampleRequest>) joinPoint.getArgs()[0];
-        Set<String> taskIds = samples.stream().filter(sampleRequest -> Objects.nonNull(sampleRequest.getTags()) && sampleRequest.getTags().containsKey(FIELD_TAGS_TASK_ID)).map(sampleRequest -> sampleRequest.getTags().get(FIELD_TAGS_TASK_ID)).collect(Collectors.toSet());
+        if (CollectionUtils.isEmpty(samples)) {
+            return;
+        }
+        Set<String> taskIds = new LinkedHashSet<>();
+        Set<String> nodeSampleTaskIds = new LinkedHashSet<>();
+        for (SampleRequest sampleRequest : samples) {
+            if (Objects.isNull(sampleRequest) || Objects.isNull(sampleRequest.getTags())) {
+                continue;
+            }
+            String taskId = sampleRequest.getTags().get(FIELD_TAGS_TASK_ID);
+            if (StringUtils.isBlank(taskId)) {
+                continue;
+            }
+            taskIds.add(taskId);
+            String type = sampleRequest.getTags().get(FIELD_TAGS_TYPE);
+            if (MetricCons.SampleType.NODE.check(type)
+                    && StringUtils.isNotBlank(sampleRequest.getTags().get(FIELD_TAGS_NODE_ID))) {
+                nodeSampleTaskIds.add(taskId);
+            }
+        }
         Map<String, TaskDto> taskDtoMap = new HashMap<>();
         Map<String, UserDetail> userDetailMap = new HashMap<>();
         Map<String, List<AlarmSettingDto>> alarmSettingMap = new HashMap<>();
+        Map<String, Map<String, List<AlarmRuleDto>>> ruleMapCache = new HashMap<>();
         Map<String, Boolean> heartbeatEnabledMap = new HashMap<>();
-        if(CollectionUtils.isNotEmpty(taskIds)){
-            taskIds.forEach(taskId -> {
-                TaskDto taskDto = taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name", FIELD_SS_VS_CURR_EVENT_TS,"alarmSettings","alarmRules", FIELD_SS_VS_SNAPSHOT_DONE_AT, FIELD_STATUS,"desc", "nodeCurrentEventTimestamp", TaskDto.LASTTASKRECORDID);
-                taskDtoMap.put(taskId, taskDto);
-            });
+        if (CollectionUtils.isNotEmpty(taskIds)) {
+            loadTasksForSamples(taskIds, nodeSampleTaskIds, taskDtoMap);
+            Set<String> loadedUserIds = new HashSet<>();
             taskDtoMap.values().forEach(taskDto -> {
                 if (Objects.isNull(taskDto) || StringUtils.isBlank(taskDto.getUserId())) {
+                    return;
+                }
+                if (!loadedUserIds.add(taskDto.getUserId())) {
                     return;
                 }
                 UserDetail userDetail = userService.loadUserById(MongoUtils.toObjectId(taskDto.getUserId()));
@@ -124,7 +162,7 @@ public class MeasureAOP {
             });
         }
         samples.forEach(sampleRequest -> {
-            if (Objects.isNull(sampleRequest.getTags())) {
+            if (Objects.isNull(sampleRequest) || Objects.isNull(sampleRequest.getTags())) {
                 return;
             }
             String type = sampleRequest.getTags().get(FIELD_TAGS_TYPE);
@@ -148,15 +186,16 @@ public class MeasureAOP {
                             taskId, taskDto.getStatus(), taskDto.getTaskRecordId());
                     return;
                 }
-                // task alarm
-                Map<String, List<AlarmRuleDto>> ruleMap = alarmService.getAlarmRuleDtos(taskDto);
                 UserDetail userDetail = userDetailMap.get(taskDto.getUserId());
                 if (Objects.isNull(userDetail)) {
                     return;
                 }
+                List<AlarmSettingDto> userAlarmSettings = alarmSettingMap.get(userDetail.getUserId());
+                // task alarm
+                Map<String, List<AlarmRuleDto>> ruleMap = resolveAlarmRuleMap(taskId, taskDto, ruleMapCache);
                 if (MetricCons.SampleType.TASK.check(type)) {
                     if (null != ruleMap && !ruleMap.isEmpty()) {
-                        boolean checkOpen = alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_DELAY, null, alarmSettingMap.get(userDetail.getUserId()));
+                        boolean checkOpen = alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_DELAY, null, userAlarmSettings);
                         if (checkOpen) {
                             Optional.ofNullable(ruleMap.get(taskId)).ifPresent(rules -> {
                                 Map<AlarmKeyEnum, AlarmRuleDto> collect = rules.stream().collect(Collectors.toMap(AlarmRuleDto::getKey, Function.identity(), (e1, e2) -> e1));
@@ -166,7 +205,7 @@ public class MeasureAOP {
                             });
                         }
                     }
-                    setTaskSnapshotDate(vs, taskId, taskDto, userDetail);
+                    setTaskSnapshotDate(vs, taskId, taskDto, userDetail, userAlarmSettings);
                 } else if (MetricCons.SampleType.NODE.check(type)) {
                     String nodeId = sampleRequest.getTags().get(FIELD_TAGS_NODE_ID);
                     DAG dag = taskDto.getDag();
@@ -182,7 +221,7 @@ public class MeasureAOP {
                     String nodeName = currentNode.getName();
                     if (sourceNode.isPresent()) {
                         sourceNoIncrementalEventAlarm(taskDto, taskId, nodeId, nodeName, vs, sourceNode.get(),
-                                heartbeatEnabledMap, alarmSettingMap.get(userDetail.getUserId()));
+                                heartbeatEnabledMap, userAlarmSettings);
 
                         Number currentEventTimestamp = vs.get(FIELD_SS_VS_CURR_EVENT_TS);
                         if (Objects.nonNull(currentEventTimestamp) && currentEventTimestamp.longValue() > 0) {
@@ -209,13 +248,13 @@ public class MeasureAOP {
                                 String[] template;
                                 boolean checkOpen;
                                 if (sourceNode.isPresent()) {
-                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, null, alarmSettingMap.get(userDetail.getUserId()));
+                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, null, userAlarmSettings);
                                     template = getTemplate(AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, true);
                                 } else if (targetNode.isPresent()) {
-                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, null, alarmSettingMap.get(userDetail.getUserId()));
+                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, null, userAlarmSettings);
                                     template = getTemplate(AlarmKeyEnum.DATANODE_AVERAGE_HANDLE_CONSUME, false);
                                 } else {
-                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.PROCESSNODE_AVERAGE_HANDLE_CONSUME, null, alarmSettingMap.get(userDetail.getUserId()));
+                                    checkOpen = alarmService.checkOpen(taskDto, nodeId, AlarmKeyEnum.PROCESSNODE_AVERAGE_HANDLE_CONSUME, null, userAlarmSettings);
                                     template = getTemplate(AlarmKeyEnum.PROCESSNODE_AVERAGE_HANDLE_CONSUME, null);
                                 }
 
@@ -230,55 +269,110 @@ public class MeasureAOP {
         });
     }
 
+    private void loadTasksForSamples(Set<String> allTaskIds, Set<String> nodeSampleTaskIds, Map<String, TaskDto> taskDtoMap) {
+        Set<String> taskOnlyIds = new LinkedHashSet<>(allTaskIds);
+        taskOnlyIds.removeAll(nodeSampleTaskIds);
+        batchLoadTasks(taskOnlyIds, BASE_TASK_FIELDS, true, taskDtoMap);
+        batchLoadTasks(nodeSampleTaskIds, NODE_SAMPLE_TASK_FIELDS, false, taskDtoMap);
+    }
+
+    private void batchLoadTasks(Set<String> taskIds, String[] fields, boolean attachEmptyDagIfAbsent, Map<String, TaskDto> taskDtoMap) {
+        if (CollectionUtils.isEmpty(taskIds)) {
+            return;
+        }
+        List<ObjectId> objectIds = new ArrayList<>(taskIds.size());
+        for (String taskId : taskIds) {
+            ObjectId oid = MongoUtils.toObjectId(taskId);
+            if (oid != null) {
+                objectIds.add(oid);
+            }
+        }
+        if (objectIds.isEmpty()) {
+            return;
+        }
+        Query query = new Query(Criteria.where("_id").in(objectIds));
+        query.fields().include(fields);
+        List<TaskDto> tasks = taskService.findAll(query);
+        if (CollectionUtils.isNotEmpty(tasks)) {
+            for (TaskDto taskDto : tasks) {
+                if (taskDto != null && taskDto.getId() != null) {
+                    if (attachEmptyDagIfAbsent && taskDto.getDag() == null) {
+                        taskDto.setDag(EMPTY_DAG);
+                    }
+                    taskDtoMap.put(taskDto.getId().toHexString(), taskDto);
+                }
+            }
+        }
+    }
+
+    private Map<String, List<AlarmRuleDto>> resolveAlarmRuleMap(String taskId, TaskDto taskDto,
+                                                                Map<String, Map<String, List<AlarmRuleDto>>> ruleMapCache) {
+        if (ruleMapCache.containsKey(taskId)) {
+            return ruleMapCache.get(taskId);
+        }
+        if (taskDto.getDag() == null) {
+            taskDto.setDag(EMPTY_DAG);
+        }
+        Map<String, List<AlarmRuleDto>> ruleMap = alarmService.getAlarmRuleDtos(taskDto);
+        ruleMapCache.put(taskId, ruleMap);
+        return ruleMap;
+    }
+
     protected void setTaskSnapshotDate(Map<String, Number> vs, String taskId, TaskDto taskDto, UserDetail userDetail) {
+        setTaskSnapshotDate(vs, taskId, taskDto, userDetail, null);
+    }
+
+    protected void setTaskSnapshotDate(Map<String, Number> vs, String taskId, TaskDto taskDto, UserDetail userDetail,
+                                       List<AlarmSettingDto> alarmSettingDtos) {
         String now = DateUtil.now();
         Number snapshotStartAt = vs.get(FIELD_SS_VS_SNAPSHOT_START_AT);
         Number snapshotDoneAt = vs.get(FIELD_SS_VS_SNAPSHOT_DONE_AT);
         String alarmDate = DateUtil.now();
-        boolean checkFullOpen = alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_FULL_COMPLETE, null, userDetail);
-        if (checkFullOpen && Objects.isNull(taskDto.getSnapshotDoneAt()) && Objects.nonNull(snapshotStartAt) && Objects.nonNull(snapshotDoneAt) && TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())) {
-            Long diff = (Long) snapshotDoneAt - (Long) snapshotStartAt;
+        if (Objects.isNull(taskDto.getSnapshotDoneAt()) && Objects.nonNull(snapshotStartAt)
+                && Objects.nonNull(snapshotDoneAt) && TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())) {
+            boolean checkFullOpen = alarmSettingDtos != null
+                    ? alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_FULL_COMPLETE, null, alarmSettingDtos)
+                    : alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_FULL_COMPLETE, null, userDetail);
+            if (checkFullOpen) {
+                Long diff = (Long) snapshotDoneAt - (Long) snapshotStartAt;
 
-            Map<String, Object> param = Maps.newHashMap();
-            param.put("costTime", diff);
-            param.put("snapDoneDate", now);
-            param.put("alarmDate", alarmDate);
-            param.put("taskName", taskDto.getName());
+                Map<String, Object> param = Maps.newHashMap();
+                param.put("costTime", diff);
+                param.put("snapDoneDate", now);
+                param.put("alarmDate", alarmDate);
+                param.put("taskName", taskDto.getName());
 
-            AlarmInfo alarmInfo = AlarmInfo.builder().status(AlarmStatusEnum.ING).level(Level.NORMAL).component(AlarmComponentEnum.FE)
-                    .type(AlarmTypeEnum.SYNCHRONIZATIONTASK_ALARM).agentId(taskDto.getAgentId()).taskId(taskId).desc(taskDto.getDesc())
-                    .name(taskDto.getName()).summary("TASK_FULL_COMPLETE").metric(AlarmKeyEnum.TASK_FULL_COMPLETE)
-                    .param(param)
-                    .build();
+                AlarmInfo alarmInfo = AlarmInfo.builder().status(AlarmStatusEnum.ING).level(Level.NORMAL).component(AlarmComponentEnum.FE)
+                        .type(AlarmTypeEnum.SYNCHRONIZATIONTASK_ALARM).agentId(taskDto.getAgentId()).taskId(taskId).desc(taskDto.getDesc())
+                        .name(taskDto.getName()).summary("TASK_FULL_COMPLETE").metric(AlarmKeyEnum.TASK_FULL_COMPLETE)
+                        .param(param)
+                        .build();
 
-            alarmInfo.setUserId(taskDto.getUserId());
-            alarmService.save(alarmInfo);
-
-            // excute inspect task
-//            CommonUtils.ignoreAnyError(() -> {
-//                InspectDto inspectDto = inspectService.createCheckByTask(taskDto, userDetail);
-//                if (inspectDto != null) {
-//                    inspectService.executeInspect(Where.where("id", inspectDto.getId().toHexString()), inspectDto, userDetail);
-//                }
-//            }, "excute inspect task");
-
+                alarmInfo.setUserId(taskDto.getUserId());
+                alarmService.save(alarmInfo);
+            }
         }
 
         Number currentEventTimestamp = vs.get(FIELD_SS_VS_CURR_EVENT_TS);
-        boolean checkCdcOpen = alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_START, null, userDetail);
-        if (checkCdcOpen && Objects.isNull(taskDto.getCurrentEventTimestamp()) && Objects.nonNull(currentEventTimestamp) && currentEventTimestamp.longValue() > 0L  && TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())) {
-            Map<String, Object> param = Maps.newHashMap();
-            param.put("cdcTime", DateUtil.format(DateUtil.date(currentEventTimestamp.longValue()), "yyyy-MM-dd HH:mm:ss"));
-            param.put("alarmDate", alarmDate);
-            param.put("taskName", taskDto.getName());
+        if (Objects.isNull(taskDto.getCurrentEventTimestamp()) && Objects.nonNull(currentEventTimestamp)
+                && currentEventTimestamp.longValue() > 0L && TaskDto.STATUS_RUNNING.equals(taskDto.getStatus())) {
+            boolean checkCdcOpen = alarmSettingDtos != null
+                    ? alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_START, null, alarmSettingDtos)
+                    : alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_START, null, userDetail);
+            if (checkCdcOpen) {
+                Map<String, Object> param = Maps.newHashMap();
+                param.put("cdcTime", DateUtil.format(DateUtil.date(currentEventTimestamp.longValue()), "yyyy-MM-dd HH:mm:ss"));
+                param.put("alarmDate", alarmDate);
+                param.put("taskName", taskDto.getName());
 
-            AlarmInfo alarmInfo = AlarmInfo.builder().status(AlarmStatusEnum.ING).level(Level.NORMAL).component(AlarmComponentEnum.FE)
-                    .type(AlarmTypeEnum.SYNCHRONIZATIONTASK_ALARM).agentId(taskDto.getAgentId()).taskId(taskId).desc(taskDto.getDesc())
-                    .name(taskDto.getName()).summary("TASK_INCREMENT_START").metric(AlarmKeyEnum.TASK_INCREMENT_START)
-                    .param(param)
-                    .build();
-            alarmInfo.setUserId(taskDto.getUserId());
-            alarmService.save(alarmInfo);
+                AlarmInfo alarmInfo = AlarmInfo.builder().status(AlarmStatusEnum.ING).level(Level.NORMAL).component(AlarmComponentEnum.FE)
+                        .type(AlarmTypeEnum.SYNCHRONIZATIONTASK_ALARM).agentId(taskDto.getAgentId()).taskId(taskId).desc(taskDto.getDesc())
+                        .name(taskDto.getName()).summary("TASK_INCREMENT_START").metric(AlarmKeyEnum.TASK_INCREMENT_START)
+                        .param(param)
+                        .build();
+                alarmInfo.setUserId(taskDto.getUserId());
+                alarmService.save(alarmInfo);
+            }
         }
 
         Update update = new Update();

@@ -729,14 +729,15 @@ public class TaskController extends BaseController {
         }
 
         UserDetail userDetail;
+        TaskDto existingTask = null;
         if (where.containsKey("_id") || where.containsKey("id")) {
             Object objectId = where.containsKey("_id") ? where.get("_id") : where.get("id");
             String taskId = objectId instanceof Map
                     ? ((Map) objectId).get("$oid").toString()
                     : objectId.toString();
-            TaskDto taskDto = taskService.findById(new ObjectId(taskId));
-            Assert.notNull(taskDto, "task not found");
-            userDetail = userService.loadUserById(new ObjectId(taskDto.getUserId()));
+            existingTask = taskService.findByTaskId(new ObjectId(taskId), "_id", "user_id", "name");
+            Assert.notNull(existingTask, "task not found");
+            userDetail = userService.loadUserById(new ObjectId(existingTask.getUserId()));
         } else {
             userDetail = getLoginUser();
         }
@@ -753,7 +754,7 @@ public class TaskController extends BaseController {
             String status = update.getString("status");
             if (StringUtils.isNotEmpty(status) && null != id) {
                 String idString = id.toString();
-                TaskDto taskDto = taskService.findById(MongoUtils.toObjectId(idString));
+                TaskDto taskDto = existingTask != null ? existingTask : taskService.findByTaskId(MongoUtils.toObjectId(idString), "_id", "name");
                 String name = taskDto.getName();
                 log.info("subtask addMessage ,id :{},name :{},status:{}  ", id, name, status);
                 if ("error".equals(status)) {

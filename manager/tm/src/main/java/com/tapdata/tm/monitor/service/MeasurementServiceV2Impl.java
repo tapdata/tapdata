@@ -86,6 +86,7 @@ import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -1451,6 +1452,8 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
     }
 
 
+    static final int AGGREGATION_STREAM_BATCH_SIZE = 500;
+
     @Override
     public void aggregateMeasurementByGranularity(Map<String, String> queryTags, long start, long end, String granularity) {
         long interval = Granularity.getGranularityMillisInterval(granularity);
@@ -1497,120 +1500,125 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
         Query query = new Query(criteria);
         query.fields().include(includedFields.toArray(new String[]{}));
         query.with(Sort.by(MetricCons.F_DATE).ascending());
+        query.cursorBatchSize(AGGREGATION_STREAM_BATCH_SIZE);
 
-        Map<String, List<MeasurementEntity>> tagEntities = new HashMap<>();
-        for (MeasurementEntity entity : mongoOperations.find(query, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME)) {
-            String hash = hashTag(entity.getTags());
-            tagEntities.putIfAbsent(hash, new ArrayList<>());
-            tagEntities.get(hash).add(entity);
+        Map<String, PendingStandardRollup> pendingStandardRollups = new LinkedHashMap<>();
+        Map<String, PendingAttributedHourRollup> pendingHourRollups = new LinkedHashMap<>();
+        int processedInBatch = 0;
+        long currentSlot = Long.MIN_VALUE;
+        Set<String> seenTagsInSlot = new HashSet<>();
+
+        try (Stream<MeasurementEntity> stream = mongoOperations.stream(query, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME)) {
+            Iterator<MeasurementEntity> cursor = stream.iterator();
+            while (cursor.hasNext()) {
+                MeasurementEntity entity = cursor.next();
+                if (entity == null || entity.getDate() == null || entity.getTags() == null) {
+                    continue;
+                }
+                long entityTime = entity.getDate().getTime();
+                if (entityTime < start || entityTime >= end) {
+                    continue;
+                }
+                long slotStart = start + ((entityTime - start) / interval) * interval;
+                if (slotStart != currentSlot) {
+                    currentSlot = slotStart;
+                    seenTagsInSlot.clear();
+                }
+                String tagHash = hashTag(entity.getTags());
+                if (!seenTagsInSlot.add(tagHash)) {
+                    continue;
+                }
+
+                Sample nextGranularitySample = new Sample();
+                nextGranularitySample.setDate(new Date(slotStart));
+                nextGranularitySample.setVs(entity.averageValues());
+                Map<String, Object> aggregateSample = nextGranularitySample.toMap();
+                aggregateSample.put(Sample.FIELD_VALUES, bsonMetricValues(nextGranularitySample.getVs()));
+
+                TDigestEntity nextGranularityDigest = new TDigestEntity();
+                nextGranularityDigest.setDate(new Date(slotStart));
+                nextGranularityDigest.setDigest(entity.getDigestBytes());
+                Map<String, Object> aggregateDigest = nextGranularityDigest.toMap();
+
+                Date nextGranularityDate = Granularity.calculateGranularityDate(nextGranularity, new Date(slotStart));
+                Map<String, String> tags = reverseHashTag(tagHash);
+
+                if (Granularity.GRANULARITY_MINUTE.equals(granularity) && isAttributedTaskMetric(tags)) {
+                    String rollupKey = attributedHourRollupKey(tags, nextGranularityDate);
+                    PendingAttributedHourRollup pending = pendingHourRollups.computeIfAbsent(rollupKey,
+                            k -> new PendingAttributedHourRollup(tags, nextGranularityDate));
+                    MeasurementEntity.DashboardMinuteSummary summary = dashboardMinuteSummary(entity, new Date(slotStart));
+                    pending.add(aggregateSample, aggregateDigest, summary, slotStart, this::mergeDashboardMinuteSummary);
+                } else {
+                    String rollupKey = tagHash + "\u0000" + nextGranularityDate.getTime();
+                    PendingStandardRollup pending = pendingStandardRollups.computeIfAbsent(rollupKey,
+                            k -> new PendingStandardRollup(tags, nextGranularityDate));
+                    pending.add(aggregateSample, aggregateDigest, slotStart);
+                }
+
+                processedInBatch++;
+                if (processedInBatch >= AGGREGATION_STREAM_BATCH_SIZE) {
+                    flushStandardRollups(pendingStandardRollups, nextGranularity);
+                    if (!pendingHourRollups.isEmpty()) {
+                        flushAttributedHourRollups(new ArrayList<>(pendingHourRollups.values()));
+                        pendingHourRollups.clear();
+                    }
+                    processedInBatch = 0;
+                }
+            }
         }
 
-        // does not have samples to be aggregated
-        if (tagEntities.isEmpty()) {
+        flushStandardRollups(pendingStandardRollups, nextGranularity);
+        if (!pendingHourRollups.isEmpty()) {
+            flushAttributedHourRollups(new ArrayList<>(pendingHourRollups.values()));
+            pendingHourRollups.clear();
+        }
+    }
+
+    private void flushStandardRollups(Map<String, PendingStandardRollup> pendingStandardRollups, String nextGranularity) {
+        if (pendingStandardRollups.isEmpty()) {
             return;
         }
+        BulkOperations bulkOperations = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED,
+                MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);
+        for (PendingStandardRollup pending : pendingStandardRollups.values()) {
+            Criteria upsertCriteria = Criteria.where(MetricCons.F_GRANULARITY).is(nextGranularity);
+            upsertCriteria.and(MetricCons.F_TAGS).is(pending.tags);
+            upsertCriteria.and(MetricCons.F_DATE).is(pending.targetDate);
+            Query upsertQuery = new Query(upsertCriteria);
 
-        BulkOperations bulkOperations = null;
-        List<WriteModel<Document>> attributedHourRollupWrites = new ArrayList<>();
-        List<PendingAttributedHourRollup> pendingHourRollups = new ArrayList<>();
-        for (Map.Entry<String, List<MeasurementEntity>> entry : tagEntities.entrySet()) {
-            int idx = 0;
-
-            for (int cnt = 1; cnt <= (end - start) / interval; ++cnt) {
-                long innerStart = start + (cnt - 1) * interval;
-                long innerEnd = innerStart + interval;
-
-                Long first = null, last = null;
-                List<MeasurementEntity> entities = entry.getValue();
-                List<Map<String, Object>> samples = new ArrayList<>();
-                List<Map<String, Object>> digests = new ArrayList<>();
-                Map<Long, MeasurementEntity.DashboardMinuteSummary> minuteSummaries = new HashMap<>();
-                // the last value should not be included, it should be [start, end)
-                for (long time = innerStart; time < innerEnd && idx < entry.getValue().size(); time += interval) {
-                    MeasurementEntity entity = entities.get(idx);
-                    if (entity.getDate().getTime() > time) {
-                        continue;
-                    }
-
-                    if (null == first || first > time) {
-                        first = time;
-                    }
-                    if (null == last || last < time) {
-                        last = time;
-                    }
-
-                    Sample nextGranularitySample = new Sample();
-                    nextGranularitySample.setDate(new Date(time));
-                    nextGranularitySample.setVs(entity.averageValues());
-                    Map<String, Object> aggregateSample = nextGranularitySample.toMap();
-                    aggregateSample.put(Sample.FIELD_VALUES, bsonMetricValues(nextGranularitySample.getVs()));
-                    samples.add(aggregateSample);
-                    if (Granularity.GRANULARITY_MINUTE.equals(granularity)
-                            && isAttributedTaskMetric(entity.getTags())) {
-                        MeasurementEntity.DashboardMinuteSummary summary = dashboardMinuteSummary(entity, new Date(time));
-                        mergeDashboardMinuteSummary(minuteSummaries, summary);
-                    }
-                    TDigestEntity nextGranularityDigest = new TDigestEntity();
-                    nextGranularityDigest.setDate(new Date(time));
-                    nextGranularityDigest.setDigest(entity.getDigestBytes());
-                    digests.add(nextGranularityDigest.toMap());
-                    idx += 1;
-                }
-
-                if (samples.isEmpty()) {
-                    continue;
-                }
-
-                Date nextGranularityDate = Granularity.calculateGranularityDate(nextGranularity, new Date(innerStart));
-
-                Criteria upsertCriteria = Criteria.where(MetricCons.F_GRANULARITY).is(nextGranularity);
-                upsertCriteria.and(MetricCons.F_TAGS).is(reverseHashTag(entry.getKey()));
-                upsertCriteria.and(MetricCons.F_DATE).is(nextGranularityDate);
-                Query upsertQuery = new Query(upsertCriteria);
-
-                Map<String, String> tags = reverseHashTag(entry.getKey());
-                if (Granularity.GRANULARITY_MINUTE.equals(granularity) && isAttributedTaskMetric(tags)) {
-                    pendingHourRollups.add(new PendingAttributedHourRollup(tags, nextGranularityDate, samples,
-                            digests, new ArrayList<>(minuteSummaries.values()), first, last));
-                    continue;
-                }
-
-                Document ss = new Document();
-                ss.put("$each", samples);
-                // TODO(dexter): find a more elegant way to de-duplicate when value with same date arrives
-                // each time we call the function, the inner doc is hard to de-duplicate, here we add
-                // $slice=200 to protect the document from being to huge, the duplicate data will not
-                // affect the data since the generated value will always be the same.
-                ss.put("$slice", 200);
-                ss.put("$sort", new Document().append(Sample.FIELD_DATE, -1));
-                Document digest = new Document();
-                digest.put("$each", digests);
-                digest.put("$slice", 200);
-                digest.put("$sort", new Document().append(TDigestEntity.FIELD_DATE, -1));
-                Update update = new Update().push(MetricCons.F_SAMPLES, ss)
-                        .push(MetricCons.F_DIGEST, digest)
-                        .min(MetricCons.F_FIRST, new Date(first))
-                        .max(MetricCons.F_LAST, new Date(last));
-                if (null == bulkOperations) {
-                    bulkOperations = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);
-                }
-                bulkOperations.upsert(upsertQuery, update);
-            }
+            Document ss = new Document();
+            ss.put("$each", pending.samples);
+            // TODO(dexter): find a more elegant way to de-duplicate when value with same date arrives
+            // each time we call the function, the inner doc is hard to de-duplicate, here we add
+            // $slice=200 to protect the document from being to huge, the duplicate data will not
+            // affect the data since the generated value will always be the same.
+            ss.put("$slice", 200);
+            ss.put("$sort", new Document().append(Sample.FIELD_DATE, -1));
+            Document digest = new Document();
+            digest.put("$each", pending.digests);
+            digest.put("$slice", 200);
+            digest.put("$sort", new Document().append(TDigestEntity.FIELD_DATE, -1));
+            Update update = new Update().push(MetricCons.F_SAMPLES, ss)
+                    .push(MetricCons.F_DIGEST, digest)
+                    .min(MetricCons.F_FIRST, new Date(pending.first))
+                    .max(MetricCons.F_LAST, new Date(pending.last));
+            bulkOperations.upsert(upsertQuery, update);
         }
+        bulkOperations.execute();
+        pendingStandardRollups.clear();
+    }
 
-        if (null != bulkOperations) {
-            bulkOperations.execute();
-        }
-        if (!pendingHourRollups.isEmpty()) {
-            Map<String, Object> existingIds = findExistingAttributedHourIds(pendingHourRollups);
-            for (PendingAttributedHourRollup pending : pendingHourRollups) {
-                Object targetId = existingIds.getOrDefault(attributedHourRollupKey(pending.tags, pending.hourDate),
-                        attributedTaskHourDocumentId(pending.tags, pending.hourDate));
-                attributedHourRollupWrites.add(new UpdateOneModel<>(new Document("_id", targetId),
-                        attributedTaskHourRollupPipeline(pending.tags, pending.hourDate, pending.samples,
-                                pending.digests, pending.summaries, pending.first, pending.last),
-                        new UpdateOptions().upsert(true)));
-            }
+    private void flushAttributedHourRollups(List<PendingAttributedHourRollup> pendingHourRollups) {
+        Map<String, Object> existingIds = findExistingAttributedHourIds(pendingHourRollups);
+        List<WriteModel<Document>> attributedHourRollupWrites = new ArrayList<>(pendingHourRollups.size());
+        for (PendingAttributedHourRollup pending : pendingHourRollups) {
+            Object targetId = existingIds.getOrDefault(attributedHourRollupKey(pending.tags, pending.hourDate),
+                    attributedTaskHourDocumentId(pending.tags, pending.hourDate));
+            attributedHourRollupWrites.add(new UpdateOneModel<>(new Document("_id", targetId),
+                    attributedTaskHourRollupPipeline(pending.tags, pending.hourDate, pending.samples,
+                            pending.digests, pending.summaries.values(), pending.first, pending.last),
+                    new UpdateOptions().upsert(true)));
         }
         if (!attributedHourRollupWrites.isEmpty()) {
             bulkWriteAttributedTaskMetrics(attributedHourRollupWrites);
@@ -1675,27 +1683,57 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
         return JsonUtil.toJson(new TreeMap<>(tags)) + "\u0000" + hourDate.getTime();
     }
 
+    private static final class PendingStandardRollup {
+        private final Map<String, String> tags;
+        private final Date targetDate;
+        private final List<Map<String, Object>> samples = new ArrayList<>();
+        private final List<Map<String, Object>> digests = new ArrayList<>();
+        private Long first;
+        private Long last;
+
+        private PendingStandardRollup(Map<String, String> tags, Date targetDate) {
+            this.tags = tags;
+            this.targetDate = targetDate;
+        }
+
+        private void add(Map<String, Object> sample, Map<String, Object> digest, long slotStart) {
+            this.samples.add(sample);
+            this.digests.add(digest);
+            if (this.first == null || slotStart < this.first) {
+                this.first = slotStart;
+            }
+            if (this.last == null || slotStart > this.last) {
+                this.last = slotStart;
+            }
+        }
+    }
+
     private static final class PendingAttributedHourRollup {
         private final Map<String, String> tags;
         private final Date hourDate;
-        private final List<Map<String, Object>> samples;
-        private final List<Map<String, Object>> digests;
-        private final List<MeasurementEntity.DashboardMinuteSummary> summaries;
-        private final Long first;
-        private final Long last;
+        private final List<Map<String, Object>> samples = new ArrayList<>();
+        private final List<Map<String, Object>> digests = new ArrayList<>();
+        private final Map<Long, MeasurementEntity.DashboardMinuteSummary> summaries = new LinkedHashMap<>();
+        private Long first;
+        private Long last;
 
-        private PendingAttributedHourRollup(Map<String, String> tags, Date hourDate,
-                                            List<Map<String, Object>> samples,
-                                            List<Map<String, Object>> digests,
-                                            List<MeasurementEntity.DashboardMinuteSummary> summaries,
-                                            Long first, Long last) {
+        private PendingAttributedHourRollup(Map<String, String> tags, Date hourDate) {
             this.tags = tags;
             this.hourDate = hourDate;
-            this.samples = samples;
-            this.digests = digests;
-            this.summaries = summaries;
-            this.first = first;
-            this.last = last;
+        }
+
+        private void add(Map<String, Object> sample, Map<String, Object> digest,
+                         MeasurementEntity.DashboardMinuteSummary summary, long slotStart,
+                         java.util.function.BiConsumer<Map<Long, MeasurementEntity.DashboardMinuteSummary>, MeasurementEntity.DashboardMinuteSummary> merger) {
+            this.samples.add(sample);
+            this.digests.add(digest);
+            merger.accept(this.summaries, summary);
+            if (this.first == null || slotStart < this.first) {
+                this.first = slotStart;
+            }
+            if (this.last == null || slotStart > this.last) {
+                this.last = slotStart;
+            }
         }
     }
 

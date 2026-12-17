@@ -18,6 +18,7 @@ import com.tapdata.tm.commons.task.constant.AlarmKeyEnum;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmRuleDto;
+import com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.commons.alarm.Level;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
@@ -349,7 +350,7 @@ public class MeasureAOPTest {
             taskDto.setId(MongoUtils.toObjectId(taskId));
             taskDto.setUserId(userId);
             taskDto.setCurrentEventTimestamp(System.currentTimeMillis());
-            when(taskService.findByTaskId(any())).thenReturn(taskDto);
+            when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(taskDto));
             alarmRuleDto = getAlarmRuleDto();
             List<AlarmRuleDto> alarmRuleDtoList=new ArrayList<>();
             alarmRuleDtoList.add(alarmRuleDto);
@@ -369,7 +370,6 @@ public class MeasureAOPTest {
         @Test
         void test1(){
             when(alarmService.checkOpen(any(),any(),any(),any(),anyList())).thenReturn(true);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -409,7 +409,6 @@ public class MeasureAOPTest {
             when(dag.getNode("test")).thenReturn((Node)node);
             taskDto.setDag(dag);
             when(alarmService.checkOpen(any(),any(),any(),any(),anyList())).thenReturn(true);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -451,7 +450,6 @@ public class MeasureAOPTest {
             taskDto.setDag(dag);
             taskDto.setStatus(TaskDto.STATUS_RUNNING);
             when(alarmService.getAlarmRuleDtos(any())).thenReturn(Collections.emptyMap());
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -491,7 +489,6 @@ public class MeasureAOPTest {
             when(dag.getNode("test")).thenReturn((Node)node);
             taskDto.setDag(dag);
             when(alarmService.checkOpen(any(),any(),any(),any(),anyList())).thenReturn(true);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -529,7 +526,6 @@ public class MeasureAOPTest {
             when(dag.getNode("test")).thenReturn((Node)node);
             taskDto.setDag(dag);
             when(alarmService.checkOpen(any(),any(),any(),any(),anyList())).thenReturn(true);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -561,7 +557,6 @@ public class MeasureAOPTest {
         @Test
         void testSkipWhenUserDetailMissing(){
             when(userService.loadUserById(any())).thenReturn(null);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -583,6 +578,7 @@ public class MeasureAOPTest {
 
             assertDoesNotThrow(() -> measureAOP.addAgentMeasurement(joinPoint));
             verify(measureAOP, never()).setTaskSnapshotDate(any(), any(), any(), any());
+            verify(measureAOP, never()).setTaskSnapshotDate(any(), any(), any(), any(), any());
         }
 
         @DisplayName("test addAgentMeasurement skips node sample when dag node is missing")
@@ -593,7 +589,6 @@ public class MeasureAOPTest {
             when(dag.getTargets()).thenReturn(Collections.emptyList());
             when(dag.getNode("missing")).thenReturn(null);
             taskDto.setDag(dag);
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId),"_id","dag","user_id","agentId","name","currentEventTimestamp","alarmSettings","alarmRules","snapshotDoneAt","status","desc","nodeCurrentEventTimestamp","taskRecordId")).thenReturn(taskDto);
             List<SampleRequest> list = new ArrayList<>();
             SampleRequest sampleRequest=new SampleRequest();
 
@@ -685,6 +680,7 @@ public class MeasureAOPTest {
             when(userService.loadUserById(any())).thenReturn(userDetail);
             when(alarmSettingService.findAllAlarmSetting(any())).thenReturn(Collections.emptyList());
             when(alarmService.checkOpen(any(TaskDto.class), any(), any(), any(), any(UserDetail.class))).thenReturn(false);
+            when(alarmService.checkOpen(any(TaskDto.class), any(), any(), any(), anyList())).thenReturn(false);
         }
 
         private TaskDto task(String status, String taskRecordId) {
@@ -730,9 +726,7 @@ public class MeasureAOPTest {
         }
 
         private void stubFindTask(TaskDto taskDto) {
-            when(taskService.findByTaskId(MongoUtils.toObjectId(taskId), "_id", "dag", "user_id", "agentId", "name",
-                    "currentEventTimestamp", "alarmSettings", "alarmRules", "snapshotDoneAt", "status", "desc",
-                    "nodeCurrentEventTimestamp", "taskRecordId")).thenReturn(taskDto);
+            when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(taskDto));
         }
 
         private void stubUpdateMatchedCount(long matchedCount) {
@@ -932,6 +926,178 @@ public class MeasureAOPTest {
 
             verify(alarmService, times(1)).getAlarmRuleDtos(any());
             verify(taskService, times(1)).update(any(Query.class), any(Update.class));
+        }
+    }
+
+    @Nested
+    class BatchAndProjectionOptimizationTest {
+        private TaskService taskService;
+        private AlarmService alarmService;
+        private UserService userService;
+        private AlarmSettingService alarmSettingService;
+        private MeasureAOP measureAOP;
+        private final String taskId1 = "6682d405494d8d2a5c957f38";
+        private final String taskId2 = "6682d405494d8d2a5c957f40";
+        private final String nodeTaskId = "6682d405494d8d2a5c957f41";
+        private final String userId = "6682d405494d8d2a5c957f39";
+
+        @BeforeEach
+        void setUp() {
+            taskService = mock(TaskService.class);
+            alarmService = mock(AlarmService.class);
+            userService = mock(UserService.class);
+            alarmSettingService = mock(AlarmSettingService.class);
+            measureAOP = new MeasureAOP(taskService, alarmService, userService, alarmSettingService, null);
+
+            UserDetail userDetail = mock(UserDetail.class);
+            when(userDetail.getUserId()).thenReturn(userId);
+            when(userService.loadUserById(MongoUtils.toObjectId(userId))).thenReturn(userDetail);
+            when(alarmSettingService.findAllAlarmSetting(userDetail)).thenReturn(Collections.emptyList());
+            when(alarmService.getAlarmRuleDtos(any(TaskDto.class))).thenReturn(Collections.emptyMap());
+            UpdateResult updateResult = mock(UpdateResult.class);
+            when(updateResult.getMatchedCount()).thenReturn(1L);
+            when(taskService.update(any(Query.class), any(Update.class))).thenReturn(updateResult);
+        }
+
+        private TaskDto createTask(String id) {
+            TaskDto dto = new TaskDto();
+            dto.setId(MongoUtils.toObjectId(id));
+            dto.setUserId(userId);
+            dto.setStatus(TaskDto.STATUS_RUNNING);
+            dto.setName("task-" + id);
+            return dto;
+        }
+
+        private SampleRequest taskSample(String taskId, Map<String, Number> vs) {
+            SampleRequest req = new SampleRequest();
+            Map<String, String> tags = new HashMap<>();
+            tags.put("type", "task");
+            tags.put("taskId", taskId);
+            req.setTags(tags);
+            Sample sample = new Sample();
+            sample.setVs(vs);
+            req.setSample(sample);
+            return req;
+        }
+
+        private SampleRequest nodeSample(String taskId, String nodeId) {
+            SampleRequest req = new SampleRequest();
+            Map<String, String> tags = new HashMap<>();
+            tags.put("type", "node");
+            tags.put("taskId", taskId);
+            tags.put("nodeId", nodeId);
+            req.setTags(tags);
+            Sample sample = new Sample();
+            sample.setVs(new HashMap<>());
+            req.setSample(sample);
+            return req;
+        }
+
+        @Test
+        @DisplayName("混合样本批次按是否含 node 分两次批量 $in 查询：纯 task 不拉 dag，含 node 仅精简投影必要 dag 字段，同 userId 与同 task 均去重")
+        void shouldBatchQueryWithSelectiveProjectionAndDeduplicateUsersAndRules() {
+            TaskDto t1 = createTask(taskId1);
+            TaskDto t2 = createTask(taskId2);
+            TaskDto tNode = createTask(nodeTaskId);
+            TableNode sourceNode = new TableNode();
+            sourceNode.setId("node-1");
+            sourceNode.setName("src");
+            tNode.setDag(DAG.build(new Dag(Collections.emptyList(), Collections.singletonList(sourceNode))));
+
+            when(taskService.findAll(any(Query.class))).thenAnswer(invocation -> {
+                Query q = invocation.getArgument(0);
+                Document fields = q.getFieldsObject();
+                if (fields.containsKey("dag.edges")) {
+                    return Collections.singletonList(tNode);
+                }
+                return Arrays.asList(t1, t2);
+            });
+
+            List<SampleRequest> batch = Arrays.asList(
+                    taskSample(taskId1, new HashMap<>()),
+                    taskSample(taskId1, new HashMap<>()),
+                    taskSample(taskId2, new HashMap<>()),
+                    nodeSample(nodeTaskId, "node-1"),
+                    taskSample(nodeTaskId, new HashMap<>())
+            );
+            JoinPoint joinPoint = mock(JoinPoint.class);
+            when(joinPoint.getArgs()).thenReturn(new Object[]{batch});
+
+            measureAOP.addAgentMeasurement(joinPoint);
+
+            ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(taskService, times(2)).findAll(queryCaptor.capture());
+            verify(taskService, never()).findByTaskId(any(), any(String[].class));
+
+            Query taskOnlyQuery = queryCaptor.getAllValues().get(0);
+            Document taskOnlyFields = taskOnlyQuery.getFieldsObject();
+            assertFalse(taskOnlyFields.containsKey("dag"), "纯 task 样本查询不得投影 dag");
+            assertFalse(taskOnlyFields.containsKey("dag.edges"));
+            Collection<?> taskOnlyIds = (Collection<?>) taskOnlyQuery.getQueryObject().get("_id", Document.class).get("$in");
+            assertEquals(2, taskOnlyIds.size());
+
+            Query nodeQuery = queryCaptor.getAllValues().get(1);
+            Document nodeFields = nodeQuery.getFieldsObject();
+            assertFalse(nodeFields.containsKey("dag"), "含 node 样本不得拉取整棵 dag");
+            assertEquals(1, nodeFields.get("dag.edges"));
+            assertEquals(1, nodeFields.get("dag.nodes.id"));
+            assertEquals(1, nodeFields.get("dag.nodes.type"));
+            assertEquals(1, nodeFields.get("dag.nodes.name"));
+            assertEquals(1, nodeFields.get("dag.nodes.connectionId"));
+            assertEquals(1, nodeFields.get("dag.nodes.alarmRules"));
+            assertEquals(1, nodeFields.get("dag.nodes.alarmSettings"));
+            assertFalse(nodeFields.containsKey("dag.nodes.schema"));
+
+            verify(userService, times(1)).loadUserById(MongoUtils.toObjectId(userId));
+            verify(alarmSettingService, times(1)).findAllAlarmSetting(any(UserDetail.class));
+            // 3 个不同任务尽管有 5 条样本，每任务仅解析一次告警规则
+            verify(alarmService, times(3)).getAlarmRuleDtos(any(TaskDto.class));
+            // 纯 task 样本自动补只读空 DAG，避免企业版 AlarmService 访问 taskDto.getDag().getNodes() 时 NPE
+            assertTrue(t1.getDag() != null && t1.getDag().getNodes().isEmpty());
+            assertTrue(t2.getDag() != null && t2.getDag().getNodes().isEmpty());
+        }
+
+        @Test
+        @DisplayName("setTaskSnapshotDate 复用批次内已查询的 alarmSettings 且不满足触发条件时短路跳过 checkOpen")
+        void shouldReuseAlarmSettingsAndShortCircuitCheckOpenInSetTaskSnapshotDate() {
+            List<AlarmSettingDto> cachedSettings = Collections.singletonList(new AlarmSettingDto());
+            when(alarmSettingService.findAllAlarmSetting(any())).thenReturn(cachedSettings);
+            when(alarmService.checkOpen(any(TaskDto.class), isNull(), eq(AlarmKeyEnum.TASK_FULL_COMPLETE), isNull(), same(cachedSettings)))
+                    .thenReturn(true);
+            when(alarmService.checkOpen(any(TaskDto.class), isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_START), isNull(), same(cachedSettings)))
+                    .thenReturn(true);
+
+            // 场景 1：snapshotDoneAt 与 currentEventTimestamp 均首次到达，应复用 cachedSettings 调用 List 重载
+            TaskDto firstTriggerTask = createTask(taskId1);
+            when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(firstTriggerTask));
+            Map<String, Number> vs1 = new HashMap<>();
+            vs1.put("snapshotStartAt", 1000L);
+            vs1.put("snapshotDoneAt", 3000L);
+            vs1.put("currentEventTimestamp", 5000L);
+            JoinPoint jp1 = mock(JoinPoint.class);
+            when(jp1.getArgs()).thenReturn(new Object[]{Collections.singletonList(taskSample(taskId1, vs1))});
+
+            measureAOP.addAgentMeasurement(jp1);
+
+            verify(alarmService, times(1)).checkOpen(eq(firstTriggerTask), isNull(), eq(AlarmKeyEnum.TASK_FULL_COMPLETE), isNull(), same(cachedSettings));
+            verify(alarmService, times(1)).checkOpen(eq(firstTriggerTask), isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_START), isNull(), same(cachedSettings));
+            verify(alarmService, never()).checkOpen(any(TaskDto.class), any(), any(), any(), any(UserDetail.class));
+            verify(alarmService, times(2)).save(any(AlarmInfo.class));
+
+            // 场景 2：snapshotDoneAt 与 currentEventTimestamp 已存在，必须前置短路，不再调用任何 checkOpen
+            clearInvocations(alarmService);
+            TaskDto alreadyRecordedTask = createTask(taskId2);
+            alreadyRecordedTask.setSnapshotDoneAt(3000L);
+            alreadyRecordedTask.setCurrentEventTimestamp(5000L);
+            when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(alreadyRecordedTask));
+            JoinPoint jp2 = mock(JoinPoint.class);
+            when(jp2.getArgs()).thenReturn(new Object[]{Collections.singletonList(taskSample(taskId2, vs1))});
+
+            measureAOP.addAgentMeasurement(jp2);
+
+            verify(alarmService, never()).checkOpen(any(TaskDto.class), any(), any(), any(), anyList());
+            verify(alarmService, never()).checkOpen(any(TaskDto.class), any(), any(), any(), any(UserDetail.class));
+            verify(alarmService, never()).save(any(AlarmInfo.class));
         }
     }
 }

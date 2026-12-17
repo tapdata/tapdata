@@ -3,7 +3,9 @@ package com.tapdata.tm.base.convert;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.UnknownNode;
+import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.dag.process.MigrateJsProcessorNode;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.util.JsonUtil;
 import org.junit.jupiter.api.DisplayName;
@@ -99,5 +101,84 @@ class NodeDeserializeTest {
         assertEquals("return record;", unknown.getUnknownProperties().get("devScript"));
         assertEquals(Map.of("batch", 10, "mode", "fast"), unknown.getUnknownProperties().get("devOptions"));
         assertEquals(List.of("a", "b"), unknown.getUnknownProperties().get("devFields"));
+    }
+
+    @Test
+    @DisplayName("Jackson 树模型直转可正确还原多子类节点并忽略空项或无 type 项")
+    void shouldDeserializeMultipleRegisteredNodeSubclassesDirectlyFromTree() {
+        Map<String, Object> databaseNode = new LinkedHashMap<>();
+        databaseNode.put("id", "db-1");
+        databaseNode.put("name", "mysql source");
+        databaseNode.put("type", "database");
+        databaseNode.put("connectionId", "conn-db");
+        databaseNode.put("tableNames", List.of("users", "orders"));
+
+        Map<String, Object> jsNode = new LinkedHashMap<>();
+        jsNode.put("id", "js-1");
+        jsNode.put("name", "transform js");
+        jsNode.put("type", "migrate_js_processor");
+        jsNode.put("script", "function process(record){ return record; }");
+
+        Map<String, Object> blankTypeNode = new LinkedHashMap<>();
+        blankTypeNode.put("id", "blank-1");
+        blankTypeNode.put("type", "  ");
+
+        List<Object> rawNodes = new java.util.ArrayList<>();
+        rawNodes.add(databaseNode);
+        rawNodes.add(jsNode);
+        rawNodes.add(tableNode());
+        rawNodes.add(null);
+        rawNodes.add(blankTypeNode);
+
+        Dag dag = JsonUtil.parseJsonUseJackson(
+                JsonUtil.toJsonUseJackson(Map.of(
+                        "nodes", rawNodes,
+                        "edges", List.of(
+                                Map.of("source", "db-1", "target", "js-1"),
+                                Map.of("source", "js-1", "target", "table-1")))),
+                Dag.class);
+
+        assertNotNull(dag);
+        assertEquals(3, dag.getNodes().size());
+        DatabaseNode parsedDb = assertInstanceOf(DatabaseNode.class, dag.getNodes().get(0));
+        assertEquals("db-1", parsedDb.getId());
+        assertEquals("conn-db", parsedDb.getConnectionId());
+        assertEquals(List.of("users", "orders"), parsedDb.getTableNames());
+
+        MigrateJsProcessorNode parsedJs = assertInstanceOf(MigrateJsProcessorNode.class, dag.getNodes().get(1));
+        assertEquals("js-1", parsedJs.getId());
+        assertEquals("function process(record){ return record; }", parsedJs.getScript());
+
+        TableNode parsedTable = assertInstanceOf(TableNode.class, dag.getNodes().get(2));
+        assertEquals("orders", parsedTable.getTableName());
+        assertEquals("conn-1", parsedTable.getConnectionId());
+    }
+
+    @Test
+    @DisplayName("已注册节点类型包含不可绑定枚举值时降级为 UnknownNode 且完整保留原始字段")
+    void shouldFallbackRegisteredNodeWithInvalidEnumToUnknownNode() {
+        Map<String, Object> brokenTable = new LinkedHashMap<>(tableNode());
+        brokenTable.put("catalog", "future_catalog_v99");
+        brokenTable.put("extraNested", Map.of("flag", true, "retries", 3));
+
+        Dag dag = JsonUtil.parseJsonUseJackson(
+                JsonUtil.toJsonUseJackson(Map.of("nodes", List.of(brokenTable), "edges", List.of())),
+                Dag.class);
+
+        assertNotNull(dag);
+        assertEquals(1, dag.getNodes().size());
+        UnknownNode fallback = assertInstanceOf(UnknownNode.class, dag.getNodes().get(0));
+        assertEquals("table", fallback.getType());
+        assertEquals("table-1", fallback.getId());
+        assertEquals("future_catalog_v99", fallback.getUnknownProperties().get("catalog"));
+        assertEquals("orders", fallback.getUnknownProperties().get("tableName"));
+        assertEquals(Map.of("flag", true, "retries", 3), fallback.getUnknownProperties().get("extraNested"));
+    }
+
+    @Test
+    @DisplayName("nodes 字段不是 JSON 数组时显式报错（不静默返回空列表）")
+    void shouldRejectNonArrayNodesPayload() {
+        Dag parsed = JsonUtil.parseJsonUseJackson("{\"nodes\":\"not-a-node-list\",\"edges\":[]}", Dag.class);
+        org.junit.jupiter.api.Assertions.assertNull(parsed);
     }
 }
