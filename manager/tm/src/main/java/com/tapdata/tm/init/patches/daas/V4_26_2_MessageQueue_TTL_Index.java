@@ -1,11 +1,10 @@
 package com.tapdata.tm.init.patches.daas;
 
+import com.mongodb.MongoCommandException;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.IndexOptions;
-import com.mongodb.client.model.Updates;
 import com.mongodb.client.result.DeleteResult;
-import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.init.PatchType;
 import com.tapdata.tm.init.PatchVersion;
 import com.tapdata.tm.init.patches.AbsPatch;
@@ -25,8 +24,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Tightens {@code MessageQueue} TTL to 3600 seconds, adds {@code (receiver, createTime)} index,
- * purges stale backlog documents older than the TTL window, and backfills missing {@code last_updated}
- * timestamps on recent queued documents so MongoDB TTL cleanup takes effect on upgraded deployments.
+ * and purges stale backlog documents and pre-upgrade legacy documents missing {@code last_updated}
+ * so they cannot be replayed after upgrade.
  * <p>Adapted to patch version {@code 4.15-5} for {@code release-v4.15.0} (where {@code 4.15-1..4.15-4} already exist).</p>
  */
 @PatchAnnotation(appType = AppType.DAAS, version = "4.15-5")
@@ -35,8 +34,11 @@ public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
 
     public static final String COLLECTION_NAME = "MessageQueue";
     public static final String TTL_INDEX_NAME = "last_updated_1";
+    public static final String TTL_FALLBACK_INDEX_NAME = "last_updated_ttl_1";
     public static final String RECEIVER_CREATE_TIME_INDEX_NAME = "receiver_1_createTime_1";
+    public static final String RECEIVER_CREATE_TIME_FALLBACK_INDEX_NAME = "receiver_createTime_idx";
     public static final long TTL_SECONDS = 3600L;
+    static final int MONGO_ERROR_INDEX_NOT_FOUND = 27;
 
     public V4_26_2_MessageQueue_TTL_Index(PatchType type, PatchVersion version) {
         super(type, version);
@@ -63,7 +65,7 @@ public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
         List<Document> indexes = listIndexesSafely(collection);
         ensureTtlIndex(mongoTemplate, collection, indexes);
         ensureReceiverCreateTimeIndex(collection, listIndexesSafely(collection));
-        cleanupAndBackfill(collection, effectiveClock);
+        cleanupLegacyAndStale(collection, effectiveClock);
     }
 
     static void ensureTtlIndex(MongoTemplate mongoTemplate, MongoCollection<Document> collection, List<Document> indexes) {
@@ -73,6 +75,7 @@ public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
                 .findFirst()
                 .orElse(null);
 
+        String targetIndexName = TTL_INDEX_NAME;
         if (existingByKey != null) {
             Number expire = existingByKey.get("expireAfterSeconds", Number.class);
             if (expire != null && expire.longValue() == TTL_SECONDS) {
@@ -90,22 +93,18 @@ public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
                 }
             }
             if (existingName != null) {
-                collection.dropIndex(existingName);
+                dropIndexIgnoringNotFound(collection, existingName);
+                targetIndexName = existingName;
             }
         } else {
-            Document conflictingName = indexes.stream()
-                    .filter(index -> TTL_INDEX_NAME.equals(index.getString("name")))
-                    .findFirst()
-                    .orElse(null);
-            if (conflictingName != null) {
-                log.warn("Skip creating {} on {} because index name exists with different key pattern",
-                        TTL_INDEX_NAME, COLLECTION_NAME);
+            targetIndexName = resolveAvailableIndexName(indexes, TTL_INDEX_NAME, TTL_FALLBACK_INDEX_NAME);
+            if (targetIndexName == null) {
                 return;
             }
         }
 
         collection.createIndex(expectedKey, new IndexOptions()
-                .name(TTL_INDEX_NAME)
+                .name(targetIndexName)
                 .expireAfter(TTL_SECONDS, TimeUnit.SECONDS)
                 .background(true));
     }
@@ -116,37 +115,53 @@ public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
         if (keyExists) {
             return;
         }
-        Document conflictingName = indexes.stream()
-                .filter(index -> RECEIVER_CREATE_TIME_INDEX_NAME.equals(index.getString("name")))
-                .findFirst()
-                .orElse(null);
-        if (conflictingName != null) {
-            log.warn("Skip creating {} on {} because index name exists with different key pattern",
-                    RECEIVER_CREATE_TIME_INDEX_NAME, COLLECTION_NAME);
+        String targetIndexName = resolveAvailableIndexName(
+                indexes, RECEIVER_CREATE_TIME_INDEX_NAME, RECEIVER_CREATE_TIME_FALLBACK_INDEX_NAME);
+        if (targetIndexName == null) {
             return;
         }
         collection.createIndex(expectedKey, new IndexOptions()
-                .name(RECEIVER_CREATE_TIME_INDEX_NAME)
+                .name(targetIndexName)
                 .background(true));
     }
 
-    static void cleanupAndBackfill(MongoCollection<Document> collection, Clock clock) {
-        Date now = Date.from(clock.instant());
+    static void cleanupLegacyAndStale(MongoCollection<Document> collection, Clock clock) {
         Date cutoff = Date.from(clock.instant().minusSeconds(TTL_SECONDS));
 
         DeleteResult deleted = collection.deleteMany(Filters.or(
                 Filters.lt("createTime", cutoff),
-                Filters.exists("createTime", false)
+                Filters.exists("createTime", false),
+                Filters.exists("last_updated", false),
+                Filters.eq("last_updated", null)
         ));
-        UpdateResult updated = collection.updateMany(
-                Filters.or(
-                        Filters.exists("last_updated", false),
-                        Filters.eq("last_updated", null)
-                ),
-                Updates.set("last_updated", now)
-        );
-        log.info("MessageQueue patch completed: deletedStale={}, backfilledLastUpdated={}",
-                deleted.getDeletedCount(), updated.getModifiedCount());
+        log.info("MessageQueue patch completed: deletedLegacyOrStale={}", deleted.getDeletedCount());
+    }
+
+    private static void dropIndexIgnoringNotFound(MongoCollection<Document> collection, String indexName) {
+        try {
+            collection.dropIndex(indexName);
+        } catch (MongoCommandException e) {
+            if (e.getErrorCode() == MONGO_ERROR_INDEX_NOT_FOUND) {
+                log.warn("Index {}.{} was already dropped concurrently, continuing index creation",
+                        COLLECTION_NAME, indexName);
+                return;
+            }
+            throw e;
+        }
+    }
+
+    private static String resolveAvailableIndexName(List<Document> indexes, String preferredName, String fallbackName) {
+        if (indexes.stream().noneMatch(index -> preferredName.equals(index.getString("name")))) {
+            return preferredName;
+        }
+        if (indexes.stream().noneMatch(index -> fallbackName.equals(index.getString("name")))) {
+            log.warn("Index name {} on {} exists with a different key pattern, creating index with fallback name {}",
+                    preferredName, COLLECTION_NAME, fallbackName);
+            return fallbackName;
+        }
+        log.warn("Skip creating index on {} because both {} and {} are occupied by different key patterns",
+                COLLECTION_NAME, preferredName, fallbackName);
+        return null;
     }
 
     private static List<Document> listIndexesSafely(MongoCollection<Document> collection) {
