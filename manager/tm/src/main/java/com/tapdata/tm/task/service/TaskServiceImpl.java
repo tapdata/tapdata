@@ -1165,8 +1165,7 @@ public class TaskServiceImpl extends TaskService{
             }
         }
         if (previousTask.getStatus() != null
-                && (!TaskOpStatusEnum.to_start_status.v().contains(previousTask.getStatus())
-                || TaskDto.STATUS_WAIT_START.equals(previousTask.getStatus()))) {
+                && !TaskOpStatusEnum.to_start_status.v().contains(previousTask.getStatus())) {
             throw new BizException("Task.StartStatusInvalid");
         }
         if (!ExternalStorageType.mongodb.name().equals(storage.getType())) {
