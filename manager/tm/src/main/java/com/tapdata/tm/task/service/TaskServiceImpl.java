@@ -6792,7 +6792,7 @@ public class TaskServiceImpl extends TaskService{
             Set<String> reloadedNodes = isRefreshTaskSchema
                     ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
                     : nodeIdList;
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning);
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning, beginTime + timeout);
             return;
         }
 

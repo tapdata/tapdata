@@ -34,7 +34,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 import java.util.concurrent.RejectedExecutionException;
 
 @Service
@@ -166,12 +171,81 @@ public class FileSchemaRefreshService {
     }
 
     void requestDiscovery(Operation operation, TaskDto task, TableNode node, UserDetail user) {
+        dispatch(operation.getId(), task, node, user, (payload, error) -> {
+            try {
+                discoveryExecutor.execute(() -> discovered(operation, user, payload, error));
+            } catch (RejectedExecutionException rejected) {
+                log.warn("File model discovery callback rejected for operation {}", operation.getId());
+                store.stopDiscovery(operation, "FAILED", "DISCOVERY_FAILED");
+            }
+        });
+    }
+
+    // A connection may not expose a physical table for a node-specific file path/header.
+    // Discover the requested sources without publishing any single node independently.
+    Map<String, MetadataInstancesDto> discoverReload(TaskDto task, Map<String, TableNode> nodes,
+                                                     UserDetail user, long deadline) {
+        record Pending(String nodeId, CompletableFuture<Object> reply) {}
+        Map<String, Pending> replies = new HashMap<>();
+        Map<String, MetadataInstancesDto> inputs = new HashMap<>();
+        for (TableNode node : nodes.values()) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+            }
+            String id = UUID.randomUUID().toString();
+            CompletableFuture<Object> reply = new CompletableFuture<>();
+            replies.put(id, new Pending(node.getId(), reply));
+            dispatch(id, task, node, user, (payload, error) -> {
+                if (error == null) {
+                    reply.complete(payload);
+                } else {
+                    reply.completeExceptionally(error);
+                }
+            });
+        }
+        for (var entry : replies.entrySet()) {
+            try {
+                Object payload = entry.getValue().reply().get(deadline - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+                Discovery response = payload instanceof String json
+                        ? JsonUtil.parseJsonUseJacksonOrThrow(json, Discovery.class) : null;
+                if (response == null || !entry.getKey().equals(response.operationId())
+                        || !task.getId().toHexString().equals(response.taskId())
+                        || !entry.getValue().nodeId().equals(response.nodeId())
+                        || response.model() == null || response.model().getFields() == null
+                        || response.model().getFields().isEmpty()) {
+                    throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+                }
+                TableNode node = nodes.get(response.nodeId());
+                bindModel(response.model(), task, node);
+                inputs.put(node.getId(), response.model());
+            } catch (TimeoutException timeout) {
+                throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+            } catch (JsonProcessingException | ExecutionException failure) {
+                throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            }
+        }
+        return inputs;
+    }
+
+    private static void bindModel(MetadataInstancesDto model, TaskDto task, TableNode node) {
+        SourceDto source = new SourceDto();
+        source.set_id(node.getConnectionId());
+        model.setSource(source);
+        model.setNodeId(node.getId());
+        model.setTaskId(task.getId().toHexString());
+    }
+
+    private void dispatch(String requestId, TaskDto task, TableNode node, UserDetail user,
+                          BiConsumer<Object, Throwable> callback) {
         Map<String, Object> config = node.getNodeConfig() == null ? new HashMap<>() : new HashMap<>(node.getNodeConfig());
         config.put("file", "file");
         config.put("nodeId", node.getId());
         config.put("modelName", node.getTableName());
-        ServiceCaller request = ServiceCaller.create(operation.getId()).className("DiscoverSchemaService")
-                .method("discoverFileModel").args(new Object[]{operation.getId(), operation.getTaskId().toHexString(),
+        ServiceCaller request = ServiceCaller.create(requestId).className("DiscoverSchemaService")
+                .method("discoverFileModel").args(new Object[]{requestId, task.getId().toHexString(),
                         node.getId(), node.getConnectionId(), node.getTableName(), config});
         request.setReturnClass(String.class.getName());
         if (product.isCloud()) {
@@ -188,14 +262,7 @@ public class FileSchemaRefreshService {
             throw new IllegalStateException("Engine execution service is unavailable");
         }
         try {
-            execution.call(request, (payload, error) -> {
-                try {
-                    discoveryExecutor.execute(() -> discovered(operation, user, payload, error));
-                } catch (RejectedExecutionException rejected) {
-                    log.warn("File model discovery callback rejected for operation {}", operation.getId());
-                    store.stopDiscovery(operation, "FAILED", "DISCOVERY_FAILED");
-                }
-            });
+            execution.call(request, callback);
         } catch (Exception error) {
             throw new IllegalStateException("File model discovery dispatch failed", error);
         }
@@ -257,11 +324,7 @@ public class FileSchemaRefreshService {
                 store.stopDiscovery(current, "SUPERSEDED", "TASK_VERSION_CHANGED");
                 return;
             }
-            SourceDto source = new SourceDto();
-            source.set_id(node.getConnectionId());
-            model.setSource(source);
-            model.setNodeId(node.getId());
-            model.setTaskId(current.getTaskId().toHexString());
+            bindModel(model, task, node);
             current.setModel(model);
             if (!transforms.transformRefreshedFileModel(task, current, user)) {
                 if (FileSchemaRefreshStore.isExpired(current)) {

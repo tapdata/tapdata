@@ -4,6 +4,7 @@ import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.DAGDataServiceImpl;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.NodeEnum;
 import com.tapdata.tm.commons.dag.logCollector.LogCollecotrConnConfig;
@@ -116,16 +117,140 @@ class TransformSchemaServiceTest {
         verify(store).beginPendingTransform(task, parameters.getOptions().getUuid());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reloadWaitsForAutosaveButNeverClaimsANewerEdit(boolean changed) {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setEditVersion("v1");
+        TaskDto latest = new TaskDto();
+        latest.setId(task.getId());
+        latest.setEditVersion(changed ? "v2" : "v1");
+        latest.setTransformUuid("123");
+        latest.setTransformed(true);
+        DAG dag = mock(DAG.class);
+        TableNode node = new TableNode();
+        node.setDatabaseType("csv");
+        node.setId("file");
+        when(dag.getSourceNodes()).thenReturn(List.of(node));
+        task.setDag(dag);
+        latest.setDag(dag);
+        when(taskService.checkExistById(task.getId(), user)).thenReturn(latest);
+        var store = mock(FileSchemaRefreshStore.class);
+        var discovery = mock(FileSchemaRefreshService.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshService", discovery);
+        when(store.savingFileEdit(same(task))).thenReturn(true, false);
+        when(store.beginOrdinaryTransform(same(latest), anyString(), eq(Set.of("file")))).thenReturn(true);
+        when(discovery.discoverReload(same(latest), anyMap(), eq(user), anyLong()))
+                .thenThrow(new IllegalStateException("discovery stopped"));
+        Runnable mark = mock(Runnable.class);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("file"), mark, Long.MAX_VALUE);
+        RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of("file"), mark, Long.MAX_VALUE));
+        if (changed) {
+            Assertions.assertEquals(HttpStatus.CONFLICT, ((ResponseStatusException) failure).getStatusCode());
+            verifyNoInteractions(discovery);
+            verify(store, never()).beginOrdinaryTransform(same(latest), anyString(), anySet());
+        } else {
+            Assertions.assertEquals("discovery stopped", failure.getMessage());
+            verify(store).finishOrdinaryTransform(eq(task.getId()), anyString());
+        }
+        verifyNoInteractions(mark);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void wholeReloadUsesReorderedNodeFieldsWithoutPhysicalMetadata(boolean withJs) {
+        var task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setEditVersion("v1");
+        task.setSyncType("sync");
+        var dag = mock(DAG.class);
+        task.setDag(dag);
+        var file = new TableNode();
+        file.setId("source");
+        file.setDag(dag);
+        file.setTableName("file");
+        file.setDatabaseType("csv");
+        var connection = mock(DataSourceConnectionDto.class);
+        when(connection.getId()).thenReturn(new ObjectId());
+        when(connection.getDatabase_type()).thenReturn("csv");
+        file.setConnectionId(connection.getId().toHexString());
+        when(dag.getNodes()).thenReturn(List.of(file));
+        when(dag.getSourceNodes()).thenReturn(List.of(file));
+        when(dataSourceService.findAll(any(Query.class))).thenReturn(List.of(connection));
+        var definition = mock(DataSourceDefinitionDto.class);
+        when(definition.getType()).thenReturn("csv");
+        when(definitionService.getByDataSourceType(anyList(), eq(user))).thenReturn(List.of(definition));
+        when(metadataInstancesService.getQualifiedNameByNodeId(eq(file), eq(user), eq(connection),
+                eq(definition), anyString())).thenReturn("file_" + task.getId().toHexString());
+        var store = mock(FileSchemaRefreshStore.class);
+        var discovery = mock(FileSchemaRefreshService.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshService", discovery);
+        when(store.beginOrdinaryTransform(same(task), anyString(), eq(Set.of("source")))).thenReturn(true);
+        var model = new MetadataInstancesDto();
+        var source = new com.tapdata.tm.commons.schema.bean.SourceDto();
+        source.set_id(file.getConnectionId());
+        model.setSource(source);
+        model.setTaskId(task.getId().toHexString());
+        model.setNodeId(file.getId());
+        model.setName(file.getTableName());
+        List<String> expected = List.of("name", "id", "extra", "value");
+        model.setFields(expected.stream().map(name -> {
+            Field field = new Field();
+            field.setFieldName(name);
+            return field;
+        }).collect(Collectors.toList()));
+        when(discovery.discoverReload(eq(task), eq(Map.of("source", file)), eq(user), anyLong()))
+                .thenReturn(Map.of("source", model));
+        when(transformSchemaService.checkTaskContainJs(task)).thenReturn(withJs);
+        Runnable mark = mock(Runnable.class);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("source"), mark, Long.MAX_VALUE);
+        transformSchemaService.transformReloadedFileSchema(task, user, Set.of("source"), mark, Long.MAX_VALUE);
+        verify(mark).run();
+        DAGDataServiceImpl data;
+        if (withJs) {
+            var sent = org.mockito.ArgumentCaptor.forClass(TransformerWsMessageDto.class);
+            verify(transformSchemaService).sendTransformer(sent.capture(), eq(user));
+            data = new DAGDataServiceImpl(sent.getValue());
+        } else {
+            var local = org.mockito.ArgumentCaptor.forClass(DAGDataServiceImpl.class);
+            verify(dag).transformSchema(isNull(), local.capture(), any(DAG.Options.class));
+            data = local.getValue();
+        }
+        Schema schema = ReflectionTestUtils.invokeMethod(data, "loadScopedFileSchema", file);
+        Assertions.assertNotNull(schema);
+        Assertions.assertEquals(expected, schema.getFields().stream().map(Field::getFieldName).toList());
+    }
+
+    @Test
+    void expiredWaitNeverClearsOrStartsThePendingSave() {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        when(store.savingFileEdit(task)).thenReturn(true);
+        Runnable mark = mock(Runnable.class);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), mark, 0);
+        var error = Assertions.assertThrows(ResponseStatusException.class,
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), mark, 0));
+        Assertions.assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
+        verify(store, never()).finishOrdinaryTransform(any(), anyString());
+        verifyNoInteractions(mark, taskService);
+    }
+
     @Test
     void fencedConnectionReloadReportsConflictWithoutClearingModels() {
         TaskDto task = new TaskDto();
         FileSchemaRefreshStore store = mock(FileSchemaRefreshStore.class);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
         Runnable clearModels = mock(Runnable.class);
-        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), clearModels);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), clearModels, Long.MAX_VALUE);
 
         ResponseStatusException error = Assertions.assertThrows(ResponseStatusException.class,
-                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), clearModels));
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), clearModels, Long.MAX_VALUE));
 
         Assertions.assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
         verifyNoInteractions(clearModels);
