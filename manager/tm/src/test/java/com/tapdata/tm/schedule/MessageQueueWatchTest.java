@@ -1,5 +1,7 @@
 package com.tapdata.tm.schedule;
 
+import com.tapdata.tm.commons.websocket.v1.MessageInfoV1;
+import com.tapdata.tm.init.patches.daas.V4_26_2_MessageQueue_TTL_Index;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
 import com.tapdata.tm.ws.endpoint.WebSocketClusterServer;
@@ -119,5 +121,77 @@ class MessageQueueWatchTest {
             assertEquals(Date.from(FIXED_NOW.minusMillis(MessageQueueWatch.DEFAULT_MAX_MESSAGE_AGE_MS)),
                     createTimeFilter.getDate("$gte"));
         }
+    }
+
+    @Test
+    void fetchNewMessageSkipsNullDataAndIsolatesPerMessageRuntimeExceptions() {
+        ObjectId nullV1Id = new ObjectId();
+        ObjectId nullClusterId = new ObjectId();
+        ObjectId failingPipeId = new ObjectId();
+        ObjectId healthyPipeId = new ObjectId();
+
+        MessageQueueDto nullV1 = new MessageQueueDto();
+        nullV1.setId(nullV1Id);
+        nullV1.setType(MessageInfoV1.VERSION);
+        nullV1.setReceiver("engine-1");
+        nullV1.setData(null);
+
+        MessageQueueDto nullCluster = new MessageQueueDto();
+        nullCluster.setId(nullClusterId);
+        nullCluster.setType(MessageType.PIPE_CLUSTER.getType());
+        nullCluster.setReceiver("engine-1");
+        nullCluster.setData(null);
+
+        MessageQueueDto failingPipe = new MessageQueueDto();
+        failingPipe.setId(failingPipeId);
+        failingPipe.setType(MessageType.PIPE.getType());
+        failingPipe.setReceiver("engine-fail");
+        failingPipe.setData(new HashMap<>(Map.of("type", "testConnection")));
+
+        MessageQueueDto healthyPipe = new MessageQueueDto();
+        healthyPipe.setId(healthyPipeId);
+        healthyPipe.setType(MessageType.PIPE.getType());
+        healthyPipe.setReceiver("engine-ok");
+        healthyPipe.setData(new HashMap<>(Map.of("type", "testConnection")));
+
+        when(messageQueueService.findAll(any(Query.class)))
+                .thenReturn(List.of(nullV1, nullCluster, failingPipe, healthyPipe));
+        when(messageQueueService.claimMessage(any(ObjectId.class))).thenReturn(true);
+
+        try (MockedStatic<WebSocketManager> wsMock = mockStatic(WebSocketManager.class)) {
+            wsMock.when(WebSocketManager::getAllClientId).thenReturn(List.of("engine-1", "engine-fail", "engine-ok"));
+            wsMock.when(() -> WebSocketManager.sendMessage(eq("engine-fail"), anyString()))
+                    .thenThrow(new RuntimeException("simulated dispatch failure"));
+
+            assertDoesNotThrow(() -> watch.fetchNewMessage());
+
+            wsMock.verify(() -> WebSocketManager.sendMessage(eq("engine-fail"), anyString()), times(1));
+            wsMock.verify(() -> WebSocketManager.sendMessage(eq("engine-ok"), anyString()), times(1));
+        }
+    }
+
+    @Test
+    void cleanupExpiredMessagesDeletesDocumentsOlderThanTtlOrMissingCreateTime() {
+        when(messageQueueService.deleteAll(any(Query.class))).thenReturn(4L);
+
+        watch.cleanupExpiredMessages();
+
+        ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+        verify(messageQueueService, times(1)).deleteAll(queryCaptor.capture());
+        Document queryDoc = queryCaptor.getValue().getQueryObject();
+        @SuppressWarnings("unchecked")
+        List<Document> orConditions = (List<Document>) queryDoc.get("$or");
+        assertNotNull(orConditions);
+        assertEquals(2, orConditions.size());
+
+        Date expectedCutoff = Date.from(FIXED_NOW.minusSeconds(V4_26_2_MessageQueue_TTL_Index.TTL_SECONDS));
+        assertTrue(orConditions.stream().anyMatch(doc -> {
+            Document ct = doc.get("createTime", Document.class);
+            return ct != null && expectedCutoff.equals(ct.getDate("$lt"));
+        }));
+        assertTrue(orConditions.stream().anyMatch(doc -> {
+            Document ct = doc.get("createTime", Document.class);
+            return ct != null && Boolean.FALSE.equals(ct.getBoolean("$exists"));
+        }));
     }
 }

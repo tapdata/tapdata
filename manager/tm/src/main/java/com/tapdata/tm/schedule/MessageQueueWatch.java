@@ -5,6 +5,7 @@ import com.tapdata.manager.common.utils.StringUtils;
 import com.tapdata.tm.commons.websocket.MessageInfo;
 import com.tapdata.tm.commons.websocket.MessageInfoBuilder;
 import com.tapdata.tm.commons.websocket.v1.MessageInfoV1;
+import com.tapdata.tm.init.patches.daas.V4_26_2_MessageQueue_TTL_Index;
 import com.tapdata.tm.messagequeue.dto.MessageQueueDto;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
 import com.tapdata.tm.utils.Lists;
@@ -93,7 +94,33 @@ public class MessageQueueWatch{
             if (!messageQueueService.claimMessage(messageQueueDto.getId())) {
                 continue;
             }
-            dispatchMessage(messageQueueDto);
+            try {
+                dispatchMessage(messageQueueDto);
+            } catch (RuntimeException e) {
+                log.error("Dispatch message {} to client {} failed",
+                        messageQueueDto.getId(), messageQueueDto.getReceiver(), e);
+            }
+        }
+    }
+
+    /**
+     * Periodic fallback cleanup for expired messages that lack {@code last_updated}
+     * (e.g. written by an older TM node during rolling upgrade or rollback).
+     */
+    @Scheduled(fixedDelayString = "${tapdata.message-queue.cleanup-interval-ms:600000}")
+    public void cleanupExpiredMessages() {
+        Date cutoff = Date.from(clock.instant().minusSeconds(V4_26_2_MessageQueue_TTL_Index.TTL_SECONDS));
+        Query expiredQuery = Query.query(new Criteria().orOperator(
+                Criteria.where("createTime").lt(cutoff),
+                Criteria.where("createTime").exists(false)
+        ));
+        try {
+            long deleted = messageQueueService.deleteAll(expiredQuery);
+            if (deleted > 0) {
+                log.info("Periodic MessageQueue cleanup removed {} expired document(s)", deleted);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Periodic MessageQueue cleanup failed", e);
         }
     }
 
@@ -118,7 +145,13 @@ public class MessageQueueWatch{
                 log.error("Send message to client {} failed", messageQueueDto.getReceiver(), e);
             }
         } else if (MessageInfoV1.VERSION.equals(messageQueueDto.getType())) {
-            MessageInfo messageInfo = MessageInfoBuilder.parse(messageQueueDto.getData().toString());
+            Object dataObject = messageQueueDto.getData();
+            if (dataObject == null) {
+                log.warn("Skip v1 message {} with null data for client {}",
+                        messageQueueDto.getId(), messageQueueDto.getReceiver());
+                return;
+            }
+            MessageInfo messageInfo = MessageInfoBuilder.parse(dataObject.toString());
             if (messageInfo != null) {
                 if (MessageInfoV1.RETURN_TYPE.equals(((MessageInfoV1) messageInfo).getType())) {
                     if (WebSocketManager.containsResultCallback(messageInfo.getReqId())) {
@@ -134,8 +167,13 @@ public class MessageQueueWatch{
             }
         } else if (MessageType.PIPE_CLUSTER.getType().equals(messageQueueDto.getType())
                 && StringUtils.isNotBlank(messageQueueDto.getReceiver())) {
+            Object dataObject = messageQueueDto.getData();
+            if (dataObject == null) {
+                log.warn("Skip cluster message {} with null data for client {}",
+                        messageQueueDto.getId(), messageQueueDto.getReceiver());
+                return;
+            }
             try {
-                Object dataObject = messageQueueDto.getData();
                 WebSocketClusterServer.sendMessage(messageQueueDto.getReceiver(), dataObject.toString());
             } catch (IOException e) {
                 log.error("Send cluster message to client {} failed", messageQueueDto.getReceiver(), e);
