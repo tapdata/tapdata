@@ -149,6 +149,22 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
+    void reloadCanClaimFailedAutosaveOnlyAfterReleaseAndWithFreshSnapshot() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        assertThat(store.savingFileEdit(task)).isTrue();
+        store.finishOrdinaryTransform(task.getId(), "1001");
+        assertThat(store.savingFileEdit(task)).isFalse();
+        var current = mongo.findById(task.getId(), TaskEntity.class);
+        assertThat(current.getTransformed()).isFalse();
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isFalse();
+        task.setTransformUuid(current.getTransformUuid());
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isTrue();
+        assertThat(store.beginOrdinaryTransform(task, "1003", Set.of("source"))).isFalse();
+        assertThat(fields(task.getId())).isEqualTo("old");
+    }
+
+    @Test
     void reloadAfterAutosavePublishesBothModelsInOneVersion() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
