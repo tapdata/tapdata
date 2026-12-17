@@ -4,6 +4,7 @@ import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -17,6 +18,8 @@ import org.bson.conversions.Bson;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.BeanUtils;
@@ -95,8 +98,47 @@ class ShareCacheKeyRevisionTest {
         assertEquals(Map.of("other", "keep"), entity.getAttrs());
     }
 
-    @Test
-    void changedKeysRestartFromSnapshotAndReturningToEarlierDefinitionUsesNewRevision() {
+    @ParameterizedTest
+    @CsvSource({"wait_start, true", "stop, true", "running, false", "stopping, false", "renewing, false"})
+    void projectionChangesRespectPersistedStatus(String status, boolean allowed) {
+        var service = mock(TaskServiceImpl.class);
+        var storageService = mock(ExternalStorageService.class);
+        ReflectionTestUtils.setField(service, "externalStorageService", storageService);
+        ReflectionTestUtils.setField(service, "repository", mock(TaskRepository.class));
+        var storage = new ExternalStorageDto();
+        storage.setType("mongodb");
+        when(storageService.findNotCheckById("507f1f77bcf86cd799439011")).thenReturn(storage);
+
+        var persisted = new TaskDto();
+        persisted.setStatus(status);
+        var edit = new TaskDto();
+        edit.setStatus(TaskDto.STATUS_EDIT);
+        edit.setSnapshotDoneAt(100L);
+        var previous = node("id", "revision-1");
+        previous.setFields(List.of("id", "name"));
+        var current = node("id", null);
+        current.setFields(List.of("id", "name", "price"));
+        when(service.getCacheNode(same(persisted))).thenReturn(previous);
+        when(service.getCacheNode(same(edit))).thenReturn(current);
+        doCallRealMethod().when(service).updateShareCacheKeyRevision(edit, persisted);
+
+        if (!allowed) {
+            var error = assertThrows(BizException.class, () -> service.updateShareCacheKeyRevision(edit, persisted));
+            assertEquals("Task.StartStatusInvalid", error.getErrorCode());
+            assertNull(current.getCacheKeyRevision());
+            assertEquals(100L, edit.getSnapshotDoneAt());
+            return;
+        }
+        service.updateShareCacheKeyRevision(edit, persisted);
+        assertNotNull(current.getCacheKeyRevision());
+        assertNotEquals(previous.getCacheKeyRevision(), current.getCacheKeyRevision());
+        assertNull(edit.getSnapshotDoneAt());
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = TaskDto.STATUS_WAIT_START)
+    void changedKeysRestartFromSnapshotAndReturningToEarlierDefinitionUsesNewRevision(String status) {
         var service = mock(TaskServiceImpl.class);
         var storageService = mock(ExternalStorageService.class);
         ReflectionTestUtils.setField(service, "externalStorageService", storageService);
@@ -116,6 +158,7 @@ class ShareCacheKeyRevisionTest {
         editedTask.setSnapshotDoneAt(100L);
         editedTask.setCurrentEventTimestamp(200L);
         editedTask.setNodeCurrentEventTimestamp(Map.of("source", 200L));
+        oldTask.setStatus(status);
         var previous = node("id", "revision-1");
         var current = node("payload", null);
         previous.setCacheName("reused-cache");
