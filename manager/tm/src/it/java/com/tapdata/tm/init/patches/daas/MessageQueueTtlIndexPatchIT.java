@@ -18,6 +18,7 @@ import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -32,13 +33,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * L1 集成测试：验证 MessageQueueRepository 落库 createTime/last_updated、claimMessage 原子消费，
- * 以及 V4_26_2_MessageQueue_TTL_Index 对存量 30 天 TTL 索引与历史积压的幂等升级契约。
+ * 以及 V4_26_2_MessageQueue_TTL_Index 对存量 30 天 TTL 索引、升级前无 last_updated 文档及超窗积压的幂等升级契约。
  * 当配置 TAPDATA_IT_MONGO_URI / TAPDATA_TEST_MONGO_URI 时直连隔离 MongoDB 库验证；否则在内存 Mongo 契约存储上无条件执行（CI 零跳过）。
  */
 @Timeout(30)
 class MessageQueueTtlIndexPatchIT {
 
-    private static final Instant NOW = Instant.parse("2026-12-17T02:00:00Z");
+    private static final Instant FIXED_IN_MEMORY_NOW = Instant.parse("2026-12-17T02:00:00Z");
 
     private static String externalMongoUri() {
         String uri = System.getenv("TAPDATA_IT_MONGO_URI");
@@ -106,10 +107,12 @@ class MessageQueueTtlIndexPatchIT {
     }
 
     @Test
-    @DisplayName("V4_26_2_MessageQueue_TTL_Index幂等收敛TTL至3600s、建立复合索引并清理超窗积压与回填窗口内缺失last_updated")
+    @DisplayName("V4_26_2_MessageQueue_TTL_Index幂等收敛TTL至3600s、建立复合索引并清理超窗积压与升级前缺last_updated文档")
     void should_tighten_ttl_add_compound_index_clean_backlog_and_remain_idempotent() {
         String uri = externalMongoUri();
         if (uri != null) {
+            // Use current wall clock on real MongoDB so the background TTL monitor never prematurely deletes recent docs
+            Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
             String dbName = "tap13500_mq_patch_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
             try (MongoClient client = MongoClients.create(uri)) {
                 MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, dbName));
@@ -120,39 +123,40 @@ class MessageQueueTtlIndexPatchIT {
 
                     ObjectId staleId = new ObjectId();
                     ObjectId missingCreateId = new ObjectId();
-                    ObjectId recentMissingLastUpdId = new ObjectId();
+                    ObjectId recentLegacyMissingLastUpdId = new ObjectId();
                     ObjectId recentWithLastUpdId = new ObjectId();
-                    Date preservedLastUpdated = Date.from(NOW.minusSeconds(300));
+                    Date preservedLastUpdated = Date.from(now.minusSeconds(300));
 
                     col.insertMany(List.of(
                             new Document("_id", staleId).append("receiver", "engine-1")
-                                    .append("createTime", Date.from(NOW.minusSeconds(14L * 86400))),
+                                    .append("createTime", Date.from(now.minusSeconds(14L * 86400))),
                             new Document("_id", missingCreateId).append("receiver", "engine-1"),
-                            new Document("_id", recentMissingLastUpdId).append("receiver", "engine-1")
-                                    .append("createTime", Date.from(NOW.minusSeconds(600))),
+                            new Document("_id", recentLegacyMissingLastUpdId).append("receiver", "engine-1")
+                                    .append("createTime", Date.from(now.minusSeconds(60))),
                             new Document("_id", recentWithLastUpdId).append("receiver", "engine-1")
-                                    .append("createTime", Date.from(NOW.minusSeconds(300)))
+                                    .append("createTime", Date.from(now.minusSeconds(300)))
                                     .append("last_updated", preservedLastUpdated)
                     ));
 
-                    Clock fixedClock = Clock.fixed(NOW, ZoneOffset.UTC);
+                    Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
                     V4_26_2_MessageQueue_TTL_Index.migrate(mongoTemplate, fixedClock);
 
                     assertPatchOutcome(col.listIndexes().into(new ArrayList<>()),
                             col.find(new Document("_id", staleId)).first(),
                             col.find(new Document("_id", missingCreateId)).first(),
-                            col.find(new Document("_id", recentMissingLastUpdId)).first(),
+                            col.find(new Document("_id", recentLegacyMissingLastUpdId)).first(),
                             col.find(new Document("_id", recentWithLastUpdId)).first(),
                             preservedLastUpdated);
 
                     // Second run must remain strictly idempotent
                     V4_26_2_MessageQueue_TTL_Index.migrate(mongoTemplate, fixedClock);
-                    assertEquals(2L, col.countDocuments());
+                    assertEquals(1L, col.countDocuments());
                 } finally {
                     mongoTemplate.getDb().drop();
                 }
             }
         } else {
+            Instant now = FIXED_IN_MEMORY_NOW;
             InMemoryMessageQueueMongo inMemory = new InMemoryMessageQueueMongo();
             inMemory.addRawIndex(new Document("name", "last_updated_1")
                     .append("key", new Document("last_updated", 1))
@@ -160,32 +164,32 @@ class MessageQueueTtlIndexPatchIT {
 
             ObjectId staleId = new ObjectId();
             ObjectId missingCreateId = new ObjectId();
-            ObjectId recentMissingLastUpdId = new ObjectId();
+            ObjectId recentLegacyMissingLastUpdId = new ObjectId();
             ObjectId recentWithLastUpdId = new ObjectId();
-            Date preservedLastUpdated = Date.from(NOW.minusSeconds(300));
+            Date preservedLastUpdated = Date.from(now.minusSeconds(300));
 
             inMemory.insertRawDocument(new Document("_id", staleId).append("receiver", "engine-1")
-                    .append("createTime", Date.from(NOW.minusSeconds(14L * 86400))));
+                    .append("createTime", Date.from(now.minusSeconds(14L * 86400))));
             inMemory.insertRawDocument(new Document("_id", missingCreateId).append("receiver", "engine-1"));
-            inMemory.insertRawDocument(new Document("_id", recentMissingLastUpdId).append("receiver", "engine-1")
-                    .append("createTime", Date.from(NOW.minusSeconds(600))));
+            inMemory.insertRawDocument(new Document("_id", recentLegacyMissingLastUpdId).append("receiver", "engine-1")
+                    .append("createTime", Date.from(now.minusSeconds(60))));
             inMemory.insertRawDocument(new Document("_id", recentWithLastUpdId).append("receiver", "engine-1")
-                    .append("createTime", Date.from(NOW.minusSeconds(300)))
+                    .append("createTime", Date.from(now.minusSeconds(300)))
                     .append("last_updated", preservedLastUpdated));
 
-            Clock fixedClock = Clock.fixed(NOW, ZoneOffset.UTC);
+            Clock fixedClock = Clock.fixed(now, ZoneOffset.UTC);
             V4_26_2_MessageQueue_TTL_Index.migrate(inMemory.template(), fixedClock);
 
             assertPatchOutcome(inMemory.snapshotIndexes(),
                     inMemory.findRawById(staleId),
                     inMemory.findRawById(missingCreateId),
-                    inMemory.findRawById(recentMissingLastUpdId),
+                    inMemory.findRawById(recentLegacyMissingLastUpdId),
                     inMemory.findRawById(recentWithLastUpdId),
                     preservedLastUpdated);
 
             // Second run must remain strictly idempotent
             V4_26_2_MessageQueue_TTL_Index.migrate(inMemory.template(), fixedClock);
-            assertEquals(2L, inMemory.countDocuments());
+            assertEquals(1L, inMemory.countDocuments());
             assertEquals(3, inMemory.snapshotIndexes().size());
         }
     }
@@ -194,7 +198,7 @@ class MessageQueueTtlIndexPatchIT {
             List<Document> indexes,
             Document staleDoc,
             Document missingCreateDoc,
-            Document recentMissingLastUpdDoc,
+            Document recentLegacyMissingLastUpdDoc,
             Document recentWithLastUpdDoc,
             Date preservedLastUpdated) {
         Document ttlIdx = indexes.stream()
@@ -210,10 +214,9 @@ class MessageQueueTtlIndexPatchIT {
 
         assertNull(staleDoc, "Backlog document older than TTL window must be deleted");
         assertNull(missingCreateDoc, "Document without createTime must be deleted");
-        assertNotNull(recentMissingLastUpdDoc, "Recent document inside TTL window must be retained");
-        assertEquals(Date.from(NOW), recentMissingLastUpdDoc.getDate("last_updated"),
-                "Recent document missing last_updated must be backfilled");
-        assertNotNull(recentWithLastUpdDoc, "Recent document with existing last_updated must be retained");
+        assertNull(recentLegacyMissingLastUpdDoc,
+                "Pre-upgrade legacy document missing last_updated must be deleted to prevent rolling-upgrade replay");
+        assertNotNull(recentWithLastUpdDoc, "Recent upgraded document with last_updated must be retained");
         assertEquals(preservedLastUpdated, recentWithLastUpdDoc.getDate("last_updated"),
                 "Existing last_updated must not be overwritten");
     }
