@@ -21,4 +21,8 @@ public abstract class MessageQueueService extends BaseService<MessageQueueDto, M
     public abstract void sendMessage(MessageQueueDto messageDto);
 
     public abstract void sendPipeMessage(Map<String, Object> map, String sender, String receiver);
+
+    public boolean claimMessage(ObjectId id) {
+        return repository.claimMessage(id);
+    }
 }
