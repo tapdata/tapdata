@@ -132,15 +132,18 @@ class MeasurementAggregationStreamingIT {
     }
 
     @Test
-    @DisplayName("L2：Spring @EnableAsync 代理下 AggregationScheduleV2 使用有界 aggregationExecutor，同粒度防重入、不同粒度并发且超额直接丢弃")
+    @DisplayName("L2：Spring @EnableAsync 代理下 AggregationScheduleV2 使用有界 aggregationExecutor，确定性验证同粒度串行防重入且不同粒度并发")
     void preventsOverlappingSameGranularityAndEnforcesBoundedExecutorWithSpringAsync() throws Exception {
         MeasureLockService lockService = mock(MeasureLockService.class);
         MeasurementServiceV2 measurementService = mock(MeasurementServiceV2.class);
         CountDownLatch minuteStarted = new CountDownLatch(1);
         CountDownLatch hourStarted = new CountDownLatch(1);
         CountDownLatch releaseAll = new CountDownLatch(1);
+        CountDownLatch overlappingReturned = new CountDownLatch(3);
         AtomicInteger minuteExecutions = new AtomicInteger(0);
         AtomicInteger hourExecutions = new AtomicInteger(0);
+        AtomicInteger minuteInFlight = new AtomicInteger(0);
+        AtomicInteger minuteMaxInFlight = new AtomicInteger(0);
         Set<String> observedThreadNames = ConcurrentHashMap.newKeySet();
 
         when(lockService.lock(anyString(), any(Date.class), anyString())).thenReturn(true);
@@ -148,13 +151,23 @@ class MeasurementAggregationStreamingIT {
             observedThreadNames.add(Thread.currentThread().getName());
             String granularity = invocation.getArgument(3);
             if (Granularity.GRANULARITY_MINUTE.equals(granularity)) {
-                minuteExecutions.incrementAndGet();
-                minuteStarted.countDown();
+                int current = minuteInFlight.incrementAndGet();
+                minuteMaxInFlight.accumulateAndGet(current, Math::max);
+                try {
+                    int run = minuteExecutions.incrementAndGet();
+                    if (run == 1) {
+                        minuteStarted.countDown();
+                        assertTrue(releaseAll.await(10, TimeUnit.SECONDS));
+                    }
+                    return null;
+                } finally {
+                    minuteInFlight.decrementAndGet();
+                }
             } else if (Granularity.GRANULARITY_HOUR.equals(granularity)) {
                 hourExecutions.incrementAndGet();
                 hourStarted.countDown();
+                assertTrue(releaseAll.await(10, TimeUnit.SECONDS));
             }
-            assertTrue(releaseAll.await(10, TimeUnit.SECONDS));
             return null;
         }).when(measurementService).aggregateMeasurementByGranularity(anyMap(), anyLong(), anyLong(), anyString());
 
@@ -163,10 +176,11 @@ class MeasurementAggregationStreamingIT {
             ctx.registerBean(MongoTemplate.class, () -> mock(MongoTemplate.class));
             ctx.registerBean(MeasureLockService.class, () -> lockService);
             ctx.registerBean(MeasurementServiceV2.class, () -> measurementService);
+            ctx.registerBean(CountDownLatch.class, () -> overlappingReturned);
             ctx.register(AsyncAggregationTestConfig.class);
             ctx.refresh();
 
-            AggregationScheduleV2 schedule = ctx.getBean(AggregationScheduleV2.class);
+            ObservableAggregationSchedule schedule = ctx.getBean(ObservableAggregationSchedule.class);
             ThreadPoolTaskExecutor executor = (ThreadPoolTaskExecutor) ctx.getBean(ScheduleConfig.AGGREGATION_EXECUTOR, Executor.class);
 
             // 触发分钟与小时聚合：应在专用有界线程池并发执行
@@ -175,10 +189,13 @@ class MeasurementAggregationStreamingIT {
             assertTrue(minuteStarted.await(5, TimeUnit.SECONDS), "minute aggregation did not start on async executor");
             assertTrue(hourStarted.await(5, TimeUnit.SECONDS), "hour aggregation did not start concurrently on async executor");
 
-            // 同粒度二次触发应立即被防重入或有界拒绝策略丢弃，不阻塞不新增执行
+            // 确定性等待 3 次同桶重叠触发在运行态期间观察到防重入并返回后，再释放首批任务（消除异步竞态）
+            schedule.markObservingOverlaps();
             schedule.aggregateByGranularityMinute();
             schedule.aggregateByGranularityMinute();
             schedule.aggregateByGranularityHour();
+            assertTrue(overlappingReturned.await(5, TimeUnit.SECONDS),
+                    "overlapping async triggers should deterministically observe running guard before release");
 
             releaseAll.countDown();
             // 等待异步任务清理锁与运行态标记
@@ -187,15 +204,43 @@ class MeasurementAggregationStreamingIT {
                 Thread.sleep(50);
             }
 
-            assertEquals(1, minuteExecutions.get(), "overlapping minute triggers must not execute concurrently");
-            assertEquals(1, hourExecutions.get(), "overlapping hour triggers must not execute concurrently");
-            assertTrue(observedThreadNames.stream().anyMatch(name -> name.contains("AggregationScheduleV2-aggregateByGranularityMinute")),
+            assertEquals(1, minuteMaxInFlight.get(), "overlapping minute triggers must never execute concurrently");
+            assertEquals(1, minuteExecutions.get(), "same-bucket overlapping minute triggers must be deduplicated");
+            assertEquals(1, hourExecutions.get(), "same-bucket overlapping hour triggers must be deduplicated");
+            assertTrue(observedThreadNames.stream().anyMatch(name -> name.endsWith("-aggregateByGranularityMinute")),
                     "unexpected thread names: " + observedThreadNames);
-            assertTrue(observedThreadNames.stream().anyMatch(name -> name.contains("AggregationScheduleV2-aggregateByGranularityHour")),
+            assertTrue(observedThreadNames.stream().anyMatch(name -> name.endsWith("-aggregateByGranularityHour")),
                     "unexpected thread names: " + observedThreadNames);
+            assertEquals("AggregationScheduleV2-", executor.getThreadNamePrefix());
         } finally {
             releaseAll.countDown();
             ctx.close();
+        }
+    }
+
+    static class ObservableAggregationSchedule extends AggregationScheduleV2 {
+        private final CountDownLatch overlappingReturned;
+        private final AtomicBoolean observingOverlaps = new AtomicBoolean(false);
+        private final long fixedNow = 1_700_000_040_000L;
+
+        ObservableAggregationSchedule(CountDownLatch overlappingReturned) {
+            this.overlappingReturned = overlappingReturned;
+        }
+
+        void markObservingOverlaps() {
+            observingOverlaps.set(true);
+        }
+
+        @Override
+        protected void aggregateWithLockAcquire(String granularity, long current) {
+            boolean isOverlapCall = observingOverlaps.get();
+            try {
+                super.aggregateWithLockAcquire(granularity, fixedNow);
+            } finally {
+                if (isOverlapCall) {
+                    overlappingReturned.countDown();
+                }
+            }
         }
     }
 
@@ -208,8 +253,8 @@ class MeasurementAggregationStreamingIT {
         }
 
         @Bean
-        AggregationScheduleV2 aggregationScheduleV2() {
-            return new AggregationScheduleV2();
+        ObservableAggregationSchedule aggregationScheduleV2(CountDownLatch overlappingReturned) {
+            return new ObservableAggregationSchedule(overlappingReturned);
         }
     }
 
