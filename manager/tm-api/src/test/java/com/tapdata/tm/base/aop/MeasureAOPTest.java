@@ -1052,9 +1052,33 @@ public class MeasureAOPTest {
             verify(alarmSettingService, times(1)).findAllAlarmSetting(any(UserDetail.class));
             // 3 个不同任务尽管有 5 条样本，每任务仅解析一次告警规则
             verify(alarmService, times(3)).getAlarmRuleDtos(any(TaskDto.class));
-            // 纯 task 样本自动补只读空 DAG，避免企业版 AlarmService 访问 taskDto.getDag().getNodes() 时 NPE
+            // 纯 task 样本应各自持有独立空 DAG 实例，避免 TaskDto.getDag() 原地写入 taskId/ownerId 时互相污染
             assertTrue(t1.getDag() != null && t1.getDag().getNodes().isEmpty());
             assertTrue(t2.getDag() != null && t2.getDag().getNodes().isEmpty());
+            org.junit.jupiter.api.Assertions.assertNotSame(t1.getDag(), t2.getDag(),
+                    "每个无 DAG 任务必须获得独立空 DAG 实例");
+            assertEquals(t1.getId(), t1.getDag().getTaskId());
+            assertEquals(t2.getId(), t2.getDag().getTaskId());
+            assertEquals(t1.getId(), t1.getDag().getTaskId(), "访问 t2.getDag() 不得覆盖 t1 的 DAG taskId");
+        }
+
+        @Test
+        @DisplayName("样本 tags.taskId 为大写十六进制时，批量查询仍能按原始 key 命中并正常回写指标")
+        void shouldMatchUppercaseHexTaskIdInBatchLoad() {
+            String upperTaskId = taskId1.toUpperCase(Locale.ROOT);
+            TaskDto taskDto = createTask(taskId1);
+            when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(taskDto));
+            when(alarmSettingService.findAllAlarmSetting(any())).thenReturn(Collections.emptyList());
+
+            Map<String, Number> vs = new HashMap<>();
+            vs.put("currentEventTimestamp", 9999L);
+            JoinPoint jp = mock(JoinPoint.class);
+            when(jp.getArgs()).thenReturn(new Object[]{Collections.singletonList(taskSample(upperTaskId, vs))});
+
+            measureAOP.addAgentMeasurement(jp);
+
+            verify(alarmService, times(1)).getAlarmRuleDtos(taskDto);
+            verify(taskService, times(1)).update(any(Query.class), any(Update.class));
         }
 
         @Test

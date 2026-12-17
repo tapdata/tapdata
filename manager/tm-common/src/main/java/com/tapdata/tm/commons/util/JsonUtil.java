@@ -37,7 +37,7 @@ import java.util.TimeZone;
 public class JsonUtil {
 	private static Gson gson = null;
 	private static boolean _pretty = false;
-	private static ObjectMapper objectMapper;
+	private static volatile ObjectMapper objectMapper;
 
 	public JsonUtil() {
 	}
@@ -76,25 +76,29 @@ public class JsonUtil {
 	}
 
 	private static ObjectMapper buildObjectMapper() {
-		if (objectMapper == null) {
-			objectMapper = new ObjectMapper();
-			objectMapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-			objectMapper.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
-			objectMapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
-			if (_pretty) {
-				objectMapper.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
+		ObjectMapper mapper = objectMapper;
+		if (mapper == null) {
+			synchronized (JsonUtil.class) {
+				mapper = objectMapper;
+				if (mapper == null) {
+					mapper = new ObjectMapper();
+					mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+					mapper.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+					mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+					if (_pretty) {
+						mapper.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
+					}
+					SimpleModule simpleModule = new SimpleModule();
+					simpleModule.addDeserializer(TapType.class, new TapTypeDeserializer());
+					simpleModule.addDeserializer(TapPartitionType.class, new TapPartitionTypeDeserializer());
+
+					mapper.registerModule(simpleModule);
+					mapper.registerModule(new JavaTimeModule());
+					objectMapper = mapper;
+				}
 			}
-			SimpleModule simpleModule = new SimpleModule();
-			simpleModule.addDeserializer(TapType.class, new TapTypeDeserializer());
-			simpleModule.addDeserializer(TapPartitionType.class, new TapPartitionTypeDeserializer());
-
-			objectMapper.registerModule(simpleModule);
-			objectMapper.registerModule(new JavaTimeModule());
 		}
-
-
-
-		return objectMapper;
+		return mapper;
 	}
 
 	public static void setPretty(boolean pretty) {
@@ -152,6 +156,11 @@ public class JsonUtil {
 	/** Same as {@link #parseJsonUseJackson(String, Class)}, but lets the caller handle a parse failure instead of logging it. */
 	public static <T> T parseJsonUseJacksonOrThrow(String json, Class<T> clazz) throws JsonProcessingException {
 		return json == null ? null : buildObjectMapper().readValue(json, clazz);
+	}
+
+	/** Binds an already-parsed Jackson tree using JsonUtil's configured ObjectMapper. */
+	public static <T> T treeToValueOrThrow(TreeNode treeNode, Class<T> clazz) throws JsonProcessingException {
+		return treeNode == null ? null : buildObjectMapper().treeToValue(treeNode, clazz);
 	}
 
 	/** Serializes without printing Jackson's exception or the input value. */

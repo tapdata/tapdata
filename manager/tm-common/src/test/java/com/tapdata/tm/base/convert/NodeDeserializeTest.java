@@ -1,6 +1,8 @@
 package com.tapdata.tm.base.convert;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.UnknownNode;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
@@ -180,5 +182,34 @@ class NodeDeserializeTest {
     void shouldRejectNonArrayNodesPayload() {
         Dag parsed = JsonUtil.parseJsonUseJackson("{\"nodes\":\"not-a-node-list\",\"edges\":[]}", Dag.class);
         org.junit.jupiter.api.Assertions.assertNull(parsed);
+    }
+
+    @Test
+    @DisplayName("使用裸 ObjectMapper（默认 FAIL_ON_UNKNOWN_PROPERTIES=true）时仍使用 JsonUtil 配置绑定节点，不误降级为 UnknownNode")
+    void shouldBindRegisteredNodeEvenWithPlainObjectMapperContainingUnknownProperty() throws Exception {
+        ObjectMapper plainMapper = new ObjectMapper();
+        Map<String, Object> tableWithFutureField = new LinkedHashMap<>(tableNode());
+        tableWithFutureField.put("futureExtraProperty", "ignored-by-jsonutil-mapper");
+
+        String json = JsonUtil.toJsonUseJackson(Map.of(
+                "nodes", List.of(tableWithFutureField),
+                "edges", List.of()));
+        Dag dag = plainMapper.readValue(json, Dag.class);
+
+        assertNotNull(dag);
+        assertEquals(1, dag.getNodes().size());
+        TableNode parsedTable = assertInstanceOf(TableNode.class, dag.getNodes().get(0));
+        assertEquals("orders", parsedTable.getTableName());
+        assertEquals("conn-1", parsedTable.getConnectionId());
+    }
+
+    @Test
+    @DisplayName("nodes 包含非对象元素或非文本 type 时显式抛出 MismatchedInputException，不静默丢弃")
+    void shouldRejectMalformedNonObjectOrNonTextTypeNodes() {
+        ObjectMapper mapper = new ObjectMapper();
+        org.junit.jupiter.api.Assertions.assertThrows(MismatchedInputException.class,
+                () -> mapper.readValue("{\"nodes\":[123],\"edges\":[]}", Dag.class));
+        org.junit.jupiter.api.Assertions.assertThrows(MismatchedInputException.class,
+                () -> mapper.readValue("{\"nodes\":[{\"id\":\"n1\",\"type\":456}],\"edges\":[]}", Dag.class));
     }
 }

@@ -99,7 +99,9 @@ public class MeasureAOP {
     }
 
 
-    private static final DAG EMPTY_DAG = DAG.build(new Dag(Collections.emptyList(), Collections.emptyList()));
+    private static DAG newEmptyDag() {
+        return DAG.build(new Dag(Collections.emptyList(), Collections.emptyList()));
+    }
 
     private static final String[] BASE_TASK_FIELDS = {
             "_id", "user_id", "agentId", "name", FIELD_SS_VS_CURR_EVENT_TS,
@@ -280,11 +282,17 @@ public class MeasureAOP {
         if (CollectionUtils.isEmpty(taskIds)) {
             return;
         }
+        Map<String, List<String>> hexToOriginalIds = new HashMap<>(taskIds.size());
         List<ObjectId> objectIds = new ArrayList<>(taskIds.size());
         for (String taskId : taskIds) {
             ObjectId oid = MongoUtils.toObjectId(taskId);
             if (oid != null) {
-                objectIds.add(oid);
+                String hex = oid.toHexString();
+                List<String> originals = hexToOriginalIds.computeIfAbsent(hex, k -> {
+                    objectIds.add(oid);
+                    return new ArrayList<>(1);
+                });
+                originals.add(taskId);
             }
         }
         if (objectIds.isEmpty()) {
@@ -297,9 +305,16 @@ public class MeasureAOP {
             for (TaskDto taskDto : tasks) {
                 if (taskDto != null && taskDto.getId() != null) {
                     if (attachEmptyDagIfAbsent && taskDto.getDag() == null) {
-                        taskDto.setDag(EMPTY_DAG);
+                        taskDto.setDag(newEmptyDag());
                     }
-                    taskDtoMap.put(taskDto.getId().toHexString(), taskDto);
+                    String hex = taskDto.getId().toHexString();
+                    taskDtoMap.put(hex, taskDto);
+                    List<String> originals = hexToOriginalIds.get(hex);
+                    if (originals != null) {
+                        for (String originalId : originals) {
+                            taskDtoMap.put(originalId, taskDto);
+                        }
+                    }
                 }
             }
         }
@@ -311,7 +326,7 @@ public class MeasureAOP {
             return ruleMapCache.get(taskId);
         }
         if (taskDto.getDag() == null) {
-            taskDto.setDag(EMPTY_DAG);
+            taskDto.setDag(newEmptyDag());
         }
         Map<String, List<AlarmRuleDto>> ruleMap = alarmService.getAlarmRuleDtos(taskDto);
         ruleMapCache.put(taskId, ruleMap);

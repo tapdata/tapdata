@@ -128,6 +128,21 @@ class TaskControllerUpdateByWhereTest {
     }
 
     @Test
+    @DisplayName("where._id 为 $oid 包装格式并更新 status 时，addMigration 使用提取后的十六进制 taskId 而非 Map.toString()")
+    void shouldPassHexTaskIdToAddMigrationWhenWhereIdUsesOidWrapper() {
+        TaskDto existing = projectedTask("sync-oid-status");
+        when(taskService.findByTaskId(taskId, "_id", "user_id", "name")).thenReturn(existing);
+
+        String whereJson = "{\"_id\":{\"$oid\":\"" + taskId.toHexString() + "\"}}";
+        String reqBody = "{\"$set\":{\"pingTime\":1},\"status\":\"error\"}";
+
+        controller.updateByWhere(whereJson, reqBody);
+
+        verify(messageService, times(1)).addMigration("sync-oid-status", taskId.toHexString(),
+                MsgTypeEnum.STOPPED_BY_ERROR, Level.ERROR, taskOwner);
+    }
+
+    @Test
     @DisplayName("按 _id 查询任务不存在时保持抛出断言异常")
     void shouldFailWhenTaskNotFound() {
         when(taskService.findByTaskId(taskId, "_id", "user_id", "name")).thenReturn(null);
