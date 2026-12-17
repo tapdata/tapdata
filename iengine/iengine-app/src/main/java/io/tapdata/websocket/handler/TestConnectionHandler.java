@@ -140,11 +140,15 @@ public class TestConnectionHandler implements WebSocketEventHandler {
 			boolean updateSchema = isUpdateSchema(databaseTypeEnum, event, true);
 			boolean everLoadSchema = everLoadSchema(databaseTypeEnum, event, false);
 
-			setQueryAndExtParam(event, connection, editTest, isExternalStorage);
+			Connections originalConnection = connection;
+			connection = setQueryAndExtParam(event, connection, editTest, isExternalStorage);
+			boolean refreshedFromDb = connection != originalConnection;
 
 			// Decode passwords
 			connection.decodeDatabasePassword();
-			resetPasswordOfPlainPassword(connection, event);
+			if (!refreshedFromDb) {
+				resetPasswordOfPlainPassword(connection, event);
+			}
 
 			// PDK connection test
 			if (StringUtils.isBlank(connection.getPdkType()) && isExternalStorage) {
@@ -252,12 +256,13 @@ public class TestConnectionHandler implements WebSocketEventHandler {
 		List<ConnectionValidateResultDetail> validateResultDetails = validateResult.getValidateResultDetails();
 		// Websocket returns test item(s)
 		sendMessage.send(WebSocketEventResult.handleSuccess(WebSocketEventResult.Type.TEST_CONNECTION_RESULT, wrapConnectionResult(connection, validateResult)));
+		boolean connectionInvalid = BaseConnectionValidateResult.CONNECTION_STATUS_INVALID.equalsIgnoreCase(validateResult.getStatus());
 		if (null != connectionIdQuery) {
 			// Update connection test result
 			updatePDKConnectionTestResult(connectionIdQuery, updateSchema, everLoadSchema, validateResult, validateResultDetails, isExternalStorage, connection.getName());
 		}
 
-		if (needLoadField(updateSchema, schema, everLoadSchema) && null != connectionIdQuery) {
+		if (!connectionInvalid && needLoadField(updateSchema, schema, everLoadSchema) && null != connectionIdQuery) {
 			// Load schema field
 			LoadSchemaRunner loadSchemaRunner = new LoadSchemaRunner(connection, clientMongoOperator,
 				null == schema.getTables() ? schema.getTapTableCount() : schema.getTables().size());
@@ -307,7 +312,8 @@ public class TestConnectionHandler implements WebSocketEventHandler {
 		ConnectionUpdateOperation.ResponseBody.NEXT_RETRY.setIfNotNull(update, validateResult.getNextRetry());
 		ConnectionUpdateOperation.ResponseBody.VALIDATE_DETAILS.set(update, validateResultDetails);
 		ConnectionUpdateOperation.STATUS.set(update, validateResult.getStatus());
-		boolean needLoadField = needLoadField(updateSchema, validateResult.getSchema(), everLoadSchema);
+		boolean needLoadField = !BaseConnectionValidateResult.CONNECTION_STATUS_INVALID.equalsIgnoreCase(validateResult.getStatus())
+				&& needLoadField(updateSchema, validateResult.getSchema(), everLoadSchema);
 		ConnectionUpdateOperation.LOAD_SCHEMA_FIELD.set(update, needLoadField);
 		ConnectionUpdateOperation.NAME.set(update, isExternalStorage, name);
 

@@ -275,8 +275,8 @@ public class ConnectionValidator {
 						} finally {
 							PDKInvocationMonitor.invoke(connectionNode, PDKMethod.STOP, connectionNode::connectorStop, "Stop PDK", TAG);
 						}
+						connectionValidateResult.setSchema(new Schema(false, schemaCount.get()));
 					}
-					connectionValidateResult.setSchema(new Schema(false, schemaCount.get()));
 				}
 			} finally {
 				if(connectionNode != null)
