@@ -675,12 +675,8 @@ public class TransformSchemaService {
             if (task.getId() == null) {
                 throw reloadConflict();
             }
-            boolean waited = false;
             while (fileSchemaRefreshStore.savingFileEdit(task)) {
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
-                    throw reloadConflict();
-                }
+                long remaining = FileSchemaRefreshService.remainingReloadTime(deadline);
                 try {
                     Thread.sleep(Math.min(150, remaining));
                 } catch (InterruptedException interrupted) {
@@ -688,17 +684,14 @@ public class TransformSchemaService {
                     throw new FileSchemaRefreshService.RefreshRequestException(
                             HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
                 }
-                waited = true;
             }
             current = taskService.checkExistById(task.getId(), user);
-            if (current == null || !Objects.equals(task.getEditVersion(), current.getEditVersion())
-                    || System.currentTimeMillis() >= deadline || !Boolean.TRUE.equals(current.getTransformed())) {
+            FileSchemaRefreshService.remainingReloadTime(deadline);
+            if (current == null || !Objects.equals(task.getEditVersion(), current.getEditVersion())) {
                 throw reloadConflict();
             }
-            // A save can finish between the failed claim and the first poll.
-            if (!waited && Boolean.TRUE.equals(task.getTransformed())) {
-                throw reloadConflict();
-            }
+            // A failed save may release its claim with transformed=false, even before the first poll.
+            // Retry once against the fresh snapshot. The store still checks the edit, transform and fences.
             sources = fileSourcesById(current.getDag());
             transformId = nextFileTransformId(current, System.currentTimeMillis());
             if (!fileSchemaRefreshStore.beginOrdinaryTransform(current, transformId, new HashSet<>(sources.keySet()))) {

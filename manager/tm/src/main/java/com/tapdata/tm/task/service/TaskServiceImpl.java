@@ -6913,7 +6913,9 @@ public class TaskServiceImpl extends TaskService{
             Set<String> reloadedNodes = isRefreshTaskSchema
                     ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
                     : nodeIdList;
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning, beginTime + timeout);
+            // Connection loading must not consume the budget for the save wait and file discovery.
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning,
+                    System.currentTimeMillis() + timeout);
             return;
         }
 

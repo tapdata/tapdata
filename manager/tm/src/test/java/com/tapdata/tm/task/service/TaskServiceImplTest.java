@@ -6612,6 +6612,34 @@ class TaskServiceImplTest {
         }
 
         @Test
+        void fileReloadGetsFullTimeoutAfterConnectionIsReady() {
+            ObjectId id = new ObjectId();
+            TableNode source = new TableNode();
+            source.setId("file");
+            source.setDatabaseType("csv");
+            source.setConnectionId(id.toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(dag.getNode("file")).thenReturn((Node) source);
+            var connection = new DataSourceConnectionDto();
+            when(dataSourceService.findById(id)).thenReturn(connection);
+            var readyAt = new AtomicReference<Long>();
+            when(dataSourceService.findById(eq(id), any(Field.class)))
+                    .thenReturn(new DataSourceConnectionDto())
+                    .thenAnswer(call -> {
+                        readyAt.set(System.currentTimeMillis());
+                        connection.setSchemaVersion((String) connection.getExtParam().get(DataSourceConnectionDto.FILE_RELOAD_VERSION));
+                        connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+                        return connection;
+                    });
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            taskService.refreshSchemas(taskDto, "file", null, user);
+            var deadline = ArgumentCaptor.forClass(Long.class);
+            verify(transformSchemaService).transformReloadedFileSchema(
+                    same(taskDto), same(user), eq(Set.of("file")), any(Runnable.class), deadline.capture());
+            assertTrue(deadline.getValue() >= readyAt.get() + 30_000);
+        }
+
+        @Test
         void connectionLoadMatchesItsOwnVersionDespiteAgentClockSkew() {
             var first = new TaskServiceImpl.ConnectionLoad("a", 40_000);
             var second = new TaskServiceImpl.ConnectionLoad("b", 40_000);

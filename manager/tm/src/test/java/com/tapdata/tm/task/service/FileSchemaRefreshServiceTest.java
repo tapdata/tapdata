@@ -273,6 +273,62 @@ class FileSchemaRefreshServiceTest {
     }
 
     @Test
+    void missingFileNodeIdRejectsEntireBatchBeforeDispatch() {
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        TableNode valid = new TableNode();
+        valid.setId("source");
+        var sources = new java.util.LinkedHashMap<String, TableNode>();
+        sources.put("source", valid);
+        TableNode missing = new TableNode();
+        missing.setId(null);
+        sources.put(null, missing);
+        doAnswer(call -> { throw new AssertionError("Unexpected dispatch"); }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, Long.MAX_VALUE))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        assertThat(error.getReason()).isEqualTo("FILE_SOURCE_NODE_REQUIRED");
+                    });
+            verifyNoInteractions(execution);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing-engine", "dispatch", "parse"})
+    void reloadMapsEngineFailuresToBadGateway(String failure) {
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        TableNode source = new TableNode();
+        source.setId("source");
+        task.setAgentId("engine-a");
+        doAnswer(call -> {
+            if ("dispatch".equals(failure)) {
+                throw new IllegalStateException("unavailable");
+            }
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            callback.accept("invalid", null);
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class); var json = mockStatic(JsonUtil.class)) {
+            if (!"missing-engine".equals(failure)) {
+                instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            }
+            json.when(() -> JsonUtil.parseJsonUseJacksonOrThrow("invalid", Discovery.class))
+                    .thenThrow(new IllegalArgumentException("invalid model"));
+            assertThatThrownBy(() -> routed.discoverReload(task, Map.of("source", source), user, Long.MAX_VALUE))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+                        assertThat(error.getReason()).isEqualTo("FILE_SCHEMA_LOAD_FAILED");
+                    });
+            if ("parse".equals(failure)) {
+                json.verify(() -> JsonUtil.parseJsonUseJacksonOrThrow("invalid", Discovery.class));
+            }
+        }
+    }
+
+    @Test
     void discoveryRetriesAfterAnotherTransformReleasesTheTask() {
         TableNode source = new TableNode();
         source.setId(operation.getNodeId());

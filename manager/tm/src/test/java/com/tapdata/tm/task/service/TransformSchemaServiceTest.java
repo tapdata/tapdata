@@ -38,6 +38,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.internal.verification.Times;
@@ -118,8 +119,8 @@ class TransformSchemaServiceTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void reloadWaitsForAutosaveButNeverClaimsANewerEdit(boolean changed) {
+    @CsvSource({"false,true,true", "false,false,true", "false,false,false", "true,true,true", "true,false,false"})
+    void reloadWaitsForAutosaveButNeverClaimsANewerEdit(boolean changed, boolean transformed, boolean observedSave) {
         TaskDto task = new TaskDto();
         task.setId(new ObjectId());
         task.setEditVersion("v1");
@@ -127,7 +128,8 @@ class TransformSchemaServiceTest {
         latest.setId(task.getId());
         latest.setEditVersion(changed ? "v2" : "v1");
         latest.setTransformUuid("123");
-        latest.setTransformed(true);
+        latest.setTransformed(transformed);
+        task.setTransformed(true);
         DAG dag = mock(DAG.class);
         TableNode node = new TableNode();
         node.setDatabaseType("csv");
@@ -140,7 +142,7 @@ class TransformSchemaServiceTest {
         var discovery = mock(FileSchemaRefreshService.class);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
         ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshService", discovery);
-        when(store.savingFileEdit(same(task))).thenReturn(true, false);
+        when(store.savingFileEdit(same(task))).thenReturn(observedSave, false);
         when(store.beginOrdinaryTransform(same(latest), anyString(), eq(Set.of("file")))).thenReturn(true);
         when(discovery.discoverReload(same(latest), anyMap(), eq(user), anyLong()))
                 .thenThrow(new IllegalStateException("discovery stopped"));
@@ -236,9 +238,26 @@ class TransformSchemaServiceTest {
         doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), mark, 0);
         var error = Assertions.assertThrows(ResponseStatusException.class,
                 () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), mark, 0));
-        Assertions.assertEquals(HttpStatus.CONFLICT, error.getStatusCode());
+        Assertions.assertEquals(HttpStatus.GATEWAY_TIMEOUT, error.getStatusCode());
+        Assertions.assertEquals("FILE_SCHEMA_LOAD_TIMEOUT", error.getReason());
         verify(store, never()).finishOrdinaryTransform(any(), anyString());
         verifyNoInteractions(mark, taskService);
+    }
+
+    @Test
+    void releasedSaveDoesNotRetryAfterDeadline() {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        task.setEditVersion("v1");
+        var store = mock(FileSchemaRefreshStore.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        Runnable mark = mock(Runnable.class);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), mark, 0);
+        var error = Assertions.assertThrows(ResponseStatusException.class,
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), mark, 0));
+        Assertions.assertEquals(HttpStatus.GATEWAY_TIMEOUT, error.getStatusCode());
+        verifyNoInteractions(mark);
+        verify(store, never()).finishOrdinaryTransform(any(), anyString());
     }
 
     @Test

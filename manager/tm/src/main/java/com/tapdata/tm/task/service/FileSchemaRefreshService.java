@@ -185,27 +185,28 @@ public class FileSchemaRefreshService {
     // Discover the requested sources without publishing any single node independently.
     Map<String, MetadataInstancesDto> discoverReload(TaskDto task, Map<String, TableNode> nodes,
                                                      UserDetail user, long deadline) {
+        if (nodes.values().stream().anyMatch(node -> StringUtils.isBlank(node.getId()))) {
+            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_SOURCE_NODE_REQUIRED");
+        }
         record Pending(String nodeId, CompletableFuture<Object> reply) {}
         Map<String, Pending> replies = new HashMap<>();
         Map<String, MetadataInstancesDto> inputs = new HashMap<>();
-        for (TableNode node : nodes.values()) {
-            if (System.currentTimeMillis() >= deadline) {
-                throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+        try {
+            for (TableNode node : nodes.values()) {
+                remainingReloadTime(deadline);
+                String id = UUID.randomUUID().toString();
+                CompletableFuture<Object> reply = new CompletableFuture<>();
+                replies.put(id, new Pending(node.getId(), reply));
+                dispatch(id, task, node, user, (payload, error) -> {
+                    if (error == null) {
+                        reply.complete(payload);
+                    } else {
+                        reply.completeExceptionally(error);
+                    }
+                });
             }
-            String id = UUID.randomUUID().toString();
-            CompletableFuture<Object> reply = new CompletableFuture<>();
-            replies.put(id, new Pending(node.getId(), reply));
-            dispatch(id, task, node, user, (payload, error) -> {
-                if (error == null) {
-                    reply.complete(payload);
-                } else {
-                    reply.completeExceptionally(error);
-                }
-            });
-        }
-        for (var entry : replies.entrySet()) {
-            try {
-                Object payload = entry.getValue().reply().get(deadline - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+            for (var entry : replies.entrySet()) {
+                Object payload = entry.getValue().reply().get(remainingReloadTime(deadline), TimeUnit.MILLISECONDS);
                 Discovery response = payload instanceof String json
                         ? JsonUtil.parseJsonUseJacksonOrThrow(json, Discovery.class) : null;
                 if (response == null || !entry.getKey().equals(response.operationId())
@@ -218,16 +219,29 @@ public class FileSchemaRefreshService {
                 TableNode node = nodes.get(response.nodeId());
                 bindModel(response.model(), task, node);
                 inputs.put(node.getId(), response.model());
-            } catch (TimeoutException timeout) {
-                throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
-            } catch (JsonProcessingException | ExecutionException failure) {
-                throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
             }
+            return inputs;
+        } catch (RefreshRequestException error) {
+            throw error;
+        } catch (TimeoutException timeout) {
+            throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+        } catch (JsonProcessingException | ExecutionException | RuntimeException failure) {
+            throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+        } finally {
+            // A late engine callback cannot contribute to a failed batch.
+            replies.values().forEach(pending -> pending.reply().cancel(false));
         }
-        return inputs;
+    }
+
+    static long remainingReloadTime(long deadline) {
+        long remaining = deadline - System.currentTimeMillis();
+        if (remaining <= 0) {
+            throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+        }
+        return remaining;
     }
 
     private static void bindModel(MetadataInstancesDto model, TaskDto task, TableNode node) {
