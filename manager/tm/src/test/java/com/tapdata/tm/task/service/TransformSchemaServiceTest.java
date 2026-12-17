@@ -29,6 +29,7 @@ import com.tapdata.tm.messagequeue.service.MessageQueueService;
 import com.tapdata.tm.metadataInstancesCompare.service.MetadataInstancesCompareService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.transform.service.MetadataTransformerService;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.utils.GZIPUtil;
 import com.tapdata.tm.worker.entity.Worker;
 import com.tapdata.tm.worker.service.WorkerService;
@@ -147,15 +148,19 @@ class TransformSchemaServiceTest {
         when(discovery.discoverReload(same(latest), anyMap(), eq(user), anyLong()))
                 .thenThrow(new IllegalStateException("discovery stopped"));
         Runnable mark = mock(Runnable.class);
-        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("file"), mark, Long.MAX_VALUE);
+        long started = System.currentTimeMillis();
+        long deadline = started + 5_000;
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("file"), mark, deadline);
         RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
-                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of("file"), mark, Long.MAX_VALUE));
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of("file"), mark, deadline));
         if (changed) {
             Assertions.assertEquals(HttpStatus.CONFLICT, ((ResponseStatusException) failure).getStatusCode());
             verifyNoInteractions(discovery);
             verify(store, never()).beginOrdinaryTransform(same(latest), anyString(), anySet());
         } else {
             Assertions.assertEquals("discovery stopped", failure.getMessage());
+            verify(discovery).discoverReload(same(latest), anyMap(), eq(user),
+                    longThat(discoveryDeadline -> discoveryDeadline >= started + 30_000));
             verify(store).finishOrdinaryTransform(eq(task.getId()), anyString());
         }
         verifyNoInteractions(mark);
@@ -256,8 +261,31 @@ class TransformSchemaServiceTest {
         var error = Assertions.assertThrows(ResponseStatusException.class,
                 () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), mark, 0));
         Assertions.assertEquals(HttpStatus.GATEWAY_TIMEOUT, error.getStatusCode());
-        verifyNoInteractions(mark);
+        verifyNoInteractions(mark, taskService);
         verify(store, never()).finishOrdinaryTransform(any(), anyString());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Task.NotFound", "Permission.Denied"})
+    void deletedTaskAfterSaveIsAConflictButOtherErrorsPropagate(String code) {
+        TaskDto task = new TaskDto();
+        task.setId(new ObjectId());
+        var store = mock(FileSchemaRefreshStore.class);
+        ReflectionTestUtils.setField(transformSchemaService, "fileSchemaRefreshStore", store);
+        var cause = new BizException(code);
+        when(taskService.checkExistById(task.getId(), user)).thenThrow(cause);
+        Runnable mark = mock(Runnable.class);
+        doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of(), mark, Long.MAX_VALUE);
+        var failure = Assertions.assertThrows(RuntimeException.class,
+                () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of(), mark, Long.MAX_VALUE));
+        if (TaskServiceImpl.TASK_NOT_FOUND.equals(code)) {
+            var conflict = Assertions.assertInstanceOf(ResponseStatusException.class, failure);
+            Assertions.assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+            Assertions.assertEquals("FILE_SCHEMA_RELOAD_CONFLICT", conflict.getReason());
+        } else {
+            Assertions.assertSame(cause, failure);
+        }
+        verifyNoInteractions(mark);
     }
 
     @Test

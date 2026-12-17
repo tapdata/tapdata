@@ -28,17 +28,18 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.BiConsumer;
 import java.util.concurrent.RejectedExecutionException;
 
@@ -96,9 +97,7 @@ public class FileSchemaRefreshService {
             throw new RefreshRequestException(HttpStatus.CONFLICT, "TASK_VERSION_CHANGED");
         }
         TableNode node = checkedNode(task, nodeId);
-        if (StringUtils.isBlank(node.getTableName()) || StringUtils.isBlank(node.getConnectionId())) {
-            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_MODEL_NOT_CONFIGURED");
-        }
+        validateFileNode(node);
 
         Operation operation = new Operation();
         operation.setId(id);
@@ -181,59 +180,92 @@ public class FileSchemaRefreshService {
         });
     }
 
-    // A connection may not expose a physical table for a node-specific file path/header.
-    // Discover the requested sources without publishing any single node independently.
-    Map<String, MetadataInstancesDto> discoverReload(TaskDto task, Map<String, TableNode> nodes,
-                                                     UserDetail user, long deadline) {
-        if (nodes.values().stream().anyMatch(node -> StringUtils.isBlank(node.getId()))) {
+    static void validateFileNode(TableNode node) {
+        if (node == null || StringUtils.isBlank(node.getId())) {
             throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_SOURCE_NODE_REQUIRED");
         }
-        record Pending(String nodeId, CompletableFuture<Object> reply) {}
-        Map<String, Pending> replies = new HashMap<>();
+        if (StringUtils.isBlank(node.getTableName()) || StringUtils.isBlank(node.getConnectionId())) {
+            throw new RefreshRequestException(HttpStatus.BAD_REQUEST, "FILE_MODEL_NOT_CONFIGURED");
+        }
+    }
+
+    // EngineMessageExecutionService has no remote cancellation. Limit abandoned work on failure.
+    private static final int MAX_IN_FLIGHT = 2;
+    public static final int RELOAD_PHASE_TIMEOUT_MS = 30_000;
+
+    private record Pending(String id, TableNode node, CompletableFuture<Object> reply) {}
+
+    // Collect in completion order so a stalled node cannot hide another node's failure.
+    Map<String, MetadataInstancesDto> discoverReload(TaskDto task, Map<String, TableNode> nodes,
+                                                     UserDetail user, long deadline) {
+        nodes.values().forEach(FileSchemaRefreshService::validateFileNode);
+        var remaining = nodes.values().iterator();
+        var completed = new ArrayBlockingQueue<Pending>(MAX_IN_FLIGHT);
+        Map<String, CompletableFuture<Object>> active = new HashMap<>();
         Map<String, MetadataInstancesDto> inputs = new HashMap<>();
+        String nodeId = null;
         try {
-            for (TableNode node : nodes.values()) {
-                remainingReloadTime(deadline);
-                String id = UUID.randomUUID().toString();
-                CompletableFuture<Object> reply = new CompletableFuture<>();
-                replies.put(id, new Pending(node.getId(), reply));
-                dispatch(id, task, node, user, (payload, error) -> {
-                    if (error == null) {
-                        reply.complete(payload);
-                    } else {
-                        reply.completeExceptionally(error);
-                    }
-                });
-            }
-            for (var entry : replies.entrySet()) {
-                Object payload = entry.getValue().reply().get(remainingReloadTime(deadline), TimeUnit.MILLISECONDS);
-                Discovery response = payload instanceof String json
-                        ? JsonUtil.parseJsonUseJacksonOrThrow(json, Discovery.class) : null;
-                if (response == null || !entry.getKey().equals(response.operationId())
-                        || !task.getId().toHexString().equals(response.taskId())
-                        || !entry.getValue().nodeId().equals(response.nodeId())
-                        || response.model() == null || response.model().getFields() == null
-                        || response.model().getFields().isEmpty()) {
-                    throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+            while (remaining.hasNext() || !active.isEmpty()) {
+                long wait = remainingReloadTime(deadline);
+                Pending ready = completed.poll();
+                if (ready == null && remaining.hasNext() && active.size() < MAX_IN_FLIGHT) {
+                    TableNode node = remaining.next();
+                    nodeId = node.getId();
+                    var pending = new Pending(UUID.randomUUID().toString(), node, new CompletableFuture<>());
+                    active.put(pending.id(), pending.reply());
+                    pending.reply().whenComplete((value, error) -> completed.add(pending));
+                    dispatch(pending.id(), task, node, user, (payload, error) -> {
+                        if (error == null) {
+                            pending.reply().complete(payload);
+                        } else {
+                            pending.reply().completeExceptionally(error);
+                        }
+                    });
+                    continue;
                 }
-                TableNode node = nodes.get(response.nodeId());
-                bindModel(response.model(), task, node);
-                inputs.put(node.getId(), response.model());
+                if (ready == null) {
+                    ready = completed.poll(wait, TimeUnit.MILLISECONDS);
+                    if (ready == null) {
+                        throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+                    }
+                }
+                active.remove(ready.id());
+                nodeId = ready.node().getId();
+                inputs.put(nodeId, readReloadModel(task, ready));
             }
             return inputs;
         } catch (RefreshRequestException error) {
             throw error;
-        } catch (TimeoutException timeout) {
-            throw new RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
         } catch (JsonProcessingException | ExecutionException | RuntimeException failure) {
+            // Engine and parser messages may include file contents or connection parameters.
+            Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+            log.warn("File model reload failed for task {} node {} ({}): {}", task.getId(), nodeId,
+                    cause.getClass().getName(), Arrays.toString(cause.getStackTrace()));
             throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
         } finally {
-            // A late engine callback cannot contribute to a failed batch.
-            replies.values().forEach(pending -> pending.reply().cancel(false));
+            active.values().forEach(reply -> reply.cancel(false));
         }
+    }
+
+    private static MetadataInstancesDto readReloadModel(TaskDto task, Pending ready)
+            throws InterruptedException, ExecutionException, JsonProcessingException {
+        Object payload = ready.reply().get();
+        Discovery response = payload instanceof String json
+                ? JsonUtil.parseJsonUseJacksonOrThrow(json, Discovery.class) : null;
+        if (response == null || !ready.id().equals(response.operationId())
+                || !task.getId().toHexString().equals(response.taskId())
+                || !ready.node().getId().equals(response.nodeId())
+                || response.model() == null || response.model().getFields() == null
+                || response.model().getFields().isEmpty()) {
+            log.warn("Invalid file model response for task {} node {} operation {}",
+                    task.getId(), ready.node().getId(), ready.id());
+            throw new RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+        }
+        bindModel(response.model(), task, ready.node());
+        return response.model();
     }
 
     static long remainingReloadTime(long deadline) {

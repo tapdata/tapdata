@@ -6844,7 +6844,7 @@ public class TaskServiceImpl extends TaskService{
 
         String taskId = taskDto.getId().toHexString();
         boolean isRefreshTaskSchema = false;
-        int timeout = 30 * 1000;
+        int timeout = FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS;
         long beginTime = System.currentTimeMillis();
         Set<String> connIdList = new LinkedHashSet<>();
         Set<String> nodeIdList = new LinkedHashSet<>();
@@ -6879,6 +6879,14 @@ public class TaskServiceImpl extends TaskService{
                 }
             });
         }
+        if (hasFileSource) {
+            for (Node<?> node : taskDto.getDag().getSourceNodes()) {
+                if (node instanceof TableNode table && TransformSchemaService.fileSource(table)
+                        && (isRefreshTaskSchema || nodeIdList.contains(table.getId()))) {
+                    FileSchemaRefreshService.validateFileNode(table);
+                }
+            }
+        }
         if (connIdList.isEmpty()) return; // 没有连接不刷新模型
 
         // 刷新连接模型
@@ -6912,7 +6920,7 @@ public class TaskServiceImpl extends TaskService{
             Set<String> reloadedNodes = isRefreshTaskSchema
                     ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
                     : nodeIdList;
-            // Connection loading must not consume the budget for the save wait and file discovery.
+            // Start the save wait only after all connections are ready.
             transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning,
                     System.currentTimeMillis() + timeout);
             return;

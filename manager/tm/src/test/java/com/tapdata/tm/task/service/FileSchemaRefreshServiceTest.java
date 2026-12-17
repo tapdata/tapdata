@@ -27,6 +27,7 @@ import org.springframework.http.HttpStatus;
 
 import java.util.Collections;
 import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -272,13 +273,112 @@ class FileSchemaRefreshServiceTest {
         verifyNoInteractions(store, transforms);
     }
 
+    private static TableNode configuredFile(String id) {
+        TableNode node = new TableNode();
+        node.setId(id);
+        node.setTableName("orders");
+        node.setConnectionId(new ObjectId().toHexString());
+        node.setDatabaseType("csv");
+        return node;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"table", "connection"})
+    void draftNodeRejectsWholeBatchBeforeAnyDispatch(String missing) {
+        var sources = new LinkedHashMap<String, TableNode>();
+        sources.put("valid", configuredFile("valid"));
+        TableNode draft = configuredFile("draft");
+        if ("table".equals(missing)) {
+            draft.setTableName("  ");
+        } else {
+            draft.setConnectionId(null);
+        }
+        sources.put("draft", draft);
+        var engine = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(engine);
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, System.currentTimeMillis() + 500))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        assertThat(error.getReason()).isEqualTo("FILE_MODEL_NOT_CONFIGURED");
+                    });
+            verifyNoInteractions(engine);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"immediate", "wrong-node", "engine-error", "timeout"})
+    void reloadStopsSubmittingAndDoesNotWaitBehindAHungNode(String scenario) {
+        var sources = new LinkedHashMap<String, TableNode>();
+        for (int i = 0; i < 10; i++) {
+            sources.put("n" + i, configuredFile("n" + i));
+        }
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        doAnswer(call -> {
+            ServiceCaller request = call.getArgument(0);
+            Object[] args = request.getArgs();
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            if ("immediate".equals(scenario) || ("engine-error".equals(scenario) && "n1".equals(args[2]))) {
+                callback.accept(null, new IllegalStateException("engine failed"));
+            } else if ("wrong-node".equals(scenario) && "n1".equals(args[2])) {
+                callback.accept(JsonUtil.toJsonUseJackson(new Discovery((String) args[0],
+                        task.getId().toHexString(), "wrong-id", new MetadataInstancesDto())), null);
+            }
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            boolean timeout = "timeout".equals(scenario);
+            long deadline = System.currentTimeMillis() + (timeout ? 300 : 1000);
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, deadline))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error ->
+                            assertThat(error.getStatusCode()).isEqualTo(timeout ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY));
+            verify(execution, times("immediate".equals(scenario) ? 1 : 2)).call(any(), any());
+        }
+    }
+
+    @Test
+    void reloadCollectsOutOfOrderResponsesAndIgnoresDuplicateCallbacks() {
+        var sources = new LinkedHashMap<String, TableNode>();
+        for (String id : List.of("first", "second", "third")) {
+            sources.put(id, configuredFile(id));
+        }
+        var engine = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        var delayed = new ArrayDeque<Runnable>();
+        doAnswer(call -> {
+            Object[] args = call.<ServiceCaller>getArgument(0).getArgs();
+            var model = new MetadataInstancesDto();
+            model.setFields(List.of(new Field()));
+            var reply = JsonUtil.toJsonUseJackson(new Discovery((String) args[0], task.getId().toHexString(), (String) args[2], model));
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            if ("first".equals(args[2])) {
+                delayed.add(() -> callback.accept(reply, null));
+            } else {
+                callback.accept(reply, null);
+                callback.accept(null, new IllegalStateException("duplicate"));
+                if ("third".equals(args[2])) {
+                    delayed.remove().run();
+                }
+            }
+            return null;
+        }).when(engine).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(engine);
+            assertThat(routed.discoverReload(task, sources, user, System.currentTimeMillis() + 2000))
+                    .containsOnlyKeys("first", "second", "third");
+            verify(engine, times(3)).call(any(), any());
+        }
+    }
+
     @Test
     void missingFileNodeIdRejectsEntireBatchBeforeDispatch() {
         var execution = mock(EngineMessageExecutionService.class);
         var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
-        TableNode valid = new TableNode();
-        valid.setId("source");
-        var sources = new java.util.LinkedHashMap<String, TableNode>();
+        TableNode valid = configuredFile("source");
+        var sources = new LinkedHashMap<String, TableNode>();
         sources.put("source", valid);
         TableNode missing = new TableNode();
         missing.setId(null);
@@ -300,8 +400,7 @@ class FileSchemaRefreshServiceTest {
     void reloadMapsEngineFailuresToBadGateway(String failure) {
         var execution = mock(EngineMessageExecutionService.class);
         var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
-        TableNode source = new TableNode();
-        source.setId("source");
+        TableNode source = configuredFile("source");
         task.setAgentId("engine-a");
         doAnswer(call -> {
             if ("dispatch".equals(failure)) {

@@ -4,6 +4,7 @@ import com.alibaba.fastjson.JSON;
 import com.google.common.collect.Lists;
 import com.tapdata.manager.common.utils.StringUtils;
 import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.*;
 import com.tapdata.tm.commons.dag.logCollector.LogCollectorNode;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
@@ -670,26 +671,7 @@ public class TransformSchemaService {
         Map<String, TableNode> sources = fileSourcesById(task.getDag());
         String transformId = nextFileTransformId(task, System.currentTimeMillis());
         if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId, new HashSet<>(sources.keySet()))) {
-            // Poll a projected existence query, never a transaction or the full DAG. Only an
-            // autosave of this edit may be followed; do not take over an active node refresh.
-            if (task.getId() == null) {
-                throw reloadConflict();
-            }
-            while (fileSchemaRefreshStore.savingFileEdit(task)) {
-                long remaining = FileSchemaRefreshService.remainingReloadTime(deadline);
-                try {
-                    Thread.sleep(Math.min(150, remaining));
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new FileSchemaRefreshService.RefreshRequestException(
-                            HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
-                }
-            }
-            current = taskService.checkExistById(task.getId(), user);
-            FileSchemaRefreshService.remainingReloadTime(deadline);
-            if (current == null || !Objects.equals(task.getEditVersion(), current.getEditVersion())) {
-                throw reloadConflict();
-            }
+            current = awaitSavedEdit(task, user, deadline);
             // A failed save may release its claim with transformed=false, even before the first poll.
             // Retry once against the fresh snapshot. The store still checks the edit, transform and fences.
             sources = fileSourcesById(current.getDag());
@@ -701,7 +683,8 @@ public class TransformSchemaService {
         try {
             sources.keySet().retainAll(reloadedNodes);
             Map<String, MetadataInstancesDto> inputs = sources.isEmpty() ? Map.of()
-                    : fileSchemaRefreshService.discoverReload(current, sources, user, deadline);
+                    : fileSchemaRefreshService.discoverReload(current, sources, user,
+                            System.currentTimeMillis() + FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS);
             TransformerWsMessageDto parameters = getTransformParam(current, user, null, false, null, false,
                     new HashMap<>(), current.getDag(), reloadedNodes);
             if (!inputs.isEmpty()) {
@@ -714,6 +697,45 @@ public class TransformSchemaService {
             fileSchemaRefreshStore.finishOrdinaryTransform(task.getId(), transformId);
             throw error;
         }
+    }
+
+    private TaskDto awaitSavedEdit(TaskDto task, UserDetail user, long deadline) {
+        if (task.getId() == null) {
+            throw reloadConflict();
+        }
+        long delay = 150;
+        // Only poll the projected claim. Back off on long saves and load the full DAG once.
+        while (true) {
+            FileSchemaRefreshService.remainingReloadTime(deadline);
+            boolean saving = fileSchemaRefreshStore.savingFileEdit(task);
+            long remaining = FileSchemaRefreshService.remainingReloadTime(deadline);
+            if (!saving) {
+                break;
+            }
+            try {
+                Thread.sleep(Math.min(delay, remaining));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new FileSchemaRefreshService.RefreshRequestException(
+                        HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+            }
+            delay = Math.min(delay * 2, 1_000);
+        }
+        TaskDto current;
+        try {
+            current = taskService.checkExistById(task.getId(), user);
+        } catch (BizException error) {
+            if (!TaskServiceImpl.TASK_NOT_FOUND.equals(error.getErrorCode())) {
+                throw error;
+            }
+            FileSchemaRefreshService.remainingReloadTime(deadline);
+            throw reloadConflict();
+        }
+        FileSchemaRefreshService.remainingReloadTime(deadline);
+        if (!Objects.equals(task.getEditVersion(), current.getEditVersion())) {
+            throw reloadConflict();
+        }
+        return current;
     }
 
     private static FileSchemaRefreshService.RefreshRequestException reloadConflict() {

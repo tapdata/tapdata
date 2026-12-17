@@ -63,6 +63,9 @@ import com.tapdata.tm.worker.service.WorkerService;
 import com.tapdata.tm.group.service.GroupInfoService;
 import io.github.openlg.graphlib.Graph;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -74,6 +77,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.core.task.AsyncTaskExecutor;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.context.request.async.WebAsyncTask;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -107,6 +114,8 @@ import java.util.stream.Stream;
 public class TaskController extends BaseController {
     private TaskService taskService;
     private FileSchemaRefreshService fileSchemaRefreshService;
+    @Setter(onMethod_ = @Autowired, onParam_ = @Qualifier("FileSchemaReloadExecutor"))
+    private AsyncTaskExecutor fileSchemaReloadExecutor;
     private MessageService messageService;
     private TransformSchemaAsyncService transformSchemaAsyncService;
     private TransformSchemaService transformSchemaService;
@@ -1792,9 +1801,10 @@ public class TaskController extends BaseController {
                 .body(success(fileSchemaRefreshService.publishedModel(task, nodeId, operationId)));
     }
 
-    @Operation(summary = "Refresh task schemas")
+    @Operation(summary = "Refresh task schemas", responses = @ApiResponse(responseCode = "200",
+            content = @Content(schema = @Schema(implementation = ResponseMessage.class))))
     @PutMapping("/{id}/re-schemas")
-    public ResponseMessage<Object> refreshSchemas(HttpServletRequest request
+    public Object refreshSchemas(HttpServletRequest request
         , @PathVariable String id
         , @ApiParam(name = "nodeIds", value = "Refresh the specified node schemas when present, split multiple using ','"
     ) @RequestParam(required = false) String nodeIds
@@ -1806,8 +1816,23 @@ public class TaskController extends BaseController {
             () -> taskService.findById(objectId, new Field())
         );
 
-        taskService.refreshSchemas(resultTask, nodeIds, keys, user);
-        return success();
+        if (!TransformSchemaService.hasFileSource(resultTask.getDag())) {
+            taskService.refreshSchemas(resultTask, nodeIds, keys, user);
+            return success();
+        }
+
+        // Complete authorization on the servlet thread, then run the three bounded waits separately.
+        long timeout = 3L * FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS + 5_000;
+        ResponseMessage<Object> response = success();
+        var reload = new WebAsyncTask<>(timeout, fileSchemaReloadExecutor, () -> {
+            taskService.refreshSchemas(resultTask, nodeIds, keys, user);
+            return response;
+        });
+        reload.onTimeout(() -> {
+            throw new FileSchemaRefreshService.RefreshRequestException(
+                    HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+        });
+        return reload;
     }
 
     @Operation(summary = "Refresh task memory and cpu usage(for engine, @see io.tapdata.flow.engine.V2.schedule.CpuMemoryScheduler#reportOnce)")

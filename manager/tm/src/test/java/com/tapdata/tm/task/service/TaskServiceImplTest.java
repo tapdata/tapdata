@@ -6611,12 +6611,30 @@ class TaskServiceImplTest {
             verifyNoInteractions(metadataInstancesService, transformSchemaService);
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = {"table", "connection"})
+        void rejectUnconfiguredFileBeforeLoadingConnections(String missing) {
+            var node = new TableNode();
+            node.setDatabaseType("excel");
+            node.setId("file");
+            node.setTableName("table".equals(missing) ? null : "sheet");
+            node.setConnectionId("connection".equals(missing) ? "  " : new ObjectId().toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(node));
+            when(dag.getNodes()).thenReturn(List.of(node));
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, null, null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, null, null, user));
+            assertEquals("FILE_MODEL_NOT_CONFIGURED", error.getReason());
+            verifyNoInteractions(dataSourceService, transformSchemaService);
+        }
+
         @Test
         void fileReloadGetsFullTimeoutAfterConnectionIsReady() {
             ObjectId id = new ObjectId();
             TableNode source = new TableNode();
             source.setId("file");
             source.setDatabaseType("csv");
+            source.setTableName("orders");
             source.setConnectionId(id.toHexString());
             when(dag.getSourceNodes()).thenReturn(List.of(source));
             when(dag.getNode("file")).thenReturn((Node) source);
