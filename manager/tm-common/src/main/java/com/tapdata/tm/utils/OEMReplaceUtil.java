@@ -27,7 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
  **/
 public class OEMReplaceUtil {
     private static final String path = "oem/";
-    private static final ConcurrentHashMap<String, Optional<Map<String, Object>>> OEM_CONFIG_MAP_CACHE = new ConcurrentHashMap<>();
+    private static final Map<String, Object> MISSING_CONFIG_SENTINEL = Collections.unmodifiableMap(new LinkedHashMap<>());
+    private static final ConcurrentHashMap<String, Map<String, Object>> OEM_CONFIG_MAP_CACHE = new ConcurrentHashMap<>();
     private static final Set<String> MISSING_CONFIG_PATHS = ConcurrentHashMap.newKeySet();
 
     static void clearCacheForTest() {
@@ -107,14 +108,14 @@ public class OEMReplaceUtil {
         assertFileName(fileName);
         String configPath = getOEMConfigPath(fileName);
         if (null == configPath) return null;
-        Optional<Map<String, Object>> cached = OEM_CONFIG_MAP_CACHE.get(configPath);
+        Map<String, Object> cached = OEM_CONFIG_MAP_CACHE.get(configPath);
         if (cached != null) {
-            return cached.orElse(null);
+            return cached == MISSING_CONFIG_SENTINEL ? null : cached;
         }
         try (InputStream inputStream = getOEMConfigFileAsInputStream(fileName)) {
             if (null == inputStream) {
                 if (MISSING_CONFIG_PATHS.contains(configPath)) {
-                    OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, Optional.empty());
+                    OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, MISSING_CONFIG_SENTINEL);
                 }
                 return null;
             }
@@ -123,13 +124,16 @@ public class OEMReplaceUtil {
                 return null;
             }
             Map<String, Object> unmodifiable = Collections.unmodifiableMap(parsed);
-            Optional<Map<String, Object>> existing = OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, Optional.of(unmodifiable));
-            return (existing != null ? existing.orElse(unmodifiable) : unmodifiable);
+            Map<String, Object> existing = OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, unmodifiable);
+            if (existing != null) {
+                return existing == MISSING_CONFIG_SENTINEL ? null : existing;
+            }
+            return unmodifiable;
         } catch (FileNotFoundException e) {
             if (MISSING_CONFIG_PATHS.add(configPath)) {
                 TapLogger.warn("APPLICATION-REPLACE", "APPLICATION name is {} in evn, but file not found in path {}", oemType(), configPath);
             }
-            OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, Optional.empty());
+            OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, MISSING_CONFIG_SENTINEL);
             return null;
         } catch (IOException e) {
             TapLogger.warn("APPLICATION-REPLACE", "Failed to load OEM config map from {}: {}", configPath, e.getMessage());

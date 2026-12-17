@@ -32,12 +32,13 @@ import java.lang.reflect.Type;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 public class JsonUtil {
 	private static Gson gson = null;
 	private static boolean _pretty = false;
-	private static volatile ObjectMapper objectMapper;
+	private static final AtomicReference<ObjectMapper> OBJECT_MAPPER = new AtomicReference<>();
 
 	public JsonUtil() {
 	}
@@ -76,28 +77,31 @@ public class JsonUtil {
 	}
 
 	private static ObjectMapper buildObjectMapper() {
-		ObjectMapper mapper = objectMapper;
-		if (mapper == null) {
-			synchronized (JsonUtil.class) {
-				mapper = objectMapper;
-				if (mapper == null) {
-					mapper = new ObjectMapper();
-					mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-					mapper.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
-					mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
-					if (_pretty) {
-						mapper.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
-					}
-					SimpleModule simpleModule = new SimpleModule();
-					simpleModule.addDeserializer(TapType.class, new TapTypeDeserializer());
-					simpleModule.addDeserializer(TapPartitionType.class, new TapPartitionTypeDeserializer());
-
-					mapper.registerModule(simpleModule);
-					mapper.registerModule(new JavaTimeModule());
-					objectMapper = mapper;
-				}
-			}
+		ObjectMapper mapper = OBJECT_MAPPER.get();
+		if (mapper != null) {
+			return mapper;
 		}
+		ObjectMapper created = createObjectMapper();
+		if (OBJECT_MAPPER.compareAndSet(null, created)) {
+			return created;
+		}
+		return OBJECT_MAPPER.get();
+	}
+
+	private static ObjectMapper createObjectMapper() {
+		ObjectMapper mapper = new ObjectMapper();
+		mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+		mapper.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+		mapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+		if (_pretty) {
+			mapper.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
+		}
+		SimpleModule simpleModule = new SimpleModule();
+		simpleModule.addDeserializer(TapType.class, new TapTypeDeserializer());
+		simpleModule.addDeserializer(TapPartitionType.class, new TapPartitionTypeDeserializer());
+
+		mapper.registerModule(simpleModule);
+		mapper.registerModule(new JavaTimeModule());
 		return mapper;
 	}
 
