@@ -10,6 +10,9 @@ import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.mongo.HttpClientMongoOperator;
 import com.tapdata.validator.ConnectionValidateResult;
 import com.tapdata.validator.ConnectionValidateResultDetail;
+import com.tapdata.validator.ConnectionValidator;
+import io.tapdata.Runnable.LoadSchemaRunner;
+import io.tapdata.entity.BaseConnectionValidateResult;
 import io.tapdata.exception.ConnectionException;
 import io.tapdata.exception.TmUnavailableException;
 import io.tapdata.pdk.apis.entity.ConnectionOptions;
@@ -24,6 +27,8 @@ import org.bson.Document;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -404,6 +409,130 @@ class TestConnectionHandlerTest {
 				verify(spyHandler, times(1)).handleNoPdkTestConnection(any(), any());
 			}
 		}
+
+		@Test
+		void testHandleSyncUsesLatestConnectionFromDbWhenNotEditTest() throws Exception {
+			String connectionId = "conn-123";
+			ConnectionUpdateOperation.ID.set(eventData, connectionId);
+			ConnectionUpdateOperation.NAME.set(eventData, connName);
+			ConnectionUpdateOperation.PDK_HASH.set(eventData, pdkHash);
+			ConnectionUpdateOperation.DATABASE_TYPE.set(eventData, DatabaseTypeEnum.ORACLE.getType());
+			ConnectionUpdateOperation.PDK_TYPE.set(eventData, "pdk");
+			ConnectionUpdateOperation.EDIT_TEST.set(eventData, false);
+			ConnectionUpdateOperation.PLAIN_PASSWORD.set(eventData, "stale-plain-password");
+			eventData.put("config", new HashMap<>(Map.of("password", "stale-old-password")));
+
+			Connections latestFromDb = new Connections();
+			latestFromDb.setId(connectionId);
+			latestFromDb.setName(connName);
+			latestFromDb.setDatabase_type(DatabaseTypeEnum.ORACLE.getType());
+			latestFromDb.setPdkType("pdk");
+			latestFromDb.setPdkHash(pdkHash);
+			latestFromDb.setConfig(new HashMap<>(Map.of("password", "fresh-new-password")));
+
+			when(clientMongoOperator.findOne(any(Query.class), eq(ConnectorConstant.CONNECTION_COLLECTION), eq(Connections.class)))
+					.thenReturn(latestFromDb);
+
+			try (MockedStatic<ConnectionUtil> connectionUtilMockedStatic = mockStatic(ConnectionUtil.class)) {
+				DatabaseTypeEnum.DatabaseType databaseType = mock(DatabaseTypeEnum.DatabaseType.class);
+				connectionUtilMockedStatic.when(() -> ConnectionUtil.getDatabaseType(clientMongoOperator, pdkHash)).thenReturn(databaseType);
+				doNothing().when(spyHandler).downloadPdkFile(any());
+				doNothing().when(spyHandler).testPdkConnection(any(), any(), any(), any(), anyBoolean(), anyBoolean(), anyBoolean());
+
+				Connections staleConnection = spyHandler.parseConnection(eventData);
+				spyHandler.handleSync(eventData, mockSendMessage, staleConnection);
+				assertNull(errorEx.get());
+
+				ArgumentCaptor<Connections> connCaptor = ArgumentCaptor.forClass(Connections.class);
+				verify(spyHandler, times(1)).testPdkConnection(eq(mockSendMessage), connCaptor.capture(), eq(databaseType),
+						any(Query.class), eq(true), eq(false), eq(false));
+				Connections actual = connCaptor.getValue();
+				assertSame(latestFromDb, actual);
+				assertEquals("fresh-new-password", actual.getConfig().get("password"));
+				assertNull(actual.getDatabase_password());
+			}
+		}
+
+		@Test
+		void testHandleSyncKeepsSubmittedConnectionWhenEditTestTrue() throws Exception {
+			String connectionId = "conn-123";
+			ConnectionUpdateOperation.ID.set(eventData, connectionId);
+			ConnectionUpdateOperation.NAME.set(eventData, connName);
+			ConnectionUpdateOperation.PDK_HASH.set(eventData, pdkHash);
+			ConnectionUpdateOperation.DATABASE_TYPE.set(eventData, DatabaseTypeEnum.ORACLE.getType());
+			ConnectionUpdateOperation.PDK_TYPE.set(eventData, "pdk");
+			ConnectionUpdateOperation.EDIT_TEST.set(eventData, true);
+			ConnectionUpdateOperation.PLAIN_PASSWORD.set(eventData, "edited-plain-password");
+			eventData.put("config", new HashMap<>(Map.of("password", "edited-new-password")));
+
+			try (MockedStatic<ConnectionUtil> connectionUtilMockedStatic = mockStatic(ConnectionUtil.class)) {
+				DatabaseTypeEnum.DatabaseType databaseType = mock(DatabaseTypeEnum.DatabaseType.class);
+				connectionUtilMockedStatic.when(() -> ConnectionUtil.getDatabaseType(clientMongoOperator, pdkHash)).thenReturn(databaseType);
+				doNothing().when(spyHandler).downloadPdkFile(any());
+				doNothing().when(spyHandler).testPdkConnection(any(), any(), any(), any(), anyBoolean(), anyBoolean(), anyBoolean());
+
+				Connections submittedConnection = spyHandler.parseConnection(eventData);
+				spyHandler.handleSync(eventData, mockSendMessage, submittedConnection);
+				assertNull(errorEx.get());
+
+				verify(clientMongoOperator, never()).findOne(any(Query.class), eq(ConnectorConstant.CONNECTION_COLLECTION), eq(Connections.class));
+				ArgumentCaptor<Connections> connCaptor = ArgumentCaptor.forClass(Connections.class);
+				verify(spyHandler, times(1)).testPdkConnection(eq(mockSendMessage), connCaptor.capture(), eq(databaseType),
+						isNull(), eq(true), eq(false), eq(false));
+				assertSame(submittedConnection, connCaptor.getValue());
+				assertEquals("edited-new-password", connCaptor.getValue().getConfig().get("password"));
+				assertEquals("edited-plain-password", connCaptor.getValue().getDatabase_password());
+			}
+		}
+
+		@Test
+		void testPdkConnectionSkipsLoadSchemaRunnerWhenInvalid() throws Exception {
+			Connections connection = new Connections();
+			connection.setId("conn-invalid");
+			connection.setName("oracle-prod");
+			DatabaseTypeEnum.DatabaseType databaseType = mock(DatabaseTypeEnum.DatabaseType.class);
+			Query query = new Query(org.springframework.data.mongodb.core.query.Criteria.where("_id").is("conn-invalid"));
+
+			ConnectionValidateResult invalidResult = new ConnectionValidateResult();
+			invalidResult.setStatus(BaseConnectionValidateResult.CONNECTION_STATUS_INVALID);
+			invalidResult.setSchema(new Schema(false, 0));
+			invalidResult.setValidateResultDetails(List.of());
+
+			try (MockedStatic<ConnectionValidator> validatorMock = mockStatic(ConnectionValidator.class);
+				 MockedConstruction<LoadSchemaRunner> runnerConstruction = mockConstruction(LoadSchemaRunner.class)) {
+				validatorMock.when(() -> ConnectionValidator.testPdkConnection(connection, databaseType)).thenReturn(invalidResult);
+
+				spyHandler.testPdkConnection(mockSendMessage, connection, databaseType, query, true, false, false);
+
+				assertTrue(runnerConstruction.constructed().isEmpty(), "LoadSchemaRunner must not run when connection status is invalid");
+				verify(spyHandler, times(1)).updatePDKConnectionTestResult(eq(query), eq(true), eq(false), eq(invalidResult), any(), eq(false), eq("oracle-prod"));
+				verify(spyHandler, never()).updateLoadSchemaFieldStatus(anyBoolean(), any(), any(), any(), any());
+			}
+		}
+
+		@Test
+		void testPdkConnectionRunsLoadSchemaRunnerWhenReady() throws Exception {
+			Connections connection = new Connections();
+			connection.setId("conn-ready");
+			connection.setName("oracle-prod");
+			DatabaseTypeEnum.DatabaseType databaseType = mock(DatabaseTypeEnum.DatabaseType.class);
+			Query query = new Query(org.springframework.data.mongodb.core.query.Criteria.where("_id").is("conn-ready"));
+
+			ConnectionValidateResult readyResult = new ConnectionValidateResult();
+			readyResult.setStatus(BaseConnectionValidateResult.CONNECTION_STATUS_READY);
+			readyResult.setSchema(new Schema(false, 5));
+			readyResult.setValidateResultDetails(List.of());
+
+			try (MockedStatic<ConnectionValidator> validatorMock = mockStatic(ConnectionValidator.class);
+				 MockedConstruction<LoadSchemaRunner> runnerConstruction = mockConstruction(LoadSchemaRunner.class)) {
+				validatorMock.when(() -> ConnectionValidator.testPdkConnection(connection, databaseType)).thenReturn(readyResult);
+
+				spyHandler.testPdkConnection(mockSendMessage, connection, databaseType, query, true, false, false);
+
+				assertEquals(1, runnerConstruction.constructed().size());
+				verify(runnerConstruction.constructed().get(0), times(1)).run();
+			}
+		}
 	}
 
 	@Nested
@@ -492,6 +621,31 @@ class TestConnectionHandlerTest {
 			// Verify that the update method was called with the correct parameters
 			verify(clientMongoOperator, times(1)).update(eq(connectionIdQuery), any(Update.class), eq(collection));
 			verify(clientMongoOperator, times(1)).update(eq(connectionIdQuery), any(Update.class), eq(TestConnectionHandler.COLLECTION_CONNECTION_OPTIONS));
+		}
+
+		@Test
+		void whenInvalidStatusThenLoadSchemaFieldIsFalse() {
+			Query connectionIdQuery = mock(Query.class);
+			ConnectionValidateResult validateResult = mock(ConnectionValidateResult.class);
+			when(validateResult.getSchema()).thenReturn(new Schema(false, 0));
+			when(validateResult.getStatus()).thenReturn(BaseConnectionValidateResult.CONNECTION_STATUS_INVALID);
+			when(validateResult.getRetry()).thenReturn(0);
+			when(validateResult.getConnectionOptions()).thenReturn(mock(ConnectionOptions.class));
+
+			ClientMongoOperator clientMongoOperator = mock(ClientMongoOperator.class);
+			TestConnectionHandler spyInstance = spy(TestConnectionHandler.class);
+			UnitTestUtils.injectField(TestConnectionHandler.class, spyInstance, "collection", "test-collection");
+			UnitTestUtils.injectField(TestConnectionHandler.class, spyInstance, "clientMongoOperator", clientMongoOperator);
+			when(clientMongoOperator.update(eq(connectionIdQuery), any(Update.class), eq("test-collection"))).thenAnswer(invocation -> {
+				Update update = invocation.getArgument(1, Update.class);
+				Document setDoc = update.getUpdateObject().get("$set", Document.class);
+				assertFalse(setDoc.getBoolean(ConnectionUpdateOperation.LOAD_SCHEMA_FIELD.getFullKey()));
+				assertEquals(BaseConnectionValidateResult.CONNECTION_STATUS_INVALID, setDoc.getString(ConnectionUpdateOperation.STATUS.getFullKey()));
+				return null;
+			});
+
+			spyInstance.updatePDKConnectionTestResult(connectionIdQuery, true, false, validateResult, List.of(), false, "oracle");
+			verify(clientMongoOperator, times(1)).update(eq(connectionIdQuery), any(Update.class), eq("test-collection"));
 		}
 	}
 
