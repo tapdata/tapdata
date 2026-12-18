@@ -195,7 +195,7 @@ public class FileSchemaRefreshService {
     public static final int RELOAD_PHASE_TIMEOUT_MS = 30_000;
 
     static long discoveryBudget(int sources) {
-        return ((sources + MAX_IN_FLIGHT - 1L) / MAX_IN_FLIGHT) * RELOAD_PHASE_TIMEOUT_MS;
+        return (((long) sources + MAX_IN_FLIGHT - 1) / MAX_IN_FLIGHT) * RELOAD_PHASE_TIMEOUT_MS;
     }
 
     public static long reloadRequestTimeout(int sources) {
