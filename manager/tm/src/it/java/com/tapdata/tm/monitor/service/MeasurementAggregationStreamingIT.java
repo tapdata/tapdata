@@ -26,7 +26,6 @@ import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
-import org.springframework.scheduling.annotation.EnableAsync;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.util.ArrayList;
@@ -132,14 +131,13 @@ class MeasurementAggregationStreamingIT {
     }
 
     @Test
-    @DisplayName("L2：Spring @EnableAsync 代理下 AggregationScheduleV2 使用有界 aggregationExecutor，确定性验证同粒度串行防重入且不同粒度并发")
+    @DisplayName("L2：Spring 注入有界 aggregationExecutor 下，触发先同步入队再异步串行排空：同桶去重、新桶串行补跑、不同粒度并发")
     void preventsOverlappingSameGranularityAndEnforcesBoundedExecutorWithSpringAsync() throws Exception {
         MeasureLockService lockService = mock(MeasureLockService.class);
         MeasurementServiceV2 measurementService = mock(MeasurementServiceV2.class);
         CountDownLatch minuteStarted = new CountDownLatch(1);
         CountDownLatch hourStarted = new CountDownLatch(1);
         CountDownLatch releaseAll = new CountDownLatch(1);
-        CountDownLatch overlappingReturned = new CountDownLatch(3);
         AtomicInteger minuteExecutions = new AtomicInteger(0);
         AtomicInteger hourExecutions = new AtomicInteger(0);
         AtomicInteger minuteInFlight = new AtomicInteger(0);
@@ -176,36 +174,36 @@ class MeasurementAggregationStreamingIT {
             ctx.registerBean(MongoTemplate.class, () -> mock(MongoTemplate.class));
             ctx.registerBean(MeasureLockService.class, () -> lockService);
             ctx.registerBean(MeasurementServiceV2.class, () -> measurementService);
-            ctx.registerBean(CountDownLatch.class, () -> overlappingReturned);
             ctx.register(AsyncAggregationTestConfig.class);
             ctx.refresh();
 
             ObservableAggregationSchedule schedule = ctx.getBean(ObservableAggregationSchedule.class);
             ThreadPoolTaskExecutor executor = (ThreadPoolTaskExecutor) ctx.getBean(ScheduleConfig.AGGREGATION_EXECUTOR, Executor.class);
 
-            // 触发分钟与小时聚合：应在专用有界线程池并发执行
-            schedule.aggregateByGranularityMinute();
-            schedule.aggregateByGranularityHour();
-            assertTrue(minuteStarted.await(5, TimeUnit.SECONDS), "minute aggregation did not start on async executor");
-            assertTrue(hourStarted.await(5, TimeUnit.SECONDS), "hour aggregation did not start concurrently on async executor");
+            long bucket1 = 1_700_000_040_000L;
+            long bucket2 = bucket1 + 60_000L;
 
-            // 确定性等待 3 次同桶重叠触发在运行态期间观察到防重入并返回后，再释放首批任务（消除异步竞态）
-            schedule.markObservingOverlaps();
-            schedule.aggregateByGranularityMinute();
-            schedule.aggregateByGranularityMinute();
-            schedule.aggregateByGranularityHour();
-            assertTrue(overlappingReturned.await(5, TimeUnit.SECONDS),
-                    "overlapping async triggers should deterministically observe running guard before release");
+            // 触发分钟与小时聚合：入口同步入队并提交到专用有界线程池并发执行
+            schedule.triggerMinuteAt(bucket1);
+            schedule.triggerHourAt(bucket1);
+            assertTrue(minuteStarted.await(5, TimeUnit.SECONDS), "minute aggregation did not start on aggregationExecutor");
+            assertTrue(hourStarted.await(5, TimeUnit.SECONDS), "hour aggregation did not start concurrently on aggregationExecutor");
+
+            // 同步入队：同桶重复触发去重，新桶入队待串行补跑（均在调用线程即时确定性完成，无异步竞态）
+            schedule.triggerMinuteAt(bucket1);
+            schedule.triggerMinuteAt(bucket2);
+            schedule.triggerMinuteAt(bucket2);
+            schedule.triggerHourAt(bucket1);
 
             releaseAll.countDown();
-            // 等待异步任务清理锁与运行态标记
+            // 等待异步任务排空所有队列并清理锁
             long deadline = System.currentTimeMillis() + 5000;
             while (executor.getActiveCount() > 0 && System.currentTimeMillis() < deadline) {
                 Thread.sleep(50);
             }
 
             assertEquals(1, minuteMaxInFlight.get(), "overlapping minute triggers must never execute concurrently");
-            assertEquals(1, minuteExecutions.get(), "same-bucket overlapping minute triggers must be deduplicated");
+            assertEquals(2, minuteExecutions.get(), "bucket1 + deduplicated catch-up bucket2 should execute serially");
             assertEquals(1, hourExecutions.get(), "same-bucket overlapping hour triggers must be deduplicated");
             assertTrue(observedThreadNames.stream().anyMatch(name -> name.endsWith("-aggregateByGranularityMinute")),
                     "unexpected thread names: " + observedThreadNames);
@@ -219,33 +217,16 @@ class MeasurementAggregationStreamingIT {
     }
 
     static class ObservableAggregationSchedule extends AggregationScheduleV2 {
-        private final CountDownLatch overlappingReturned;
-        private final AtomicBoolean observingOverlaps = new AtomicBoolean(false);
-        private final long fixedNow = 1_700_000_040_000L;
-
-        ObservableAggregationSchedule(CountDownLatch overlappingReturned) {
-            this.overlappingReturned = overlappingReturned;
+        void triggerMinuteAt(long timestamp) {
+            scheduleBucket(Granularity.GRANULARITY_MINUTE, timestamp, "-aggregateByGranularityMinute");
         }
 
-        void markObservingOverlaps() {
-            observingOverlaps.set(true);
-        }
-
-        @Override
-        protected void aggregateWithLockAcquire(String granularity, long current) {
-            boolean isOverlapCall = observingOverlaps.get();
-            try {
-                super.aggregateWithLockAcquire(granularity, fixedNow);
-            } finally {
-                if (isOverlapCall) {
-                    overlappingReturned.countDown();
-                }
-            }
+        void triggerHourAt(long timestamp) {
+            scheduleBucket(Granularity.GRANULARITY_HOUR, timestamp, "-aggregateByGranularityHour");
         }
     }
 
     @Configuration
-    @EnableAsync
     static class AsyncAggregationTestConfig {
         @Bean(ScheduleConfig.AGGREGATION_EXECUTOR)
         Executor aggregationExecutor() {
@@ -253,8 +234,8 @@ class MeasurementAggregationStreamingIT {
         }
 
         @Bean
-        ObservableAggregationSchedule aggregationScheduleV2(CountDownLatch overlappingReturned) {
-            return new ObservableAggregationSchedule(overlappingReturned);
+        ObservableAggregationSchedule aggregationScheduleV2() {
+            return new ObservableAggregationSchedule();
         }
     }
 

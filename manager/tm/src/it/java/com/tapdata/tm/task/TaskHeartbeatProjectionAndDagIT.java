@@ -231,13 +231,7 @@ class TaskHeartbeatProjectionAndDagIT {
         UpdateResult updateResult = mock(UpdateResult.class);
         when(updateResult.getMatchedCount()).thenReturn(1L);
         when(taskService.update(any(Query.class), any(Update.class))).thenReturn(updateResult);
-        when(taskService.findAll(any(Query.class))).thenAnswer(invocation -> {
-            Query q = invocation.getArgument(0);
-            if (q.getFieldsObject().containsKey("dag.edges")) {
-                return List.of(nodeTaskDto);
-            }
-            return List.of(taskOnlyDto);
-        });
+        when(taskService.findAll(any(Query.class))).thenReturn(List.of(taskOnlyDto, nodeTaskDto));
 
         SampleRequest taskSample = new SampleRequest();
         taskSample.setTags(Map.of(MetricCons.Tags.F_TYPE, "task", MetricCons.Tags.F_TASK_ID, taskId1.toHexString()));
@@ -259,9 +253,13 @@ class TaskHeartbeatProjectionAndDagIT {
         measureAOP.addAgentMeasurement(jp);
 
         ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
-        verify(taskService, times(2)).findAll(queryCaptor.capture());
-        assertFalse(queryCaptor.getAllValues().get(0).getFieldsObject().containsKey("dag"));
-        assertTrue(queryCaptor.getAllValues().get(1).getFieldsObject().containsKey("dag.edges"));
+        verify(taskService, times(1)).findAll(queryCaptor.capture());
+        Document projectedFields = queryCaptor.getValue().getFieldsObject();
+        assertFalse(projectedFields.containsKey("dag"));
+        assertTrue(projectedFields.containsKey("dag.edges"));
+        assertTrue(projectedFields.containsKey("dag.nodes.alarmSettings"));
+        assertTrue(projectedFields.containsKey("dag.nodes.alarmRules"));
+        assertFalse(projectedFields.containsKey("dag.nodes.schema"));
         verify(userService, times(2)).loadUserById(userId); // 1 次来自 controller，1 次来自 MeasureAOP（两个任务共用 1 个 userId 去重）
         verify(alarmSettingService, times(1)).findAllAlarmSetting(owner);
         verify(alarmService, times(1)).checkOpen(eq(taskOnlyDto), isNull(), eq(AlarmKeyEnum.TASK_FULL_COMPLETE), isNull(), same(settings));
