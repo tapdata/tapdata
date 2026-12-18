@@ -449,7 +449,12 @@ public class WorkerController extends BaseController {
             }
         }
 
-        UpdateResult result = workerService.updateById(oldWorker.getId(), Update.update("singletonLock", updateWorker.getSingletonLock()), getLoginUser());
+        long prevStartTime = oldWorker.getStartTime() == null ? 0L : oldWorker.getStartTime();
+        long nextStartTime = Math.max(System.currentTimeMillis(), prevStartTime + 1L);
+        UpdateResult result = workerService.updateById(
+                oldWorker.getId(),
+                Update.update("singletonLock", updateWorker.getSingletonLock()).set("startTime", nextStartTime),
+                getLoginUser());
         if (result.getModifiedCount() == 1) {
             return success("ok");
         } else {

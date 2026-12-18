@@ -272,6 +272,38 @@ public class MeasurementEntityTest {
         assertFalse(entity.getDigestBytes().isEmpty());
     }
 
+    @Test
+    void testThrottleMonotonicIdentifierMetricsUseMaxNotAverage() {
+        MeasurementEntity entity = new MeasurementEntity();
+        entity.setGranularity(Granularity.GRANULARITY_MINUTE);
+
+        Sample s1 = new Sample();
+        s1.setDate(new Date(1_700_000_000_000L));
+        Map<String, Number> v1 = new HashMap<>();
+        v1.put(MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH, 1L);
+        v1.put(MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION, 2L);
+        v1.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ, 10L);
+        v1.put(MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, 0);
+        s1.setVs(v1);
+
+        Sample s2 = new Sample();
+        s2.setDate(new Date(1_700_000_005_000L));
+        Map<String, Number> v2 = new HashMap<>();
+        v2.put(MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH, 2L);
+        v2.put(MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION, 5L);
+        v2.put(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ, 11L);
+        v2.put(MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE, 1);
+        s2.setVs(v2);
+
+        entity.setSamples(List.of(s1, s2));
+        Map<String, Number> aggregated = entity.averageValues();
+
+        assertEquals(2L, aggregated.get(MetricCons.SS.VS.F_THROTTLE_RUN_EPOCH).longValue());
+        assertEquals(5L, aggregated.get(MetricCons.SS.VS.F_THROTTLE_APPLIED_VERSION).longValue());
+        assertEquals(11L, aggregated.get(MetricCons.SS.VS.F_THROTTLE_SAMPLE_SEQ).longValue());
+        assertEquals(1, aggregated.get(MetricCons.SS.VS.F_THROTTLE_WAIT_REASON_CODE).intValue());
+    }
+
     /**
      * 生成测试数据
      * 生成一个有规律的数据分布，便于验证分位数

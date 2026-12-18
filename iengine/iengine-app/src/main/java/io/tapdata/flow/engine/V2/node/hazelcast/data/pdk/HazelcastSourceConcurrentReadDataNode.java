@@ -79,6 +79,7 @@ public class HazelcastSourceConcurrentReadDataNode extends HazelcastSourcePdkDat
             allOf.join();
             if (isRunning()) {
                 enqueue(new TapdataCompleteSnapshotEvent());
+                notifyThrottleSourceInitialSyncCompleted();
             }
             AspectUtils.executeAspect(sourceStateAspect.state(SourceStateAspect.STATE_INITIAL_SYNC_COMPLETED));
             executeAspect(new SnapshotReadEndAspect().dataProcessorContext(dataProcessorContext));

@@ -559,6 +559,14 @@ public class HazelcastTaskTarget extends HazelcastBaseNode {
 	public boolean saveToSnapshot() {
 		TaskDto taskDto = dataProcessorContext.getTaskDto();
 		String collection = ConnectorConstant.TASK_COLLECTION + "/syncProgress/" + taskDto.getId();
+		io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime throttleRuntime =
+				io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry.resolve(dataProcessorContext);
+		if (throttleRuntime != null) {
+			if (!throttleRuntime.beforeCheckpointPersist()) {
+				return false;
+			}
+			collection = throttleRuntime.buildSyncProgressResource(collection, throttleRuntime.getAgentId());
+		}
 		try {
 			clientMongoOperator.insertOne(this.syncProgressMap, collection);
 			HeartbeatProgressRegistry.persisted(taskDto, this.syncProgressMap);

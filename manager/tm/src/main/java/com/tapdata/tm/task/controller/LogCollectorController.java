@@ -54,6 +54,22 @@ public class LogCollectorController extends BaseController {
     private LogCollectorService logCollectorService;
     private LogCollectorExtendService logCollectorExtendService;
     private TaskService taskService;
+    @lombok.Setter(lombok.AccessLevel.NONE)
+    @Autowired(required = false)
+    private com.tapdata.tm.throttle.service.TaskThrottleTelemetryAndRankingService taskThrottleTelemetryAndRankingService;
+    @lombok.Setter(lombok.AccessLevel.NONE)
+    @Autowired(required = false)
+    private com.tapdata.tm.ds.service.impl.DataSourceService dataSourceService;
+
+    public void setTaskThrottleTelemetryAndRankingService(
+            com.tapdata.tm.throttle.service.TaskThrottleTelemetryAndRankingService taskThrottleTelemetryAndRankingService) {
+        this.taskThrottleTelemetryAndRankingService = taskThrottleTelemetryAndRankingService;
+    }
+
+    public void setDataSourceService(
+            com.tapdata.tm.ds.service.impl.DataSourceService dataSourceService) {
+        this.dataSourceService = dataSourceService;
+    }
 
     /**
      *  查询挖掘任务列表
@@ -78,6 +94,14 @@ public class LogCollectorController extends BaseController {
         }
         String taskName = (String) where.get("taskName");
         String connectionName = (String) where.get("connectionName");
+        Object rawThrottleStatus = where.get("throttleStatus");
+        String throttleFilterMode = rawThrottleStatus == null ? null
+                : com.tapdata.tm.throttle.service.TaskThrottleTelemetryAndRankingService.normalizeThrottleStatusFilter(
+                String.valueOf(rawThrottleStatus));
+        if (taskThrottleTelemetryAndRankingService != null
+                && !taskThrottleTelemetryAndRankingService.applyThrottleStatusWhere(where)) {
+            return success(new Page<>());
+        }
 
 
         if (where.get("status") == null) {
@@ -106,6 +130,66 @@ public class LogCollectorController extends BaseController {
                             taskWhere.put("name", taskName);
                         }
                         return logCollectorService.find(taskFilter, userDetail);
+                    }
+                    if (throttleFilterMode != null && taskThrottleTelemetryAndRankingService != null) {
+                        if (dataSourceService != null) {
+                            org.springframework.data.mongodb.core.query.Query nameQuery =
+                                    new org.springframework.data.mongodb.core.query.Query(
+                                            org.springframework.data.mongodb.core.query.Criteria.where("name")
+                                                    .regex(java.util.regex.Pattern.quote(connectionName)));
+                            nameQuery.fields().include("_id");
+                            List<com.tapdata.tm.commons.schema.DataSourceConnectionDto> connectionDtos = dataSourceService.findAll(nameQuery);
+                            List<String> connectionIds = connectionDtos == null ? List.of() : connectionDtos.stream()
+                                    .filter(d -> d != null && d.getId() != null)
+                                    .map(d -> d.getId().toHexString())
+                                    .collect(java.util.stream.Collectors.toList());
+                            if (connectionIds.isEmpty()) {
+                                return new Page<>(0L, List.of());
+                            }
+                            taskWhere.remove("connectionName");
+                            if (StringUtils.isNotBlank(taskName)) {
+                                taskWhere.remove("taskName");
+                                if (!taskWhere.containsKey("name")) {
+                                    taskWhere.put("name", new Document("$regex", java.util.regex.Pattern.quote(taskName)));
+                                }
+                            }
+                            Document dagNodeMatch = new Document("type", "logCollector")
+                                    .append("connectionIds", new Document("$elemMatch", new Document("$in", connectionIds)));
+                            taskWhere.put("dag.nodes", new Document("$elemMatch", dagNodeMatch));
+                            return logCollectorService.find(taskFilter, userDetail);
+                        }
+                        java.util.Set<String> matchedIds = taskThrottleTelemetryAndRankingService.findTaskIdsForThrottleFilter(throttleFilterMode);
+                        List<LogCollectorVo> filtered = new java.util.ArrayList<>();
+                        boolean invert = "disabled".equals(throttleFilterMode);
+                        final int batchSize = 1000;
+                        int offset = 0;
+                        long backendTotal = Long.MAX_VALUE;
+                        while (offset < backendTotal) {
+                            Page<LogCollectorVo> batch = logCollectorService.findByConnectionName(
+                                    taskName, connectionName, userDetail, offset, batchSize, taskFilter.getSort());
+                            if (batch == null || batch.getItems() == null || batch.getItems().isEmpty()) {
+                                break;
+                            }
+                            for (LogCollectorVo vo : batch.getItems()) {
+                                String id = vo == null ? null : vo.getId();
+                                boolean contains = id != null && matchedIds.contains(id);
+                                if (invert ? !contains : contains) {
+                                    filtered.add(vo);
+                                }
+                            }
+                            offset += batch.getItems().size();
+                            backendTotal = batch.getTotal() > 0 ? batch.getTotal() : offset;
+                            if (batch.getItems().size() < batchSize) {
+                                break;
+                            }
+                        }
+                        long total = filtered.size();
+                        int skip = Math.max(0, taskFilter.getSkip());
+                        int from = Math.min(skip, filtered.size());
+                        int remaining = filtered.size() - from;
+                        int limit = taskFilter.getLimit() > 0 ? taskFilter.getLimit() : remaining;
+                        int to = from + Math.min(limit, remaining);
+                        return new Page<>(total, filtered.subList(from, to));
                     }
                     return logCollectorService.findByConnectionName(taskName, connectionName, userDetail, taskFilter.getSkip(), taskFilter.getLimit(), taskFilter.getSort());
                 }

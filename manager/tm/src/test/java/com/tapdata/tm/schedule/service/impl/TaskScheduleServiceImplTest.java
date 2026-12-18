@@ -93,6 +93,78 @@ public class TaskScheduleServiceImplTest {
             verify(stateMachineService, times(1)).executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user);
             verify(taskScheduleService, times(1)).sendStartMsg(taskId.toHexString(), "new-agent", user);
         }
+
+        @Test
+        void shouldReleaseUnstartedProtectedEpochOnAllPreDispatchFailuresAndUnsetStaleAttrs() {
+            com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService guardService =
+                    mock(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.class);
+            ReflectionTestUtils.setField(taskScheduleService, "taskThrottleExecutionGuardService", guardService);
+
+            CalculationEngineVo vo = new CalculationEngineVo();
+            vo.setProcessId("agent-1");
+            vo.setProcessName("agent-1");
+            vo.setAvailable(1);
+            doAnswer(inv -> {
+                taskDto.setAgentId("agent-1");
+                return vo;
+            }).when(taskScheduleService).cloudTaskLimitNum(taskDto, user, false);
+
+            // 1. agentAssignMonitoringLog throws -> releases protected epoch=1 even if release itself throws
+            when(guardService.authorizeStartOrTakeover(taskDto, "agent-1"))
+                    .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision
+                            .allowProtected(1L, com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder().taskId(taskId.toHexString()).build()));
+            doThrow(new RuntimeException("log failure")).when(monitoringLogsService)
+                    .agentAssignMonitoringLog(any(), any(), any(), anyInt(), anyBoolean(), any(), any());
+            when(guardService.releaseUnstartedEpoch(eq(taskId.toHexString()), eq(1L), eq("agent-1"), anyString()))
+                    .thenThrow(new RuntimeException("release hiccup"));
+            assertThrows(RuntimeException.class, () -> taskScheduleService.scheduling(taskDto, user, false));
+            verify(guardService, times(1)).releaseUnstartedEpoch(eq(taskId.toHexString()), eq(1L), eq("agent-1"), anyString());
+
+            // 2. matchedCount == 0 releases epoch=2
+            doNothing().when(monitoringLogsService)
+                    .agentAssignMonitoringLog(any(), any(), any(), anyInt(), anyBoolean(), any(), any());
+            taskDto.setCheckMemoryHeap(true);
+            when(guardService.authorizeStartOrTakeover(taskDto, "agent-1"))
+                    .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision
+                            .allowProtected(2L, com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder().taskId(taskId.toHexString()).build()));
+            when(taskService.update(any(), any(), eq(user)))
+                    .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(0L, 0L, null));
+            when(guardService.releaseUnstartedEpoch(eq(taskId.toHexString()), eq(2L), eq("agent-1"), anyString()))
+                    .thenReturn(true);
+            taskScheduleService.scheduling(taskDto, user, false);
+            verify(guardService, times(1)).releaseUnstartedEpoch(eq(taskId.toHexString()), eq(2L), eq("agent-1"), anyString());
+
+            // 3. SCHEDULE_SUCCESS returns fail -> releases epoch=3
+            when(guardService.authorizeStartOrTakeover(taskDto, "agent-1"))
+                    .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision
+                            .allowProtected(3L, com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder().taskId(taskId.toHexString()).build()));
+            when(taskService.update(any(), any(), eq(user)))
+                    .thenReturn(com.mongodb.client.result.UpdateResult.acknowledged(1L, 1L, null));
+            when(stateMachineService.executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user))
+                    .thenReturn(StateMachineResult.fail("concurrent"));
+            taskScheduleService.scheduling(taskDto, user, false);
+            verify(guardService, times(1)).releaseUnstartedEpoch(eq(taskId.toHexString()), eq(3L), eq("agent-1"), anyString());
+
+            // 4. SCHEDULE_SUCCESS throws -> releases epoch=4
+            when(guardService.authorizeStartOrTakeover(taskDto, "agent-1"))
+                    .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision
+                            .allowProtected(4L, com.tapdata.tm.commons.throttle.TaskThrottlePolicyDto.builder().taskId(taskId.toHexString()).build()));
+            when(stateMachineService.executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user))
+                    .thenThrow(new RuntimeException("sm boom"));
+            assertThrows(RuntimeException.class, () -> taskScheduleService.scheduling(taskDto, user, false));
+            verify(guardService, times(1)).releaseUnstartedEpoch(eq(taskId.toHexString()), eq(4L), eq("agent-1"), anyString());
+
+            // 5. Unprotected decision clears stale throttle attrs and runs normally
+            when(guardService.authorizeStartOrTakeover(taskDto, "agent-1"))
+                    .thenReturn(com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService.AuthorizationDecision.allowUnprotected());
+            doReturn(StateMachineResult.ok()).when(stateMachineService).executeAboutTask(taskDto, DataFlowEvent.SCHEDULE_SUCCESS, user);
+            doNothing().when(taskScheduleService).sendStartMsg(taskId.toHexString(), "agent-1", user);
+            when(taskService.findById(taskId, user)).thenReturn(taskDto);
+            taskScheduleService.scheduling(taskDto, user, false);
+            Assertions.assertFalse(taskDto.getAttrs().containsKey("throttleRunEpoch"));
+            Assertions.assertFalse(taskDto.getAttrs().containsKey("throttleProtected"));
+            Assertions.assertFalse(taskDto.getAttrs().containsKey("throttlePolicy"));
+        }
     }
 
     @Nested
