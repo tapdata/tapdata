@@ -57,7 +57,7 @@ public class ScheduleConfig {
 		executor.setMaxPoolSize(8);
 		executor.setQueueCapacity(0);
 		executor.setRejectedExecutionHandler((task, pool) -> {
-			throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_FAILED");
+			throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_RELOAD_BUSY");
 		});
 		executor.setThreadNamePrefix("FileSchemaReload-");
 		return executor;

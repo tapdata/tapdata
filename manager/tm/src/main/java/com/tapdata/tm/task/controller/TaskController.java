@@ -1821,8 +1821,8 @@ public class TaskController extends BaseController {
             return success();
         }
 
-        // Complete authorization on the servlet thread, then run the three bounded waits separately.
-        long timeout = 3L * FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS + 5_000;
+        // Allow for connection loading, autosave, bounded discovery waves, preparation and publication.
+        long timeout = FileSchemaRefreshService.reloadRequestTimeout(resultTask.getDag().getSourceNodes().size());
         ResponseMessage<Object> response = success();
         var reload = new WebAsyncTask<>(timeout, fileSchemaReloadExecutor, () -> {
             taskService.refreshSchemas(resultTask, nodeIds, keys, user);

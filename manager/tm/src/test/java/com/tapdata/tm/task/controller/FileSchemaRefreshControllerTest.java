@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
@@ -64,6 +65,7 @@ class FileSchemaRefreshControllerTest {
             var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
                     () -> pool.execute(() -> { throw new AssertionError("Unexpected execution"); }));
             assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatusCode());
+            assertEquals("FILE_SCHEMA_RELOAD_BUSY", error.getReason());
             assertEquals(0, pool.getQueueSize());
         } finally {
             release.countDown();
@@ -105,6 +107,7 @@ class FileSchemaRefreshControllerTest {
                     .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
             MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new ExceptionHandler()).build();
             var ok = mvc.perform(put(route)).andExpect(request().asyncStarted()).andReturn();
+            assertTrue(ok.getRequest().getAsyncContext().getTimeout() >= 180_000);
             mvc.perform(asyncDispatch(ok)).andExpect(status().isOk()).andExpect(jsonPath("$.code").value("ok"));
             assertNotNull(worker.get());
             assertNotSame(Thread.currentThread(), worker.get());

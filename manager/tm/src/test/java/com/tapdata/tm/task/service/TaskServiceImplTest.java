@@ -6629,6 +6629,27 @@ class TaskServiceImplTest {
         }
 
         @Test
+        void targetedReloadRejectsUnconfiguredSiblingBeforeSendingRequests() {
+            var file = new TableNode();
+            file.setId("file");
+            file.setDatabaseType("csv");
+            file.setTableName("orders");
+            file.setConnectionId(new ObjectId().toHexString());
+            var draft = new TableNode();
+            draft.setId("draft");
+            draft.setDatabaseType("excel");
+            draft.setTableName("sheet");
+            draft.setConnectionId(" ");
+            when(dag.getSourceNodes()).thenReturn(List.of(file, draft));
+            when(dag.getNode("file")).thenReturn((Node) file);
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, "file", null, user));
+            assertEquals("FILE_MODEL_NOT_CONFIGURED", error.getReason());
+            verifyNoInteractions(dataSourceService, transformSchemaService);
+        }
+
+        @Test
         void fileReloadGetsFullTimeoutAfterConnectionIsReady() {
             ObjectId id = new ObjectId();
             TableNode source = new TableNode();
@@ -6653,7 +6674,7 @@ class TaskServiceImplTest {
             taskService.refreshSchemas(taskDto, "file", null, user);
             var deadline = ArgumentCaptor.forClass(Long.class);
             verify(transformSchemaService).transformReloadedFileSchema(
-                    same(taskDto), same(user), eq(Set.of("file")), any(Runnable.class), deadline.capture());
+                    same(taskDto), same(user), eq(Set.of("file")), deadline.capture());
             assertTrue(deadline.getValue() >= readyAt.get() + 30_000);
         }
 

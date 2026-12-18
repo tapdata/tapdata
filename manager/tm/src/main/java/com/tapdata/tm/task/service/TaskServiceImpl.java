@@ -6833,13 +6833,13 @@ public class TaskServiceImpl extends TaskService{
 
     @Override
     public void refreshSchemas(TaskDto taskDto, String nodeIds, String keys, UserDetail userDetail) {
-        Runnable markRunning = () -> updateById(taskDto.getId()
-            , Update.update(TaskDto.FIELD_TRANSFORM_STATUS, MetadataTransformerDto.StatusEnum.running.name())
-            , userDetail
-        );
         boolean hasFileSource = TransformSchemaService.hasFileSource(taskDto.getDag());
-        if (!hasFileSource) {
-            markRunning.run();
+        if (hasFileSource) {
+            // Even a targeted reload constructs transform parameters for the entire DAG.
+            TransformSchemaService.validateFileSources(taskDto.getDag());
+        } else {
+            updateById(taskDto.getId(), Update.update(TaskDto.FIELD_TRANSFORM_STATUS,
+                    MetadataTransformerDto.StatusEnum.running.name()), userDetail);
         }
 
         String taskId = taskDto.getId().toHexString();
@@ -6879,14 +6879,6 @@ public class TaskServiceImpl extends TaskService{
                 }
             });
         }
-        if (hasFileSource) {
-            for (Node<?> node : taskDto.getDag().getSourceNodes()) {
-                if (node instanceof TableNode table && TransformSchemaService.fileSource(table)
-                        && (isRefreshTaskSchema || nodeIdList.contains(table.getId()))) {
-                    FileSchemaRefreshService.validateFileNode(table);
-                }
-            }
-        }
         if (connIdList.isEmpty()) return; // 没有连接不刷新模型
 
         // 刷新连接模型
@@ -6921,7 +6913,7 @@ public class TaskServiceImpl extends TaskService{
                     ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
                     : nodeIdList;
             // Start the save wait only after all connections are ready.
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning,
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes,
                     System.currentTimeMillis() + timeout);
             return;
         }
@@ -6961,7 +6953,7 @@ public class TaskServiceImpl extends TaskService{
         fields.put("status", 1);
         while (!load.finished(dataSourceService.findById(id, fields), System.currentTimeMillis())) {
             try {
-                Thread.sleep(1000);
+                Thread.sleep(Math.min(1_000, FileSchemaRefreshService.remainingReloadTime(load.deadline())));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");

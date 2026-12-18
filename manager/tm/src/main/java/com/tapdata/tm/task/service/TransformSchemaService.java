@@ -27,6 +27,7 @@ import com.tapdata.tm.messagequeue.service.MessageQueueService;
 import com.tapdata.tm.metadataInstancesCompare.service.MetadataInstancesCompareService;
 import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
+import com.tapdata.tm.task.utils.TaskDeletionState;
 import com.tapdata.tm.transform.service.MetadataTransformerItemService;
 import com.tapdata.tm.transform.service.MetadataTransformerService;
 import com.tapdata.tm.utils.GZIPUtil;
@@ -665,34 +666,65 @@ public class TransformSchemaService {
         transformSchema(taskDto, user, true);
     }
 
-    public void transformReloadedFileSchema(TaskDto task, UserDetail user, Set<String> reloadedNodes,
-                                            Runnable markRunning, long deadline) {
-        TaskDto current = task;
+    static void validateFileSources(DAG dag) {
+        if (dag != null) {
+            for (Node<?> node : dag.getSourceNodes()) {
+                if (node instanceof TableNode table && fileSource(table)) {
+                    FileSchemaRefreshService.validateFileNode(table);
+                }
+            }
+        }
+    }
+
+    private static Map<String, TableNode> reloadSources(TaskDto task, Set<String> reloadedNodes) {
+        validateFileSources(task.getDag());
         Map<String, TableNode> sources = fileSourcesById(task.getDag());
+        sources.keySet().retainAll(reloadedNodes);
+        return sources;
+    }
+
+    public void transformReloadedFileSchema(TaskDto task, UserDetail user, Set<String> reloadedNodes, long deadline) {
+        TaskDto current = task;
+        Map<String, TableNode> sources = reloadSources(task, reloadedNodes);
         String transformId = nextFileTransformId(task, System.currentTimeMillis());
         if (!fileSchemaRefreshStore.beginOrdinaryTransform(task, transformId, new HashSet<>(sources.keySet()))) {
             current = awaitSavedEdit(task, user, deadline);
             // A failed save may release its claim with transformed=false, even before the first poll.
             // Retry once against the fresh snapshot. The store still checks the edit, transform and fences.
-            sources = fileSourcesById(current.getDag());
+            sources = reloadSources(current, reloadedNodes);
             transformId = nextFileTransformId(current, System.currentTimeMillis());
             if (!fileSchemaRefreshStore.beginOrdinaryTransform(current, transformId, new HashSet<>(sources.keySet()))) {
                 throw reloadConflict();
             }
         }
         try {
-            sources.keySet().retainAll(reloadedNodes);
             Map<String, MetadataInstancesDto> inputs = sources.isEmpty() ? Map.of()
                     : fileSchemaRefreshService.discoverReload(current, sources, user,
-                            System.currentTimeMillis() + FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS);
+                            FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS);
             TransformerWsMessageDto parameters = getTransformParam(current, user, null, false, null, false,
                     new HashMap<>(), current.getDag(), reloadedNodes);
             if (!inputs.isEmpty()) {
                 parameters.getFileModelsByNode().putAll(inputs);
             }
             parameters.getOptions().setUuid(transformId);
-            markRunning.run();
-            runTransform(current, parameters, true, user);
+            FileSchemaRefreshService.checkReloadInterrupted();
+            if (!fileSchemaRefreshStore.renewReload(current.getId(), transformId)) {
+                throw reloadConflict();
+            }
+            if (checkTaskContainJs(current)) {
+                // The engine acknowledges asynchronously. Its callback must still own the claim.
+                sendTransformer(parameters, user);
+            } else {
+                TransformerWsMessageResult result = transformLocally(current, parameters);
+                if (MapUtils.isNotEmpty(result.getTransformSchema())) {
+                    throw new FileSchemaRefreshService.RefreshRequestException(
+                            HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+                }
+                FileSchemaRefreshService.checkReloadInterrupted();
+                if (!transformerResult(user, result, false, null)) {
+                    throw reloadConflict();
+                }
+            }
         } catch (RuntimeException error) {
             fileSchemaRefreshStore.finishOrdinaryTransform(task.getId(), transformId);
             throw error;
@@ -728,7 +760,9 @@ public class TransformSchemaService {
             if (!TaskServiceImpl.TASK_NOT_FOUND.equals(error.getErrorCode())) {
                 throw error;
             }
-            FileSchemaRefreshService.remainingReloadTime(deadline);
+            throw reloadConflict();
+        }
+        if (current == null || TaskDeletionState.isDeletingStatus(current.getStatus())) {
             throw reloadConflict();
         }
         FileSchemaRefreshService.remainingReloadTime(deadline);
@@ -872,7 +906,10 @@ public class TransformSchemaService {
             }
         }
 
+        transformerResult(user, transformLocally(taskDto, transformParam));
+    }
 
+    private TransformerWsMessageResult transformLocally(TaskDto taskDto, TransformerWsMessageDto transformParam) {
         DAGDataServiceImpl dagDataService1 = new DAGDataServiceImpl(transformParam);
 
         long startTime = System.currentTimeMillis();
@@ -890,7 +927,7 @@ public class TransformSchemaService {
         transformerWsMessageResult.setFileRefreshOperationId(transformParam.getFileRefreshOperationId());
         transformerWsMessageResult.setTransformedFileNodes(dagDataService1.transformedFileNodes());
         transformerWsMessageResult.setDag(taskDto.getDag());
-        transformerResult(user, transformerWsMessageResult);
+        return transformerWsMessageResult;
     }
 
     public void transformerResult(UserDetail user, TransformerWsMessageResult result) {
@@ -904,13 +941,13 @@ public class TransformSchemaService {
         transformerResult(user, result, true, saveLegacyDag);
     }
 
-    private void transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory,
-                                   Runnable saveLegacyDag) {
+    private boolean transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory,
+                                      Runnable saveLegacyDag) {
         ObjectId taskId = MongoUtils.toObjectId(result.getTaskId());
         TaskDto task = taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
 
         if (task == null) {
-            return;
+            return false;
         }
         if (fileSchemaRefreshStore != null) {
             String operationId = result.getFileRefreshOperationId();
@@ -920,18 +957,18 @@ public class TransformSchemaService {
                         && Objects.equals(result.getTransformUuid(), operation.getTransformId())) {
                     completeFileRefresh(user, result, task, operation);
                 }
-                return;
+                return false;
             }
             if (hasFileSource(task.getDag()) || hasFileSource(result.getDag())) {
                 if (StringUtils.isBlank(result.getTransformUuid())) {
                     if (saveLegacyDag != null && hasRuntimeDelta(result)) {
                         publishRuntimeDdl(taskId, user, result);
                     }
-                    return;
+                    return false;
                 }
                 if (MapUtils.isNotEmpty(result.getTransformSchema())) {
                     fileSchemaRefreshStore.finishOrdinaryTransform(taskId, result.getTransformUuid());
-                    return;
+                    return false;
                 }
                 boolean published = fileSchemaRefreshStore.publishOrdinary(taskId, result.getTransformUuid(), () -> {
                     updateTransformerVersions(task, result.getTransformUuid());
@@ -940,8 +977,11 @@ public class TransformSchemaService {
                 });
                 if (published) {
                     ldpService.afterLdpTask(result.getTaskId(), user);
+                } else {
+                    log.warn("Skipped file model publication for task {} transform {}: expired or superseded claim",
+                            taskId, result.getTransformUuid());
                 }
-                return;
+                return published;
             }
         }
 
@@ -950,7 +990,7 @@ public class TransformSchemaService {
             long tv = Long.parseLong(transformUuid);
             long rv = Long.parseLong(result.getTransformUuid());
             if (rv < tv) {
-                return;
+                return false;
             }
         }
         persistTransformResult(user, result, saveHistory);
@@ -958,6 +998,7 @@ public class TransformSchemaService {
         if (saveLegacyDag != null) {
             saveLegacyDag.run();
         }
+        return true;
     }
 
     private void completeFileRefresh(UserDetail user, TransformerWsMessageResult result, TaskDto task,
