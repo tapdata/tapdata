@@ -149,6 +149,86 @@ class FileSchemaRefreshStoreIT {
     }
 
     @Test
+    void renewalStartsFreshTransformWindowAndPublicationFinishesOnlyOnce() {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001", Set.of("a"))).isTrue();
+        mongo.updateFirst(query(where("_id").is(task.getId())),
+                update("fileModelOrdinaryDeadline", Date.from(Instant.now().plusSeconds(5))), TaskEntity.class);
+        long start = System.currentTimeMillis();
+        assertThat(store.renewReload(task.getId(), "1001")).isTrue();
+        assertThat(taskRow(task).getDate("fileModelOrdinaryDeadline").getTime())
+                .isGreaterThanOrEqualTo(start + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS);
+        String collection = mongo.getCollectionName(MetadataInstancesEntity.class);
+        assertThat(store.publishOrdinary(task.getId(), "1001", () ->
+                mongo.insert(new Document("taskId", task.getId().toHexString()).append("nodeId", "a")
+                        .append("qualified_name", "a").append("transformUuid", "1001")
+                        .append("fields", List.of(new Document("fieldName", "new"))), collection))).isTrue();
+        assertThat(store.renewReload(task.getId(), "1001")).isFalse();
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
+        assertThat(taskRow(task).getString("transformStatus")).isEqualTo("done");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"expired", "superseded", "edit", "deleted", "ddl"})
+    void renewalAndPublicationNeverReviveLostClaim(String reason) {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001", Set.of("source"))).isTrue();
+        var byId = query(where("_id").is(task.getId()));
+        switch (reason) {
+            case "edit" -> mongo.updateFirst(byId, update("editVersion", "new-edit"), TaskEntity.class);
+            case "deleted" -> mongo.updateFirst(byId, update("is_deleted", true), TaskEntity.class);
+            case "ddl" -> store.publishRuntimeDdl(task.getId(), () -> setFields(task.getId(), "ddl"));
+            default -> {
+                mongo.updateFirst(byId, update("fileModelOrdinaryDeadline", new Date(0)), TaskEntity.class);
+                if ("superseded".equals(reason)) {
+                    task.setTransformUuid("1001");
+                    assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("source"))).isTrue();
+                }
+            }
+        }
+        assertThat(store.renewReload(task.getId(), "1001")).isFalse();
+        assertThat(store.publishOrdinary(task.getId(), "1001", () -> setFields(task.getId(), "late"))).isFalse();
+        assertThat(fields(task.getId())).isEqualTo("ddl".equals(reason) ? "ddl" : "old");
+        if ("superseded".equals(reason)) {
+            assertThat(taskRow(task).getString("transformStatus")).isEqualTo("running");
+            assertThat(store.renewReload(task.getId(), "1002")).isTrue();
+        }
+        if ("expired".equals(reason) || "ddl".equals(reason)) {
+            assertThat(taskRow(task).getString("transformStatus")).isEqualTo("error");
+        }
+    }
+
+    @Test
+    void reloadClaimCoversMultipleDiscoveryWavesAndRecordsFailure() {
+        TaskDto task = task();
+        long start = System.currentTimeMillis();
+        assertThat(store.beginOrdinaryTransform(task, "1001", Set.of("a", "b", "c"))).isTrue();
+        Document row = taskRow(task);
+        assertThat(row.getDate("fileModelOrdinaryDeadline").getTime())
+                .isGreaterThanOrEqualTo(start + 60_000 + FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS);
+        assertThat(row.getString("transformStatus")).isEqualTo("running");
+        store.finishOrdinaryTransform(task.getId(), "1001");
+        assertThat(taskRow(task).getString("transformStatus")).isEqualTo("error");
+    }
+
+    private Document taskRow(TaskDto task) {
+        return mongo.findById(task.getId(), Document.class, mongo.getCollectionName(TaskEntity.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"deleted", "deleting", "delete_failed"})
+    void deletedTaskCannotKeepSaveWaitAliveOrBeReclaimed(String state) {
+        TaskDto task = task();
+        assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
+        mongo.updateFirst(query(where("_id").is(task.getId())),
+                "deleted".equals(state) ? update("is_deleted", true) : update("status", state), TaskEntity.class);
+        assertThat(store.savingFileEdit(task)).isFalse();
+        store.finishOrdinaryTransform(task.getId(), "1001");
+        task.setTransformUuid("1001");
+        assertThat(store.beginOrdinaryTransform(task, "1002", Set.of("file"))).isFalse();
+    }
+
+    @Test
     void reloadCanClaimFailedAutosaveOnlyAfterReleaseAndWithFreshSnapshot() {
         TaskDto task = task();
         assertThat(store.beginOrdinaryTransform(task, "1001")).isTrue();
