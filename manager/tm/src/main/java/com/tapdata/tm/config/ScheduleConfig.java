@@ -1,6 +1,7 @@
 package com.tapdata.tm.config;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.core.LockProvider;
@@ -46,9 +47,11 @@ public class ScheduleConfig {
 		executor.setMaxPoolSize(3);
 		executor.setQueueCapacity(AGGREGATION_EXECUTOR_QUEUE_CAPACITY);
 		executor.setThreadNamePrefix("AggregationScheduleV2-");
-		executor.setRejectedExecutionHandler((task, pool) ->
-				log.warn("Rejected scheduled aggregation task because {} is saturated (poolSize={}, active={}, queued={})",
-						AGGREGATION_EXECUTOR, pool.getPoolSize(), pool.getActiveCount(), pool.getQueue().size()));
+		executor.setRejectedExecutionHandler((task, pool) -> {
+			log.warn("Rejected scheduled aggregation task because {} is saturated (poolSize={}, active={}, queued={})",
+					AGGREGATION_EXECUTOR, pool.getPoolSize(), pool.getActiveCount(), pool.getQueue().size());
+			throw new RejectedExecutionException("Executor " + AGGREGATION_EXECUTOR + " is saturated");
+		});
 		return executor;
 	}
 

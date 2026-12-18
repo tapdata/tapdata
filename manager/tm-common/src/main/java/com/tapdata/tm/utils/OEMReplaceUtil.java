@@ -99,9 +99,9 @@ public class OEMReplaceUtil {
     /**
      * @type function
      * @author Gavin
-     * @description 获取当前类型为JSON的oem文件，并转为Map
+     * @description 获取当前类型为JSON的oem文件，并转为只读不可变 Map（带静态只读缓存，调用方不得修改返回的 Map）
      * @param fileName 文件名称，例如：name.json 或者 /name.json
-     * @return Map
+     * @return 只读不可变 Map，文件缺失或未配置 OEM 时返回 null
      * @date 2023/6/12
      * */
     public static Map<String, Object> getOEMConfigMap(String fileName){

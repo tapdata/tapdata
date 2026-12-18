@@ -6,19 +6,22 @@ import com.tapdata.tm.monitor.service.MeasureLockService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.scheduling.annotation.Async;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.lang.management.ManagementFactory;
+import java.util.ArrayDeque;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
-import java.util.Iterator;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 @Slf4j
 @Component
@@ -31,60 +34,93 @@ public class AggregationScheduleV2 {
     @Autowired
     MeasurementServiceV2 measurementServiceV2;
 
+    @Autowired(required = false)
+    @Qualifier(ScheduleConfig.AGGREGATION_EXECUTOR)
+    Executor aggregationExecutor;
+
     private final String processName = ManagementFactory.getRuntimeMXBean().getName();
     private final Random random = new Random();
     private final ConcurrentHashMap<String, GranularityState> stateByGranularity = new ConcurrentHashMap<>();
 
-    @Async(ScheduleConfig.AGGREGATION_EXECUTOR)
     @Scheduled(cron = "5 * * * * ?")  // xx:xx:05 at every minute
     public void aggregateByGranularityMinute() {
-			Thread.currentThread().setName(getClass().getSimpleName() + "-aggregateByGranularityMinute");
-        aggregateWithLockAcquire(Granularity.GRANULARITY_MINUTE, System.currentTimeMillis());
+        scheduleBucket(Granularity.GRANULARITY_MINUTE, System.currentTimeMillis(), "-aggregateByGranularityMinute");
     }
 
 
-    @Async(ScheduleConfig.AGGREGATION_EXECUTOR)
     @Scheduled(cron = "0 1 * * * ?")  // xx:01:00 at every hour when
     public void aggregateByGranularityHour() {
-			Thread.currentThread().setName(getClass().getSimpleName() + "-aggregateByGranularityHour");
-        aggregateWithLockAcquire(Granularity.GRANULARITY_HOUR, System.currentTimeMillis());
+        scheduleBucket(Granularity.GRANULARITY_HOUR, System.currentTimeMillis(), "-aggregateByGranularityHour");
     }
 
 
-    @Async(ScheduleConfig.AGGREGATION_EXECUTOR)
     @Scheduled(cron = "0 1 0 * * ?") // 00:00:00 at every day
     public void aggregateByGranularityDay() {
-			Thread.currentThread().setName(getClass().getSimpleName() + "-aggregateByGranularityDay");
-        aggregateWithLockAcquire(Granularity.GRANULARITY_DAY, System.currentTimeMillis());
+        scheduleBucket(Granularity.GRANULARITY_DAY, System.currentTimeMillis(), "-aggregateByGranularityDay");
     }
 
+    protected void scheduleBucket(String granularity, long current, String threadNameSuffix) {
+        Date targetDate = Granularity.calculateGranularityDate(granularity, new Date(current));
+        GranularityState state = stateByGranularity.computeIfAbsent(granularity, key -> new GranularityState());
+        EnqueueResult enqueued = state.enqueueAndTryStart(granularity, targetDate);
+        if (!enqueued.started) {
+            log.warn("Aggregation for granularity {} is still running; queued bucket {} for serial catch-up (pending={})",
+                    granularity, targetDate, enqueued.pendingSize);
+            return;
+        }
+        Runnable drainTask = () -> {
+            Thread.currentThread().setName(getClass().getSimpleName() + threadNameSuffix);
+            drainBuckets(granularity, state);
+        };
+        Executor executor = aggregationExecutor;
+        if (executor == null) {
+            drainTask.run();
+            return;
+        }
+        try {
+            executor.execute(drainTask);
+        } catch (RejectedExecutionException e) {
+            state.abortRun();
+            log.warn("Aggregation executor rejected drain task for granularity {}; bucket {} remains queued (pending={})",
+                    granularity, targetDate, state.pendingSize());
+        }
+    }
 
     protected void aggregateWithLockAcquire(String granularity, long current) {
         Date targetDate = Granularity.calculateGranularityDate(granularity, new Date(current));
         GranularityState state = stateByGranularity.computeIfAbsent(granularity, key -> new GranularityState());
-        int pendingSize = state.enqueue(granularity, targetDate);
-
-        if (!state.tryAcquireRun()) {
+        EnqueueResult enqueued = state.enqueueAndTryStart(granularity, targetDate);
+        if (!enqueued.started) {
             log.warn("Aggregation for granularity {} is still running; queued bucket {} for serial catch-up (pending={})",
-                    granularity, targetDate, pendingSize);
+                    granularity, targetDate, enqueued.pendingSize);
             return;
         }
-        while (true) {
-            try {
-                Date bucketDate;
-                while ((bucketDate = state.pollNext()) != null) {
-                    executeBucket(granularity, bucketDate);
+        drainBuckets(granularity, state);
+    }
+
+    private void drainBuckets(String granularity, GranularityState state) {
+        boolean drainedCleanly = false;
+        try {
+            Date bucketDate;
+            while ((bucketDate = state.pollNextOrStop()) != null) {
+                try {
+                    if (!executeBucket(granularity, bucketDate, state)) {
+                        return;
+                    }
+                } catch (Exception e) {
+                    log.error("Aggregation failed for granularity {} bucket {}; continuing with remaining queued buckets",
+                            granularity, bucketDate, e);
                 }
-            } finally {
-                state.clearActiveAndReleaseRun();
             }
-            if (state.isPendingEmpty() || !state.tryAcquireRun()) {
-                return;
+            drainedCleanly = true;
+        } finally {
+            if (!drainedCleanly) {
+                state.abortRun();
             }
         }
     }
 
-    private void executeBucket(String granularity, Date date) {
+    private boolean executeBucket(String granularity, Date date, GranularityState state) {
         long end = date.getTime();
         long interval = Granularity.getGranularityMillisInterval(granularity);
 
@@ -93,12 +129,13 @@ public class AggregationScheduleV2 {
             TimeUnit.MILLISECONDS.sleep(random.nextInt(200));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return;
+            state.requeueFront(date);
+            return false;
         }
         // lock with current
         String unique = String.format("%s-%s", processName, Thread.currentThread().getId());
         if (!measureLockService.lock(granularity, date, unique)) {
-            return;
+            return true;
         }
 
         long startAt = System.currentTimeMillis();
@@ -118,58 +155,81 @@ public class AggregationScheduleV2 {
             }
             measureLockService.unlock(granularity, date, unique);
         }
+        return true;
+    }
+
+    private static final class EnqueueResult {
+        final boolean started;
+        final int pendingSize;
+
+        EnqueueResult(boolean started, int pendingSize) {
+            this.started = started;
+            this.pendingSize = pendingSize;
+        }
     }
 
     private static final class GranularityState {
         private final Object queueLock = new Object();
-        private final AtomicBoolean running = new AtomicBoolean(false);
-        private final LinkedHashSet<Date> pending = new LinkedHashSet<>();
+        private final Deque<Date> pending = new ArrayDeque<>();
+        private final Set<Date> pendingSet = new HashSet<>();
+        private boolean running;
         private Date activeBucket;
 
-        boolean tryAcquireRun() {
-            return running.compareAndSet(false, true);
-        }
-
-        void clearActiveAndReleaseRun() {
+        EnqueueResult enqueueAndTryStart(String granularity, Date targetDate) {
             synchronized (queueLock) {
-                activeBucket = null;
-            }
-            running.set(false);
-        }
-
-        int enqueue(String granularity, Date targetDate) {
-            synchronized (queueLock) {
-                if (!targetDate.equals(activeBucket) && !pending.contains(targetDate)) {
+                if (!targetDate.equals(activeBucket) && !pendingSet.contains(targetDate)) {
                     while (pending.size() >= MAX_PENDING_BUCKETS_PER_GRANULARITY) {
-                        Iterator<Date> it = pending.iterator();
-                        Date dropped = it.next();
-                        it.remove();
-                        log.warn("Pending aggregation queue for granularity {} exceeded cap {}; dropped oldest bucket {}",
-                                granularity, MAX_PENDING_BUCKETS_PER_GRANULARITY, dropped);
+                        Date dropped = pending.pollFirst();
+                        if (dropped != null) {
+                            pendingSet.remove(dropped);
+                            log.warn("Pending aggregation queue for granularity {} exceeded cap {}; dropped oldest bucket {}",
+                                    granularity, MAX_PENDING_BUCKETS_PER_GRANULARITY, dropped);
+                        }
                     }
-                    pending.add(targetDate);
+                    pending.addLast(targetDate);
+                    pendingSet.add(targetDate);
                 }
-                return pending.size();
+                if (!running) {
+                    running = true;
+                    return new EnqueueResult(true, pending.size());
+                }
+                return new EnqueueResult(false, pending.size());
             }
         }
 
-        Date pollNext() {
+        Date pollNextOrStop() {
             synchronized (queueLock) {
-                Iterator<Date> it = pending.iterator();
-                if (!it.hasNext()) {
+                Date next = pending.pollFirst();
+                if (next == null) {
                     activeBucket = null;
+                    running = false;
                     return null;
                 }
-                Date next = it.next();
-                it.remove();
+                pendingSet.remove(next);
                 activeBucket = next;
                 return next;
             }
         }
 
-        boolean isPendingEmpty() {
+        void requeueFront(Date bucketDate) {
             synchronized (queueLock) {
-                return pending.isEmpty();
+                if (bucketDate != null && !pendingSet.contains(bucketDate)) {
+                    pending.addFirst(bucketDate);
+                    pendingSet.add(bucketDate);
+                }
+            }
+        }
+
+        void abortRun() {
+            synchronized (queueLock) {
+                activeBucket = null;
+                running = false;
+            }
+        }
+
+        int pendingSize() {
+            synchronized (queueLock) {
+                return pending.size();
             }
         }
     }

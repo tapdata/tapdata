@@ -994,7 +994,7 @@ public class MeasureAOPTest {
         }
 
         @Test
-        @DisplayName("混合样本批次按是否含 node 分两次批量 $in 查询：纯 task 不拉 dag，含 node 仅精简投影必要 dag 字段，同 userId 与同 task 均去重")
+        @DisplayName("混合样本批次统一走单次批量 $in 精简投影查询（同时包含节点级告警最小字段以保持企业版 task/node 一致性），且同 userId 与同 task 均去重")
         void shouldBatchQueryWithSelectiveProjectionAndDeduplicateUsersAndRules() {
             TaskDto t1 = createTask(taskId1);
             TaskDto t2 = createTask(taskId2);
@@ -1004,14 +1004,7 @@ public class MeasureAOPTest {
             sourceNode.setName("src");
             tNode.setDag(DAG.build(new Dag(Collections.emptyList(), Collections.singletonList(sourceNode))));
 
-            when(taskService.findAll(any(Query.class))).thenAnswer(invocation -> {
-                Query q = invocation.getArgument(0);
-                Document fields = q.getFieldsObject();
-                if (fields.containsKey("dag.edges")) {
-                    return Collections.singletonList(tNode);
-                }
-                return Arrays.asList(t1, t2);
-            });
+            when(taskService.findAll(any(Query.class))).thenReturn(Arrays.asList(t1, t2, tNode));
 
             List<SampleRequest> batch = Arrays.asList(
                     taskSample(taskId1, new HashMap<>()),
@@ -1026,33 +1019,28 @@ public class MeasureAOPTest {
             measureAOP.addAgentMeasurement(joinPoint);
 
             ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
-            verify(taskService, times(2)).findAll(queryCaptor.capture());
+            verify(taskService, times(1)).findAll(queryCaptor.capture());
             verify(taskService, never()).findByTaskId(any(), any(String[].class));
 
-            Query taskOnlyQuery = queryCaptor.getAllValues().get(0);
-            Document taskOnlyFields = taskOnlyQuery.getFieldsObject();
-            assertFalse(taskOnlyFields.containsKey("dag"), "纯 task 样本查询不得投影 dag");
-            assertFalse(taskOnlyFields.containsKey("dag.edges"));
-            Collection<?> taskOnlyIds = (Collection<?>) taskOnlyQuery.getQueryObject().get("_id", Document.class).get("$in");
-            assertEquals(2, taskOnlyIds.size());
-
-            Query nodeQuery = queryCaptor.getAllValues().get(1);
-            Document nodeFields = nodeQuery.getFieldsObject();
-            assertFalse(nodeFields.containsKey("dag"), "含 node 样本不得拉取整棵 dag");
-            assertEquals(1, nodeFields.get("dag.edges"));
-            assertEquals(1, nodeFields.get("dag.nodes.id"));
-            assertEquals(1, nodeFields.get("dag.nodes.type"));
-            assertEquals(1, nodeFields.get("dag.nodes.name"));
-            assertEquals(1, nodeFields.get("dag.nodes.connectionId"));
-            assertEquals(1, nodeFields.get("dag.nodes.alarmRules"));
-            assertEquals(1, nodeFields.get("dag.nodes.alarmSettings"));
-            assertFalse(nodeFields.containsKey("dag.nodes.schema"));
+            Query batchQuery = queryCaptor.getValue();
+            Collection<?> queriedIds = (Collection<?>) batchQuery.getQueryObject().get("_id", Document.class).get("$in");
+            assertEquals(3, queriedIds.size());
+            Document fields = batchQuery.getFieldsObject();
+            assertFalse(fields.containsKey("dag"), "不得拉取整棵 dag");
+            assertEquals(1, fields.get("dag.edges"));
+            assertEquals(1, fields.get("dag.nodes.id"));
+            assertEquals(1, fields.get("dag.nodes.type"));
+            assertEquals(1, fields.get("dag.nodes.name"));
+            assertEquals(1, fields.get("dag.nodes.connectionId"));
+            assertEquals(1, fields.get("dag.nodes.alarmRules"));
+            assertEquals(1, fields.get("dag.nodes.alarmSettings"));
+            assertFalse(fields.containsKey("dag.nodes.schema"));
 
             verify(userService, times(1)).loadUserById(MongoUtils.toObjectId(userId));
             verify(alarmSettingService, times(1)).findAllAlarmSetting(any(UserDetail.class));
             // 3 个不同任务尽管有 5 条样本，每任务仅解析一次告警规则
             verify(alarmService, times(3)).getAlarmRuleDtos(any(TaskDto.class));
-            // 纯 task 样本应各自持有独立空 DAG 实例，避免 TaskDto.getDag() 原地写入 taskId/ownerId 时互相污染
+            // 数据库中本身无 DAG 的任务仍应各自获得独立空 DAG 实例，避免 TaskDto.getDag() 互相污染
             assertTrue(t1.getDag() != null && t1.getDag().getNodes().isEmpty());
             assertTrue(t2.getDag() != null && t2.getDag().getNodes().isEmpty());
             org.junit.jupiter.api.Assertions.assertNotSame(t1.getDag(), t2.getDag(),
@@ -1063,21 +1051,37 @@ public class MeasureAOPTest {
         }
 
         @Test
-        @DisplayName("样本 tags.taskId 为大写十六进制时，批量查询仍能按原始 key 命中并正常回写指标")
+        @DisplayName("样本 tags.taskId 为大写十六进制时，批量查询与小写 key 告警规则映射均能命中")
         void shouldMatchUppercaseHexTaskIdInBatchLoad() {
             String upperTaskId = taskId1.toUpperCase(Locale.ROOT);
             TaskDto taskDto = createTask(taskId1);
             when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(taskDto));
             when(alarmSettingService.findAllAlarmSetting(any())).thenReturn(Collections.emptyList());
 
+            AlarmRuleDto lagRule = new AlarmRuleDto();
+            lagRule.setKey(AlarmKeyEnum.TASK_INCREMENT_DELAY);
+            lagRule.setMs(1000);
+            lagRule.setPoint(1);
+            lagRule.setEqualsFlag(1);
+            // 企业版 AlarmServiceImpl.getAlarmRuleDtos 使用小写 toHexString() 作为 key
+            when(alarmService.getAlarmRuleDtos(taskDto)).thenReturn(
+                    Collections.singletonMap(taskDto.getId().toHexString(), Collections.singletonList(lagRule)));
+            when(alarmService.checkOpen(eq(taskDto), isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_DELAY), isNull(), anyList()))
+                    .thenReturn(true);
+
             Map<String, Number> vs = new HashMap<>();
             vs.put("currentEventTimestamp", 9999L);
+            vs.put("replicateLag", 5000L);
             JoinPoint jp = mock(JoinPoint.class);
-            when(jp.getArgs()).thenReturn(new Object[]{Collections.singletonList(taskSample(upperTaskId, vs))});
+            when(jp.getArgs()).thenReturn(new Object[]{Arrays.asList(
+                    taskSample(upperTaskId, vs),
+                    taskSample(taskId1, vs))});
 
             measureAOP.addAgentMeasurement(jp);
 
+            // 同一任务的大小写混合样本仅解析一次规则，并正确触发任务级延迟告警查询
             verify(alarmService, times(1)).getAlarmRuleDtos(taskDto);
+            verify(alarmService, times(2)).find(anyString(), isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_DELAY));
             verify(taskService, times(1)).update(any(Query.class), any(Update.class));
         }
 

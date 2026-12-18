@@ -95,8 +95,8 @@ public class NodeDeserialize extends JsonDeserializer<List<Node>> {
 				return node;
 			}
 			reason = "parsed as null";
-		} catch (JsonProcessingException | IllegalArgumentException e) {
-			reason = e instanceof JsonProcessingException jpe ? jpe.getOriginalMessage() : e.getMessage();
+		} catch (JsonProcessingException e) {
+			reason = e.getOriginalMessage();
 		}
 		Object nodeId = nodeIdValue(item);
 		if (firstWarning(type)) {
@@ -128,7 +128,7 @@ public class NodeDeserialize extends JsonDeserializer<List<Node>> {
 			if (node != null) {
 				return node;
 			}
-		} catch (JsonProcessingException | IllegalArgumentException e) {
+		} catch (JsonProcessingException e) {
 			logger.debug("Node {} of unknown type '{}' cannot be bound, keep its raw properties: {}", nodeId, type, e.getMessage());
 		}
 		return UnknownNode.fromRawProperties(toRawMap(item));

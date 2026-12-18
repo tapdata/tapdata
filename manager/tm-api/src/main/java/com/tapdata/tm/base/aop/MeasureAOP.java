@@ -103,12 +103,7 @@ public class MeasureAOP {
         return DAG.build(new Dag(Collections.emptyList(), Collections.emptyList()));
     }
 
-    private static final String[] BASE_TASK_FIELDS = {
-            "_id", "user_id", "agentId", "name", FIELD_SS_VS_CURR_EVENT_TS,
-            "alarmSettings", "alarmRules", FIELD_SS_VS_SNAPSHOT_DONE_AT, FIELD_STATUS,
-            "desc", "nodeCurrentEventTimestamp", TaskDto.LASTTASKRECORDID
-    };
-    private static final String[] NODE_SAMPLE_TASK_FIELDS = {
+    private static final String[] MEASURE_TASK_FIELDS = {
             "_id", "user_id", "agentId", "name", FIELD_SS_VS_CURR_EVENT_TS,
             "alarmSettings", "alarmRules", FIELD_SS_VS_SNAPSHOT_DONE_AT, FIELD_STATUS,
             "desc", "nodeCurrentEventTimestamp", TaskDto.LASTTASKRECORDID,
@@ -123,7 +118,6 @@ public class MeasureAOP {
             return;
         }
         Set<String> taskIds = new LinkedHashSet<>();
-        Set<String> nodeSampleTaskIds = new LinkedHashSet<>();
         for (SampleRequest sampleRequest : samples) {
             if (Objects.isNull(sampleRequest) || Objects.isNull(sampleRequest.getTags())) {
                 continue;
@@ -133,11 +127,6 @@ public class MeasureAOP {
                 continue;
             }
             taskIds.add(taskId);
-            String type = sampleRequest.getTags().get(FIELD_TAGS_TYPE);
-            if (MetricCons.SampleType.NODE.check(type)
-                    && StringUtils.isNotBlank(sampleRequest.getTags().get(FIELD_TAGS_NODE_ID))) {
-                nodeSampleTaskIds.add(taskId);
-            }
         }
         Map<String, TaskDto> taskDtoMap = new HashMap<>();
         Map<String, UserDetail> userDetailMap = new HashMap<>();
@@ -145,7 +134,7 @@ public class MeasureAOP {
         Map<String, Map<String, List<AlarmRuleDto>>> ruleMapCache = new HashMap<>();
         Map<String, Boolean> heartbeatEnabledMap = new HashMap<>();
         if (CollectionUtils.isNotEmpty(taskIds)) {
-            loadTasksForSamples(taskIds, nodeSampleTaskIds, taskDtoMap);
+            batchLoadTasks(taskIds, taskDtoMap);
             Set<String> loadedUserIds = new HashSet<>();
             taskDtoMap.values().forEach(taskDto -> {
                 if (Objects.isNull(taskDto) || StringUtils.isBlank(taskDto.getUserId())) {
@@ -193,13 +182,18 @@ public class MeasureAOP {
                     return;
                 }
                 List<AlarmSettingDto> userAlarmSettings = alarmSettingMap.get(userDetail.getUserId());
+                String canonicalTaskId = taskDto.getId() != null ? taskDto.getId().toHexString() : taskId;
                 // task alarm
-                Map<String, List<AlarmRuleDto>> ruleMap = resolveAlarmRuleMap(taskId, taskDto, ruleMapCache);
+                Map<String, List<AlarmRuleDto>> ruleMap = resolveAlarmRuleMap(canonicalTaskId, taskDto, ruleMapCache);
                 if (MetricCons.SampleType.TASK.check(type)) {
                     if (null != ruleMap && !ruleMap.isEmpty()) {
                         boolean checkOpen = alarmService.checkOpen(taskDto, null, AlarmKeyEnum.TASK_INCREMENT_DELAY, null, userAlarmSettings);
                         if (checkOpen) {
-                            Optional.ofNullable(ruleMap.get(taskId)).ifPresent(rules -> {
+                            List<AlarmRuleDto> taskRules = ruleMap.get(canonicalTaskId);
+                            if (taskRules == null && !canonicalTaskId.equals(taskId)) {
+                                taskRules = ruleMap.get(taskId);
+                            }
+                            Optional.ofNullable(taskRules).ifPresent(rules -> {
                                 Map<AlarmKeyEnum, AlarmRuleDto> collect = rules.stream().collect(Collectors.toMap(AlarmRuleDto::getKey, Function.identity(), (e1, e2) -> e1));
                                 if (!collect.isEmpty()) {
                                     taskIncrementDelayAlarm(taskDto, taskId, vs.get(FIELD_SS_VS_REPLICATE_LAG), collect.get(AlarmKeyEnum.TASK_INCREMENT_DELAY));
@@ -271,14 +265,7 @@ public class MeasureAOP {
         });
     }
 
-    private void loadTasksForSamples(Set<String> allTaskIds, Set<String> nodeSampleTaskIds, Map<String, TaskDto> taskDtoMap) {
-        Set<String> taskOnlyIds = new LinkedHashSet<>(allTaskIds);
-        taskOnlyIds.removeAll(nodeSampleTaskIds);
-        batchLoadTasks(taskOnlyIds, BASE_TASK_FIELDS, true, taskDtoMap);
-        batchLoadTasks(nodeSampleTaskIds, NODE_SAMPLE_TASK_FIELDS, false, taskDtoMap);
-    }
-
-    private void batchLoadTasks(Set<String> taskIds, String[] fields, boolean attachEmptyDagIfAbsent, Map<String, TaskDto> taskDtoMap) {
+    private void batchLoadTasks(Set<String> taskIds, Map<String, TaskDto> taskDtoMap) {
         if (CollectionUtils.isEmpty(taskIds)) {
             return;
         }
@@ -299,12 +286,12 @@ public class MeasureAOP {
             return;
         }
         Query query = new Query(Criteria.where("_id").in(objectIds));
-        query.fields().include(fields);
+        query.fields().include(MEASURE_TASK_FIELDS);
         List<TaskDto> tasks = taskService.findAll(query);
         if (CollectionUtils.isNotEmpty(tasks)) {
             for (TaskDto taskDto : tasks) {
                 if (taskDto != null && taskDto.getId() != null) {
-                    if (attachEmptyDagIfAbsent && taskDto.getDag() == null) {
+                    if (taskDto.getDag() == null) {
                         taskDto.setDag(newEmptyDag());
                     }
                     String hex = taskDto.getId().toHexString();

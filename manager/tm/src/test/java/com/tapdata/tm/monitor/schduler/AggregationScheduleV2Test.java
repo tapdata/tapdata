@@ -7,10 +7,10 @@ import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.springframework.scheduling.annotation.Async;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
-import java.lang.reflect.Method;
+import java.lang.reflect.Field;
 import java.util.Date;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -19,12 +19,15 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -157,17 +160,12 @@ class AggregationScheduleV2Test {
     }
 
     @Test
-    @DisplayName("聚合定时方法绑定到专用有界 aggregationExecutor（core=3, max=3, queue=8, 自定义告警拒绝策略）")
-    void shouldBindScheduledMethodsToDedicatedBoundedAggregationExecutor() throws Exception {
-        for (String methodName : new String[]{
-                "aggregateByGranularityMinute",
-                "aggregateByGranularityHour",
-                "aggregateByGranularityDay"}) {
-            Method method = AggregationScheduleV2.class.getMethod(methodName);
-            Async async = method.getAnnotation(Async.class);
-            assertNotNull(async, methodName + " must declare @Async");
-            assertEquals(ScheduleConfig.AGGREGATION_EXECUTOR, async.value());
-        }
+    @DisplayName("调度入口先同步捕获桶再提交至专用有界 aggregationExecutor，饱和拒绝时不丢桶并在下次触发补跑")
+    void shouldEnqueueBeforeExecutorSubmissionAndRetainBucketOnSaturationRejection() throws Exception {
+        Field executorField = AggregationScheduleV2.class.getDeclaredField("aggregationExecutor");
+        Qualifier qualifier = executorField.getAnnotation(Qualifier.class);
+        assertNotNull(qualifier, "aggregationExecutor field must declare @Qualifier");
+        assertEquals(ScheduleConfig.AGGREGATION_EXECUTOR, qualifier.value());
 
         ScheduleConfig config = new ScheduleConfig();
         Executor executor = config.aggregationExecutor();
@@ -177,9 +175,8 @@ class AggregationScheduleV2Test {
             assertEquals(3, taskExecutor.getCorePoolSize());
             assertEquals(3, taskExecutor.getMaxPoolSize());
             assertEquals(ScheduleConfig.AGGREGATION_EXECUTOR_QUEUE_CAPACITY, taskExecutor.getQueueCapacity());
-            assertNotNull(taskExecutor.getThreadPoolExecutor().getRejectedExecutionHandler());
 
-            // 饱和提交超额任务时，自定义拒绝策略不抛出异常且丢弃超额提交
+            // 饱和提交超额任务时，自定义拒绝策略记录 WARN 并抛出 RejectedExecutionException
             CountDownLatch blockPool = new CountDownLatch(1);
             CountDownLatch workersBusy = new CountDownLatch(3);
             try {
@@ -194,14 +191,84 @@ class AggregationScheduleV2Test {
                     });
                 }
                 assertTrue(workersBusy.await(5, TimeUnit.SECONDS));
-                for (int i = 0; i < ScheduleConfig.AGGREGATION_EXECUTOR_QUEUE_CAPACITY + 2; i++) {
+                for (int i = 0; i < ScheduleConfig.AGGREGATION_EXECUTOR_QUEUE_CAPACITY; i++) {
                     taskExecutor.execute(() -> {});
                 }
+                assertThrows(RejectedExecutionException.class, () -> taskExecutor.execute(() -> {}));
             } finally {
                 blockPool.countDown();
             }
         } finally {
             taskExecutor.shutdown();
+        }
+
+        // 模拟执行器先拒绝再恢复：被拒绝的桶保留在队列中且 running 释放，下次调度时两桶按序执行不丢失
+        AtomicBoolean rejectNext = new AtomicBoolean(true);
+        List<Long> executedEnds = new CopyOnWriteArrayList<>();
+        schedule.aggregationExecutor = runnable -> {
+            if (rejectNext.get()) {
+                throw new RejectedExecutionException("saturated");
+            }
+            runnable.run();
+        };
+        when(measureLockService.lock(eq(Granularity.GRANULARITY_MINUTE), any(Date.class), anyString())).thenReturn(true);
+        doAnswer(invocation -> {
+            executedEnds.add(invocation.getArgument(2));
+            return null;
+        }).when(measurementServiceV2).aggregateMeasurementByGranularity(anyMap(), anyLong(), anyLong(), eq(Granularity.GRANULARITY_MINUTE));
+
+        long bucket1Now = 1_700_000_040_000L;
+        long bucket1Aligned = Granularity.calculateGranularityDate(Granularity.GRANULARITY_MINUTE, new Date(bucket1Now)).getTime();
+        long bucket2Now = bucket1Now + 60_000L;
+        long bucket2Aligned = Granularity.calculateGranularityDate(Granularity.GRANULARITY_MINUTE, new Date(bucket2Now)).getTime();
+
+        schedule.scheduleBucket(Granularity.GRANULARITY_MINUTE, bucket1Now, "-aggregateByGranularityMinute");
+        assertEquals(0, executedEnds.size(), "rejected trigger should not run immediately");
+
+        rejectNext.set(false);
+        schedule.scheduleBucket(Granularity.GRANULARITY_MINUTE, bucket2Now, "-aggregateByGranularityMinute");
+        assertEquals(List.of(bucket1Aligned, bucket2Aligned), executedEnds,
+                "retained bucket from rejected trigger must be caught up before newer bucket");
+    }
+
+    @Test
+    @DisplayName("排空队列中单桶抛出未检查异常时，仅记录错误并继续排空后续待补桶")
+    void shouldContinueDrainingQueuedBucketsAfterSingleBucketFailure() throws Exception {
+        CountDownLatch enteredFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        List<Long> attemptedEnds = new CopyOnWriteArrayList<>();
+
+        when(measureLockService.lock(eq(Granularity.GRANULARITY_MINUTE), any(Date.class), anyString())).thenReturn(true);
+        doAnswer(invocation -> {
+            long end = invocation.getArgument(2);
+            attemptedEnds.add(end);
+            if (attemptedEnds.size() == 1) {
+                enteredFirst.countDown();
+                assertTrue(releaseFirst.await(5, TimeUnit.SECONDS));
+                throw new RuntimeException("simulated transient mongo error");
+            }
+            return null;
+        }).when(measurementServiceV2).aggregateMeasurementByGranularity(anyMap(), anyLong(), anyLong(), eq(Granularity.GRANULARITY_MINUTE));
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            long bucket1Now = 1_700_000_040_000L;
+            long bucket1Aligned = Granularity.calculateGranularityDate(Granularity.GRANULARITY_MINUTE, new Date(bucket1Now)).getTime();
+            long bucket2Now = bucket1Now + 60_000L;
+            long bucket2Aligned = Granularity.calculateGranularityDate(Granularity.GRANULARITY_MINUTE, new Date(bucket2Now)).getTime();
+
+            Future<?> first = pool.submit(() -> schedule.aggregateWithLockAcquire(Granularity.GRANULARITY_MINUTE, bucket1Now));
+            assertTrue(enteredFirst.await(5, TimeUnit.SECONDS));
+
+            schedule.aggregateWithLockAcquire(Granularity.GRANULARITY_MINUTE, bucket2Now);
+            releaseFirst.countDown();
+            first.get(10, TimeUnit.SECONDS);
+
+            assertEquals(List.of(bucket1Aligned, bucket2Aligned), attemptedEnds,
+                    "failure on bucket 1 must not strand queued bucket 2");
+        } finally {
+            releaseFirst.countDown();
+            pool.shutdownNow();
         }
     }
 }
