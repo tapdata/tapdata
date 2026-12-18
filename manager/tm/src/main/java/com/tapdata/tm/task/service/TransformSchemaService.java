@@ -56,6 +56,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -712,8 +713,7 @@ public class TransformSchemaService {
                 throw reloadConflict();
             }
             if (checkTaskContainJs(current)) {
-                // The engine acknowledges asynchronously. Its callback must still own the claim.
-                sendTransformer(parameters, user);
+                dispatchReload(current, parameters, user, transformId);
             } else {
                 TransformerWsMessageResult result = transformLocally(current, parameters);
                 if (MapUtils.isNotEmpty(result.getTransformSchema())) {
@@ -731,6 +731,50 @@ public class TransformSchemaService {
         }
     }
 
+    private void dispatchReload(TaskDto task, TransformerWsMessageDto parameters, UserDetail user, String transformId) {
+        long started = System.nanoTime();
+        try {
+            sendTransformer(parameters, user);
+        } catch (RuntimeException failure) {
+            log.warn("Failed to dispatch file model transform for task {}: {}", task.getId(),
+                    FileSchemaRefreshService.failureSummary(failure));
+            throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+        }
+        // A callback can run on another TM. Only a committed receipt can acknowledge this request.
+        long delay = 50;
+        while (true) {
+            FileSchemaRefreshService.checkReloadInterrupted();
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            long remaining = FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS - elapsed;
+            switch (fileSchemaRefreshStore.reloadResult(task, transformId, remaining <= 0)) {
+                case PUBLISHED -> { return; }
+                case SUPERSEDED -> throw reloadConflict();
+                case FAILED -> throw new FileSchemaRefreshService.RefreshRequestException(
+                        HttpStatus.BAD_GATEWAY, "FILE_SCHEMA_LOAD_FAILED");
+                case TIMED_OUT -> throw reloadTimeout();
+                case RUNNING -> pauseReload(Math.min(delay, remaining));
+            }
+            delay = Math.min(500, delay * 2);
+        }
+    }
+
+    private static FileSchemaRefreshService.RefreshRequestException reloadTimeout() {
+        return new FileSchemaRefreshService.RefreshRequestException(HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT");
+    }
+
+    private static void pauseReload(long millis) {
+        if (millis <= 0) {
+            throw reloadTimeout();
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new FileSchemaRefreshService.RefreshRequestException(
+                    HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
+        }
+    }
+
     private TaskDto awaitSavedEdit(TaskDto task, UserDetail user, long deadline) {
         if (task.getId() == null) {
             throw reloadConflict();
@@ -744,13 +788,7 @@ public class TransformSchemaService {
             if (!saving) {
                 break;
             }
-            try {
-                Thread.sleep(Math.min(delay, remaining));
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new FileSchemaRefreshService.RefreshRequestException(
-                        HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");
-            }
+            pauseReload(Math.min(delay, remaining));
             delay = Math.min(delay * 2, 1_000);
         }
         TaskDto current;

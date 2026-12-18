@@ -173,7 +173,7 @@ class TransformSchemaServiceTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true,true", "false,true,true", "true,false,false", "false,false,false", "false,true,false"})
+    @CsvSource({"true,true,true", "true,true,false", "false,true,true", "true,false,false", "false,false,false", "false,true,false"})
     void wholeReloadRequiresLiveLeaseAndLocalPublication(boolean withJs, boolean renewed, boolean published) {
         var task = new TaskDto();
         task.setId(new ObjectId());
@@ -221,6 +221,8 @@ class TransformSchemaServiceTest {
         when(transformSchemaService.checkTaskContainJs(task)).thenReturn(withJs);
         doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("source"), Long.MAX_VALUE);
         when(store.renewReload(eq(task.getId()), anyString())).thenReturn(renewed);
+        when(store.reloadResult(same(task), anyString(), anyBoolean())).thenReturn(published
+                ? FileSchemaRefreshStore.ReloadResult.PUBLISHED : FileSchemaRefreshStore.ReloadResult.SUPERSEDED);
         when(taskService.checkExistById(task.getId(), "transformUuid", "dag")).thenReturn(task);
         when(store.publishOrdinary(eq(task.getId()), anyString(), any())).thenReturn(published);
         ReflectionTestUtils.setField(transformSchemaService, "ldpService", mock(LdpService.class));
@@ -229,9 +231,11 @@ class TransformSchemaServiceTest {
                     () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of("source"), Long.MAX_VALUE));
             Assertions.assertEquals(HttpStatus.CONFLICT, failure.getStatusCode());
             verify(store).finishOrdinaryTransform(eq(task.getId()), anyString());
-            verify(transformSchemaService, never()).sendTransformer(any(), any());
             if (!renewed) {
+                verify(transformSchemaService, never()).sendTransformer(any(), any());
                 verify(dag, never()).transformSchema(any(), any(), any());
+            } else if (withJs) {
+                verify(transformSchemaService).sendTransformer(any(), eq(user));
             } else {
                 verify(store).publishOrdinary(eq(task.getId()), anyString(), any());
             }

@@ -354,6 +354,7 @@ public class TaskServiceImpl extends TaskService{
     private TaskRunHistoryService taskRunHistoryService;
     private TransformSchemaAsyncService transformSchemaAsyncService;
     private TransformSchemaService transformSchemaService;
+    private FileSchemaRefreshStore fileSchemaRefreshStore;
     private DataSourceServiceImpl dataSourceService;
     private MetadataTransformerService transformerService;
     private MetadataInstancesServiceImpl metadataInstancesService;
@@ -2308,8 +2309,15 @@ public class TaskServiceImpl extends TaskService{
                 }
             }
 
-            // Internationalized Shared Mining Warning Messages
+            // Historical transformer rows can describe an older edit, including during a
+            // whole-file refresh. Read only the current receipts for this authorized page.
+            var reloads = fileSchemaRefreshStore.currentReloads(items.stream().map(TaskDto::getId).toList());
             for (TaskDto item : items) {
+                var reload = reloads.get(item.getId());
+                if (reload != null) {
+                    item.setTransformStatus(reload.status().name());
+                    item.setTransformProcess(reload == FileSchemaRefreshStore.ReloadResult.PUBLISHED ? 1d : 0d);
+                }
                 if (StringUtils.isNotBlank(item.getShareCdcStopMessage())) {
                     item.setShareCdcStopMessage(MessageUtil.getMessage(item.getShareCdcStopMessage()));
                 }

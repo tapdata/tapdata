@@ -2768,12 +2768,15 @@ class TaskServiceImplTest {
         private Filter filter;
         private TaskRepository repository;
         private MetadataTransformerService transformerService;
+        private FileSchemaRefreshStore reloadStore;
         @BeforeEach
         void setUp(){
             filter = new Filter();
             user = mock(UserDetail.class);
             repository = mock(TaskRepository.class);
             taskService = spy(new TaskServiceImpl(repository));
+            reloadStore = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(taskService, "fileSchemaRefreshStore", reloadStore);
             when(repository.getMongoOperations()).thenReturn(mock(MongoTemplate.class));
             new DataPermissionHelper(mock(IDataPermissionHelper.class)); //when repository.find call methods in DataPermissionHelper class this line is need
             transformerService = mock(MetadataTransformerService.class);
@@ -2782,6 +2785,52 @@ class TaskServiceImplTest {
             when(cpuMemoryService.hasOpenCpuMemory()).thenReturn(true);
             doNothing().when(cpuMemoryService).ignoreMeasureInfoIfNeed(any(), any());
         }
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void currentReloadOverridesHistoricalProgressOnlyForMatchingTasks(boolean hasHistory) {
+            try (var context = mockStatic(RequestContextHolder.class)) {
+                var attributes = mock(ServletRequestAttributes.class);
+                context.when(RequestContextHolder::currentRequestAttributes).thenReturn(attributes);
+                var request = mock(HttpServletRequest.class);
+                when(attributes.getRequest()).thenReturn(request);
+                when(request.getHeader("user-agent")).thenReturn("");
+                var where = new Where();
+                where.put("syncType", "sync");
+                filter.setWhere(where);
+                List<TaskDto> tasks = new ArrayList<>();
+                List<MetadataTransformerDto> history = new ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    var task = new TaskDto();
+                    task.setId(new ObjectId());
+                    tasks.add(task);
+                    if (hasHistory) {
+                        var row = new MetadataTransformerDto();
+                        row.setDataFlowId(task.getId().toHexString());
+                        row.setStatus("done");
+                        row.setTotal(1);
+                        row.setFinished(1);
+                        history.add(row);
+                    }
+                }
+                var page = new Page<TaskDto>();
+                page.setItems(tasks);
+                doReturn(page).when(taskService).findDataDevList(filter, user);
+                when(transformerService.findAll(any(Query.class))).thenReturn(history);
+                var ids = tasks.stream().map(TaskDto::getId).toList();
+                when(reloadStore.currentReloads(ids)).thenReturn(Map.of(
+                        ids.get(0), FileSchemaRefreshStore.ReloadResult.RUNNING,
+                        ids.get(1), FileSchemaRefreshStore.ReloadResult.FAILED,
+                        ids.get(2), FileSchemaRefreshStore.ReloadResult.PUBLISHED));
+                var items = taskService.find(filter, user).getItems();
+                assertEquals(List.of("running", "error", "done", hasHistory ? "done" : "running"),
+                        items.stream().map(TaskDto::getTransformStatus).toList());
+                assertEquals(0d, items.get(0).getTransformProcess());
+                assertEquals(0d, items.get(1).getTransformProcess());
+                assertEquals(1d, items.get(2).getTransformProcess());
+                verify(reloadStore).currentReloads(ids);
+            }
+        }
+
         @Test
         @DisplayName("test find method when is agent request")
         void test1(){
