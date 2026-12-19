@@ -1055,6 +1055,7 @@ public class MeasureAOPTest {
         void shouldMatchUppercaseHexTaskIdInBatchLoad() {
             String upperTaskId = taskId1.toUpperCase(Locale.ROOT);
             TaskDto taskDto = createTask(taskId1);
+            taskDto.setCurrentEventTimestamp(9000L);
             when(taskService.findAll(any(Query.class))).thenReturn(Collections.singletonList(taskDto));
             when(alarmSettingService.findAllAlarmSetting(any())).thenReturn(Collections.emptyList());
 
@@ -1082,7 +1083,7 @@ public class MeasureAOPTest {
             // 同一任务的大小写混合样本仅解析一次规则，并正确触发任务级延迟告警查询
             verify(alarmService, times(1)).getAlarmRuleDtos(taskDto);
             verify(alarmService, times(2)).find(anyString(), isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_DELAY));
-            verify(taskService, times(1)).update(any(Query.class), any(Update.class));
+            verify(taskService, times(2)).update(any(Query.class), any(Update.class));
         }
 
         @Test
