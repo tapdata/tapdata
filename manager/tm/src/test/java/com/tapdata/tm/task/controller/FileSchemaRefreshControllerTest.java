@@ -4,7 +4,10 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.base.dto.Field;
 import com.tapdata.tm.base.handler.ExceptionHandler;
+import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.config.ScheduleConfig;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.permissions.DataPermissionHelper;
@@ -18,13 +21,25 @@ import org.springframework.http.converter.json.MappingJackson2HttpMessageConvert
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -32,6 +47,81 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class FileSchemaRefreshControllerTest {
+    @Test
+    void saturatedReloadPoolRejectsWithoutQueueingOrRunningOnCaller() {
+        var pool = new ScheduleConfig().fileSchemaReloadExecutor();
+        var release = new CountDownLatch(1);
+        pool.initialize();
+        try {
+            for (int i = 0; i < pool.getMaxPoolSize(); i++) {
+                pool.execute(() -> {
+                    try {
+                        release.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                });
+            }
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> pool.execute(() -> { throw new AssertionError("Unexpected execution"); }));
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.getStatusCode());
+            assertEquals("FILE_SCHEMA_RELOAD_BUSY", error.getReason());
+            assertEquals(0, pool.getQueueSize());
+        } finally {
+            release.countDown();
+            pool.shutdown();
+        }
+    }
+
+    @Test
+    void wholeFileRefreshReleasesServletThreadAndPreservesResponseContract() throws Exception {
+        var user = mock(UserDetail.class);
+        var controller = new TaskController() {
+            @Override
+            public UserDetail getLoginUser() {
+                return user;
+            }
+        };
+        var task = new TaskDto();
+        task.setId(new ObjectId());
+        var dag = mock(DAG.class);
+        task.setDag(dag);
+        var source = new TableNode();
+        source.setDatabaseType("csv");
+        when(dag.getSourceNodes()).thenReturn(List.of(source));
+        var tasks = mock(TaskService.class);
+        controller.setTaskService(tasks);
+        when(tasks.findById(eq(task.getId()), any(Field.class))).thenReturn(task);
+        var worker = new AtomicReference<Thread>();
+        doAnswer(call -> {
+            worker.set(Thread.currentThread());
+            return null;
+        }).doThrow(new FileSchemaRefreshService.RefreshRequestException(
+                HttpStatus.GATEWAY_TIMEOUT, "FILE_SCHEMA_LOAD_TIMEOUT")).when(tasks).refreshSchemas(task, null, null, user);
+        var pool = new ScheduleConfig().fileSchemaReloadExecutor();
+        pool.initialize();
+        controller.setFileSchemaReloadExecutor(pool);
+        String route = "/api/task/" + task.getId().toHexString() + "/re-schemas";
+        try (var permissions = mockStatic(DataPermissionHelper.class)) {
+            permissions.when(() -> DataPermissionHelper.checkOfQuery(eq(user), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
+            MockMvc mvc = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new ExceptionHandler()).build();
+            var ok = mvc.perform(put(route)).andExpect(request().asyncStarted()).andReturn();
+            assertTrue(ok.getRequest().getAsyncContext().getTimeout() >= 180_000);
+            mvc.perform(asyncDispatch(ok)).andExpect(status().isOk()).andExpect(jsonPath("$.code").value("ok"));
+            assertNotNull(worker.get());
+            assertNotSame(Thread.currentThread(), worker.get());
+            var timeout = mvc.perform(put(route)).andExpect(request().asyncStarted()).andReturn();
+            mvc.perform(asyncDispatch(timeout)).andExpect(status().isGatewayTimeout())
+                    .andExpect(jsonPath("$.code").value("FILE_SCHEMA_LOAD_TIMEOUT"));
+            when(dag.getSourceNodes()).thenReturn(List.of());
+            mvc.perform(put(route).param("keys", "orders")).andExpect(request().asyncNotStarted())
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.code").value("ok"));
+        } finally {
+            pool.shutdown();
+        }
+    }
+
     @Test
     void transportUsesHttpStatusAndTapDataEnvelope() throws Exception {
         TaskDto task = new TaskDto();

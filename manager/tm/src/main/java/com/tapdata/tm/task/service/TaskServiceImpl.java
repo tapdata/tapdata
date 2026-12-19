@@ -354,6 +354,7 @@ public class TaskServiceImpl extends TaskService{
     private TaskRunHistoryService taskRunHistoryService;
     private TransformSchemaAsyncService transformSchemaAsyncService;
     private TransformSchemaService transformSchemaService;
+    private FileSchemaRefreshStore fileSchemaRefreshStore;
     private DataSourceServiceImpl dataSourceService;
     private MetadataTransformerService transformerService;
     private MetadataInstancesServiceImpl metadataInstancesService;
@@ -2308,8 +2309,15 @@ public class TaskServiceImpl extends TaskService{
                 }
             }
 
-            // Internationalized Shared Mining Warning Messages
+            // Historical transformer rows can describe an older edit, including during a
+            // whole-file refresh. Read only the current receipts for this authorized page.
+            var reloads = fileSchemaRefreshStore.currentReloads(items.stream().map(TaskDto::getId).toList());
             for (TaskDto item : items) {
+                var reload = reloads.get(item.getId());
+                if (reload != null) {
+                    item.setTransformStatus(reload.status().name());
+                    item.setTransformProcess(reload == FileSchemaRefreshStore.ReloadResult.PUBLISHED ? 1d : 0d);
+                }
                 if (StringUtils.isNotBlank(item.getShareCdcStopMessage())) {
                     item.setShareCdcStopMessage(MessageUtil.getMessage(item.getShareCdcStopMessage()));
                 }
@@ -6833,18 +6841,18 @@ public class TaskServiceImpl extends TaskService{
 
     @Override
     public void refreshSchemas(TaskDto taskDto, String nodeIds, String keys, UserDetail userDetail) {
-        Runnable markRunning = () -> updateById(taskDto.getId()
-            , Update.update(TaskDto.FIELD_TRANSFORM_STATUS, MetadataTransformerDto.StatusEnum.running.name())
-            , userDetail
-        );
         boolean hasFileSource = TransformSchemaService.hasFileSource(taskDto.getDag());
-        if (!hasFileSource) {
-            markRunning.run();
+        if (hasFileSource) {
+            // Even a targeted reload constructs transform parameters for the entire DAG.
+            TransformSchemaService.validateFileSources(taskDto.getDag());
+        } else {
+            updateById(taskDto.getId(), Update.update(TaskDto.FIELD_TRANSFORM_STATUS,
+                    MetadataTransformerDto.StatusEnum.running.name()), userDetail);
         }
 
         String taskId = taskDto.getId().toHexString();
         boolean isRefreshTaskSchema = false;
-        int timeout = 30 * 1000;
+        int timeout = FileSchemaRefreshService.RELOAD_PHASE_TIMEOUT_MS;
         long beginTime = System.currentTimeMillis();
         Set<String> connIdList = new LinkedHashSet<>();
         Set<String> nodeIdList = new LinkedHashSet<>();
@@ -6912,7 +6920,9 @@ public class TaskServiceImpl extends TaskService{
             Set<String> reloadedNodes = isRefreshTaskSchema
                     ? taskDto.getDag().getNodes().stream().map(Node::getId).collect(Collectors.toSet())
                     : nodeIdList;
-            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes, markRunning);
+            // Start the save wait only after all connections are ready.
+            transformSchemaService.transformReloadedFileSchema(taskDto, userDetail, reloadedNodes,
+                    System.currentTimeMillis() + timeout);
             return;
         }
 
@@ -6951,7 +6961,7 @@ public class TaskServiceImpl extends TaskService{
         fields.put("status", 1);
         while (!load.finished(dataSourceService.findById(id, fields), System.currentTimeMillis())) {
             try {
-                Thread.sleep(1000);
+                Thread.sleep(Math.min(1_000, FileSchemaRefreshService.remainingReloadTime(load.deadline())));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new FileSchemaRefreshService.RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_LOAD_INTERRUPTED");

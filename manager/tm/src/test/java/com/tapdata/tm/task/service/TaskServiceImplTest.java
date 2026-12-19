@@ -2768,12 +2768,15 @@ class TaskServiceImplTest {
         private Filter filter;
         private TaskRepository repository;
         private MetadataTransformerService transformerService;
+        private FileSchemaRefreshStore reloadStore;
         @BeforeEach
         void setUp(){
             filter = new Filter();
             user = mock(UserDetail.class);
             repository = mock(TaskRepository.class);
             taskService = spy(new TaskServiceImpl(repository));
+            reloadStore = mock(FileSchemaRefreshStore.class);
+            ReflectionTestUtils.setField(taskService, "fileSchemaRefreshStore", reloadStore);
             when(repository.getMongoOperations()).thenReturn(mock(MongoTemplate.class));
             new DataPermissionHelper(mock(IDataPermissionHelper.class)); //when repository.find call methods in DataPermissionHelper class this line is need
             transformerService = mock(MetadataTransformerService.class);
@@ -2782,6 +2785,52 @@ class TaskServiceImplTest {
             when(cpuMemoryService.hasOpenCpuMemory()).thenReturn(true);
             doNothing().when(cpuMemoryService).ignoreMeasureInfoIfNeed(any(), any());
         }
+        @ParameterizedTest
+        @ValueSource(booleans = {true, false})
+        void currentReloadOverridesHistoricalProgressOnlyForMatchingTasks(boolean hasHistory) {
+            try (var context = mockStatic(RequestContextHolder.class)) {
+                var attributes = mock(ServletRequestAttributes.class);
+                context.when(RequestContextHolder::currentRequestAttributes).thenReturn(attributes);
+                var request = mock(HttpServletRequest.class);
+                when(attributes.getRequest()).thenReturn(request);
+                when(request.getHeader("user-agent")).thenReturn("");
+                var where = new Where();
+                where.put("syncType", "sync");
+                filter.setWhere(where);
+                List<TaskDto> tasks = new ArrayList<>();
+                List<MetadataTransformerDto> history = new ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    var task = new TaskDto();
+                    task.setId(new ObjectId());
+                    tasks.add(task);
+                    if (hasHistory) {
+                        var row = new MetadataTransformerDto();
+                        row.setDataFlowId(task.getId().toHexString());
+                        row.setStatus("done");
+                        row.setTotal(1);
+                        row.setFinished(1);
+                        history.add(row);
+                    }
+                }
+                var page = new Page<TaskDto>();
+                page.setItems(tasks);
+                doReturn(page).when(taskService).findDataDevList(filter, user);
+                when(transformerService.findAll(any(Query.class))).thenReturn(history);
+                var ids = tasks.stream().map(TaskDto::getId).toList();
+                when(reloadStore.currentReloads(ids)).thenReturn(Map.of(
+                        ids.get(0), FileSchemaRefreshStore.ReloadResult.RUNNING,
+                        ids.get(1), FileSchemaRefreshStore.ReloadResult.FAILED,
+                        ids.get(2), FileSchemaRefreshStore.ReloadResult.PUBLISHED));
+                var items = taskService.find(filter, user).getItems();
+                assertEquals(List.of("running", "error", "done", hasHistory ? "done" : "running"),
+                        items.stream().map(TaskDto::getTransformStatus).toList());
+                assertEquals(0d, items.get(0).getTransformProcess());
+                assertEquals(0d, items.get(1).getTransformProcess());
+                assertEquals(1d, items.get(2).getTransformProcess());
+                verify(reloadStore).currentReloads(ids);
+            }
+        }
+
         @Test
         @DisplayName("test find method when is agent request")
         void test1(){
@@ -6609,6 +6658,73 @@ class TaskServiceImplTest {
                     () -> taskService.refreshSchemas(taskDto, "file", null, user));
             assertEquals("FILE_SCHEMA_LOAD_FAILED", error.getReason());
             verifyNoInteractions(metadataInstancesService, transformSchemaService);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"table", "connection"})
+        void rejectUnconfiguredFileBeforeLoadingConnections(String missing) {
+            var node = new TableNode();
+            node.setDatabaseType("excel");
+            node.setId("file");
+            node.setTableName("table".equals(missing) ? null : "sheet");
+            node.setConnectionId("connection".equals(missing) ? "  " : new ObjectId().toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(node));
+            when(dag.getNodes()).thenReturn(List.of(node));
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, null, null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, null, null, user));
+            assertEquals("FILE_MODEL_NOT_CONFIGURED", error.getReason());
+            verifyNoInteractions(dataSourceService, transformSchemaService);
+        }
+
+        @Test
+        void targetedReloadRejectsUnconfiguredSiblingBeforeSendingRequests() {
+            var file = new TableNode();
+            file.setId("file");
+            file.setDatabaseType("csv");
+            file.setTableName("orders");
+            file.setConnectionId(new ObjectId().toHexString());
+            var draft = new TableNode();
+            draft.setId("draft");
+            draft.setDatabaseType("excel");
+            draft.setTableName("sheet");
+            draft.setConnectionId(" ");
+            when(dag.getSourceNodes()).thenReturn(List.of(file, draft));
+            when(dag.getNode("file")).thenReturn((Node) file);
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            var error = assertThrows(FileSchemaRefreshService.RefreshRequestException.class,
+                    () -> taskService.refreshSchemas(taskDto, "file", null, user));
+            assertEquals("FILE_MODEL_NOT_CONFIGURED", error.getReason());
+            verifyNoInteractions(dataSourceService, transformSchemaService);
+        }
+
+        @Test
+        void fileReloadGetsFullTimeoutAfterConnectionIsReady() {
+            ObjectId id = new ObjectId();
+            TableNode source = new TableNode();
+            source.setId("file");
+            source.setDatabaseType("csv");
+            source.setTableName("orders");
+            source.setConnectionId(id.toHexString());
+            when(dag.getSourceNodes()).thenReturn(List.of(source));
+            when(dag.getNode("file")).thenReturn((Node) source);
+            var connection = new DataSourceConnectionDto();
+            when(dataSourceService.findById(id)).thenReturn(connection);
+            var readyAt = new AtomicReference<Long>();
+            when(dataSourceService.findById(eq(id), any(Field.class)))
+                    .thenReturn(new DataSourceConnectionDto())
+                    .thenAnswer(call -> {
+                        readyAt.set(System.currentTimeMillis());
+                        connection.setSchemaVersion((String) connection.getExtParam().get(DataSourceConnectionDto.FILE_RELOAD_VERSION));
+                        connection.setLoadFieldsStatus(DataSourceConnectionDto.LOAD_FIELD_STATUS_FINISHED);
+                        return connection;
+                    });
+            doCallRealMethod().when(taskService).refreshSchemas(taskDto, "file", null, user);
+            taskService.refreshSchemas(taskDto, "file", null, user);
+            var deadline = ArgumentCaptor.forClass(Long.class);
+            verify(transformSchemaService).transformReloadedFileSchema(
+                    same(taskDto), same(user), eq(Set.of("file")), deadline.capture());
+            assertTrue(deadline.getValue() >= readyAt.get() + 30_000);
         }
 
         @Test
