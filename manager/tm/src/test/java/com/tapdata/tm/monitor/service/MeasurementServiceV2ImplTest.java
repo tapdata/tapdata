@@ -63,6 +63,7 @@ import java.math.BigInteger;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -2173,6 +2174,13 @@ class MeasurementServiceV2ImplTest {
             ReflectionTestUtils.setField(measurementServiceV2, "mongoOperations", mongoOperations);
         }
 
+        private AtomicBoolean stubStream(List<MeasurementEntity> entities) {
+            AtomicBoolean closed = new AtomicBoolean(false);
+            when(mongoOperations.stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
+                    .thenAnswer(invocation -> entities.stream().onClose(() -> closed.set(true)));
+            return closed;
+        }
+
         @Test
         @DisplayName("test aggregateMeasurementByGranularity - skip when interval not fully completed")
         void testSkipWhenIntervalNotFullyCompleted() {
@@ -2185,6 +2193,7 @@ class MeasurementServiceV2ImplTest {
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             // Should not query database when interval is not fully completed
+            verify(mongoOperations, times(0)).stream(any(Query.class), any(Class.class), anyString());
             verify(mongoOperations, times(0)).find(any(Query.class), any(Class.class), anyString());
         }
 
@@ -2195,12 +2204,13 @@ class MeasurementServiceV2ImplTest {
             long end = 120000L; // 2 minutes
             String granularity = Granularity.GRANULARITY_MINUTE;
 
-            when(mongoOperations.find(any(Query.class), any(Class.class), anyString())).thenReturn(new ArrayList<>());
+            AtomicBoolean closed = stubStream(new ArrayList<>());
             doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
-            verify(mongoOperations, times(1)).find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            verify(mongoOperations, times(1)).stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertTrue(closed.get(), "stream cursor must be closed");
             // Should not execute bulk operations when no data
             verify(mongoOperations, times(0)).bulkOps(any(), any(), anyString());
         }
@@ -2232,18 +2242,16 @@ class MeasurementServiceV2ImplTest {
             samples.add(sample);
             entity.setSamples(samples);
 
-            // Mock averageValues
-            Map<String, Number> avgValues = new HashMap<>();
-            avgValues.put("inputQps", 100);
-            avgValues.put("outputQps", 90);
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(Collections.singletonList(entity));
+            AtomicBoolean closed = stubStream(Collections.singletonList(entity));
             when(mongoOperations.bulkOps(any(), any(), anyString())).thenReturn(bulkOperations);
             doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
-            verify(mongoOperations, times(1)).find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(mongoOperations, times(1)).stream(queryCaptor.capture(), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertEquals(MeasurementServiceV2Impl.AGGREGATION_STREAM_BATCH_SIZE, queryCaptor.getValue().getMeta().getCursorBatchSize());
+            assertTrue(closed.get(), "stream cursor must be closed");
             verify(mongoOperations, times(1)).bulkOps(eq(BulkOperations.BulkMode.UNORDERED), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
             verify(bulkOperations, times(1)).execute();
             ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.forClass(Update.class);
@@ -2286,14 +2294,15 @@ class MeasurementServiceV2ImplTest {
                 entities.add(entity);
             }
 
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(entities);
+            AtomicBoolean closed = stubStream(entities);
             when(mongoOperations.bulkOps(any(), any(), anyString())).thenReturn(bulkOperations);
             doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
-            verify(mongoOperations, times(1)).find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            verify(mongoOperations, times(1)).stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertTrue(closed.get());
+            verify(bulkOperations, times(1)).upsert(any(Query.class), any(Update.class));
             verify(bulkOperations, times(1)).execute();
         }
 
@@ -2343,14 +2352,14 @@ class MeasurementServiceV2ImplTest {
             entity2.setSamples(samples2);
             entities.add(entity2);
 
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(entities);
+            AtomicBoolean closed = stubStream(entities);
             when(mongoOperations.bulkOps(any(), any(), anyString())).thenReturn(bulkOperations);
             doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
-            verify(mongoOperations, times(1)).find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            verify(mongoOperations, times(1)).stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertTrue(closed.get());
             // Should create upsert operations for both tag groups
             verify(bulkOperations, atLeast(2)).upsert(any(Query.class), any());
             verify(bulkOperations, times(1)).execute();
@@ -2382,8 +2391,7 @@ class MeasurementServiceV2ImplTest {
             MongoCollection<Document> collection = mock(MongoCollection.class);
             @SuppressWarnings("unchecked")
             FindIterable<Document> found = mock(FindIterable.class);
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(entities);
+            AtomicBoolean closed = stubStream(entities);
             when(mongoOperations.getCollection(MeasurementEntity.COLLECTION_NAME)).thenReturn(collection);
             when(collection.find(any(Bson.class))).thenReturn(found);
             when(found.projection(any(Bson.class))).thenReturn(found);
@@ -2399,6 +2407,7 @@ class MeasurementServiceV2ImplTest {
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, 0L, 180_000L,
                     Granularity.GRANULARITY_MINUTE);
+            assertTrue(closed.get());
 
             ArgumentCaptor<Bson> queryCaptor = ArgumentCaptor.forClass(Bson.class);
             verify(collection, times(1)).find(queryCaptor.capture());
@@ -2438,8 +2447,7 @@ class MeasurementServiceV2ImplTest {
             MongoCollection<Document> collection = mock(MongoCollection.class);
             @SuppressWarnings("unchecked")
             FindIterable<Document> found = mock(FindIterable.class);
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(entities);
+            AtomicBoolean closed = stubStream(entities);
             when(mongoOperations.getCollection(MeasurementEntity.COLLECTION_NAME)).thenReturn(collection);
             when(collection.find(any(Bson.class))).thenReturn(found);
             when(found.projection(any(Bson.class))).thenReturn(found);
@@ -2452,6 +2460,7 @@ class MeasurementServiceV2ImplTest {
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, 0L, 60_000L,
                     Granularity.GRANULARITY_MINUTE);
+            assertTrue(closed.get());
 
             ArgumentCaptor<Bson> queryCaptor = ArgumentCaptor.forClass(Bson.class);
             verify(collection, times(2)).find(queryCaptor.capture());
@@ -2490,13 +2499,128 @@ class MeasurementServiceV2ImplTest {
             long end = 7200000L; // 2 hours
             String granularity = Granularity.GRANULARITY_HOUR;
 
-            when(mongoOperations.find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
-                    .thenReturn(new ArrayList<>());
+            AtomicBoolean closed = stubStream(new ArrayList<>());
             doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
             measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
 
-            verify(mongoOperations, times(1)).find(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            verify(mongoOperations, times(1)).stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertTrue(closed.get());
+        }
+
+        @Test
+        @DisplayName("超过 500 条普通指标按微批流式 flush（1205 条触发 3 次 bulk execute），并正确关闭游标")
+        void testStreamsAndFlushesStandardRollupsInBatchesOf500() {
+            long start = 0L;
+            long end = 120_000L;
+            String granularity = Granularity.GRANULARITY_MINUTE;
+
+            List<MeasurementEntity> entities = new ArrayList<>(1205);
+            for (int i = 0; i < 1205; i++) {
+                MeasurementEntity entity = new MeasurementEntity();
+                entity.setDate(new Date(60_000L));
+                entity.setGranularity(granularity);
+                Map<String, String> tags = new LinkedHashMap<>();
+                tags.put("taskId", "stream-task-" + i);
+                tags.put("type", "node");
+                entity.setTags(tags);
+                entity.setSamples(List.of(metricSample(60_000L, i)));
+                entities.add(entity);
+            }
+
+            AtomicBoolean closed = stubStream(entities);
+            when(mongoOperations.bulkOps(eq(BulkOperations.BulkMode.UNORDERED), eq(MeasurementEntity.class),
+                    eq(MeasurementEntity.COLLECTION_NAME))).thenReturn(bulkOperations);
+            doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
+
+            measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
+
+            assertTrue(closed.get(), "stream cursor must be closed after batch flushes");
+            verify(bulkOperations, times(3)).execute();
+            verify(bulkOperations, times(1205)).upsert(any(Query.class), any(Update.class));
+        }
+
+        @Test
+        @DisplayName("同时间桶重复 tag 去重只取首条，跨时间桶同 tag 合并到单次 upsert 并更新 first/last")
+        void testDeduplicatesSameTagWithinSlotAndAggregatesAcrossMultipleSlots() {
+            long start = 0L;
+            long end = 180_000L;
+            String granularity = Granularity.GRANULARITY_MINUTE;
+
+            Map<String, String> tags = new LinkedHashMap<>();
+            tags.put("taskId", "dup-task");
+            tags.put("type", "node");
+
+            MeasurementEntity slot0First = new MeasurementEntity();
+            slot0First.setDate(new Date(10_000L));
+            slot0First.setGranularity(granularity);
+            slot0First.setTags(tags);
+            slot0First.setSamples(List.of(metricSample(10_000L, 100D)));
+
+            MeasurementEntity slot0Dup = new MeasurementEntity();
+            slot0Dup.setDate(new Date(40_000L));
+            slot0Dup.setGranularity(granularity);
+            slot0Dup.setTags(tags);
+            slot0Dup.setSamples(List.of(metricSample(40_000L, 999D)));
+
+            MeasurementEntity slot1 = new MeasurementEntity();
+            slot1.setDate(new Date(75_000L));
+            slot1.setGranularity(granularity);
+            slot1.setTags(tags);
+            slot1.setSamples(List.of(metricSample(75_000L, 200D)));
+
+            AtomicBoolean closed = stubStream(List.of(slot0First, slot0Dup, slot1));
+            when(mongoOperations.bulkOps(any(), any(), anyString())).thenReturn(bulkOperations);
+            doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(queryTags, start, end, granularity);
+
+            measurementServiceV2.aggregateMeasurementByGranularity(queryTags, start, end, granularity);
+
+            assertTrue(closed.get());
+            ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.forClass(Update.class);
+            verify(bulkOperations, times(1)).upsert(any(Query.class), updateCaptor.capture());
+            verify(bulkOperations, times(1)).execute();
+
+            Document updateDoc = updateCaptor.getValue().getUpdateObject();
+            Document pushDoc = updateDoc.get("$push", Document.class);
+            Document ssDoc = pushDoc.get(MetricCons.F_SAMPLES, Document.class);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> pushedSamples = (List<Map<String, Object>>) ssDoc.get("$each");
+            assertEquals(2, pushedSamples.size(), "same tag within one slot must be deduplicated");
+            assertEquals(new Date(0L), pushedSamples.get(0).get(Sample.FIELD_DATE));
+            assertEquals(new Date(60_000L), pushedSamples.get(1).get(Sample.FIELD_DATE));
+            assertEquals(new Date(0L), updateDoc.get("$min", Document.class).get(MetricCons.F_FIRST));
+            assertEquals(new Date(60_000L), updateDoc.get("$max", Document.class).get(MetricCons.F_LAST));
+        }
+
+        @Test
+        @DisplayName("超过 500 条归属任务分钟指标按微批触发多次 flushAttributedHourRollups")
+        void testFlushesAttributedHourRollupsInBatchesWhenExceeding500() {
+            List<MeasurementEntity> entities = new ArrayList<>(605);
+            for (int i = 0; i < 605; i++) {
+                entities.add(attributedMinuteEntity(attributedTags("batch-task-" + i)));
+            }
+            MongoCollection<Document> collection = mock(MongoCollection.class);
+            @SuppressWarnings("unchecked")
+            FindIterable<Document> found = mock(FindIterable.class);
+            AtomicBoolean closed = stubStream(entities);
+            when(mongoOperations.getCollection(MeasurementEntity.COLLECTION_NAME)).thenReturn(collection);
+            when(collection.find(any(Bson.class))).thenReturn(found);
+            when(found.projection(any(Bson.class))).thenReturn(found);
+            when(found.sort(any(Bson.class))).thenReturn(found);
+            @SuppressWarnings("unchecked")
+            MongoCursor<Document> cursor = mock(MongoCursor.class);
+            when(found.iterator()).thenReturn(cursor);
+            doCallRealMethod().when(measurementServiceV2).aggregateMeasurementByGranularity(
+                    anyMap(), anyLong(), anyLong(), eq(Granularity.GRANULARITY_MINUTE));
+
+            measurementServiceV2.aggregateMeasurementByGranularity(queryTags, 0L, 60_000L,
+                    Granularity.GRANULARITY_MINUTE);
+
+            assertTrue(closed.get());
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            ArgumentCaptor<List<WriteModel<Document>>> writesCaptor = (ArgumentCaptor) ArgumentCaptor.forClass(List.class);
+            verify(collection, times(2)).bulkWrite(writesCaptor.capture(), any(BulkWriteOptions.class));
+            assertEquals(List.of(500, 105), writesCaptor.getAllValues().stream().map(List::size).toList());
         }
     }
 
