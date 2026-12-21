@@ -98,7 +98,7 @@ class VerifyItReportsTest(unittest.TestCase):
             self._write_xml(reports, 'com.tapdata.tm.PassIT', tests=3)
             self._write_xml(reports, 'com.tapdata.tm.SkippedMongoIT', tests=1, skipped=1)
 
-            summary, errs = MOD.verify_reports(cls_path, reports, 'manager/tm', {'pr-required'}, 'oss')
+            summary, errs = MOD.verify_reports(cls_path, reports, 'manager/tm', {'pr-required'}, 'oss', base_dir=root)
             self.assertEqual(3, summary['expected_classes'])
             self.assertEqual(3, summary['total_executed_cases'])
             self.assertTrue(any('Skipped test forbidden' in e and 'SkippedMongoIT' in e for e in errs))
@@ -108,7 +108,7 @@ class VerifyItReportsTest(unittest.TestCase):
             # Fix both -> 0 violations
             self._write_xml(reports, 'com.tapdata.tm.SkippedMongoIT', tests=1, skipped=0)
             self._write_xml(reports, 'com.tapdata.tm.MissingIT', tests=2, skipped=0)
-            summary2, errs2 = MOD.verify_reports(cls_path, reports, 'manager/tm', {'pr-required'}, 'oss')
+            summary2, errs2 = MOD.verify_reports(cls_path, reports, 'manager/tm', {'pr-required'}, 'oss', base_dir=root)
             self.assertEqual([], errs2)
             self.assertEqual(6, summary2['total_executed_cases'])
 
@@ -120,6 +120,8 @@ class VerifyItReportsTest(unittest.TestCase):
                 MOD.resolve_confined_path(root, Path('../outside.json'), '.json')
             with self.assertRaises(ValueError):
                 MOD.resolve_confined_path(root, Path('not-json.txt'), '.json')
+            with self.assertRaises(ValueError):
+                MOD.load_classification(Path('../outside.json'), root)
 
 
 if __name__ == '__main__':

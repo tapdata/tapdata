@@ -52,10 +52,11 @@ def discover_it_classes(root: Path) -> dict[tuple[str, str], Path]:
     return found
 
 
-def load_classification(path: Path, base_dir: Path | None = None) -> dict:
-    safe_path = resolve_confined_path(base_dir, path, '.json') if base_dir is not None else Path(os.path.realpath(str(path)))
-    if safe_path.suffix.lower() != '.json':
-        raise ValueError(f'Classification path must be a .json file: {path}')
+def load_classification(path: Path, base_dir: Path) -> dict:
+    base_real = Path(os.path.realpath(str(base_dir)))
+    safe_path = resolve_confined_path(base_real, path, '.json')
+    if not safe_path.is_relative_to(base_real):
+        raise ValueError(f'Path escapes allowed root ({base_real}): {path}')
     data = json.loads(safe_path.read_text(encoding='utf-8'))
     if data.get('schema') != 1 or not isinstance(data.get('tests'), list):
         raise ValueError(f'Invalid classification schema in {safe_path}')
@@ -136,8 +137,10 @@ def verify_reports(
     edition: str,
     layers: set[str] | None = None,
     allow_skipped_mongo: bool = False,
+    base_dir: Path | None = None,
 ) -> tuple[dict, list[str]]:
-    data = load_classification(classification_path)
+    base_root = Path(os.path.realpath(str(base_dir))) if base_dir is not None else Path(os.path.realpath(os.getcwd()))
+    data = load_classification(classification_path, base_root)
     observed = parse_failsafe_reports(reports_dir)
     errors: list[str] = []
 
@@ -236,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         edition=args.edition,
         layers=layers,
         allow_skipped_mongo=args.allow_skipped_mongo,
+        base_dir=workspace_root,
     )
     print(json.dumps(summary, ensure_ascii=False))
     if errors:
