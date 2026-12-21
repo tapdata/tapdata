@@ -102,7 +102,13 @@ class FileSchemaRefreshStoreIT {
         task.setSyncType("sync");
         var user = mock(UserDetail.class);
         var sent = new CompletableFuture<String>();
-        var controller = reloadController(task, user, sent);
+        var request = mock(TransformSchemaService.class);
+        when(request.checkTaskContainJs(task)).thenReturn(true);
+        doAnswer(call -> {
+            sent.complete(call.<TransformerWsMessageDto>getArgument(0).getOptions().getUuid());
+            return null;
+        }).when(request).sendTransformer(any(), eq(user));
+        var controller = reloadController(task, user, request);
         var pool = new ScheduleConfig().fileSchemaReloadExecutor();
         pool.initialize();
         controller.setFileSchemaReloadExecutor(pool);
@@ -138,20 +144,57 @@ class FileSchemaRefreshStoreIT {
         }
     }
 
-    private TaskController reloadController(TaskDto task, UserDetail user, CompletableFuture<String> sent) {
+    @ParameterizedTest
+    @CsvSource({"timeout, 504, FILE_SCHEMA_LOAD_TIMEOUT", "edit, 409, FILE_SCHEMA_RELOAD_CONFLICT"})
+    void localReloadReportsThePublicationOutcome(String scenario, int expected, String code) throws Exception {
+        var task = task();
+        var dag = mock(DAG.class);
+        var source = node("input.csv");
+        source.setDatabaseType("csv");
+        when(dag.getSourceNodes()).thenReturn(List.of(source));
+        task.setDag(dag);
+        task.setSyncType("sync");
+        var user = mock(UserDetail.class);
         var request = mock(TransformSchemaService.class);
+        var tasks = mock(TaskService.class);
+        when(tasks.checkExistById(task.getId(), "transformUuid", "dag")).thenReturn(task);
+        ReflectionTestUtils.setField(request, "taskService", tasks);
+        // Change ownership or expire the renewed lease while the local DAG transform is executing.
+        when(dag.transformSchema(isNull(), any(), any(DAG.Options.class))).thenAnswer(call -> {
+            var change = "timeout".equals(scenario) ? update("fileModelOrdinaryDeadline", new Date(0))
+                    : update("editVersion", "new-edit");
+            mongo.updateFirst(query(where("_id").is(task.getId())), change, TaskEntity.class);
+            return Map.of();
+        });
+        var controller = reloadController(task, user, request);
+        var pool = new ScheduleConfig().fileSchemaReloadExecutor();
+        pool.initialize();
+        controller.setFileSchemaReloadExecutor(pool);
+        try (var permissions = mockStatic(DataPermissionHelper.class)) {
+            permissions.when(() -> DataPermissionHelper.checkOfQuery(eq(user), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(invocation -> ((java.util.function.Supplier<?>) invocation.getArgument(5)).get());
+            var mvc = MockMvcBuilders.standaloneSetup(controller).setControllerAdvice(new ExceptionHandler()).build();
+            var response = mvc.perform(put("/api/task/" + task.getId().toHexString() + "/re-schemas")).andReturn();
+            response.getAsyncResult(5_000);
+            mvc.perform(asyncDispatch(response)).andExpect(status().is(expected)).andExpect(jsonPath("$.code").value(code));
+            assertThat(fields(task.getId())).isEqualTo("old");
+            verify(request, never()).sendTransformer(any(), any());
+            if ("timeout".equals(scenario)) {
+                assertThat(taskRow(task).getString("fileModelReloadResult")).isEqualTo("TIMED_OUT");
+            }
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    private TaskController reloadController(TaskDto task, UserDetail user, TransformSchemaService request) {
         var discovery = mock(FileSchemaRefreshService.class);
         ReflectionTestUtils.setField(request, "fileSchemaRefreshStore", store);
         ReflectionTestUtils.setField(request, "fileSchemaRefreshService", discovery);
         ReflectionTestUtils.setField(request, "dataSourceService", mock(DataSourceService.class));
         ReflectionTestUtils.setField(request, "metadataInstancesService", mock(MetadataInstancesService.class));
         ReflectionTestUtils.setField(request, "metadataTransformerService", mock(MetadataTransformerService.class));
-        when(request.checkTaskContainJs(task)).thenReturn(true);
         when(discovery.discoverReload(eq(task), anyMap(), eq(user), anyLong())).thenReturn(Map.of("source", model("new")));
-        doAnswer(call -> {
-            sent.complete(call.<TransformerWsMessageDto>getArgument(0).getOptions().getUuid());
-            return null;
-        }).when(request).sendTransformer(any(), eq(user));
         doCallRealMethod().when(request).transformReloadedFileSchema(task, user, Set.of("source"), Long.MAX_VALUE);
 
         var controller = new TaskController() {
