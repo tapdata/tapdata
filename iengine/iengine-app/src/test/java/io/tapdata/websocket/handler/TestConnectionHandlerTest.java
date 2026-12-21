@@ -454,6 +454,51 @@ class TestConnectionHandlerTest {
 		}
 
 		@Test
+		void testHandleSyncPreservesPartialUpdateFieldsWhenRefreshedFromDb() throws Exception {
+			String connectionId = "conn-123";
+			ConnectionUpdateOperation.ID.set(eventData, connectionId);
+			ConnectionUpdateOperation.NAME.set(eventData, connName);
+			ConnectionUpdateOperation.PDK_HASH.set(eventData, pdkHash);
+			ConnectionUpdateOperation.DATABASE_TYPE.set(eventData, DatabaseTypeEnum.ORACLE.getType());
+			ConnectionUpdateOperation.PDK_TYPE.set(eventData, "pdk");
+			ConnectionUpdateOperation.EDIT_TEST.set(eventData, false);
+			eventData.put("partialUpdateWithSchemaVersion", "schema-v7");
+			eventData.put("partialUpdateFilter", "USERS,ORDERS");
+			eventData.put("config", new HashMap<>(Map.of("password", "stale-old-password")));
+
+			Connections latestFromDb = new Connections();
+			latestFromDb.setId(connectionId);
+			latestFromDb.setName(connName);
+			latestFromDb.setDatabase_type(DatabaseTypeEnum.ORACLE.getType());
+			latestFromDb.setPdkType("pdk");
+			latestFromDb.setPdkHash(pdkHash);
+			latestFromDb.setConfig(new HashMap<>(Map.of("password", "fresh-new-password")));
+
+			when(clientMongoOperator.findOne(any(Query.class), eq(ConnectorConstant.CONNECTION_COLLECTION), eq(Connections.class)))
+					.thenReturn(latestFromDb);
+
+			try (MockedStatic<ConnectionUtil> connectionUtilMockedStatic = mockStatic(ConnectionUtil.class)) {
+				DatabaseTypeEnum.DatabaseType databaseType = mock(DatabaseTypeEnum.DatabaseType.class);
+				connectionUtilMockedStatic.when(() -> ConnectionUtil.getDatabaseType(clientMongoOperator, pdkHash)).thenReturn(databaseType);
+				doNothing().when(spyHandler).downloadPdkFile(any());
+				doNothing().when(spyHandler).testPdkConnection(any(), any(), any(), any(), anyBoolean(), anyBoolean(), anyBoolean());
+
+				Connections eventConnection = spyHandler.parseConnection(eventData);
+				spyHandler.handleSync(eventData, mockSendMessage, eventConnection);
+				assertNull(errorEx.get());
+
+				ArgumentCaptor<Connections> connCaptor = ArgumentCaptor.forClass(Connections.class);
+				verify(spyHandler, times(1)).testPdkConnection(eq(mockSendMessage), connCaptor.capture(), eq(databaseType),
+						any(Query.class), eq(true), eq(false), eq(false));
+				Connections actual = connCaptor.getValue();
+				assertSame(latestFromDb, actual);
+				assertEquals("fresh-new-password", actual.getConfig().get("password"));
+				assertEquals("schema-v7", actual.getPartialUpdateWithSchemaVersion());
+				assertEquals("USERS,ORDERS", actual.getPartialUpdateFilter());
+			}
+		}
+
+		@Test
 		void testHandleSyncKeepsSubmittedConnectionWhenEditTestTrue() throws Exception {
 			String connectionId = "conn-123";
 			ConnectionUpdateOperation.ID.set(eventData, connectionId);
@@ -506,8 +551,7 @@ class TestConnectionHandlerTest {
 
 				assertTrue(runnerConstruction.constructed().isEmpty(), "LoadSchemaRunner must not run when connection status is invalid");
 				verify(spyHandler, times(1)).updatePDKConnectionTestResult(eq(query), eq(true), eq(false), eq(invalidResult), any(), eq(false), eq("oracle-prod"));
-				// release-v4.15.0 keeps the existing else branch that marks loadFieldsStatus finished without running LoadSchemaRunner
-				verify(spyHandler, times(1)).updateLoadSchemaFieldStatus(eq(false), eq(connection), eq(ConnectorConstant.LOAD_FIELD_STATUS_FINISHED), eq(invalidResult.getSchema()), any());
+				verify(spyHandler, never()).updateLoadSchemaFieldStatus(anyBoolean(), any(), any(), any(), any());
 			}
 		}
 

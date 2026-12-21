@@ -216,10 +216,18 @@ public class TestConnectionHandler implements WebSocketEventHandler {
 
 		Connections newConnection = clientMongoOperator.findOne(connectionIdQuery, ConnectorConstant.CONNECTION_COLLECTION, Connections.class);
 		if (newConnection != null) {
+			String partialUpdateWithSchemaVersion = connection.getPartialUpdateWithSchemaVersion();
+			String partialUpdateFilter = connection.getPartialUpdateFilter();
 			connection = newConnection;
 			Map extParam = Maps.newHashMap();
 			extParam = ConnectionUpdateOperation.EXT_PARAM.getOrDefault(event, extParam);
 			connection.setExtParam(extParam);
+			if (partialUpdateWithSchemaVersion != null) {
+				connection.setPartialUpdateWithSchemaVersion(partialUpdateWithSchemaVersion);
+			}
+			if (partialUpdateFilter != null) {
+				connection.setPartialUpdateFilter(partialUpdateFilter);
+			}
 		}
 
 		return connection;
@@ -267,7 +275,7 @@ public class TestConnectionHandler implements WebSocketEventHandler {
 			LoadSchemaRunner loadSchemaRunner = new LoadSchemaRunner(connection, clientMongoOperator,
 				null == schema.getTables() ? schema.getTapTableCount() : schema.getTables().size());
 			loadSchemaRunner.run();
-		} else {
+		} else if (!connectionInvalid) {
 			updateLoadSchemaFieldStatus(isExternalStorage, connection, ConnectorConstant.LOAD_FIELD_STATUS_FINISHED, schema, UUIDGenerator.uuid());
 		}
 	}
