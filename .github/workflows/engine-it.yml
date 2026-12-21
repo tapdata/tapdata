@@ -189,6 +189,7 @@ jobs:
         shell: bash
         run: |
           cd tapdata-connectors
+          mkdir -p connectors/dist
           mvn -B install -DskipTests=true -DskipITs=true -T 3C -q \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
@@ -196,6 +197,7 @@ jobs:
         shell: bash
         run: |
           cd tapdata-connectors-enterprise
+          mkdir -p connectors/dist
           mvn -B install -DskipTests=true -DskipITs=true -T 3C -q \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 

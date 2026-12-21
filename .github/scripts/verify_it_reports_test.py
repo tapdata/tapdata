@@ -112,6 +112,15 @@ class VerifyItReportsTest(unittest.TestCase):
             self.assertEqual([], errs2)
             self.assertEqual(6, summary2['total_executed_cases'])
 
+    def test_rejects_path_traversal_outside_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            root.mkdir()
+            with self.assertRaises(ValueError):
+                MOD.resolve_confined_path(root, Path('../outside.json'), '.json')
+            with self.assertRaises(ValueError):
+                MOD.resolve_confined_path(root, Path('not-json.txt'), '.json')
+
 
 if __name__ == '__main__':
     unittest.main()

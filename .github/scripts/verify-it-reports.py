@@ -10,6 +10,7 @@ TapData L1/L2 集成测试声明式分类与 Failsafe 报告防假绿门禁脚�
 """
 import argparse
 import json
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -20,6 +21,19 @@ VALID_LAYERS = {'tm-l1-lite', 'tm-l1', 'tm-l2', 'engine-l1', 'engine-l2'}
 VALID_POLICIES = {'pr-required', 'pr-on-change', 'release-only'}
 VALID_EDITIONS = {'oss', 'enterprise'}
 ABSTRACT_CLASS_RE = re.compile(r'\babstract\s+class\b')
+
+
+def resolve_confined_path(base_dir: Path, raw_path: Path, expected_suffix: str | None = None) -> Path:
+    """Resolve raw_path strictly inside base_dir to prevent CLI path traversal."""
+    base_real = os.path.realpath(str(base_dir))
+    candidate = raw_path if raw_path.is_absolute() else Path(base_real) / raw_path
+    target_real = os.path.realpath(str(candidate))
+    if os.path.commonpath([base_real, target_real]) != base_real:
+        raise ValueError(f'Path escapes allowed root ({base_real}): {raw_path}')
+    resolved = Path(target_real)
+    if expected_suffix and resolved.suffix.lower() != expected_suffix.lower():
+        raise ValueError(f'Path must end with {expected_suffix}: {raw_path}')
+    return resolved
 
 
 def discover_it_classes(root: Path) -> dict[tuple[str, str], Path]:
@@ -38,17 +52,22 @@ def discover_it_classes(root: Path) -> dict[tuple[str, str], Path]:
     return found
 
 
-def load_classification(path: Path) -> dict:
-    data = json.loads(path.read_text(encoding='utf-8'))
+def load_classification(path: Path, base_dir: Path | None = None) -> dict:
+    safe_path = resolve_confined_path(base_dir, path, '.json') if base_dir is not None else Path(os.path.realpath(str(path)))
+    if safe_path.suffix.lower() != '.json':
+        raise ValueError(f'Classification path must be a .json file: {path}')
+    data = json.loads(safe_path.read_text(encoding='utf-8'))
     if data.get('schema') != 1 or not isinstance(data.get('tests'), list):
-        raise ValueError(f'Invalid classification schema in {path}')
+        raise ValueError(f'Invalid classification schema in {safe_path}')
     return data
 
 
 def check_classification(root: Path, classification_path: Path) -> list[str]:
     errors: list[str] = []
-    discovered = discover_it_classes(root)
-    data = load_classification(classification_path)
+    safe_root = Path(os.path.realpath(str(root)))
+    safe_cls = resolve_confined_path(safe_root, classification_path, '.json')
+    discovered = discover_it_classes(safe_root)
+    data = load_classification(safe_cls, safe_root)
     declared: set[tuple[str, str]] = set()
 
     for idx, entry in enumerate(data['tests']):
@@ -192,23 +211,26 @@ def main(argv: list[str] | None = None) -> int:
                           help='Exclude requires_mongo=true classes (for non-Mongo lite lane only)')
 
     args = parser.parse_args(argv)
+    workspace_root = Path(os.path.realpath(os.getcwd()))
     if args.command == 'check-classification':
-        root = args.root.resolve()
-        cls_path = args.classification if args.classification.is_absolute() else root / args.classification
+        root = resolve_confined_path(workspace_root, args.root)
+        cls_path = resolve_confined_path(root, args.classification, '.json')
         errors = check_classification(root, cls_path)
         if errors:
             for e in errors:
                 print(f'ERROR: {e}', file=sys.stderr)
             return 1
-        total = len(load_classification(cls_path)['tests'])
+        total = len(load_classification(cls_path, root)['tests'])
         print(json.dumps({'status': 'ok', 'classified_classes': total}, ensure_ascii=False))
         return 0
 
+    cls_path = resolve_confined_path(workspace_root, args.classification, '.json')
+    reports_dir = resolve_confined_path(workspace_root, args.reports)
     policies = {p.strip() for p in args.policies.split(',') if p.strip()}
     layers = {l.strip() for l in args.layers.split(',') if l.strip()} or None
     summary, errors = verify_reports(
-        classification_path=args.classification,
-        reports_dir=args.reports,
+        classification_path=cls_path,
+        reports_dir=reports_dir,
         module=args.module,
         policies=policies,
         edition=args.edition,
