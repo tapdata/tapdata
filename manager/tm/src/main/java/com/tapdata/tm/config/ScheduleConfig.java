@@ -1,7 +1,9 @@
 package com.tapdata.tm.config;
 
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.core.LockProvider;
 import net.javacrumbs.shedlock.provider.mongo.MongoLockProvider;
 import net.javacrumbs.shedlock.spring.annotation.EnableSchedulerLock;
@@ -11,7 +13,6 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
-import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 /**
@@ -19,10 +20,13 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
  * @date 2020/11/11 10:08 上午
  * @description
  */
+@Slf4j
 @Configuration
 @EnableScheduling
 @EnableSchedulerLock(defaultLockAtMostFor = "10m")
 public class ScheduleConfig {
+	public static final String AGGREGATION_EXECUTOR = "aggregationExecutor";
+	public static final int AGGREGATION_EXECUTOR_QUEUE_CAPACITY = 8;
 
 	@Bean
 	public TaskScheduler taskScheduler() {
@@ -34,6 +38,21 @@ public class ScheduleConfig {
 	@Bean
 	public LockProvider getLockProvider(MongoTemplate mongoTemplate) {
 		return new MongoLockProvider(mongoTemplate.getCollection("DrsScheduleLock"));
+	}
+
+	@Bean(value = AGGREGATION_EXECUTOR, defaultCandidate = false)
+	public Executor aggregationExecutor() {
+		ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+		executor.setCorePoolSize(3);
+		executor.setMaxPoolSize(3);
+		executor.setQueueCapacity(AGGREGATION_EXECUTOR_QUEUE_CAPACITY);
+		executor.setThreadNamePrefix("AggregationScheduleV2-");
+		executor.setRejectedExecutionHandler((task, pool) -> {
+			log.warn("Rejected scheduled aggregation task because {} is saturated (poolSize={}, active={}, queued={})",
+					AGGREGATION_EXECUTOR, pool.getPoolSize(), pool.getActiveCount(), pool.getQueue().size());
+			throw new RejectedExecutionException("Executor " + AGGREGATION_EXECUTOR + " is saturated");
+		});
+		return executor;
 	}
 
 	@Bean(value = "FileSchemaRefreshExecutor", defaultCandidate = false)
