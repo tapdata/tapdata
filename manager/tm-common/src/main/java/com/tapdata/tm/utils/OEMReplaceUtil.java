@@ -10,10 +10,13 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Scanner;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * @author GavinXiao
@@ -24,6 +27,14 @@ import java.util.Scanner;
  **/
 public class OEMReplaceUtil {
     private static final String path = "oem/";
+    private static final Map<String, Object> MISSING_CONFIG_SENTINEL = Collections.unmodifiableMap(new LinkedHashMap<>());
+    private static final ConcurrentHashMap<String, Map<String, Object>> OEM_CONFIG_MAP_CACHE = new ConcurrentHashMap<>();
+    private static final Set<String> MISSING_CONFIG_PATHS = ConcurrentHashMap.newKeySet();
+
+    static void clearCacheForTest() {
+        OEM_CONFIG_MAP_CACHE.clear();
+        MISSING_CONFIG_PATHS.clear();
+    }
 
     /**
      * @type function
@@ -50,17 +61,24 @@ public class OEMReplaceUtil {
     public static InputStream getOEMConfigInputStream(String fileName) throws FileNotFoundException {
         String configPath = getOEMConfigPath(fileName);
         if (null == configPath) return null;
-        //if (!file.exists()) {
-        //    throw new FileNotFoundException("Can not found " + fileName + "in /" + oemType());
-        //}
+        if (MISSING_CONFIG_PATHS.contains(configPath)) {
+            return null;
+        }
         try {
             ClassPathResource classPathResource = new ClassPathResource(configPath);
+            if (!classPathResource.exists()) {
+                if (MISSING_CONFIG_PATHS.add(configPath)) {
+                    TapLogger.warn("APPLICATION-REPLACE", "APPLICATION name is {} in evn, but file not found in path {}", oemType(), configPath);
+                }
+                return null;
+            }
             return classPathResource.getInputStream();
-            //return org.springframework.util.ResourceUtils.getFile(configPath);//new File(configPath);
-        }catch (Exception e){
-            //TapLogger.info("FileNotFound in path {}", configPath);
-            TapLogger.warn("APPLICATION-REPLACE", "APPLICATION name is {} in evn, but file not found in path {}", oemType(), configPath);
-            //throw new CoreException("OEM name is {} in evn, but file not found in path {}", oemType(), configPath);
+        } catch (FileNotFoundException e) {
+            if (MISSING_CONFIG_PATHS.add(configPath)) {
+                TapLogger.warn("APPLICATION-REPLACE", "APPLICATION name is {} in evn, but file not found in path {}", oemType(), configPath);
+            }
+        } catch (Exception e) {
+            TapLogger.warn("APPLICATION-REPLACE", "Failed to read OEM config in path {}: {}", configPath, e.getMessage());
         }
         return null;
     }
@@ -81,17 +99,46 @@ public class OEMReplaceUtil {
     /**
      * @type function
      * @author Gavin
-     * @description 获取当前类型为JSON的oem文件，并转为Map
+     * @description 获取当前类型为JSON的oem文件，并转为只读不可变 Map（带静态只读缓存，调用方不得修改返回的 Map）
      * @param fileName 文件名称，例如：name.json 或者 /name.json
-     * @return Map
+     * @return 只读不可变 Map，文件缺失或未配置 OEM 时返回 null
      * @date 2023/6/12
      * */
     public static Map<String, Object> getOEMConfigMap(String fileName){
+        assertFileName(fileName);
+        String configPath = getOEMConfigPath(fileName);
+        if (null == configPath) return null;
+        Map<String, Object> cached = OEM_CONFIG_MAP_CACHE.get(configPath);
+        if (cached != null) {
+            return cached == MISSING_CONFIG_SENTINEL ? null : cached;
+        }
         try (InputStream inputStream = getOEMConfigFileAsInputStream(fileName)) {
-            if (null == inputStream) return null;
-            return JSON.parseObject(inputStream, StandardCharsets.UTF_8, LinkedHashMap.class);
-        }catch (IOException e){}
-        return null;
+            if (null == inputStream) {
+                if (MISSING_CONFIG_PATHS.contains(configPath)) {
+                    OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, MISSING_CONFIG_SENTINEL);
+                }
+                return null;
+            }
+            Map<String, Object> parsed = JSON.parseObject(inputStream, StandardCharsets.UTF_8, LinkedHashMap.class);
+            if (parsed == null) {
+                return null;
+            }
+            Map<String, Object> unmodifiable = Collections.unmodifiableMap(parsed);
+            Map<String, Object> existing = OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, unmodifiable);
+            if (existing != null) {
+                return existing == MISSING_CONFIG_SENTINEL ? null : existing;
+            }
+            return unmodifiable;
+        } catch (FileNotFoundException e) {
+            if (MISSING_CONFIG_PATHS.add(configPath)) {
+                TapLogger.warn("APPLICATION-REPLACE", "APPLICATION name is {} in evn, but file not found in path {}", oemType(), configPath);
+            }
+            OEM_CONFIG_MAP_CACHE.putIfAbsent(configPath, MISSING_CONFIG_SENTINEL);
+            return null;
+        } catch (IOException e) {
+            TapLogger.warn("APPLICATION-REPLACE", "Failed to load OEM config map from {}: {}", configPath, e.getMessage());
+            return null;
+        }
     }
 
     private static void assertFileName(String fileName) {
