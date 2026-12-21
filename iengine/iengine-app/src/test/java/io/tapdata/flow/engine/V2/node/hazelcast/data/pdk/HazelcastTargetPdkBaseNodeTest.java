@@ -3786,6 +3786,47 @@ class HazelcastTargetPdkBaseNodeTest extends BaseHazelcastNodeTest {
 	@Nested
 	class FlushSyncProgressMapTest {
 		@Test
+		void initialHeartbeatPreservesStreamOffsetWhenFirstTableIsEmpty() {
+			assertSnapshotRetainsStreamOffset(TapdataHeartbeatEvent.create(1L, 100L));
+		}
+
+		@Test
+		void initialRecordPreservesStreamOffsetWithOffsetCallbackEnabled() {
+			TapdataEvent record = new TapdataEvent();
+			TapInsertRecordEvent insert = new TapInsertRecordEvent();
+			insert.setTableId("A");
+			record.setTapEvent(insert);
+			record.setBatchOffset(Map.of("batch_read_connector_status", "RUNNING"));
+			record.setStreamOffset(100L);
+			assertSnapshotRetainsStreamOffset(record);
+		}
+
+		private void assertSnapshotRetainsStreamOffset(TapdataEvent initial) {
+			HazelcastTargetPdkBaseNode target = hazelcastTargetPdkBaseNode;
+			DatabaseNode node = new DatabaseNode();
+			node.setId("target");
+			processorBaseContext = mock(ProcessorBaseContext.class);
+			doReturn(node).when(processorBaseContext).getNode();
+			ReflectionTestUtils.setField(target, "processorBaseContext", processorBaseContext);
+			ReflectionTestUtils.setField(target, "flushOffset", new AtomicBoolean());
+			target.syncProgressMap = new HashMap<>();
+			target.offsetCallbackEnable = true;
+			doCallRealMethod().when(target).flushSyncProgressMap(any());
+			doCallRealMethod().when(target).flushOffsetCallback(any(), any());
+
+			TapdataCompleteTableSnapshotEvent done = new TapdataCompleteTableSnapshotEvent("A");
+			done.setBatchOffset(Map.of("batch_read_connector_status", "OVER"));
+			for (TapdataEvent event : List.of(initial, done)) {
+				event.setSyncStage(SyncStage.INITIAL_SYNC);
+				event.setNodeIds(List.of("source"));
+				ReflectionTestUtils.invokeMethod(target, "flushOffsetByTapdataEventForNoConcurrent", new AtomicReference<>(event));
+			}
+			SyncProgress progress = target.syncProgressMap.get("source,target");
+			assertTrue(BatchOffsetUtil.batchIsOverOfTable(progress, "A"));
+			assertEquals(100L, progress.getStreamOffsetObj());
+		}
+
+		@Test
 		void testInitialOffsetFlushesWhenConfiguredConcurrentProcessorIsUnavailable() {
 			TapdataEvent tapdataEvent = new TapdataEvent();
 			tapdataEvent.setSyncStage(SyncStage.INITIAL_SYNC);

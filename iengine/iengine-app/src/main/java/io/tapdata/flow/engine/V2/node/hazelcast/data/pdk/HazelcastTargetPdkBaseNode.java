@@ -1691,7 +1691,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             if (null != syncStage) {
                 switch (syncStage) {
                     case INITIAL_SYNC:
-                        if (null != lastTapdataEvent.get().getBatchOffset() && !fromConcurrentProcessor.get()) {
+                        // The initial stream offset can arrive before the first row, even for an empty table.
+                        if (!fromConcurrentProcessor.get() && (null != lastTapdataEvent.get().getBatchOffset()
+                                || (lastTapdataEvent.get() instanceof TapdataHeartbeatEvent && null != lastTapdataEvent.get().getStreamOffset()))) {
                             flushSyncProgressMap(lastTapdataEvent.get());
                         }
                         break;
@@ -2003,7 +2005,8 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
         Node<?> node = processorBaseContext.getNode();
         if (CollectionUtils.isEmpty(tapdataEvent.getNodeIds())) return;
         String progressKey = tapdataEvent.getNodeIds().get(0) + "," + node.getId();
-        if (tapdataEvent instanceof TapdataHeartbeatEvent && (null == tapdataEvent.getSyncStage() || offsetCallbackEnable)) {
+        if (tapdataEvent instanceof TapdataHeartbeatEvent && (null == tapdataEvent.getSyncStage()
+                || (offsetCallbackEnable && SyncStage.INITIAL_SYNC != tapdataEvent.getSyncStage()))) {
 			try {
 				ProcessControlFunction processControlFunction = getConnectorNode().getConnectorFunctions().getProcessControlFunction();
 				if (null == processControlFunction) {
@@ -2061,6 +2064,11 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 			} else {
 				if (!offsetCallbackEnable) {
 					flushOffsetCallback(tapdataEvent, syncProgress);
+				} else if (SyncStage.INITIAL_SYNC == tapdataEvent.getSyncStage() && null != tapdataEvent.getStreamOffset()
+						&& null == syncProgress.getStreamOffsetObj() && StringUtils.isBlank(syncProgress.getStreamOffset())) {
+					// Keep the snapshot's CDC starting point without advancing unconfirmed batch offsets.
+					syncProgress.setStreamOffsetObj(tapdataEvent.getStreamOffset());
+					flushOffset.set(true);
 				}
 			}
 			syncProgress.setEventSerialNo(syncProgress.addAndGetSerialNo(1));
