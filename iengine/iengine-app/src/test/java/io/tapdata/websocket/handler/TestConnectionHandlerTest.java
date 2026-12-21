@@ -506,7 +506,8 @@ class TestConnectionHandlerTest {
 
 				assertTrue(runnerConstruction.constructed().isEmpty(), "LoadSchemaRunner must not run when connection status is invalid");
 				verify(spyHandler, times(1)).updatePDKConnectionTestResult(eq(query), eq(true), eq(false), eq(invalidResult), any(), eq(false), eq("oracle-prod"));
-				verify(spyHandler, never()).updateLoadSchemaFieldStatus(anyBoolean(), any(), any(), any(), any());
+				// release-v4.15.0 keeps the existing else branch that marks loadFieldsStatus finished without running LoadSchemaRunner
+				verify(spyHandler, times(1)).updateLoadSchemaFieldStatus(eq(false), eq(connection), eq(ConnectorConstant.LOAD_FIELD_STATUS_FINISHED), eq(invalidResult.getSchema()), any());
 			}
 		}
 
