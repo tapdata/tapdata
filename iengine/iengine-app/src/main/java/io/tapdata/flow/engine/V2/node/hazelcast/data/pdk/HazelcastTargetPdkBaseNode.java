@@ -1937,6 +1937,11 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     private void handleTapdataHeartbeatEvent(TapdataEvent tapdataEvent) {
+        // The startup heartbeat has no batch position and acknowledges no target writes.
+        if (isInitialOffsetHeartbeat(tapdataEvent)) {
+            flushSyncProgressMap(tapdataEvent);
+            return;
+        }
         flushOffsetByTapdataEventForNoConcurrent(new AtomicReference<>(tapdataEvent));
     }
 
@@ -2139,6 +2144,25 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
         }
     }
 
+    private static boolean isInitialOffsetHeartbeat(TapdataEvent event) {
+        return event instanceof TapdataHeartbeatEvent && event.getSyncStage() == SyncStage.INITIAL_SYNC
+                && event.getBatchOffset() == null && event.getStreamOffset() != null;
+    }
+
+    private void saveInitialStreamOffset(String progressKey, TapdataEvent event) {
+        synchronized (saveSnapshotLock) {
+            SyncProgress progress = syncProgressMap.computeIfAbsent(progressKey, key -> new SyncProgress());
+            if (progress.getStreamOffsetObj() != null || StringUtils.isNotBlank(progress.getStreamOffset())
+                    || SyncStage.CDC.name().equals(progress.getSyncStage())) {
+                return;
+            }
+            progress.setStreamOffsetObj(event.getStreamOffset());
+            progress.setSyncStage(SyncStage.INITIAL_SYNC.name());
+            flushOffset.set(true);
+        }
+        saveToSnapshot();
+    }
+
     protected void flushSyncProgressMap(TapdataEvent tapdataEvent) {
         if (null == tapdataEvent) return;
         Node<?> node = processorBaseContext.getNode();
@@ -2150,6 +2174,10 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             tapdataEvent = TapdataHeartbeatEvent.create(tapdataEvent.getSourceTime(), offset, tapdataEvent.getNodeIds());
         }
         String progressKey = tapdataEvent.getNodeIds().get(0) + "," + node.getId();
+        if (isInitialOffsetHeartbeat(tapdataEvent)) {
+            saveInitialStreamOffset(progressKey, tapdataEvent);
+            return;
+        }
         if (tapdataEvent instanceof TapdataHeartbeatEvent && (null == tapdataEvent.getSyncStage() || offsetCallbackEnable)) {
 			try {
 				ProcessControlFunction processControlFunction = getConnectorNode().getConnectorFunctions().getProcessControlFunction();

@@ -787,7 +787,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 syncProgress.setStreamOffsetObj(PdkUtil.decodeOffset(streamOffset, getConnectorNode()));
             }
         } else {
-            initStreamOffsetFromTime(null);
+            restoreMissingStreamOffset();
         }
     }
 
@@ -797,8 +797,22 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             syncProgress.setStreamOffsetObj(PdkUtil.decodeOffset(streamOffset, getConnectorNode()));
         } else {
             if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC || syncType == SyncTypeEnum.CDC) {
-                initStreamOffsetFromTime(null);
+                restoreMissingStreamOffset();
             }
+        }
+    }
+
+    private void restoreMissingStreamOffset() {
+        // A fresh offset would skip changes made after the completed tables were read.
+        if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC
+                && BatchOffsetUtil.getAllTableBatchOffsetInfo(syncProgress).containsValue(true)) {
+            throw new TapCodeException(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED,
+                    "Checkpoint has completed tables but no initial stream offset. "
+                            + "Restore a verified checkpoint or restart with a new full snapshot.");
+        }
+        initStreamOffsetFromTime(null);
+        if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC && !SyncStage.CDC.name().equals(syncProgress.getSyncStage())) {
+            enqueueStartupOffset(syncProgress.getEventTime());
         }
     }
 
@@ -829,6 +843,10 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             syncProgress.setSourceTime(offsetStartTimeMs);
             syncProgress.setOffsetStartTime(offsetStartTimeMs);
         }
+        enqueueStartupOffset(offsetStartTimeMs);
+    }
+
+    private void enqueueStartupOffset(Long offsetStartTimeMs) {
         if (null != syncProgress.getStreamOffsetObj()) {
             TapdataEvent tapdataEvent = TapdataHeartbeatEvent.create(offsetStartTimeMs, syncProgress.getStreamOffsetObj());
             if (!SyncTypeEnum.CDC.equals(syncType)) {
