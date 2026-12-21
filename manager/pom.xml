@@ -43,6 +43,7 @@
 			--add-opens=java.base/jdk.internal.loader=ALL-UNNAMED
 		</tm.test.jvmArgs>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+		<tapdata.testsupport.version>1.0.0-SNAPSHOT</tapdata.testsupport.version>
 		<project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 		<java.version>17</java.version>
 		<maven.compiler.source>${java.version}</maven.compiler.source>

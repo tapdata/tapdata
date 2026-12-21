@@ -10,7 +10,9 @@ import com.tapdata.tm.monitor.vo.TaskMetricsTrendVo;
 import com.tapdata.tm.task.service.TaskService;
 import io.tapdata.common.sample.request.Sample;
 import io.tapdata.common.sample.request.SampleRequest;
-import org.junit.jupiter.api.Assumptions;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
@@ -38,18 +40,16 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
+@Tag("tm-l1")
+@RequiresMongo
 class AttributedTaskMeasurementSummaryIT {
 
     @Test
     void atomicallySummarizesRetainedSamplesAndOverlaysLateMinuteOnHourlyRead() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo database for this integration test");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         MongoClient client = MongoClients.create(mongoUri);
-        String databaseName = "tap12023_task_metric_summary_" + UUID.randomUUID().toString().replace("-", "");
+        String databaseName = MongoTestGate.resolveDatabaseName(mongoUri, "tap12023_task_metric_summary");
         MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databaseName));
         AtomicBoolean writersTerminated = new AtomicBoolean(true);
         Throwable failure = null;
@@ -131,7 +131,7 @@ class AttributedTaskMeasurementSummaryIT {
             throw e;
         } finally {
             if (writersTerminated.get()) {
-                failure = attemptCleanup(failure, () -> mongoTemplate.getDb().drop());
+                failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, mongoUri, databaseName));
             }
             failure = attemptCleanup(failure, client::close);
             rethrowFailure(failure);

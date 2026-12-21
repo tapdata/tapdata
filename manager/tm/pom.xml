@@ -16,6 +16,11 @@
 	<properties>
 		<skipITs>true</skipITs>
 		<tm.skipITs>${skipITs}</tm.skipITs>
+		<!-- 默认留空，确保单独执行 failsafe:integration-test（未触发 jacoco:prepare-agent）时不传字面量 ${surefireArgLine} -->
+		<surefireArgLine></surefireArgLine>
+		<tm.it.groups></tm.it.groups>
+		<tm.it.excludedGroups></tm.it.excludedGroups>
+		<dbforge.sdk.version>0.6.13-SNAPSHOT</dbforge.sdk.version>
 		<resource.dir>src/main/resources</resource.dir>
 		<maven.build.timestamp.format>yyyy-MM-dd HH:mm:ss</maven.build.timestamp.format>
 		<okhttp3.version>4.8.0</okhttp3.version>
@@ -152,6 +157,31 @@
 <!--				</dependency>-->
 <!--			</dependencies>-->
 <!--		</profile>-->
+		<profile>
+			<id>it</id>
+			<properties>
+				<skipITs>false</skipITs>
+				<tm.skipITs>false</tm.skipITs>
+			</properties>
+			<build>
+				<plugins>
+					<plugin>
+						<groupId>org.apache.maven.plugins</groupId>
+						<artifactId>maven-surefire-plugin</artifactId>
+						<configuration>
+							<skip>true</skip>
+						</configuration>
+					</plugin>
+					<plugin>
+						<groupId>org.apache.maven.plugins</groupId>
+						<artifactId>maven-failsafe-plugin</artifactId>
+						<configuration>
+							<skipITs>false</skipITs>
+						</configuration>
+					</plugin>
+				</plugins>
+			</build>
+		</profile>
 	</profiles>
 
 	<dependencyManagement>
@@ -709,6 +739,28 @@
             <groupId>org.eclipse.jgit</groupId>
             <artifactId>org.eclipse.jgit</artifactId>
         </dependency>
+
+        <!-- 公共 L1/L2 测试底座（独立仓 tapdata/tapdata-baseit 标准 JAR，仅 test scope） -->
+        <dependency>
+            <groupId>io.tapdata</groupId>
+            <artifactId>tapdata-test-support</artifactId>
+            <version>${tapdata.testsupport.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- 供 tapdata-test-support 的 DbForgeMongoLeaseHolder 在设置 DBF_IT_ENDPOINT 时按需申请 MongoDB 租约 -->
+        <dependency>
+            <groupId>io.tapdata.dbforge</groupId>
+            <artifactId>dbforge-sdk</artifactId>
+            <version>${dbforge.sdk.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <!-- 包 5：供 tapdata-test-support InProcessLdapServer 在 TM L2 集成测试中启动嵌入式 LDAP/AD -->
+        <dependency>
+            <groupId>com.unboundid</groupId>
+            <artifactId>unboundid-ldapsdk</artifactId>
+            <version>7.0.1</version>
+            <scope>test</scope>
+        </dependency>
 	</dependencies>
 
 	<build>
@@ -771,6 +823,11 @@
 				<configuration>
 					<skipITs>${tm.skipITs}</skipITs>
 					<argLine>${tm.test.jvmArgs} ${surefireArgLine}</argLine>
+					<groups>${tm.it.groups}</groups>
+					<excludedGroups>${tm.it.excludedGroups}</excludedGroups>
+					<environmentVariables>
+						<TAPDATA_WORK_DIR>${project.build.directory}/tm-it-work</TAPDATA_WORK_DIR>
+					</environmentVariables>
 					<systemPropertyVariables>
 						<tm.test.implArtifactId>${tm.impl.artifactId}</tm.test.implArtifactId>
 					</systemPropertyVariables>

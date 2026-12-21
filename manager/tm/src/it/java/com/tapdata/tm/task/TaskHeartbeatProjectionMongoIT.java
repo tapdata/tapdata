@@ -16,10 +16,12 @@ import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.repository.TaskRepository;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.user.service.UserService;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.mongodb.MongoDatabaseFactory;
@@ -49,6 +51,8 @@ import static org.mockito.Mockito.when;
  * 真实隔离 MongoDB 下验证心跳投影更新保留完整大 DAG、NodeDeserialize 多子类/UnknownNode 往返保真，以及 MeasureAOP 精简投影真库反序列化（L1）。
  */
 @Timeout(60)
+@Tag("tm-l1")
+@RequiresMongo
 class TaskHeartbeatProjectionMongoIT {
 
     private static MongoTemplate createProductionMongoTemplate(MongoClient client, String databaseName) {
@@ -66,14 +70,10 @@ class TaskHeartbeatProjectionMongoIT {
     @Test
     @DisplayName("L1：真实 MongoDB 下心跳更新仅投影最小字段、库中大 DAG 完整无损，且精简投影与完整 DAG 反序列化均保真")
     void heartbeatUpdatePreservesLargeDagAndProjectedReadSkipsDagOnRealMongo() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo database for this integration test");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         MongoClient client = MongoClients.create(mongoUri);
-        String databaseName = "tap13499_task_projection_" + UUID.randomUUID().toString().replace("-", "");
+        String databaseName = MongoTestGate.resolveDatabaseName(mongoUri, "tap13499_task_projection");
         MongoTemplate mongoTemplate = createProductionMongoTemplate(client, databaseName);
         Throwable failure = null;
         try {
@@ -186,7 +186,7 @@ class TaskHeartbeatProjectionMongoIT {
             throw e;
         } finally {
             try {
-                mongoTemplate.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, databaseName);
             } catch (RuntimeException | Error cleanupError) {
                 if (failure == null) {
                     failure = cleanupError;

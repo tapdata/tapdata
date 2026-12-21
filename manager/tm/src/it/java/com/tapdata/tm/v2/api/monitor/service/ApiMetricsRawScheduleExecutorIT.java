@@ -10,9 +10,12 @@ import com.tapdata.tm.utils.MongoUtils;
 import com.tapdata.tm.v2.api.monitor.main.entity.ApiMetricsRaw;
 import com.tapdata.tm.v2.api.monitor.main.enums.ApiMetricsRawFields;
 import com.tapdata.tm.v2.api.monitor.main.enums.MetricTypes;
+import io.tapdata.testsupport.DbForgeTestGate;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
-import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoOperations;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -37,15 +40,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Tag("tm-l1")
+@RequiresMongo
 class ApiMetricsRawScheduleExecutorIT {
 
     @Test
     void keepsSnapshotCountAtomicAndMergesAcrossBoundedSameMinuteBatches() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo database for this integration test");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         MongoClient client = MongoClients.create(mongoUri);
         Document hello;
@@ -57,10 +58,10 @@ class ApiMetricsRawScheduleExecutorIT {
         }
         if (!hello.containsKey("setName") && !"isdbgrid".equals(hello.getString("msg"))) {
             client.close();
-            Assumptions.assumeTrue(false, "Mongo transactions require a replica set or mongos");
+            DbForgeTestGate.requireOrSkip(false, "MongoDB ReplicaSet", "Mongo 事务需要副本集或 mongos。");
             return;
         }
-        String databaseName = "tap12023_api_raw_transaction_" + UUID.randomUUID().toString().replace("-", "");
+        String databaseName = MongoTestGate.resolveDatabaseName(mongoUri, "tap12023_api_raw_tx");
         MongoTemplate template = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databaseName));
 
         CountDownLatch rawWriteComplete = new CountDownLatch(1);
@@ -131,7 +132,7 @@ class ApiMetricsRawScheduleExecutorIT {
             allowCommit.countDown();
             boolean writerTerminated = stopWriter(writerPool);
             if (writerTerminated) {
-                failure = attemptCleanup(failure, () -> template.getDb().drop());
+                failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, mongoUri, databaseName));
             } else if (failure == null) {
                 failure = new IllegalStateException("writer did not terminate; temporary database was retained");
             }
