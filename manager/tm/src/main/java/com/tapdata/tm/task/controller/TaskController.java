@@ -558,15 +558,14 @@ public class TaskController extends BaseController {
         }
 
         UserDetail userDetail;
+        TaskDto existingTask = null;
+        String resolvedTaskId = null;
         if (where.containsKey("_id") || where.containsKey("id")) {
             Object objectId = where.get("_id");
-            String taskId;
-            if (objectId != null)
-                taskId = objectId instanceof Map ? ((Map) objectId).get("$oid").toString() : objectId.toString();
-            else taskId = where.get("id").toString();
-            TaskDto taskDto = taskService.findById(new ObjectId(taskId));
-            Assert.notNull(taskDto, "task not found");
-            userDetail = userService.loadUserById(new ObjectId(taskDto.getUserId()));
+            resolvedTaskId = objectId != null ? extractTaskId(objectId) : extractTaskId(where.get("id"));
+            existingTask = taskService.findByTaskId(new ObjectId(resolvedTaskId), "_id", "user_id", "name");
+            Assert.notNull(existingTask, "task not found");
+            userDetail = userService.loadUserById(new ObjectId(existingTask.getUserId()));
         } else {
             userDetail = getLoginUser();
         }
@@ -582,20 +581,33 @@ public class TaskController extends BaseController {
         try {
             String status = update.getString("status");
             if (StringUtils.isNotEmpty(status) && null != id) {
-                String idString = id.toString();
-                TaskDto taskDto = taskService.findById(MongoUtils.toObjectId(idString));
-                String name = taskDto.getName();
-                log.info("subtask addMessage ,id :{},name :{},status:{}  ", id, name, status);
-                if ("error".equals(status)) {
-                    messageService.addMigration(name, idString, MsgTypeEnum.STOPPED_BY_ERROR, Level.ERROR, userDetail);
-                } else if ("running".equals(status)) {
-                    messageService.addMigration(name, idString, MsgTypeEnum.CONNECTED, Level.INFO, userDetail);
+                String idString = resolvedTaskId != null ? resolvedTaskId : extractTaskId(id);
+                TaskDto taskDto = existingTask != null ? existingTask : taskService.findByTaskId(MongoUtils.toObjectId(idString), "_id", "name");
+                if (taskDto != null) {
+                    String name = taskDto.getName();
+                    log.info("subtask addMessage ,id :{},name :{},status:{}  ", idString, name, status);
+                    if ("error".equals(status)) {
+                        messageService.addMigration(name, idString, MsgTypeEnum.STOPPED_BY_ERROR, Level.ERROR, userDetail);
+                    } else if ("running".equals(status)) {
+                        messageService.addMigration(name, idString, MsgTypeEnum.CONNECTED, Level.INFO, userDetail);
+                    }
                 }
             }
         } catch (Exception e) {
             log.error("任务状态添加 message 异常",e);
         }
         return success(countValue);
+    }
+
+    private static String extractTaskId(Object rawId) {
+        if (rawId == null) {
+            return null;
+        }
+        if (rawId instanceof Map) {
+            Object oid = ((Map<?, ?>) rawId).get("$oid");
+            return oid != null ? oid.toString() : rawId.toString();
+        }
+        return rawId.toString();
     }
 
     /**
