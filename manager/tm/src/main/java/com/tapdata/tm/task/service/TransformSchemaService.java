@@ -677,6 +677,15 @@ public class TransformSchemaService {
         }
     }
 
+    public static int reloadFileSourceCount(DAG dag, String nodeIds) {
+        // Match discovery's node IDs, including targeted refreshes in mixed-source tasks.
+        Set<String> files = fileSourcesById(dag).keySet();
+        if (nodeIds != null) {
+            files.retainAll(new HashSet<>(Arrays.asList(nodeIds.split(","))));
+        }
+        return files.size();
+    }
+
     private static Map<String, TableNode> reloadSources(TaskDto task, Set<String> reloadedNodes) {
         validateFileSources(task.getDag());
         Map<String, TableNode> sources = fileSourcesById(task.getDag());
@@ -710,7 +719,7 @@ public class TransformSchemaService {
             parameters.getOptions().setUuid(transformId);
             FileSchemaRefreshService.checkReloadInterrupted();
             if (!fileSchemaRefreshStore.renewReload(current.getId(), transformId)) {
-                throw reloadConflict();
+                throw reloadRejection(current, transformId);
             }
             if (checkTaskContainJs(current)) {
                 dispatchReload(current, parameters, user, transformId);
@@ -722,13 +731,19 @@ public class TransformSchemaService {
                 }
                 FileSchemaRefreshService.checkReloadInterrupted();
                 if (!transformerResult(user, result, false, null)) {
-                    throw reloadConflict();
+                    throw reloadRejection(current, transformId);
                 }
             }
         } catch (RuntimeException error) {
             fileSchemaRefreshStore.finishOrdinaryTransform(task.getId(), transformId);
             throw error;
         }
+    }
+
+    private FileSchemaRefreshService.RefreshRequestException reloadRejection(TaskDto task, String transformId) {
+        // Only the matching receipt can distinguish an expired lease from a superseded edit.
+        var result = fileSchemaRefreshStore.reloadResult(task, transformId, false);
+        return result == FileSchemaRefreshStore.ReloadResult.TIMED_OUT ? reloadTimeout() : reloadConflict();
     }
 
     private void dispatchReload(TaskDto task, TransformerWsMessageDto parameters, UserDetail user, String transformId) {

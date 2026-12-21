@@ -1824,7 +1824,8 @@ public class TaskController extends BaseController {
         }
 
         // Allow for connection loading, autosave, bounded discovery waves, preparation and publication.
-        long timeout = FileSchemaRefreshService.reloadRequestTimeout(resultTask.getDag().getSourceNodes().size());
+        int fileSources = TransformSchemaService.reloadFileSourceCount(resultTask.getDag(), nodeIds);
+        long timeout = FileSchemaRefreshService.reloadRequestTimeout(fileSources);
         ResponseMessage<Object> response = success();
         var reload = new WebAsyncTask<>(timeout, fileSchemaReloadExecutor, () -> {
             taskService.refreshSchemas(resultTask, nodeIds, keys, user);

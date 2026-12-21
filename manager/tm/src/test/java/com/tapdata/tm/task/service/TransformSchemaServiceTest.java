@@ -173,8 +173,16 @@ class TransformSchemaServiceTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"true,true,true", "true,true,false", "false,true,true", "true,false,false", "false,false,false", "false,true,false"})
-    void wholeReloadRequiresLiveLeaseAndLocalPublication(boolean withJs, boolean renewed, boolean published) {
+    @CsvSource({
+            "true, true, PUBLISHED", "false, true, PUBLISHED",
+            "true, true, SUPERSEDED", "false, true, SUPERSEDED",
+            "true, false, SUPERSEDED", "false, false, SUPERSEDED",
+            "true, true, TIMED_OUT", "false, true, TIMED_OUT",
+            "true, false, TIMED_OUT", "false, false, TIMED_OUT"
+    })
+    void wholeReloadRequiresLiveLeaseAndLocalPublication(boolean withJs, boolean renewed,
+                                                         FileSchemaRefreshStore.ReloadResult receipt) {
+        boolean published = receipt == FileSchemaRefreshStore.ReloadResult.PUBLISHED;
         var task = new TaskDto();
         task.setId(new ObjectId());
         task.setEditVersion("v1");
@@ -221,15 +229,16 @@ class TransformSchemaServiceTest {
         when(transformSchemaService.checkTaskContainJs(task)).thenReturn(withJs);
         doCallRealMethod().when(transformSchemaService).transformReloadedFileSchema(task, user, Set.of("source"), Long.MAX_VALUE);
         when(store.renewReload(eq(task.getId()), anyString())).thenReturn(renewed);
-        when(store.reloadResult(same(task), anyString(), anyBoolean())).thenReturn(published
-                ? FileSchemaRefreshStore.ReloadResult.PUBLISHED : FileSchemaRefreshStore.ReloadResult.SUPERSEDED);
+        when(store.reloadResult(same(task), anyString(), eq(false))).thenReturn(receipt);
         when(taskService.checkExistById(task.getId(), "transformUuid", "dag")).thenReturn(task);
         when(store.publishOrdinary(eq(task.getId()), anyString(), any())).thenReturn(published);
         ReflectionTestUtils.setField(transformSchemaService, "ldpService", mock(LdpService.class));
         if (!renewed || !published) {
             var failure = Assertions.assertThrows(ResponseStatusException.class,
                     () -> transformSchemaService.transformReloadedFileSchema(task, user, Set.of("source"), Long.MAX_VALUE));
-            Assertions.assertEquals(HttpStatus.CONFLICT, failure.getStatusCode());
+            boolean expired = receipt == FileSchemaRefreshStore.ReloadResult.TIMED_OUT;
+            Assertions.assertEquals(expired ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.CONFLICT, failure.getStatusCode());
+            Assertions.assertEquals(expired ? "FILE_SCHEMA_LOAD_TIMEOUT" : "FILE_SCHEMA_RELOAD_CONFLICT", failure.getReason());
             verify(store).finishOrdinaryTransform(eq(task.getId()), anyString());
             if (!renewed) {
                 verify(transformSchemaService, never()).sendTransformer(any(), any());

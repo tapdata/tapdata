@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.base.dto.Field;
 import com.tapdata.tm.base.handler.ExceptionHandler;
 import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.config.ScheduleConfig;
@@ -15,12 +16,15 @@ import com.tapdata.tm.task.service.FileSchemaRefreshService;
 import com.tapdata.tm.task.service.TaskService;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
@@ -120,6 +124,63 @@ class FileSchemaRefreshControllerTest {
         } finally {
             pool.shutdown();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "1, , 300000",
+            "2, , 300000",
+            "3, , 330000",
+            "3, 'file0,file1,file0,db0', 300000",
+            "3, db0, 270000"
+    })
+    void asyncBudgetCountsOnlySelectedFileSources(int files, String nodeIds, long timeout) throws Exception {
+        var user = mock(UserDetail.class);
+        var controller = new TaskController() {
+            @Override
+            public UserDetail getLoginUser() {
+                return user;
+            }
+        };
+        var task = new TaskDto();
+        task.setId(new ObjectId());
+        var dag = mock(DAG.class);
+        task.setDag(dag);
+        List<Node> sources = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            sources.add(source("db" + i, "mysql"));
+        }
+        for (int i = 0; i < files; i++) {
+            sources.add(source("file" + i, i % 2 == 0 ? "csv" : "EXCEL"));
+        }
+        when(dag.getSourceNodes()).thenReturn(sources);
+        var tasks = mock(TaskService.class);
+        controller.setTaskService(tasks);
+        when(tasks.findById(eq(task.getId()), any(Field.class))).thenReturn(task);
+        var pool = new ScheduleConfig().fileSchemaReloadExecutor();
+        pool.initialize();
+        controller.setFileSchemaReloadExecutor(pool);
+        try (var permissions = mockStatic(DataPermissionHelper.class)) {
+            permissions.when(() -> DataPermissionHelper.checkOfQuery(eq(user), any(), any(), any(), any(), any(), any()))
+                    .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(5)).get());
+            var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+            var requestBuilder = put("/api/task/" + task.getId().toHexString() + "/re-schemas");
+            if (nodeIds != null) {
+                requestBuilder.param("nodeIds", nodeIds);
+            }
+            var result = mvc.perform(requestBuilder).andExpect(request().asyncStarted()).andReturn();
+            assertEquals(timeout, result.getRequest().getAsyncContext().getTimeout());
+            mvc.perform(asyncDispatch(result)).andExpect(status().isOk());
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    private static TableNode source(String id, String type) {
+        var source = new TableNode();
+        source.setId(id);
+        source.setDatabaseType(type);
+        return source;
     }
 
     @Test
