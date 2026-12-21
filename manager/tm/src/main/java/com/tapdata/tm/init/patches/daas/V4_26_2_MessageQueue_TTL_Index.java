@@ -27,8 +27,9 @@ import java.util.concurrent.TimeUnit;
  * Tightens {@code MessageQueue} TTL to 3600 seconds, adds {@code (receiver, createTime)} index,
  * purges stale backlog documents older than the TTL window, and backfills missing {@code last_updated}
  * timestamps on recent queued documents so MongoDB TTL cleanup takes effect on upgraded deployments.
+ * <p>Adapted to patch version {@code 4.15-5} for {@code release-v4.15.0} (where {@code 4.15-1..4.15-4} already exist).</p>
  */
-@PatchAnnotation(appType = AppType.DAAS, version = "4.26-2")
+@PatchAnnotation(appType = AppType.DAAS, version = "4.15-5")
 public class V4_26_2_MessageQueue_TTL_Index extends AbsPatch {
     private static final Logger log = LoggerFactory.getLogger(V4_26_2_MessageQueue_TTL_Index.class);
 
