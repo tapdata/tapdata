@@ -1369,23 +1369,37 @@ public class MockTM {
 		}
 	}
 
-	/** 按下载参数定位要提供的 connector jar：优先 fileName 精确匹配（DatabaseTypes 文档的 jarFile，
-	 *  如 mysql-connector-1.0-SNAPSHOT.jar），回退 pdkHash 数据库类型前缀（首个 - 之前）匹配 */
+	public File getConnectorJarDir() {
+		return connectorJarDir;
+	}
+
+	/** 按下载参数定位要提供的 connector jar：按文件体积降序优先选 Shaded Fat JAR（避免命中未 shade 薄包），
+	 *  优先 fileName 精确匹配，回退 pdkHash 数据库类型前缀（首个 - 之前）匹配 */
 	private File resolveConnectorJar(Map<String, String> query) {
 		if (connectorJarDir == null || !connectorJarDir.isDirectory()) {
 			return null;
 		}
-		// 递归扫描：maven 仓库布局为 {artifactId}/{version}/{jar}，顶层无 jar 文件
+		// 递归扫描：兼容扁平 jar 目录与 maven 仓库布局 {artifactId}/{version}/{jar}
 		List<File> jars = new ArrayList<>();
 		try (java.util.stream.Stream<Path> stream = Files.walk(connectorJarDir.toPath())) {
-			stream.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".jar"))
-					.forEach(p -> jars.add(p.toFile()));
+			stream.filter(Files::isRegularFile)
+					.map(Path::toFile)
+					.filter(f -> {
+						String name = f.getName().toLowerCase(Locale.ROOT);
+						return name.endsWith(".jar")
+								&& !name.endsWith("-sources.jar")
+								&& !name.endsWith("-javadoc.jar")
+								&& !name.endsWith("-tests.jar")
+								&& !name.startsWith("original-");
+					})
+					.forEach(jars::add);
 		} catch (IOException e) {
 			return null;
 		}
 		if (jars.isEmpty()) {
 			return null;
 		}
+		jars.sort((a, b) -> Long.compare(b.length(), a.length()));
 		String fileName = query.get("fileName");
 		if (fileName != null && !fileName.isEmpty()) {
 			for (File f : jars) {

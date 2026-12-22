@@ -22,16 +22,16 @@ on:
         required: false
         type: boolean
         default: false
-      connectors_branch:
-        description: 'tapdata-connectors（开源）检出分支'
+      connectors_bom_version:
+        description: '从 Nexus 拉取连接器使用的 connectors-bom 版本（留空自动取最新 release）'
         required: false
         type: string
-        default: 'main'
-      connectors_enterprise_branch:
-        description: 'tapdata-connectors-enterprise（企业版）检出分支'
+        default: ''
+      connectors_modules:
+        description: '需要从 Nexus 拉取的基准连接器 artifactId 列表（逗号分隔）'
         required: false
         type: string
-        default: 'main'
+        default: 'mysql-connector,mongodb-connector,postgres-connector'
 
 env:
   # DBForge 统一动态供应（优先级高于静态 IT_*，k3s runner 集群内默认走 internal endpoint）
@@ -170,41 +170,114 @@ jobs:
           fi
           echo "MAVEN_OPTS=-Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true" >> "$GITHUB_ENV"
 
-      # 检出连接器仓库（引擎 IT 运行时 MockTM 从本地 maven 仓库下载 connector jar）：
-      # 开源 tapdata-connectors + 企业版 tapdata-connectors-enterprise（私有，需 PAT 读权限，
-      # 复用 build.yml 的 TAPDATA_ENT_CICD_TOKEN secret）；分支默认 main，workflow_dispatch 可指定
-      - name: Checkout connectors (open source)
-        uses: actions/checkout@v4
-        with:
-          repository: tapdata/tapdata-connectors
-          ref: ${{ inputs.connectors_branch || 'main' }}
-          path: tapdata-connectors
-
-      - name: Checkout connectors (enterprise)
-        uses: actions/checkout@v4
-        with:
-          repository: tapdata/tapdata-connectors-enterprise
-          ref: ${{ inputs.connectors_enterprise_branch || 'main' }}
-          token: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
-          path: tapdata-connectors-enterprise
-
-      # 打包安装 connector 到本地 maven 仓库（install 包含 package 阶段；-DskipTests 跳过 surefire，
-      # -DskipITs 防止各 connector 自身的 src/it 集成测试被误触发；-T 3C 并行加速全量构建）
-      - name: Build and install connectors (open source)
+      # 直接从公司 Nexus 按 io.tapdata:connectors-bom 拉取已发布的基准连接器 Shaded Fat JAR
+      # （跳过全量检出与编译 50+ 连接器，耗时从 ~14m 降至 ~15s，且避免误命中未 shade 薄包）
+      - name: Download benchmark connectors from Nexus
         shell: bash
+        env:
+          NEXUS_PUBLIC_URL: ${{ vars.NEXUS_CONNECTORS_PUBLIC_URL || 'https://nexus.tapdata.net/repository/maven-public' }}
+          INPUT_BOM_VERSION: ${{ inputs.connectors_bom_version || '' }}
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'mysql-connector,mongodb-connector,postgres-connector' }}
         run: |
-          cd tapdata-connectors
-          mkdir -p connectors/dist
-          mvn -B install -DskipTests=true -DskipITs=true -T 3C -q \
-            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
+          set -euo pipefail
+          CONN_DIR="${GITHUB_WORKSPACE}/.it-connector-jars"
+          rm -rf "$CONN_DIR"
+          mkdir -p "$CONN_DIR"
 
-      - name: Build and install connectors (enterprise)
-        shell: bash
-        run: |
-          cd tapdata-connectors-enterprise
-          mkdir -p connectors/dist
-          mvn -B install -DskipTests=true -DskipITs=true -T 3C -q \
-            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
+          BOM_VERSION="${INPUT_BOM_VERSION}"
+          if [[ -z "$BOM_VERSION" ]]; then
+            META_URL="${NEXUS_PUBLIC_URL%/}/io/tapdata/connectors-bom/maven-metadata.xml"
+            BOM_VERSION="$(curl -sk --max-time 15 "$META_URL" | sed -n 's/.*<release>\([^<]*\)<\/release>.*/\1/p' | head -n 1 || true)"
+            if [[ -z "$BOM_VERSION" ]]; then
+              BOM_VERSION="2.0.11.20261024.4"
+              echo "::warning::未能从 ${META_URL} 解析最新 release，回退至默认 connectors-bom=${BOM_VERSION}"
+            fi
+          fi
+          echo "Using io.tapdata:connectors-bom:${BOM_VERSION} (modules=${INPUT_MODULES})"
+
+          TMP_DIR="$(mktemp -d)"
+          TMP_POM="${TMP_DIR}/pom.xml"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          IFS=',' read -r -a ARTIFACTS <<< "$INPUT_MODULES"
+          {
+            cat <<EOF
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>io.tapdata.it</groupId>
+            <artifactId>engine-it-connector-downloader</artifactId>
+            <version>1.0.0</version>
+            <repositories>
+              <repository>
+                <id>tapdata-nexus-public</id>
+                <url>${NEXUS_PUBLIC_URL%/}/</url>
+                <releases><enabled>true</enabled></releases>
+                <snapshots><enabled>true</enabled></snapshots>
+              </repository>
+            </repositories>
+            <dependencyManagement>
+              <dependencies>
+                <dependency>
+                  <groupId>io.tapdata</groupId>
+                  <artifactId>connectors-bom</artifactId>
+                  <version>${BOM_VERSION}</version>
+                  <type>pom</type>
+                  <scope>import</scope>
+                </dependency>
+              </dependencies>
+            </dependencyManagement>
+            <dependencies>
+          EOF
+            for aid in "${ARTIFACTS[@]}"; do
+              aid="$(echo "$aid" | xargs)"
+              [[ -n "$aid" ]] || continue
+              cat <<EOF
+              <dependency>
+                <groupId>io.tapdata</groupId>
+                <artifactId>${aid}</artifactId>
+              </dependency>
+          EOF
+            done
+            cat <<EOF
+            </dependencies>
+          </project>
+          EOF
+          } > "$TMP_POM"
+
+          mvn -B -f "$TMP_POM" dependency:copy-dependencies \
+            -DincludeGroupIds=io.tapdata \
+            -DexcludeTransitive=true \
+            -DoutputDirectory="$CONN_DIR" \
+            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true || {
+            echo "::warning::默认 settings.xml 拉取连接器失败，切换直连 ${NEXUS_PUBLIC_URL} 重试"
+            printf '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0"/>\n' > "${TMP_DIR}/empty-settings.xml"
+            mvn -B -s "${TMP_DIR}/empty-settings.xml" -f "$TMP_POM" dependency:copy-dependencies \
+              -DincludeGroupIds=io.tapdata \
+              -DexcludeTransitive=true \
+              -DoutputDirectory="$CONN_DIR" \
+              -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
+          }
+
+          for aid in "${ARTIFACTS[@]}"; do
+            aid="$(echo "$aid" | xargs)"
+            [[ -n "$aid" ]] || continue
+            jar_file="$(find "$CONN_DIR" -maxdepth 1 -type f -name "${aid}-*.jar" | head -n 1 || true)"
+            if [[ -z "$jar_file" || ! -s "$jar_file" ]]; then
+              echo "::error::未成功拉取连接器 ${aid}（dir=${CONN_DIR}）"
+              exit 1
+            fi
+            size_bytes="$(wc -c < "$jar_file" | tr -d ' ')"
+            if [[ "$size_bytes" -lt 1048576 ]]; then
+              echo "::error::连接器 ${jar_file} 体积仅 ${size_bytes} bytes（< 1MB），疑似未 shade 薄包"
+              exit 1
+            fi
+            if ! jar tf "$jar_file" | grep -iqE '^[^/]*spec[^/]*\.json$'; then
+              echo "::error::连接器 ${jar_file} 缺少根目录 *spec*.json"
+              exit 1
+            fi
+            echo "[OK] $(basename "$jar_file") (${size_bytes} bytes)"
+          done
+
+          echo "ENGINE_IT_CONNECTOR_JAR_DIR=${CONN_DIR}" >> "$GITHUB_ENV"
 
       # 安装 iengine-app 依赖链（跳过所有测试），确保 IT 运行时本地仓库有完整依赖
       - name: Install dependency chain (skip all tests)

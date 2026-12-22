@@ -26,6 +26,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -245,7 +248,7 @@ public class TaskFixture {
 	/** 注册单个连接及其 DatabaseType 到 MockTM（upsert 语义，不覆盖其它已有连接，供 LoadSchemaRunner 等非任务 Runner 使用） */
 	public static void registerConnection(EngineRuntime runtime, ConnSpec spec) {
 		runtime.tm().upsert("Connections", buildConnectionDoc(spec));
-		runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(spec));
+		runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(runtime, spec));
 	}
 
 	/** 灵活自定义表模型描述（支持自定义多列/复合主键/无主键/唯一索引/物理列序/视图 {@code metaType="view"}）。 */
@@ -383,11 +386,15 @@ public class TaskFixture {
 
 	private static void putDatabaseTypes(EngineRuntime runtime, ConnSpec... specs) {
 		for (ConnSpec spec : specs) {
-			runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(spec));
+			runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(runtime, spec));
 		}
 	}
 
 	private static Map<String, Object> buildDatabaseTypeDoc(ConnSpec spec) {
+		return buildDatabaseTypeDoc(null, spec);
+	}
+
+	private static Map<String, Object> buildDatabaseTypeDoc(EngineRuntime runtime, ConnSpec spec) {
 		Map<String, Object> doc = new LinkedHashMap<>();
 		doc.put("_id", "dbtype-" + spec.databaseType);
 		doc.put("id", "dbtype-" + spec.databaseType);
@@ -396,21 +403,76 @@ public class TaskFixture {
 		doc.put("pdkId", spec.databaseType);
 		doc.put("pdkHash", spec.pdkHash);
 		doc.put("pdkType", spec.pdkType);
-		// PdkUtil.createNode/downloadPdkFileIfNeed 需要 jarFile（文件名）/jarRid（资源 id），
-		// group/version 必须与 connector jar 注册信息一致：TapConnectorAnnotationHandler
-		// 读 spec.json（无 group/version 时）回退到 jar MANIFEST 的
-		// Implementation-Vendor/Implementation-Version（即 io.tapdata/1.0-SNAPSHOT），
-		// PDKIntegration 按 pdkId@group-vversion 精确匹配，不一致报 Source not found
-		String jarPrefix = "sqlserver".equalsIgnoreCase(spec.databaseType) ? "mssql" : spec.databaseType;
-		doc.put("jarFile", jarPrefix + "-connector-1.0-SNAPSHOT.jar");
+		// PdkUtil.createNode/downloadPdkFileIfNeed 需要 jarFile/jarRid，且 group/version
+		// 必须与 connector jar MANIFEST（Implementation-Vendor/Implementation-Version）一致，
+		// 否则 PDKIntegration 按 pdkId@group-vversion 匹配报 60004 Source not found。
+		File preferredDir = (runtime != null && runtime.tm() != null) ? runtime.tm().getConnectorJarDir() : null;
+		ConnectorArtifactMeta artifact = resolveConnectorArtifactMeta(spec.databaseType, preferredDir);
+		doc.put("jarFile", artifact.jarFile);
 		doc.put("jarRid", spec.pdkHash + "-jar");
-		doc.put("group", "io.tapdata");
-		doc.put("version", "1.0-SNAPSHOT");
+		doc.put("group", artifact.group);
+		doc.put("version", artifact.version);
 		doc.put("buildNumber", 89);
 		doc.put("scope", "public");
 		doc.put("buildProfiles", Arrays.asList("DAAS", "CLOUD"));
 		doc.put("supportTargetDatabaseType", Collections.singletonList(spec.databaseType));
 		return doc;
+	}
+
+	private static final class ConnectorArtifactMeta {
+		final String jarFile;
+		final String group;
+		final String version;
+
+		ConnectorArtifactMeta(String jarFile, String group, String version) {
+			this.jarFile = jarFile;
+			this.group = group;
+			this.version = version;
+		}
+	}
+
+	private static ConnectorArtifactMeta resolveConnectorArtifactMeta(String databaseType, File preferredDir) {
+		String jarPrefix = normalizeJarPrefix(databaseType);
+		String defaultJarFile = jarPrefix + "-connector-1.0-SNAPSHOT.jar";
+		if ("fake-pdk".equalsIgnoreCase(databaseType)) {
+			return new ConnectorArtifactMeta(defaultJarFile, "io.tapdata", "1.0-SNAPSHOT");
+		}
+		File jar = resolveConnectorJarFile(databaseType, preferredDir);
+		if (jar == null || !jar.isFile()) {
+			return new ConnectorArtifactMeta(defaultJarFile, "io.tapdata", "1.0-SNAPSHOT");
+		}
+		String group = "io.tapdata";
+		String version = "1.0-SNAPSHOT";
+		try (JarFile jf = new JarFile(jar)) {
+			Manifest manifest = jf.getManifest();
+			if (manifest != null) {
+				Attributes attrs = manifest.getMainAttributes();
+				String vendor = attrs.getValue("Implementation-Vendor");
+				if (StringUtils.isNotBlank(vendor)) {
+					group = vendor.trim();
+				}
+				String implVer = attrs.getValue("Implementation-Version");
+				if (StringUtils.isBlank(implVer)) {
+					implVer = attrs.getValue("Version");
+				}
+				if (StringUtils.isNotBlank(implVer)) {
+					version = implVer.trim();
+				}
+			}
+		} catch (Exception ignored) {
+			// 读 MANIFEST 失败时保留默认坐标，不阻断测试预置
+		}
+		return new ConnectorArtifactMeta(jar.getName(), group, version);
+	}
+
+	private static String normalizeJarPrefix(String databaseType) {
+		if ("sqlserver".equalsIgnoreCase(databaseType)) {
+			return "mssql";
+		}
+		if ("postgresql".equalsIgnoreCase(databaseType)) {
+			return "postgres";
+		}
+		return databaseType;
 	}
 
 	// ==================== transformAllParam ====================
@@ -648,27 +710,53 @@ public class TaskFixture {
 		return null;
 	}
 
-	/** 定位 connector jar（统一委托 RealConnectorGate 三级查找并验 spec.json，保留原路径回退） */
+	/** 定位 connector jar（优先指定目录 / RealConnectorGate 三级查找并按体积选 Shaded Fat JAR） */
 	private static File resolveConnectorJarFile(String databaseType) {
+		return resolveConnectorJarFile(databaseType, null);
+	}
+
+	private static File resolveConnectorJarFile(String databaseType, File preferredDir) {
+		String prefix = normalizeJarPrefix(databaseType);
+		if (preferredDir != null && preferredDir.isDirectory()) {
+			File inDir = findLargestConnectorJar(preferredDir, prefix);
+			if (inDir != null) {
+				return inDir;
+			}
+		}
 		java.util.Optional<java.nio.file.Path> resolved = RealConnectorGate.resolveConnectorJar(databaseType);
 		if (resolved.isPresent()) {
 			return resolved.get().toFile();
 		}
-		String jarName = databaseType + "-connector-1.0-SNAPSHOT.jar";
 		String m2Home = System.getenv("M2_HOME");
 		String m2Repo = (m2Home != null && !m2Home.isEmpty()) ? m2Home + "/repository"
 				: System.getProperty("user.home") + "/.m2/repository";
-		File typeDir = new File(m2Repo, "io/tapdata/" + databaseType + "-connector");
-		File[] versions = typeDir.listFiles(File::isDirectory);
-		if (versions == null) {
+		File typeDir = new File(m2Repo, "io/tapdata/" + prefix + "-connector");
+		return findLargestConnectorJar(typeDir, prefix);
+	}
+
+	private static File findLargestConnectorJar(File root, String prefix) {
+		if (root == null || !root.isDirectory()) {
 			return null;
 		}
-		for (File version : versions) {
-			File jar = new File(version, jarName);
-			if (jar.isFile()) {
-				return jar;
-			}
+		String expectedPrefix = prefix.toLowerCase(java.util.Locale.ROOT) + "-connector";
+		try (java.util.stream.Stream<java.nio.file.Path> stream = java.nio.file.Files.walk(root.toPath(), 4)) {
+			return stream
+					.filter(java.nio.file.Files::isRegularFile)
+					.map(java.nio.file.Path::toFile)
+					.filter(f -> {
+						String name = f.getName().toLowerCase(java.util.Locale.ROOT);
+						return name.endsWith(".jar")
+								&& name.startsWith(expectedPrefix)
+								&& !name.endsWith("-sources.jar")
+								&& !name.endsWith("-javadoc.jar")
+								&& !name.endsWith("-tests.jar")
+								&& !name.startsWith("original-");
+					})
+					.sorted((a, b) -> Long.compare(b.length(), a.length()))
+					.findFirst()
+					.orElse(null);
+		} catch (Exception ignored) {
+			return null;
 		}
-		return null;
 	}
 }
