@@ -897,7 +897,15 @@
         "key": {
           "last_updated": 1
         },
-        "expireAfterSeconds": 2592000,
+        "expireAfterSeconds": 3600,
+        "background": true
+      },
+      {
+        "name": "receiver_1_createTime_1",
+        "key": {
+          "receiver": 1,
+          "createTime": 1
+        },
         "background": true
       }
     ]
