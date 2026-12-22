@@ -34,8 +34,13 @@ on:
         default: 'main'
 
 env:
-  # 默认连接配置；真实测试环境可通过 GitHub Actions variables / secrets 覆盖，
-  # 或设置 CONNECTOR_IT_CONFIG_URL 指向外部接口获取动态连接信息。
+  # DBForge 统一动态供应（优先级高于静态 IT_*，k3s runner 集群内默认走 internal endpoint）
+  DBF_IT_ENDPOINT: ${{ vars.DBF_IT_ENDPOINT || vars.CONNECTOR_IT_DBFORGE_URL || 'http://dbforge.dbforge-system.svc.cluster.local:8080' }}
+  DBF_IT_TOKEN: ${{ secrets.DBF_IT_TOKEN || secrets.CONNECTOR_IT_DBFORGE_TOKEN }}
+  DBF_IT_ADMIN_KEY: ${{ secrets.DBF_IT_ADMIN_KEY }}
+  DBF_IT_ENDPOINT_SCOPE: ${{ vars.DBF_IT_ENDPOINT_SCOPE || 'internal' }}
+  DBF_IT_TTL_MINUTES: ${{ vars.DBF_IT_TTL_MINUTES || '60' }}
+  # 历史静态兜底配置（保留兼容旧用例）
   IT_MYSQL_HOST: ${{ vars.IT_MYSQL_HOST || '192.168.1.184' }}
   IT_MYSQL_PORT: ${{ vars.IT_MYSQL_PORT || '23306' }}
   IT_MYSQL_USER: ${{ vars.IT_MYSQL_USER || 'root' }}

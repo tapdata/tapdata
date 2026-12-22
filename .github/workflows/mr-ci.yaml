@@ -213,6 +213,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          DBF_IT_ENDPOINT: ${{ vars.DBF_IT_ENDPOINT || vars.CONNECTOR_IT_DBFORGE_URL || 'http://dbforge.dbforge-system.svc.cluster.local:8080' }}
+          DBF_IT_TOKEN: ${{ secrets.DBF_IT_TOKEN || secrets.CONNECTOR_IT_DBFORGE_TOKEN }}
+          DBF_IT_ADMIN_KEY: ${{ secrets.DBF_IT_ADMIN_KEY }}
+          DBF_IT_ENDPOINT_SCOPE: ${{ vars.DBF_IT_ENDPOINT_SCOPE || 'internal' }}
+          DBF_IT_TTL_MINUTES: ${{ vars.DBF_IT_TTL_MINUTES || '60' }}
         run: |
           update-alternatives --set java /usr/java/jdk-17.0.12/bin/java
           export JAVA_HOME=/usr/java/jdk-17.0.12
