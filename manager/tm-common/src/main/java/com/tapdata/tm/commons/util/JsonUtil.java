@@ -35,12 +35,13 @@ import java.io.InputStreamReader;
 import java.lang.reflect.Type;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 public class JsonUtil {
 	private static Gson gson = null;
 	private static boolean _pretty = false;
-	private static ObjectMapper objectMapper;
+	private static final AtomicReference<ObjectMapper> OBJECT_MAPPER = new AtomicReference<>();
 
 	public JsonUtil() {
 	}
@@ -59,24 +60,27 @@ public class JsonUtil {
 	}
 
 	private static ObjectMapper buildObjectMapper() {
-		if (objectMapper == null) {
-			objectMapper = new ObjectMapper();
-			objectMapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-			objectMapper.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
-			objectMapper.setSerializationInclusion(JsonInclude.Include.NON_NULL);
+		ObjectMapper mapper = OBJECT_MAPPER.get();
+		if (mapper == null) {
+			ObjectMapper created = new ObjectMapper();
+			created.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+			created.configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+			created.setSerializationInclusion(JsonInclude.Include.NON_NULL);
 			if (_pretty) {
-				objectMapper.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
+				created.setDefaultPrettyPrinter(new DefaultPrettyPrinter());
 			}
 			SimpleModule simpleModule = new SimpleModule();
 			simpleModule.addDeserializer(TapType.class, new TapTypeDeserializer());
 			simpleModule.addDeserializer(TapPartitionType.class, new TapPartitionTypeDeserializer());
-			objectMapper.registerModule(simpleModule);
-			objectMapper.registerModule(new JavaTimeModule());
+			created.registerModule(simpleModule);
+			created.registerModule(new JavaTimeModule());
+			if (OBJECT_MAPPER.compareAndSet(null, created)) {
+				mapper = created;
+			} else {
+				mapper = OBJECT_MAPPER.get();
+			}
 		}
-
-
-
-		return objectMapper;
+		return mapper;
 	}
 
 	public static void setPretty(boolean pretty) {
@@ -129,6 +133,18 @@ public class JsonUtil {
 				var4.printStackTrace();
 				return null;
 			}
+		}
+	}
+
+	public static <T> T treeToValue(TreeNode treeNode, Class<T> clazz) {
+		if (treeNode == null || clazz == null) {
+			return null;
+		}
+		try {
+			return buildObjectMapper().treeToValue(treeNode, clazz);
+		} catch (JsonProcessingException e) {
+			log.warn("Deserialize tree node to {} failed: {}", clazz.getName(), e.getMessage(), e);
+			return null;
 		}
 	}
 

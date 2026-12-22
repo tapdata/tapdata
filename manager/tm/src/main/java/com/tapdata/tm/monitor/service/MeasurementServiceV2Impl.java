@@ -54,6 +54,7 @@ import org.springframework.data.mongodb.core.aggregation.UnwindOperation;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.data.util.CloseableIterator;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -63,6 +64,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +86,8 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
     public static final String TAGS_TYPE = "tags.type";
     public static final String TABLE = "table";
     public static final String TAGS_TABLE = "tags.table";
+    static final int AGGREGATE_CURSOR_BATCH_SIZE = 500;
+    static final int AGGREGATE_UPSERT_BATCH_SIZE = 500;
     private final MongoTemplate mongoOperations;
     private final MetadataInstancesService metadataInstancesService;
     private final TaskService taskService;
@@ -779,8 +783,10 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
         // get the sample data in [start, end)
         Criteria criteria = Criteria.where(MeasurementEntity.FIELD_DATE).gte(new Date(start)).lt(new Date(end));
         criteria.and(MeasurementEntity.FIELD_GRANULARITY).is(granularity);
-        for (Map.Entry<String, String> entry : queryTags.entrySet()) {
-            criteria.and(String.format(TAG_FORMAT, entry.getKey())).is(entry.getValue());
+        if (queryTags != null) {
+            for (Map.Entry<String, String> entry : queryTags.entrySet()) {
+                criteria.and(String.format(TAG_FORMAT, entry.getKey())).is(entry.getValue());
+            }
         }
 
         List<String> includedFields = new ArrayList<>();
@@ -791,83 +797,105 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
         Query query = new Query(criteria);
         query.fields().include(includedFields.toArray(new String[]{}));
         query.with(Sort.by(MeasurementEntity.FIELD_DATE).ascending());
+        query.cursorBatchSize(AGGREGATE_CURSOR_BATCH_SIZE);
 
-        Map<String, List<MeasurementEntity>> tagEntities = new HashMap<>();
-        for (MeasurementEntity entity : mongoOperations.find(query, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME)) {
-            String hash = hashTag(entity.getTags());
-            tagEntities.putIfAbsent(hash, new ArrayList<>());
-            tagEntities.get(hash).add(entity);
-        }
+        Map<String, PendingAggregateBucket> pendingBuckets = new LinkedHashMap<>();
+        int pendingSampleCount = 0;
 
-        // does not have samples to be aggregated
-        if (tagEntities.isEmpty()) {
-            return;
-        }
-
-        BulkOperations bulkOperations = null;
-        for (Map.Entry<String, List<MeasurementEntity>> entry : tagEntities.entrySet()) {
-            int idx = 0;
-
-            for (int cnt = 1; cnt <= (end - start) / interval; ++cnt) {
-                long innerStart = start + (cnt - 1) * interval;
-                long innerEnd = innerStart + interval;
-
-                Long first = null, last = null;
-                List<MeasurementEntity> entities = entry.getValue();
-                List<Map<String, Object>> samples = new ArrayList<>();
-                // the last value should not be included, it should be [start, end)
-                for (long time = innerStart; time < innerEnd && idx < entry.getValue().size(); time += interval) {
-                    MeasurementEntity entity = entities.get(idx);
-                    if (entity.getDate().getTime() > time) {
-                        continue;
-                    }
-
-                    if (null == first || first > time) {
-                        first = time;
-                    }
-                    if (null == last || last < time) {
-                        last = time;
-                    }
-
-                    Sample nextGranularitySample = new Sample();
-                    nextGranularitySample.setDate(new Date(time));
-                    nextGranularitySample.setVs(entity.averageValues());
-                    samples.add(nextGranularitySample.toMap());
-
-                    idx += 1;
-                }
-
-                if (samples.isEmpty()) {
+        try (CloseableIterator<MeasurementEntity> iterator = mongoOperations.stream(query, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME)) {
+            while (iterator != null && iterator.hasNext()) {
+                MeasurementEntity entity = iterator.next();
+                if (entity == null || entity.getDate() == null || entity.getTags() == null || entity.getTags().isEmpty()) {
                     continue;
                 }
-
-                Date nextGranularityDate = Granularity.calculateGranularityDate(nextGranularity, new Date(innerStart));
-
-                Criteria upsertCriteria = Criteria.where(MeasurementEntity.FIELD_GRANULARITY).is(nextGranularity);
-                upsertCriteria.and(MeasurementEntity.FIELD_TAGS).is(reverseHashTag(entry.getKey()));
-                upsertCriteria.and(MeasurementEntity.FIELD_DATE).is(nextGranularityDate);
-
-                Document ss = new Document();
-                ss.put("$each", samples);
-                // TODO(dexter): find a more elegant way to de-duplicate when value with same date arrives
-                // each time we call the function, the inner doc is hard to de-duplicate, here we add
-                // $slice=200 to protect the document from being to huge, the duplicate data will not
-                // affect the data since the generated value will always be the same.
-                ss.put("$slice", 200);
-                ss.put("$sort", new Document().append(Sample.FIELD_DATE, -1));
-                Update update = new Update().push(MeasurementEntity.FIELD_SAMPLES, ss)
-                        .min(MeasurementEntity.FIELD_FIRST, new Date(first))
-                        .max(MeasurementEntity.FIELD_LAST, new Date(last));
-
-                if (null == bulkOperations) {
-                    bulkOperations = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);
+                long entityTime = entity.getDate().getTime();
+                if (entityTime < start || entityTime >= end) {
+                    continue;
                 }
-                bulkOperations.upsert(new Query(upsertCriteria), update);
+                long slotTime = start + ((entityTime - start) / interval) * interval;
+                Date nextGranularityDate = Granularity.calculateGranularityDate(nextGranularity, new Date(slotTime));
+                String tagHash = hashTag(entity.getTags());
+                String bucketKey = tagHash + "|" + nextGranularityDate.getTime();
+
+                PendingAggregateBucket bucket = pendingBuckets.get(bucketKey);
+                if (bucket == null) {
+                    bucket = new PendingAggregateBucket(tagHash, nextGranularityDate);
+                    pendingBuckets.put(bucketKey, bucket);
+                }
+                if (bucket.addSlot(slotTime, entity.averageValues())) {
+                    pendingSampleCount++;
+                }
+
+                if (pendingBuckets.size() >= AGGREGATE_UPSERT_BATCH_SIZE || pendingSampleCount >= AGGREGATE_UPSERT_BATCH_SIZE) {
+                    flushAggregateBuckets(pendingBuckets, nextGranularity);
+                    pendingBuckets.clear();
+                    pendingSampleCount = 0;
+                }
             }
         }
 
-        if (null != bulkOperations) {
+        if (!pendingBuckets.isEmpty()) {
+            flushAggregateBuckets(pendingBuckets, nextGranularity);
+            pendingBuckets.clear();
+        }
+    }
+
+    private void flushAggregateBuckets(Map<String, PendingAggregateBucket> pendingBuckets, String nextGranularity) {
+        if (pendingBuckets.isEmpty()) {
+            return;
+        }
+        BulkOperations bulkOperations = mongoOperations.bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);
+        int upsertCount = 0;
+        for (PendingAggregateBucket bucket : pendingBuckets.values()) {
+            if (bucket.slotSamples.isEmpty()) {
+                continue;
+            }
+            Criteria upsertCriteria = Criteria.where(MeasurementEntity.FIELD_GRANULARITY).is(nextGranularity);
+            upsertCriteria.and(MeasurementEntity.FIELD_TAGS).is(reverseHashTag(bucket.tagHash));
+            upsertCriteria.and(MeasurementEntity.FIELD_DATE).is(bucket.nextGranularityDate);
+
+            Document ss = new Document();
+            ss.put("$each", new ArrayList<>(bucket.slotSamples.values()));
+            ss.put("$slice", 200);
+            ss.put("$sort", new Document().append(Sample.FIELD_DATE, -1));
+            Update update = new Update().push(MeasurementEntity.FIELD_SAMPLES, ss)
+                    .min(MeasurementEntity.FIELD_FIRST, new Date(bucket.first))
+                    .max(MeasurementEntity.FIELD_LAST, new Date(bucket.last));
+            bulkOperations.upsert(new Query(upsertCriteria), update);
+            upsertCount++;
+        }
+        if (upsertCount > 0) {
             bulkOperations.execute();
+        }
+    }
+
+    private static final class PendingAggregateBucket {
+        private final String tagHash;
+        private final Date nextGranularityDate;
+        private long first = Long.MAX_VALUE;
+        private long last = Long.MIN_VALUE;
+        private final Map<Long, Map<String, Object>> slotSamples = new LinkedHashMap<>();
+
+        private PendingAggregateBucket(String tagHash, Date nextGranularityDate) {
+            this.tagHash = tagHash;
+            this.nextGranularityDate = nextGranularityDate;
+        }
+
+        private boolean addSlot(long slotTime, Map<String, Number> avgValues) {
+            if (slotSamples.containsKey(slotTime)) {
+                return false;
+            }
+            if (slotTime < first) {
+                first = slotTime;
+            }
+            if (slotTime > last) {
+                last = slotTime;
+            }
+            Sample nextGranularitySample = new Sample();
+            nextGranularitySample.setDate(new Date(slotTime));
+            nextGranularitySample.setVs(avgValues);
+            slotSamples.put(slotTime, nextGranularitySample.toMap());
+            return true;
         }
     }
 

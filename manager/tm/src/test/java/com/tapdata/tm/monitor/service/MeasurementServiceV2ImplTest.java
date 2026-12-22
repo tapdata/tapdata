@@ -16,6 +16,7 @@ import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.monitor.constant.Granularity;
 import com.tapdata.tm.monitor.constant.KeyWords;
 import com.tapdata.tm.monitor.dto.TableSyncStaticDto;
 import com.tapdata.tm.monitor.entity.MeasurementEntity;
@@ -28,8 +29,10 @@ import io.tapdata.common.sample.request.Sample;
 import io.tapdata.common.sample.request.SampleRequest;
 import io.tapdata.entity.schema.partition.TapPartition;
 import io.tapdata.entity.schema.partition.TapSubPartitionTableInfo;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.*;
+import org.mockito.ArgumentCaptor;
 import org.mockito.internal.verification.Times;
 import org.mockito.invocation.InvocationOnMock;
 import org.mockito.stubbing.Answer;
@@ -38,12 +41,15 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.aggregation.Aggregation;
 import org.springframework.data.mongodb.core.aggregation.AggregationResults;
 import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.data.util.CloseableIterator;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -841,6 +847,121 @@ class MeasurementServiceV2ImplTest {
             doCallRealMethod().when(measurementServiceV2).queryTableSyncStatusStatistics(param);
             measurementServiceV2.queryTableSyncStatusStatistics(param);
             verify(mongoOperations, new Times(1)).aggregate(any(Aggregation.class), anyString(), any(Class.class));
+        }
+    }
+
+    @Nested
+    class AggregateMeasurementByGranularityTest {
+        private MongoTemplate mongoTemplate;
+        private MeasurementServiceV2Impl service;
+
+        @BeforeEach
+        void setUp() throws Exception {
+            mongoTemplate = mock(MongoTemplate.class);
+            CompletableFuture<MongoTemplate> future = CompletableFuture.completedFuture(mongoTemplate);
+            service = new MeasurementServiceV2Impl(future, mock(MetadataInstancesService.class), mock(TaskService.class));
+        }
+
+        private MeasurementEntity buildMinuteEntity(String taskId, long timeMillis, double qps) {
+            MeasurementEntity entity = new MeasurementEntity();
+            entity.setGranularity(Granularity.GRANULARITY_MINUTE);
+            entity.setDate(new Date(timeMillis));
+            Map<String, String> tags = new HashMap<>();
+            tags.put("type", "task");
+            tags.put("taskId", taskId);
+            entity.setTags(tags);
+            Sample sample = new Sample();
+            sample.setDate(new Date(timeMillis));
+            Map<String, Number> vs = new HashMap<>();
+            vs.put("inputQps", qps);
+            sample.setVs(vs);
+            entity.setSamples(Collections.singletonList(sample));
+            return entity;
+        }
+
+        private CloseableIterator<MeasurementEntity> closeableIteratorOf(List<MeasurementEntity> list, AtomicBoolean closedFlag) {
+            Iterator<MeasurementEntity> delegate = list.iterator();
+            return new CloseableIterator<MeasurementEntity>() {
+                @Override
+                public void close() {
+                    closedFlag.set(true);
+                }
+
+                @Override
+                public boolean hasNext() {
+                    return delegate.hasNext();
+                }
+
+                @Override
+                public MeasurementEntity next() {
+                    return delegate.next();
+                }
+            };
+        }
+
+        @Test
+        void streamsWithCursorBatchSizeDeduplicatesSameSlotAndClosesCursor() {
+            long start = 1700000400000L; // aligned minute & hour boundary (2023-11-14T22:20:00Z -> aligned minute)
+            long end = start + 120_000L;
+            List<MeasurementEntity> records = Arrays.asList(
+                    buildMinuteEntity("task-a", start, 10D),
+                    buildMinuteEntity("task-a", start, 99D), // duplicate slot must be ignored
+                    buildMinuteEntity("task-a", start + 60_000L, 20D)
+            );
+            AtomicBoolean closed = new AtomicBoolean(false);
+            BulkOperations bulkOps = mock(BulkOperations.class);
+
+            when(mongoTemplate.stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
+                    .thenReturn(closeableIteratorOf(records, closed));
+            when(mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME))
+                    .thenReturn(bulkOps);
+
+            service.aggregateMeasurementByGranularity(Collections.emptyMap(), start, end, Granularity.GRANULARITY_MINUTE);
+
+            assertTrue(closed.get());
+            ArgumentCaptor<Query> streamQueryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(mongoTemplate, times(1)).stream(streamQueryCaptor.capture(), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME));
+            assertEquals(Integer.valueOf(MeasurementServiceV2Impl.AGGREGATE_CURSOR_BATCH_SIZE), streamQueryCaptor.getValue().getMeta().getCursorBatchSize());
+
+            ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.forClass(Update.class);
+            verify(bulkOps, times(1)).upsert(any(Query.class), updateCaptor.capture());
+            verify(bulkOps, times(1)).execute();
+
+            Document updateDoc = updateCaptor.getValue().getUpdateObject();
+            Document pushDoc = (Document) updateDoc.get("$push");
+            Document ssDoc = (Document) pushDoc.get(MeasurementEntity.FIELD_SAMPLES);
+            List<?> eachList = (List<?>) ssDoc.get("$each");
+            assertEquals(2, eachList.size());
+            assertEquals(200, ssDoc.get("$slice"));
+            Document minDoc = (Document) updateDoc.get("$min");
+            Document maxDoc = (Document) updateDoc.get("$max");
+            assertEquals(new Date(start), minDoc.get(MeasurementEntity.FIELD_FIRST));
+            assertEquals(new Date(start + 60_000L), maxDoc.get(MeasurementEntity.FIELD_LAST));
+        }
+
+        @Test
+        void flushesInMultipleMicroBatchesWhenExceedingBatchThreshold() {
+            long start = 1700000400000L;
+            long end = start + 60_000L;
+            int total = MeasurementServiceV2Impl.AGGREGATE_UPSERT_BATCH_SIZE + 25;
+            List<MeasurementEntity> records = new ArrayList<>(total);
+            for (int i = 0; i < total; i++) {
+                records.add(buildMinuteEntity("task-" + i, start, i));
+            }
+            AtomicBoolean closed = new AtomicBoolean(false);
+            BulkOperations bulkOps = mock(BulkOperations.class);
+
+            when(mongoTemplate.stream(any(Query.class), eq(MeasurementEntity.class), eq(MeasurementEntity.COLLECTION_NAME)))
+                    .thenReturn(closeableIteratorOf(records, closed));
+            when(mongoTemplate.bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME))
+                    .thenReturn(bulkOps);
+
+            service.aggregateMeasurementByGranularity(Collections.emptyMap(), start, end, Granularity.GRANULARITY_MINUTE);
+
+            assertTrue(closed.get());
+            verify(mongoTemplate, times(2)).bulkOps(BulkOperations.BulkMode.UNORDERED, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);
+            verify(bulkOps, times(total)).upsert(any(Query.class), any(Update.class));
+            verify(bulkOps, times(2)).execute();
         }
     }
 }
