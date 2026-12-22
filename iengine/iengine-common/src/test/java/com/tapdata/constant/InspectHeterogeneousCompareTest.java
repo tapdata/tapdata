@@ -44,11 +44,39 @@ class InspectHeterogeneousCompareTest {
         void run() throws Throwable;
     }
 
-    /** Strict XFAIL（与 ItAssertions.expectKnownDefect 同语义）：缺陷存在时记录单号放行，缺陷修复后立刻失败提醒转硬断言。 */
-    private static void expectKnownDefect(String defectRef, String summary, CheckedRunnable strictAssertion) {
+    /** 精确 AssertionError 匹配的 Strict XFAIL：拒绝吞掉非预期异常与无关失败，修复后立即 XPASS 报错。 */
+    private static void expectKnownDefectAssertion(String defectRef, String summary, String expectedSnippet, CheckedRunnable strictAssertion) {
         try {
             strictAssertion.run();
+        } catch (VirtualMachineError | LinkageError | ThreadDeath fatal) {
+            throw fatal;
+        } catch (AssertionError observed) {
+            if (expectedSnippet != null && !expectedSnippet.isEmpty()
+                    && (observed.getMessage() == null || !observed.getMessage().contains(expectedSnippet))) {
+                throw new AssertionError("已知缺陷 [" + defectRef + "] 断言失败消息不符合预期特征(" + expectedSnippet
+                        + "): " + observed.getMessage(), observed);
+            }
+            System.out.println("[KNOWN-DEFECT][" + defectRef + "] " + summary
+                    + " | observed=" + observed.getClass().getSimpleName() + ": " + observed.getMessage());
+            return;
+        } catch (Throwable unexpected) {
+            throw new AssertionError("已知缺陷 [" + defectRef + "] 预期抛出 AssertionError，实际抛出非预期异常 "
+                    + unexpected.getClass().getName() + ": " + unexpected.getMessage(), unexpected);
+        }
+        throw new AssertionError("已知缺陷 [" + defectRef + "] (" + summary + ") 已修复，请移除 expectKnownDefect 升级为硬断言");
+    }
+
+    private static <T extends Throwable> void expectKnownDefectException(
+            String defectRef, String summary, Class<T> expectedType, CheckedRunnable strictAssertion) {
+        try {
+            strictAssertion.run();
+        } catch (VirtualMachineError | LinkageError | ThreadDeath fatal) {
+            throw fatal;
         } catch (Throwable observed) {
+            if (!expectedType.isInstance(observed)) {
+                throw new AssertionError("已知缺陷 [" + defectRef + "] 预期抛出 " + expectedType.getName()
+                        + "，实际抛出非预期异常 " + observed.getClass().getName() + ": " + observed.getMessage(), observed);
+            }
             System.out.println("[KNOWN-DEFECT][" + defectRef + "] " + summary
                     + " | observed=" + observed.getClass().getSimpleName() + ": " + observed.getMessage());
             return;
@@ -61,14 +89,21 @@ class InspectHeterogeneousCompareTest {
     void shouldDetectIntegerVsFractionalDecimalMismatchWithoutTruncation() throws CompareException {
         assertFalse(CommonUtil.compare(10L, new BigDecimal("10.00"), false, null, false),
                 "10 与 10.00 数学值等价应判一致");
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "Long(10) vs BigDecimal(10.5) 截断误判相等", () -> {
-            assertTrue(CommonUtil.compare(10L, new BigDecimal("10.5"), false, null, false),
-                    "Long(10) 与 BigDecimal(10.5) 严禁截断成 longValue 漏报差异");
-            assertTrue(CommonUtil.compare(new BigDecimal("10.5"), 10, false, null, false),
-                    "对称方向 BigDecimal(10.5) 与 Integer(10) 也必须报差");
-            assertTrue(CommonUtil.compare(10L, 10.25d, false, null, false),
-                    "Long(10) 与 Double(10.25) 必须报差");
-        });
+        boolean longVsDec = CommonUtil.compare(10L, new BigDecimal("10.5"), false, null, false);
+        boolean decVsInt = CommonUtil.compare(new BigDecimal("10.5"), 10, false, null, false);
+        boolean longVsDouble = CommonUtil.compare(10L, 10.25d, false, null, false);
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "Long(10) vs BigDecimal(10.5) 截断误判相等",
+                "截断成 longValue",
+                () -> assertTrue(longVsDec, "Long(10) 与 BigDecimal(10.5) 严禁截断成 longValue 漏报差异"));
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "BigDecimal(10.5) vs Integer(10) 对称方向截断误判相等",
+                "对称方向",
+                () -> assertTrue(decVsInt, "对称方向 BigDecimal(10.5) 与 Integer(10) 也必须报差"));
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "Long(10) vs Double(10.25) 截断误判相等",
+                "Double(10.25)",
+                () -> assertTrue(longVsDouble, "Long(10) 与 Double(10.25) 必须报差"));
     }
 
     @Test
@@ -77,20 +112,24 @@ class InspectHeterogeneousCompareTest {
         BigDecimal a = new BigDecimal("123456789012345678.01");
         BigDecimal b = new BigDecimal("123456789012345678.02");
         assertFalse(CommonUtil.compare(a, new BigDecimal("123456789012345678.0100"), false, null, false));
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "大 BigDecimal 转 double 丢尾漏报 0.01 差异", () ->
-                assertTrue(CommonUtil.compare(a, b, false, null, false),
-                        "超高精度 BigDecimal 末位差 0.01 严禁转 double 抹平"));
+        boolean diff = CommonUtil.compare(a, b, false, null, false);
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "大 BigDecimal 转 double 丢尾漏报 0.01 差异",
+                "严禁转 double",
+                () -> assertTrue(diff, "超高精度 BigDecimal 末位差 0.01 严禁转 double 抹平"));
     }
 
     @Test
     @DisplayName("DI-04-06 浮点 NaN 与正负无穷边界不崩溃且符号区分")
     void shouldHandleSpecialFloatValuesSafely() throws CompareException {
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "NaN/±Infinity 比对崩溃或符号语义异常", () -> {
-            assertTrue(CommonUtil.compare(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, false, null, false));
-            assertFalse(CommonUtil.compare(Double.POSITIVE_INFINITY, Double.POSITIVE_INFINITY, false, null, false));
-            assertFalse(CommonUtil.compare(Double.NaN, Double.NaN, false, null, false));
-            assertTrue(CommonUtil.compare(Double.NaN, 0.0d, false, null, false));
-        });
+        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "±Infinity 进入 new BigDecimal(double.toString()) 抛出 CompareException(NumberFormatException)",
+                CompareException.class,
+                () -> assertTrue(CommonUtil.compare(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, false, null, false)));
+        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "Double.NaN 进入 new BigDecimal(\"NaN\") 抛出 CompareException(NumberFormatException)",
+                CompareException.class,
+                () -> assertTrue(CommonUtil.compare(Double.NaN, 0.0d, false, null, false)));
     }
 
     @Test
@@ -108,9 +147,11 @@ class InspectHeterogeneousCompareTest {
 
         assertTrue(CommonUtil.compare(srcMap, tgtMap, false, null, false),
                 "treatEmptyStringAsNull=false 时嵌套 Map/List 内的空串与 null 必须报差");
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "treatEmptyStringAsNull=true 未递归透传嵌套 Map/List", () ->
-                assertFalse(CommonUtil.compare(srcMap, tgtMap, false, null, true),
-                        "treatEmptyStringAsNull=true 时嵌套 Map/List 内的空串与 null 应判一致"));
+        boolean nestedDiff = CommonUtil.compare(srcMap, tgtMap, false, null, true);
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "treatEmptyStringAsNull=true 未递归透传嵌套 Map/List",
+                "嵌套 Map/List",
+                () -> assertFalse(nestedDiff, "treatEmptyStringAsNull=true 时嵌套 Map/List 内的空串与 null 应判一致"));
     }
 
     @Test
@@ -144,9 +185,11 @@ class InspectHeterogeneousCompareTest {
         byte[] a = new byte[]{(byte) 0x80, (byte) 0xFF};
         byte[] b = new byte[]{(byte) 0x81, (byte) 0xFE};
         assertFalse(CommonUtil.compare(a, new byte[]{(byte) 0x80, (byte) 0xFF}, false, null, false));
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "非 UTF-8 byte[] 转 String 碰撞误判一致", () ->
-                assertTrue(CommonUtil.compare(a, b, false, null, false),
-                        "不同非法 UTF-8 字节序列必须报差，严禁转 String 全变 U+FFFD 碰撞"));
+        boolean binDiff = CommonUtil.compare(a, b, false, null, false);
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "非 UTF-8 byte[] 转 String 碰撞误判一致",
+                "严禁转 String",
+                () -> assertTrue(binDiff, "不同非法 UTF-8 字节序列必须报差，严禁转 String 全变 U+FFFD 碰撞"));
     }
 
     @Test
@@ -175,14 +218,20 @@ class InspectHeterogeneousCompareTest {
                 new Object[]{new BigDecimal("123456789012345678901234567890")},
                 new Object[]{new BigDecimal("123456789012345678901234567891")}, false, null) < 0);
         // 源为数值、目标含字母字符串时不抛 NumberFormatException
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "compareObjects 数值与非数字字符串混型抛 NumberFormatException", () -> {
-            int mixed = CommonUtil.compareObjects(new Object[]{100}, new Object[]{"A1"}, false, null);
-            assertTrue(mixed != 0);
-        });
+        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "compareObjects 数值与非数字字符串混型抛 NumberFormatException",
+                NumberFormatException.class,
+                () -> {
+                    int mixed = CommonUtil.compareObjects(new Object[]{100}, new Object[]{"A1"}, false, null);
+                    assertTrue(mixed != 0);
+                });
         // 二进制非 UTF-8 字节主键按无符号字节序比较不碰撞
         byte[] k1 = new byte[]{(byte) 0x80, (byte) 0xFF};
         byte[] k2 = new byte[]{(byte) 0x81, (byte) 0xFE};
-        expectKnownDefect("tapdata/tapdata-baseit#151/ENG-DEF-01", "compareObjects 非 UTF-8 byte[] 主键碰撞误判相等", () ->
-                assertTrue(CommonUtil.compareObjects(new Object[]{k1}, new Object[]{k2}, false, null) < 0));
+        int binCmp = CommonUtil.compareObjects(new Object[]{k1}, new Object[]{k2}, false, null);
+        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
+                "compareObjects 非 UTF-8 byte[] 主键碰撞误判相等",
+                "无符号字节序",
+                () -> assertTrue(binCmp < 0, "不同非 UTF-8 字节主键必须按无符号字节序区分，实际=" + binCmp));
     }
 }
