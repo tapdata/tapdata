@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 public class BatchOffsetUtil {
     protected static final String BATCH_READ_CONNECTOR_OFFSET = "batch_read_connector_offset";
@@ -22,7 +23,10 @@ public class BatchOffsetUtil {
     }
 
     public static boolean batchIsOverOfTable(SyncProgress syncProgress, String tableId) {
-        Object offsetValue = getTableOffsetInfo(syncProgress, tableId);
+        return isOver(getTableOffsetInfo(syncProgress, tableId));
+    }
+
+    private static boolean isOver(Object offsetValue) {
         if (offsetValue instanceof BatchOffset) {
             /** 86 Iteration New Function - Full Scale Synchronization Breakpoint **/
             return TableBatchReadStatus.OVER.name().equals(((BatchOffset)offsetValue).getStatus());
@@ -35,7 +39,10 @@ public class BatchOffsetUtil {
     }
 
     public static Object getBatchOffsetOfTable(SyncProgress syncProgress, String tableId) {
-        Object offsetValue = getTableOffsetInfo(syncProgress, tableId);
+        return connectorOffset(getTableOffsetInfo(syncProgress, tableId));
+    }
+
+    private static Object connectorOffset(Object offsetValue) {
         if (offsetValue instanceof BatchOffset) {
             /** 86 Iteration New Function - Full Scale Synchronization Breakpoint **/
             return ((BatchOffset) offsetValue).getOffset();
@@ -57,6 +64,22 @@ public class BatchOffsetUtil {
 
         /** history data*/
         return offsetValue;
+    }
+
+    /** Check both legacy single-table checkpoints and table-id maps without descending into connector payloads. */
+    public static boolean hasSnapshotProgress(Object batchOffset, Predicate<Object> canResume) {
+        if (batchOffset instanceof Map<?, ?> tables && !isTableOffsetMarker(tables)) {
+            return tables.values().stream().anyMatch(value -> hasTableProgress(value, canResume));
+        }
+        return hasTableProgress(batchOffset, canResume);
+    }
+
+    private static boolean hasTableProgress(Object value, Predicate<Object> canResume) {
+        if (isOver(value)) {
+            return true;
+        }
+        Object offset = connectorOffset(value);
+        return offset != null && canResume.test(offset);
     }
 
     public static Object getTableOffsetInfo(SyncProgress syncProgress, String tableId) {

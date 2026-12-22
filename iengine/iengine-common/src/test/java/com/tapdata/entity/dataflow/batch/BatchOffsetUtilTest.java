@@ -94,49 +94,33 @@ class BatchOffsetUtilTest {
 
         @Test
         void testNormal() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId)).thenCallRealMethod();
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(batchOffset);
-                Assertions.assertTrue(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, batchOffset);
+            assertTrue(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
         }
 
         @Test
         void testNotIsBatchOffsetMap() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId)).thenCallRealMethod();
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(batchOffsetObj);
-                Assertions.assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, Map.of("position", 1));
+            assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
         }
 
         @Test
         void testNotContainsKey() {
-            try(MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId)).thenCallRealMethod();
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(new HashMap<>());
-                Assertions.assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, Map.of());
+            assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
         }
 
         @Test
         void testContainsKey() {
             HashMap<Object, Object> objectObjectHashMap = new HashMap<>();
             objectObjectHashMap.put(BatchOffsetUtil.BATCH_READ_CONNECTOR_STATUS, "0");
-            when(syncProgress.getBatchOffsetObj()).thenReturn(objectObjectHashMap);
-            try(MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId)).thenCallRealMethod();
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(objectObjectHashMap);
-                Assertions.assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, objectObjectHashMap);
+            assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
         }
         @Test
         void testNotContainsAnyKey() {
-            try(MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId)).thenCallRealMethod();
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(0L);
-                Assertions.assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, 0L);
+            assertFalse(BatchOffsetUtil.batchIsOverOfTable(syncProgress, tableId));
         }
     }
 
@@ -187,46 +171,31 @@ class BatchOffsetUtilTest {
     class GetBatchOffsetOfTableTest {
         @Test
         void testNormal() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(batchOffset);
-                bou.when(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId)).thenCallRealMethod();
-                assertDoesNotThrow(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, batchOffset);
+            assertEquals(0L, BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
         }
 
         @Test
         void testNotIsBatchOffsetMap() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(batchOffsetObj);
-                bou.when(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId)).thenCallRealMethod();
-                assertDoesNotThrow(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, Map.of("position", 1));
+            assertEquals(Map.of("position", 1), BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
         }
         @Test
         void testNotContainsKey() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(new HashMap<>());
-                bou.when(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId)).thenCallRealMethod();
-                assertDoesNotThrow(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, Map.of());
+            assertEquals(Map.of(), BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
         }
         @Test
         void testContainsKey() {
             Map<String, Object> map = new HashMap<>();
             map.put(BatchOffsetUtil.BATCH_READ_CONNECTOR_OFFSET, 0);
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(map);
-                bou.when(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId)).thenCallRealMethod();
-                assertDoesNotThrow(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, map);
+            assertEquals(0, BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
         }
         @Test
         void testNotContainsAnyKey() {
-            try (MockedStatic<BatchOffsetUtil> bou = mockStatic(BatchOffsetUtil.class)) {
-                bou.when(() -> BatchOffsetUtil.getTableOffsetInfo(syncProgress, tableId)).thenReturn(0L);
-                bou.when(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId)).thenCallRealMethod();
-                assertDoesNotThrow(() -> BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
-            }
+            batchOffsetObj.put(tableId, 0L);
+            assertEquals(0L, BatchOffsetUtil.getBatchOffsetOfTable(syncProgress, tableId));
         }
 
         @Test
