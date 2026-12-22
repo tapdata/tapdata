@@ -67,6 +67,9 @@ public class MockTM {
 
 	/** 调试开关：打印收到的每个请求与响应摘要（定位引擎与 TM 交互问题） */
 	private static final boolean LOG_REQUESTS = true;
+	/** 固定 3 位毫秒 UTC 格式（对齐真实 TM，避免 Linux 9 位纳秒导致 DateUtil 无法识别） */
+	private static final DateTimeFormatter ISO_MILLIS_UTC =
+			DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
 
 	private final ObjectMapper objectMapper = new ObjectMapper();
 	private final Undertow server;
@@ -1314,7 +1317,7 @@ public class MockTM {
 		String userId = "it-user-id";
 		Map<String, Object> loginResp = new LinkedHashMap<>();
 		loginResp.put("id", UUID.randomUUID().toString().replace("-", ""));
-		loginResp.put("created", DateTimeFormatter.ISO_INSTANT.format(Instant.now().atOffset(ZoneOffset.UTC)));
+		loginResp.put("created", ISO_MILLIS_UTC.format(Instant.now()));
 		loginResp.put("userId", userId);
 		loginResp.put("ttl", 24L * 60 * 60);
 		return ok(loginResp);
