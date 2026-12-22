@@ -785,7 +785,7 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
                 syncProgress.setStreamOffsetObj(PdkUtil.decodeOffset(streamOffset, getConnectorNode()));
             }
         } else {
-            initStreamOffsetFromTime(null);
+            restoreMissingStreamOffset();
         }
     }
 
@@ -795,9 +795,41 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             syncProgress.setStreamOffsetObj(PdkUtil.decodeOffset(streamOffset, getConnectorNode()));
         } else {
             if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC || syncType == SyncTypeEnum.CDC) {
-                initStreamOffsetFromTime(null);
+                restoreMissingStreamOffset();
             }
         }
+    }
+
+    private void restoreMissingStreamOffset() {
+        // Resuming even part of a snapshot would skip changes to rows already read.
+        if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC
+                && BatchOffsetUtil.hasSnapshotProgress(syncProgress.getBatchOffsetObj(),
+                        HazelcastSourcePdkBaseNode::canResumeSnapshot)) {
+            if (getConnectorNode().getConnectorFunctions().getTimestampToStreamOffsetFunction() == null) {
+                throw new TapCodeException(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED,
+                        "Cannot resume snapshot without a stream offset. The source does not support "
+                                + "timestamp-to-offset conversion. Restore a verified checkpoint or check CDC support.");
+            }
+            throw new TapCodeException(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED,
+                    "Checkpoint has completed tables or partial snapshot progress but no initial stream offset. "
+                            + "Restore a verified checkpoint or verify the source can provide a non-null CDC offset "
+                            + "before starting a new full snapshot.");
+        }
+        // null requests the current position. A numeric timestamp can trigger a historical lookup.
+        long startTime = System.currentTimeMillis();
+        initStreamOffsetFromTime(null);
+        if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC && !SyncStage.CDC.name().equals(syncProgress.getSyncStage())) {
+            enqueueStartupOffset(startTime);
+        }
+    }
+
+    private static boolean canResumeSnapshot(Object offset) {
+        if (offset instanceof PartitionTableOffset partition) {
+            // A partition plan alone does not skip any rows.
+            return Boolean.TRUE.equals(partition.getTableCompleted())
+                    || MapUtils.isNotEmpty(partition.getCompletedPartitions());
+        }
+        return true;
     }
 
     protected void initBatchAndStreamOffsetFirstTime(TaskDto taskDto) {
@@ -827,6 +859,10 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             syncProgress.setSourceTime(offsetStartTimeMs);
             syncProgress.setOffsetStartTime(offsetStartTimeMs);
         }
+        enqueueStartupOffset(offsetStartTimeMs);
+    }
+
+    private void enqueueStartupOffset(Long offsetStartTimeMs) {
         if (null != syncProgress.getStreamOffsetObj()) {
             TapdataEvent tapdataEvent = TapdataHeartbeatEvent.create(offsetStartTimeMs, syncProgress.getStreamOffsetObj());
             if (!SyncTypeEnum.CDC.equals(syncType)) {
