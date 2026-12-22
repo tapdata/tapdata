@@ -7,12 +7,7 @@
 1. **必须使用 JDK 17（严禁 JDK 18+，且禁止 `-ea`）**：`chronicle-core` 在 JDK 18+ 无法初始化；`-ea` 会触发 MySQL Debezium 连接器 `ChangeEventQueue.disableBuffering` 断言假失败。
 2. **DBForge 凭证**：在 `~/.tapdata/it.env`（或 `.env.it.local`）填入 `DBF_IT_ENDPOINT` 与 `DBF_IT_ADMIN_KEY`。
 3. **准备连接器 Shaded Jar**（默认落到 `~/.tapdata/it-connector-jars`，`RealConnectorGate` 自动按 `ENGINE_IT_CONNECTOR_JAR_DIR → ~/.tapdata/it-connector-jars → ~/.m2` 三级发现并验 `*spec*.json`）：
-   ```bash
-   cd tapdata
-   ./scripts/prepare-connectors.sh --from-nexus <bomVersion>
-   # 或复用本地 tapdata-connectors 局部编译：
-   ./scripts/prepare-connectors.sh --checkout ../tapdata-connectors
-   ```
+   - 将已编译的连接器 shaded jar 放入 `~/.tapdata/it-connector-jars`（或通过 `ENGINE_IT_CONNECTOR_JAR_DIR` 指定目录 / 先 `mvn install` 到本地 `~/.m2`）。
 
 ## 核心底座速查
 
@@ -53,4 +48,4 @@
 
 1. 核对总蓝图 12 条防假绿红线（如 DDL `disabledEvents=[]`、旁路查 `INFORMATION_SCHEMA`、优雅停断言 `LogCapture.assertNoErrors()`）；
 2. 新增 `*IT.java` 必须登记进 `tapdata/.github/it-classification.json`，并跑通 `EngineItHygieneGuardIT`；
-3. 若改动了引擎底座供企业仓 `iengine-enterprise` 复用，执行 `./scripts/sync-oss-it.sh` 安装新版 `iengine-app:lib` 与 `iengine-app:tests`。
+3. 若改动了引擎底座供下游模块复用，执行 `mvn -o install -pl iengine/iengine-app -am -DskipTests -DskipITs=true -Dmaven.javadoc.skip=true` 安装新版 `iengine-app:lib` 与 `iengine-app:tests`。

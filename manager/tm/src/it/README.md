@@ -4,8 +4,7 @@
 
 ```bash
 mkdir -p ~/.tapdata
-cp .env.it.example ~/.tapdata/it.env
-# 填入 DBF_IT_ENDPOINT 与 DBF_IT_ADMIN_KEY（此文件不进 Git）
+# 创建 ~/.tapdata/it.env（不进 Git），按需填入 DBF_IT_ENDPOINT 与 DBF_IT_ADMIN_KEY（或静态 TAPDATA_IT_MONGO_URI）
 ```
 
 ## 三档底座与标杆样板
