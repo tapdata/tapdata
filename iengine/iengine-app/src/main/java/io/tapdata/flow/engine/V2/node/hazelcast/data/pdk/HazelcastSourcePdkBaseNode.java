@@ -803,17 +803,35 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     }
 
     private void restoreMissingStreamOffset() {
-        // A fresh offset would skip changes made after the completed tables were read.
+        // Resuming even part of a snapshot would skip changes to rows already read.
         if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC
-                && BatchOffsetUtil.getAllTableBatchOffsetInfo(syncProgress).containsValue(true)) {
+                && BatchOffsetUtil.hasSnapshotProgress(syncProgress.getBatchOffsetObj(),
+                        HazelcastSourcePdkBaseNode::canResumeSnapshot)) {
+            if (getConnectorNode().getConnectorFunctions().getTimestampToStreamOffsetFunction() == null) {
+                throw new TapCodeException(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED,
+                        "Cannot resume snapshot without a stream offset. The source does not support "
+                                + "timestamp-to-offset conversion. Restore a verified checkpoint or check CDC support.");
+            }
             throw new TapCodeException(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED,
-                    "Checkpoint has completed tables but no initial stream offset. "
-                            + "Restore a verified checkpoint or restart with a new full snapshot.");
+                    "Checkpoint has completed tables or partial snapshot progress but no initial stream offset. "
+                            + "Restore a verified checkpoint or verify the source can provide a non-null CDC offset "
+                            + "before starting a new full snapshot.");
         }
+        // null requests the current position. A numeric timestamp can trigger a historical lookup.
+        long startTime = System.currentTimeMillis();
         initStreamOffsetFromTime(null);
         if (syncType == SyncTypeEnum.INITIAL_SYNC_CDC && !SyncStage.CDC.name().equals(syncProgress.getSyncStage())) {
-            enqueueStartupOffset(syncProgress.getEventTime());
+            enqueueStartupOffset(startTime);
         }
+    }
+
+    private static boolean canResumeSnapshot(Object offset) {
+        if (offset instanceof PartitionTableOffset partition) {
+            // A partition plan alone does not skip any rows.
+            return Boolean.TRUE.equals(partition.getTableCompleted())
+                    || MapUtils.isNotEmpty(partition.getCompletedPartitions());
+        }
+        return true;
     }
 
     protected void initBatchAndStreamOffsetFirstTime(TaskDto taskDto) {

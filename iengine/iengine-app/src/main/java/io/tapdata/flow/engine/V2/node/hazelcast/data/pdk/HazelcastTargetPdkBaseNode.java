@@ -2158,6 +2158,15 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             }
             progress.setStreamOffsetObj(event.getStreamOffset());
             progress.setSyncStage(SyncStage.INITIAL_SYNC.name());
+            if (event.getSourceTime() != null) {
+                progress.setSourceTime(event.getSourceTime());
+                progress.setEventTime(event.getSourceTime());
+            }
+            if (event.getType() != null) {
+                progress.setType(event.getType());
+            }
+            Long serial = progress.getEventSerialNo();
+            progress.setEventSerialNo(serial == null ? 1L : serial + 1L);
             flushOffset.set(true);
         }
         saveToSnapshot();
