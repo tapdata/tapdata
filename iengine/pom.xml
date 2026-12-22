@@ -22,7 +22,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
-        <tapdata.testsupport.version>1.0.1-SNAPSHOT</tapdata.testsupport.version>
+        <tapdata.testsupport.version>1.0.2-SNAPSHOT</tapdata.testsupport.version>
 
         <!-- Kafka and it's dependencies MUST reflect what the Kafka version uses -->
         <version.kafka>3.9.2</version.kafka>
