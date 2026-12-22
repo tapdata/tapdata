@@ -1291,6 +1291,21 @@
       ],
       "requires_mongo": false,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.inspect.InspectBatch6BCrossTmRoutingMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
