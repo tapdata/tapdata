@@ -1,10 +1,13 @@
 package com.tapdata.tm.inspect.controller;
 
+import com.tapdata.tm.accessToken.dto.AuthType;
 import com.tapdata.tm.audit.Audited;
 import com.tapdata.tm.commons.inspect.CustomQueryConfig;
 import com.tapdata.tm.commons.inspect.CustomQueryRequest;
 import com.tapdata.tm.inspect.service.CustomQueryInspectSupport;
 import com.tapdata.tm.inspect.service.CustomQueryPreviewRpc;
+import org.springframework.web.context.request.RequestAttributes;
+import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.async.DeferredResult;
 
 import com.tapdata.tm.audit.AuditAction;
@@ -69,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.StringJoiner;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 
@@ -436,13 +440,132 @@ public class InspectController extends BaseController {
     }
 
 
+    private <T> T authorizeInternalCallback(Where where, Function<UserDetail, T> action) {
+        UserDetail user = getLoginUser();
+        if (user == null) {
+            throw new BizException("NotLogin");
+        }
+        List<DataPermissionActionEnums> need = Lists.newArrayList(DataPermissionActionEnums.Edit);
+        if (!AuthType.ACCESS_CODE.getValue().equals(user.getAuthType())) {
+            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+        }
+        String targetId = extractSingleInspectId(where);
+        if (targetId == null) {
+            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+        }
+        Boolean allowed = runWithoutFreeAuth(user, () -> DataPermissionHelper.check(
+                user,
+                DataPermissionMenuEnums.INSPECT_TACK,
+                DataPermissionActionEnums.Edit,
+                DataPermissionDataTypeEnums.INSPECT,
+                targetId,
+                () -> Boolean.TRUE,
+                () -> Boolean.FALSE
+        ));
+        if (!Boolean.TRUE.equals(allowed)) {
+            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+        }
+        return DataPermissionHelper.check(
+                user,
+                DataPermissionMenuEnums.INSPECT_TACK,
+                DataPermissionActionEnums.Edit,
+                DataPermissionDataTypeEnums.INSPECT,
+                targetId,
+                () -> action.apply(user),
+                () -> dataPermissionUnAuth(DataPermissionActionEnums.Edit, need)
+        );
+    }
+
+    private static String extractSingleInspectId(Where where) {
+        if (where == null || where.isEmpty()) {
+            return null;
+        }
+        for (Map.Entry<String, Object> entry : where.entrySet()) {
+            String key = entry.getKey();
+            if (key == null || key.startsWith("$")) {
+                return null;
+            }
+            if (!"id".equals(key) && !"_id".equals(key) && containsQueryOperator(entry.getValue())) {
+                return null;
+            }
+        }
+        boolean hasId = where.containsKey("id");
+        boolean hasUnderscoreId = where.containsKey("_id");
+        String idHex = hasId ? parseObjectIdHex(where.get("id")) : null;
+        String underscoreIdHex = hasUnderscoreId ? parseObjectIdHex(where.get("_id")) : null;
+        if ((hasId && idHex == null) || (hasUnderscoreId && underscoreIdHex == null)) {
+            return null;
+        }
+        if (idHex != null && underscoreIdHex != null && !idHex.equals(underscoreIdHex)) {
+            return null;
+        }
+        return idHex != null ? idHex : underscoreIdHex;
+    }
+
+    private static boolean containsQueryOperator(Object value) {
+        if (value instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry.getKey() instanceof String k && k.startsWith("$")) {
+                    return true;
+                }
+                if (containsQueryOperator(entry.getValue())) {
+                    return true;
+                }
+            }
+        } else if (value instanceof Iterable<?> items) {
+            for (Object item : items) {
+                if (containsQueryOperator(item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String parseObjectIdHex(Object value) {
+        if (value instanceof ObjectId oid) {
+            return oid.toHexString();
+        }
+        if (value instanceof String s) {
+            String trimmed = s.trim();
+            if (ObjectId.isValid(trimmed)) {
+                return new ObjectId(trimmed).toHexString();
+            }
+        }
+        return null;
+    }
+
+    private static <T> T runWithoutFreeAuth(UserDetail user, Supplier<T> action) {
+        boolean clearedFreeAuth = user.isFreeAuth();
+        RequestAttributes previousAttributes = RequestContextHolder.getRequestAttributes();
+        if (!clearedFreeAuth && previousAttributes == null) {
+            return action.get();
+        }
+        if (clearedFreeAuth) {
+            user.setAuth();
+        }
+        if (previousAttributes != null) {
+            RequestContextHolder.resetRequestAttributes();
+        }
+        try {
+            return action.get();
+        } finally {
+            if (previousAttributes != null) {
+                RequestContextHolder.setRequestAttributes(previousAttributes);
+            }
+            if (clearedFreeAuth) {
+                user.setFreeAuth();
+            }
+        }
+    }
+
     @Operation(summary = "engine 更新inspect的时候，都会调用这个方法")
     @PostMapping("update")
     public ResponseMessage<InspectDto> updateByWhere(@RequestParam("where") String whereJson, @RequestBody InspectDto inspect) {
         log.info("engine 调用了 updateByWhere.  where :{}  InspectDto:{} ", whereJson, JsonUtil.toJson(inspect));
         whereJson = whereJson.replace("\"_id\"", "\"id\"");
         Where where = parseWhere(whereJson);
-        return success(inspectService.doExecuteInspect(where, inspect, getLoginUser()));
+        return authorizeInternalCallback(where, user -> success(inspectService.doExecuteInspect(where, inspect, user)));
     }
 
     @Operation(summary = "详情页查询任务列表的时候，都会调用这个方法")
@@ -464,8 +587,10 @@ public class InspectController extends BaseController {
     public ResponseMessage<InspectDto> upsertByWhere(@RequestParam("where") String whereJson, @RequestBody InspectDto inspect) {
         log.info("engin upsertWithWhere whereJson:{}, inspect:{} ", whereJson, JSON.toJSONString(inspect));
         Where where = parseWhere(whereJson);
-        Long inspectDto = inspectService.updateByWhere(where, inspect, getLoginUser());
-        return success(inspect);
+        return authorizeInternalCallback(where, user -> {
+            inspectService.updateByWhere(where, inspect, user);
+            return success(inspect);
+        });
     }
 
 
