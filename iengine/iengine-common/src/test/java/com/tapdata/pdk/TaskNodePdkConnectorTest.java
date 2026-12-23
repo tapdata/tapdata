@@ -289,6 +289,7 @@ class TaskNodePdkConnectorTest {
                 UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "connectorNode", mock(ConnectorNode.class));
                 UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "taskRetryConfig", mock(TaskRetryConfig.class));
                 UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "queryByAdvanceFilterFunction", queryByAdvanceFilterFunction);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "activeInvokers", java.util.concurrent.ConcurrentHashMap.newKeySet());
 
                 return pdkConnector.findOneByKeys(tableName, keys, fields);
             }
@@ -469,6 +470,60 @@ class TaskNodePdkConnectorTest {
             // Assert
             assertNull(throwable.get());
             assertNull(data.get());
+        }
+    }
+
+    @Nested
+    class CancelPendingAndCloseTest {
+
+        @Test
+        void shouldCancelPendingRetryAndStopMonitorOnClose() throws Exception {
+            ConnectorNode connectorNode = mock(ConnectorNode.class);
+            doReturn("assoc-cancel").when(connectorNode).getAssociateId();
+            PDKMethodInvoker activeInvoker = spy(PDKMethodInvoker.create().retryPeriodSeconds(5).maxRetryTimeMinute(20));
+            Set<PDKMethodInvoker> activeInvokers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            activeInvokers.add(activeInvoker);
+
+            try (
+                TaskNodePdkConnector pdkConnector = mock(TaskNodePdkConnector.class);
+                MockedStatic<PDKInvocationMonitor> monitorMock = mockStatic(PDKInvocationMonitor.class);
+                MockedStatic<PDKIntegration> integrationMock = mockStatic(PDKIntegration.class)
+            ) {
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "connectorNode", connectorNode);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "connections", mock(Connections.class));
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "activeInvokers", activeInvokers);
+                doCallRealMethod().when(pdkConnector).cancelPending();
+                doCallRealMethod().when(pdkConnector).close();
+                doCallRealMethod().when(pdkConnector).findOneByKeys(anyString(), any(), anyList());
+
+                pdkConnector.close();
+
+                verify(activeInvoker).cancelRetry();
+                assertEquals(0L, activeInvoker.getRetryTimes());
+                assertEquals(0L, activeInvoker.getMaxRetryTimeMinute());
+                monitorMock.verify(() -> PDKInvocationMonitor.stop(connectorNode));
+                assertThrows(FindOneByKeysException.class,
+                    () -> pdkConnector.findOneByKeys("t", new LinkedHashMap<>(), List.of("id")));
+                monitorMock.verify(() -> PDKInvocationMonitor.invoke(eq(connectorNode), eq(PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER), any(PDKMethodInvoker.class)), never());
+            }
+        }
+
+        @Test
+        void shouldZeroRetryBudgetWhenInvokerAddedWhileStopping() throws Exception {
+            ConnectorNode connectorNode = mock(ConnectorNode.class);
+            TaskRetryConfig retryConfig = TaskRetryConfig.create().retryIntervalSecond(5L).maxRetryTimeSecond(1200L);
+            Set<PDKMethodInvoker> activeInvokers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            PDKMethodInvoker invoker = PDKMethodInvoker.create()
+                .retryPeriodSeconds(retryConfig.getRetryIntervalSecond())
+                .maxRetryTimeMinute(retryConfig.getMaxRetryTime(java.util.concurrent.TimeUnit.MINUTES));
+            activeInvokers.add(invoker);
+            invoker.cancelRetry();
+
+            PDKInvocationMonitor.invokerRetrySetter(invoker);
+            assertEquals(0L, invoker.getRetryTimes());
+            assertEquals(0L, invoker.getMaxRetryTimeMinute());
+            assertTrue(activeInvokers.contains(invoker));
+            assertNotNull(connectorNode);
         }
     }
 }
