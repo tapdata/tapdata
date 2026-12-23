@@ -28,6 +28,7 @@ import java.util.Date;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Objects;
 
 public class CommonUtil {
 	private static final int NUM_NEG_INF = -1;
@@ -561,7 +562,7 @@ public class CommonUtil {
 			if (obj instanceof MysqlJson other) {
 				String otherData = other.getData();
 				if (data == null || otherData == null) {
-					return data != otherData;
+					return !Objects.equals(data, otherData);
 				}
 				try {
 					return !compareJsonNode(COMPARE_JSON_MAPPER.readTree(data), COMPARE_JSON_MAPPER.readTree(otherData), treatEmptyStringAsNull);

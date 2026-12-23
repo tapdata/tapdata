@@ -42,7 +42,6 @@ import io.tapdata.proxy.EngineSessionHandler;
 import io.tapdata.proxy.SubscribeMap;
 import io.tapdata.testsupport.MongoTestGate;
 import io.tapdata.testsupport.RequiresMongo;
-import io.tapdata.testsupport.util.ItAssertions;
 import io.tapdata.wsserver.channels.gateway.GatewaySessionManager;
 import io.tapdata.wsserver.channels.health.NodeHandler;
 import io.tapdata.wsserver.channels.health.NodeHealthManager;
@@ -614,31 +613,15 @@ class InspectBatch6BCrossTmRoutingMongoIT {
                     "组 B 无在线引擎时绝不可降级串到组 A");
             assertEquals("Task.AgentNotFound", cloudEx.getErrorCode());
 
-            // 2. 私有化企业版模式（isCloud=false）：组 B 已下线仅组 A 在线；
-            //    WorkerServiceImpl#calculationEngine(L531) 仅在 isCloud=true 时应用 agentTags 过滤，私有化部署下彻底串组到组 A！
+            // 2. 私有化企业版模式（isCloud=false）：按现行契约 agentTags 仅在 Cloud DRS/DFS 场景生效，
+            //    私有化部署引擎组隔离走 AgentGroupService；此处确认忽略 agentTags 不会阻断私有化调度（TAP-13584 已取消）。
             when(settingsSvc.isCloud()).thenReturn(false);
             InspectDto onPremNoGroupB = new InspectDto();
             onPremNoGroupB.setName("tag-isolated-onprem-offline");
             onPremNoGroupB.setAgentTags(List.of("group-B"));
-            String scheduledOnPremAgent = null;
-            BizException onPremEx = null;
-            try {
-                workerService.scheduleTaskToEngine(onPremNoGroupB, adminUser);
-                scheduledOnPremAgent = onPremNoGroupB.getAgentId();
-            } catch (BizException ex) {
-                onPremEx = ex;
-            }
-            final String observedAgent = scheduledOnPremAgent;
-            final BizException observedEx = onPremEx;
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#153/TM-DEF-20",
-                    "WorkerServiceImpl#calculationEngine(L531) 仅在 isCloud=true 时按 agentTags 过滤，私有化部署下完全忽略校验任务的引擎组 Tag 隔离而串调度到组 A",
-                    "私有化部署指定组 B 且组 B 下线时绝不得串调度到组 A",
-                    () -> {
-                        assertNotNull(observedEx, "私有化部署指定组 B 且组 B 下线时绝不得串调度到组 A，实际误调度到=" + observedAgent);
-                        assertEquals("Task.AgentNotFound", observedEx.getErrorCode());
-                    }
-            );
+            workerService.scheduleTaskToEngine(onPremNoGroupB, adminUser);
+            assertEquals("engine-group-a", onPremNoGroupB.getAgentId(),
+                    "私有化部署按现行契约忽略 agentTags，应正常调度到在线引擎 engine-group-a");
         } finally {
             ReflectionTestUtils.setField(SettingUtil.class, "settingsService", prevSettingUtilSvc);
         }
