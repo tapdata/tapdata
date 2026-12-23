@@ -16,6 +16,9 @@ import com.tapdata.tm.inspect.service.InspectResultService;
 import com.tapdata.tm.inspect.service.InspectService;
 import com.tapdata.tm.inspect.service.InspectTaskService;
 import com.tapdata.tm.permissions.DataPermissionHelper;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.Metrics;
@@ -25,6 +28,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -37,26 +41,31 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -75,7 +84,6 @@ class InspectBatch5SecurityAndMetricsTest {
         Method engineUpsert = InspectController.class.getMethod("upsertByWhere", String.class, InspectDto.class);
         assertNotNull(engineUpsert.getAnnotation(PostMapping.class));
 
-        // 真实运行态复现 TM-DEF-16：以普通非授权用户身份直接调用两个内部回调端点，验证均未做 Agent 凭证或数据权限拦截
         InspectController controller = spy(new InspectController(mock(InspectResultService.class)));
         InspectService mockInspectService = mock(InspectService.class);
         ReflectionTestUtils.setField(controller, "inspectService", mockInspectService);
@@ -111,13 +119,14 @@ class InspectBatch5SecurityAndMetricsTest {
                         "authType=" + authType + " 调用 POST /api/Inspects/upsertWithWhere 必须拒绝");
                 assertEquals("insufficient.permissions", upsertEx.getErrorCode());
             }
+            dp.verify(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()), never());
             verify(mockInspectService, never()).doExecuteInspect(any(Where.class), any(InspectDto.class), any());
             verify(mockInspectService, never()).updateByWhere(any(Where.class), any(InspectDto.class), any());
         }
     }
 
     @Test
-    @DisplayName("DI-13-09 拦截未登录、伪造 UA 无权 ACCESS_CODE 及恶意 where 条件")
+    @DisplayName("DI-13-09 拦截未登录、伪造 UA 无权 ACCESS_CODE、异常恢复及 LoopBack/恶意 where 条件")
     void shouldRejectUnauthenticatedSpoofedAgentAndMalformedWhereCallbacks() {
         InspectController controller = spy(new InspectController(mock(InspectResultService.class)));
         InspectService mockInspectService = mock(InspectService.class);
@@ -129,11 +138,14 @@ class InspectBatch5SecurityAndMetricsTest {
         payload.setStatus("done");
         payload.setResult("passed");
 
-        doReturn(null).when(controller).getLoginUser();
-        assertEquals("NotLogin", assertThrows(BizException.class,
-                () -> controller.updateByWhere("{\"_id\":\"" + validId + "\"}", payload)).getErrorCode());
-        assertEquals("NotLogin", assertThrows(BizException.class,
-                () -> controller.upsertByWhere("{\"id\":\"" + validId + "\"}", payload)).getErrorCode());
+        try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
+            doReturn(null).when(controller).getLoginUser();
+            assertEquals("NotLogin", assertThrows(BizException.class,
+                    () -> controller.updateByWhere("{\"_id\":\"" + validId + "\"}", payload)).getErrorCode());
+            assertEquals("NotLogin", assertThrows(BizException.class,
+                    () -> controller.upsertByWhere("{\"id\":\"" + validId + "\"}", payload)).getErrorCode());
+            dp.verify(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()), never());
+        }
 
         UserDetail accessCodeUser = mock(UserDetail.class);
         AtomicBoolean freeAuth = new AtomicBoolean(true);
@@ -155,46 +167,114 @@ class InspectBatch5SecurityAndMetricsTest {
         spoofedReq.addHeader("user-agent", "Java/FlowEngine");
         ServletRequestAttributes attrs = new ServletRequestAttributes(spoofedReq);
         RequestContextHolder.setRequestAttributes(attrs);
-        try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
-            AtomicBoolean sawClearedContext = new AtomicBoolean(false);
-            dp.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(Supplier.class), any(Supplier.class)))
-                    .thenAnswer(inv -> {
-                        sawClearedContext.set(RequestContextHolder.getRequestAttributes() == null && !accessCodeUser.isFreeAuth());
-                        return ((Supplier<?>) inv.getArgument(6)).get();
-                    });
-
-            assertEquals("insufficient.permissions", assertThrows(BizException.class,
-                    () -> controller.updateByWhere("{\"_id\":\"" + validId + "\"}", payload)).getErrorCode());
-            assertTrue(sawClearedContext.get());
-            assertSame(attrs, RequestContextHolder.getRequestAttributes());
-            assertTrue(freeAuth.get());
-
-            sawClearedContext.set(false);
-            assertEquals("insufficient.permissions", assertThrows(BizException.class,
-                    () -> controller.upsertByWhere("{\"id\":\"" + validId + "\"}", payload)).getErrorCode());
-            assertTrue(sawClearedContext.get());
-            assertSame(attrs, RequestContextHolder.getRequestAttributes());
-            assertTrue(freeAuth.get());
-
-            List<String> invalidWheres = List.of(
-                    "{}",
-                    "{\"name\":\"x\"}",
-                    "{\"_id\":\"not-an-object-id\"}",
-                    "{\"id\":{\"$ne\":\"" + validId + "\"}}",
-                    "{\"id\":\"" + validId + "\",\"$or\":[{\"_id\":\"" + otherId + "\"}]}",
-                    "{\"id\":\"" + validId + "\",\"auditRunOperationId\":{\"$ne\":\"\"}}"
-            );
-            for (String badWhere : invalidWheres) {
-                assertEquals("insufficient.permissions", assertThrows(BizException.class,
-                        () -> controller.updateByWhere(badWhere, payload), "badWhere=" + badWhere).getErrorCode());
-                assertEquals("insufficient.permissions", assertThrows(BizException.class,
-                        () -> controller.upsertByWhere(badWhere, payload), "badWhere=" + badWhere).getErrorCode());
+        try {
+            try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
+                List<String> invalidWheres = List.of(
+                        "{}",
+                        "{\"name\":\"x\"}",
+                        "{\"_id\":\"not-an-object-id\"}",
+                        "{\"_id\":\" " + validId + " \"}",
+                        "{\"id\":{\"$ne\":\"" + validId + "\"}}",
+                        "{\"id\":{\"$oid\":\"" + validId + "\",\"extra\":\"x\"}}",
+                        "{\"id\":{\"$oid\":{\"$oid\":\"" + validId + "\"}}}",
+                        "{\"id\":\"" + validId + "\",\"$or\":[{\"_id\":\"" + otherId + "\"}]}",
+                        "{\"id\":\"" + validId + "\",\"or\":[{\"_id\":\"" + otherId + "\"}]}",
+                        "{\"id\":\"" + validId + "\",\"ne\":\"x\"}",
+                        "{\"id\":\"" + validId + "\",\"auditRunOperationId\":{\"$ne\":\"\"}}",
+                        "{\"id\":\"" + validId + "\",\"auditRunOperationId\":{\"ne\":\"\"}}",
+                        "{\"id\":\"" + validId + "\",\"auditRunOperationId\":[\"run-1\"]}",
+                        "{\"id\":\"" + validId + "\",\"status\":\"waiting\"}",
+                        "{\"id\":\"" + validId + "\",\"_id\":\"" + otherId + "\"}"
+                );
+                for (String badWhere : invalidWheres) {
+                    assertEquals("insufficient.permissions", assertThrows(BizException.class,
+                            () -> controller.updateByWhere(badWhere, payload), "badWhere=" + badWhere).getErrorCode());
+                    assertEquals("insufficient.permissions", assertThrows(BizException.class,
+                            () -> controller.upsertByWhere(badWhere, payload), "badWhere=" + badWhere).getErrorCode());
+                }
+                dp.verify(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(), any()), never());
+                verify(mockInspectService, never()).doExecuteInspect(any(Where.class), any(InspectDto.class), any());
+                verify(mockInspectService, never()).updateByWhere(any(Where.class), any(InspectDto.class), any());
             }
-            String conflictingIds = "{\"id\":\"" + validId + "\",\"_id\":\"" + otherId + "\"}";
-            assertThrows(com.google.gson.JsonSyntaxException.class,
-                    () -> controller.updateByWhere(conflictingIds, payload));
-            assertEquals("insufficient.permissions", assertThrows(BizException.class,
-                    () -> controller.upsertByWhere(conflictingIds, payload)).getErrorCode());
+
+            try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
+                AtomicBoolean sawClearedContext = new AtomicBoolean(false);
+                dp.when(() -> DataPermissionHelper.check(
+                                eq(accessCodeUser),
+                                eq(DataPermissionMenuEnums.INSPECT_TACK),
+                                eq(DataPermissionActionEnums.Edit),
+                                eq(DataPermissionDataTypeEnums.INSPECT),
+                                eq(validId),
+                                any(Supplier.class),
+                                any(Supplier.class)))
+                        .thenAnswer(inv -> {
+                            sawClearedContext.set(RequestContextHolder.getRequestAttributes() == null && !accessCodeUser.isFreeAuth());
+                            return ((Supplier<?>) inv.getArgument(6)).get();
+                        });
+
+                assertEquals("insufficient.permissions", assertThrows(BizException.class,
+                        () -> controller.updateByWhere("{\"_id\":\"" + validId + "\"}", payload)).getErrorCode());
+                assertTrue(sawClearedContext.get());
+                assertSame(attrs, RequestContextHolder.getRequestAttributes());
+                assertTrue(freeAuth.get());
+
+                sawClearedContext.set(false);
+                assertEquals("insufficient.permissions", assertThrows(BizException.class,
+                        () -> controller.upsertByWhere("{\"id\":\"" + validId + "\"}", payload)).getErrorCode());
+                assertTrue(sawClearedContext.get());
+                assertSame(attrs, RequestContextHolder.getRequestAttributes());
+                assertTrue(freeAuth.get());
+
+                dp.verify(() -> DataPermissionHelper.check(
+                        eq(accessCodeUser),
+                        eq(DataPermissionMenuEnums.INSPECT_TACK),
+                        eq(DataPermissionActionEnums.Edit),
+                        eq(DataPermissionDataTypeEnums.INSPECT),
+                        eq(validId),
+                        any(Supplier.class),
+                        any(Supplier.class)), times(2));
+            }
+
+            try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
+                dp.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(Supplier.class), any(Supplier.class)))
+                        .thenThrow(new IllegalStateException("dp boom"));
+                assertThrows(IllegalStateException.class,
+                        () -> controller.upsertByWhere("{\"id\":\"" + validId + "\"}", payload));
+                assertSame(attrs, RequestContextHolder.getRequestAttributes());
+                assertTrue(freeAuth.get());
+            }
+
+            for (String status : List.of("scheduling", "stopping")) {
+                DataPermissionActionEnums requiredExtra = "scheduling".equals(status)
+                        ? DataPermissionActionEnums.Start
+                        : DataPermissionActionEnums.Stop;
+                InspectDto transitionDto = new InspectDto();
+                transitionDto.setStatus(status);
+                List<DataPermissionActionEnums> seenActions = new ArrayList<>();
+                try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
+                    dp.when(() -> DataPermissionHelper.check(
+                                    eq(accessCodeUser),
+                                    eq(DataPermissionMenuEnums.INSPECT_TACK),
+                                    any(DataPermissionActionEnums.class),
+                                    eq(DataPermissionDataTypeEnums.INSPECT),
+                                    eq(validId),
+                                    any(Supplier.class),
+                                    any(Supplier.class)))
+                            .thenAnswer(inv -> {
+                                DataPermissionActionEnums act = inv.getArgument(2);
+                                seenActions.add(act);
+                                return act == DataPermissionActionEnums.Edit
+                                        ? ((Supplier<?>) inv.getArgument(5)).get()
+                                        : ((Supplier<?>) inv.getArgument(6)).get();
+                            });
+
+                    assertEquals("insufficient.permissions", assertThrows(BizException.class,
+                            () -> controller.updateByWhere("{\"_id\":\"" + validId + "\"}", transitionDto)).getErrorCode());
+                    assertEquals(List.of(DataPermissionActionEnums.Edit, requiredExtra), seenActions);
+                    assertSame(attrs, RequestContextHolder.getRequestAttributes());
+                    assertTrue(freeAuth.get());
+                }
+            }
             verify(mockInspectService, never()).doExecuteInspect(any(Where.class), any(InspectDto.class), any());
             verify(mockInspectService, never()).updateByWhere(any(Where.class), any(InspectDto.class), any());
         } finally {
@@ -203,7 +283,7 @@ class InspectBatch5SecurityAndMetricsTest {
     }
 
     @Test
-    @DisplayName("DI-13-09 放行合法 Engine ACCESS_CODE 回调（inspectHeartBeat 与 updateCorrelated）并恢复请求上下文")
+    @DisplayName("DI-13-09 放行合法 Engine ACCESS_CODE 回调（含 $oid、空 stopId、scheduling/stopping）且单次验权并恢复上下文")
     void shouldAllowAuthorizedEngineCallbacksAndRestoreRequestContext() {
         InspectController controller = spy(new InspectController(mock(InspectResultService.class)));
         InspectService mockInspectService = mock(InspectService.class);
@@ -236,40 +316,83 @@ class InspectBatch5SecurityAndMetricsTest {
         statusDto.setStatus("done");
 
         AtomicBoolean clearedDuringAuth = new AtomicBoolean(false);
-        AtomicBoolean restoredDuringUpdate = new AtomicBoolean(false);
-        AtomicBoolean restoredDuringUpsert = new AtomicBoolean(false);
+        AtomicBoolean restoredDuringAction = new AtomicBoolean(false);
+        AtomicInteger checkCount = new AtomicInteger(0);
         when(mockInspectService.doExecuteInspect(any(Where.class), any(InspectDto.class), any(UserDetail.class)))
                 .thenAnswer(inv -> {
-                    restoredDuringUpdate.set(RequestContextHolder.getRequestAttributes() == attrs && engineUser.isFreeAuth());
+                    restoredDuringAction.set(RequestContextHolder.getRequestAttributes() == attrs && engineUser.isFreeAuth());
                     return pingDto;
                 });
         when(mockInspectService.updateByWhere(any(Where.class), any(InspectDto.class), any(UserDetail.class)))
                 .thenAnswer(inv -> {
-                    restoredDuringUpsert.set(RequestContextHolder.getRequestAttributes() == attrs && engineUser.isFreeAuth());
+                    restoredDuringAction.set(RequestContextHolder.getRequestAttributes() == attrs && engineUser.isFreeAuth());
                     return 1L;
                 });
 
         try (MockedStatic<DataPermissionHelper> dp = mockStatic(DataPermissionHelper.class)) {
-            dp.when(() -> DataPermissionHelper.check(any(), any(), any(), any(), any(), any(Supplier.class), any(Supplier.class)))
+            dp.when(() -> DataPermissionHelper.check(
+                            eq(engineUser),
+                            eq(DataPermissionMenuEnums.INSPECT_TACK),
+                            any(DataPermissionActionEnums.class),
+                            eq(DataPermissionDataTypeEnums.INSPECT),
+                            eq(validId),
+                            any(Supplier.class),
+                            any(Supplier.class)))
                     .thenAnswer(inv -> {
+                        checkCount.incrementAndGet();
                         if (RequestContextHolder.getRequestAttributes() == null && !engineUser.isFreeAuth()) {
                             clearedDuringAuth.set(true);
                         }
                         return ((Supplier<?>) inv.getArgument(5)).get();
                     });
 
-            assertSame(pingDto, controller.updateByWhere("{\"_id\":\"" + validId + "\"}", pingDto).getData());
-            assertTrue(clearedDuringAuth.get());
-            assertTrue(restoredDuringUpdate.get());
-            verify(mockInspectService).doExecuteInspect(any(Where.class), any(InspectDto.class), any(UserDetail.class));
+            ArgumentCaptor<Where> whereCaptor = ArgumentCaptor.forClass(Where.class);
 
-            clearedDuringAuth.set(false);
-            String correlatedWhere = "{\"id\":\"" + validId
-                    + "\",\"auditRunOperationId\":\"run-1\",\"_auditStopOperationId\":\"stop-1\",\"_auditCompletion\":\"completed\"}";
-            assertSame(statusDto, controller.upsertByWhere(correlatedWhere, statusDto).getData());
+            assertSame(pingDto, controller.updateByWhere("{\"_id\":\"" + validId + "\"}", pingDto).getData());
+            assertEquals(1, checkCount.get());
             assertTrue(clearedDuringAuth.get());
-            assertTrue(restoredDuringUpsert.get());
-            verify(mockInspectService).updateByWhere(any(Where.class), any(InspectDto.class), any(UserDetail.class));
+            assertTrue(restoredDuringAction.get());
+            verify(mockInspectService).doExecuteInspect(whereCaptor.capture(), eq(pingDto), eq(engineUser));
+            assertEquals(validId, whereCaptor.getValue().get("id"));
+            assertFalse(whereCaptor.getValue().containsKey("_id"));
+
+            checkCount.set(0);
+            clearedDuringAuth.set(false);
+            restoredDuringAction.set(false);
+            assertSame(pingDto, controller.updateByWhere("{\"_id\":{\"$oid\":\"" + validId + "\"}}", pingDto).getData());
+            assertEquals(1, checkCount.get());
+            assertTrue(clearedDuringAuth.get());
+            assertTrue(restoredDuringAction.get());
+
+            checkCount.set(0);
+            clearedDuringAuth.set(false);
+            restoredDuringAction.set(false);
+            String correlatedWhere = "{\"id\":\"" + validId
+                    + "\",\"auditRunOperationId\":\"run-1\",\"_auditStopOperationId\":null,\"_auditCompletion\":\"completed\"}";
+            assertSame(statusDto, controller.upsertByWhere(correlatedWhere, statusDto).getData());
+            assertEquals(1, checkCount.get());
+            assertTrue(clearedDuringAuth.get());
+            assertTrue(restoredDuringAction.get());
+
+            checkCount.set(0);
+            clearedDuringAuth.set(false);
+            restoredDuringAction.set(false);
+            ArgumentCaptor<Where> upsertWhereCaptor = ArgumentCaptor.forClass(Where.class);
+            assertSame(statusDto, controller.upsertByWhere("{\"id\":{\"$oid\":\"" + validId + "\"}}", statusDto).getData());
+            assertEquals(1, checkCount.get());
+            assertTrue(clearedDuringAuth.get());
+            assertTrue(restoredDuringAction.get());
+            verify(mockInspectService, times(2)).updateByWhere(upsertWhereCaptor.capture(), eq(statusDto), eq(engineUser));
+            assertEquals(validId, upsertWhereCaptor.getValue().get("id"));
+
+            for (String transition : List.of("scheduling", "stopping")) {
+                checkCount.set(0);
+                InspectDto transitionDto = new InspectDto();
+                transitionDto.setStatus(transition);
+                assertSame(pingDto, controller.updateByWhere("{\"_id\":\"" + validId + "\"}", transitionDto).getData());
+                assertEquals(2, checkCount.get());
+            }
+            verify(mockInspectService, times(4)).doExecuteInspect(any(Where.class), any(InspectDto.class), eq(engineUser));
         } finally {
             RequestContextHolder.resetRequestAttributes();
         }

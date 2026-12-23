@@ -71,7 +71,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.StringJoiner;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -440,39 +442,76 @@ public class InspectController extends BaseController {
     }
 
 
-    private <T> T authorizeInternalCallback(Where where, Function<UserDetail, T> action) {
+    private static final Set<String> ALLOWED_CALLBACK_WHERE_FIELDS = Set.of(
+            "auditRunOperationId",
+            "_auditStopOperationId",
+            "_auditCompletion"
+    );
+
+    private <T> T authorizeInternalCallback(Where where,
+                                            List<DataPermissionActionEnums> actions,
+                                            boolean normalizeToIdKey,
+                                            Function<UserDetail, T> action) {
         UserDetail user = getLoginUser();
         if (user == null) {
             throw new BizException("NotLogin");
         }
-        List<DataPermissionActionEnums> need = Lists.newArrayList(DataPermissionActionEnums.Edit);
         if (!AuthType.ACCESS_CODE.getValue().equals(user.getAuthType())) {
-            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+            return dataPermissionUnAuth(actions.get(0), actions);
         }
         String targetId = extractSingleInspectId(where);
         if (targetId == null) {
-            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+            return dataPermissionUnAuth(actions.get(0), actions);
         }
-        Boolean allowed = runWithoutFreeAuth(user, () -> DataPermissionHelper.check(
-                user,
-                DataPermissionMenuEnums.INSPECT_TACK,
-                DataPermissionActionEnums.Edit,
-                DataPermissionDataTypeEnums.INSPECT,
-                targetId,
-                () -> Boolean.TRUE,
-                () -> Boolean.FALSE
-        ));
-        if (!Boolean.TRUE.equals(allowed)) {
-            return dataPermissionUnAuth(DataPermissionActionEnums.Edit, need);
+        if (normalizeToIdKey) {
+            where.remove("_id");
+            where.put("id", targetId);
+        } else {
+            if (where.containsKey("id")) {
+                where.put("id", targetId);
+            }
+            if (where.containsKey("_id")) {
+                where.put("_id", targetId);
+            }
         }
+        boolean clearedFreeAuth = user.isFreeAuth();
+        RequestAttributes previousAttributes = RequestContextHolder.getRequestAttributes();
+        if (clearedFreeAuth) {
+            user.setAuth();
+        }
+        if (previousAttributes != null) {
+            RequestContextHolder.resetRequestAttributes();
+        }
+        AtomicBoolean restored = new AtomicBoolean(false);
+        try {
+            return checkActionsThenRun(user, targetId, actions, 0, actions, clearedFreeAuth, previousAttributes, restored, action);
+        } finally {
+            restoreContext(user, clearedFreeAuth, previousAttributes, restored);
+        }
+    }
+
+    private <T> T checkActionsThenRun(UserDetail user,
+                                      String targetId,
+                                      List<DataPermissionActionEnums> actions,
+                                      int index,
+                                      List<DataPermissionActionEnums> need,
+                                      boolean clearedFreeAuth,
+                                      RequestAttributes previousAttributes,
+                                      AtomicBoolean restored,
+                                      Function<UserDetail, T> action) {
+        if (index >= actions.size()) {
+            restoreContext(user, clearedFreeAuth, previousAttributes, restored);
+            return action.apply(user);
+        }
+        DataPermissionActionEnums current = actions.get(index);
         return DataPermissionHelper.check(
                 user,
                 DataPermissionMenuEnums.INSPECT_TACK,
-                DataPermissionActionEnums.Edit,
+                current,
                 DataPermissionDataTypeEnums.INSPECT,
                 targetId,
-                () -> action.apply(user),
-                () -> dataPermissionUnAuth(DataPermissionActionEnums.Edit, need)
+                () -> checkActionsThenRun(user, targetId, actions, index + 1, need, clearedFreeAuth, previousAttributes, restored, action),
+                () -> dataPermissionUnAuth(current, need)
         );
     }
 
@@ -482,10 +521,14 @@ public class InspectController extends BaseController {
         }
         for (Map.Entry<String, Object> entry : where.entrySet()) {
             String key = entry.getKey();
-            if (key == null || key.startsWith("$")) {
+            if ("id".equals(key) || "_id".equals(key)) {
+                continue;
+            }
+            if (key == null || !ALLOWED_CALLBACK_WHERE_FIELDS.contains(key)) {
                 return null;
             }
-            if (!"id".equals(key) && !"_id".equals(key) && containsQueryOperator(entry.getValue())) {
+            Object val = entry.getValue();
+            if (val != null && !(val instanceof String)) {
                 return null;
             }
         }
@@ -502,60 +545,34 @@ public class InspectController extends BaseController {
         return idHex != null ? idHex : underscoreIdHex;
     }
 
-    private static boolean containsQueryOperator(Object value) {
-        if (value instanceof Map<?, ?> map) {
-            for (Map.Entry<?, ?> entry : map.entrySet()) {
-                if (entry.getKey() instanceof String k && k.startsWith("$")) {
-                    return true;
-                }
-                if (containsQueryOperator(entry.getValue())) {
-                    return true;
-                }
-            }
-        } else if (value instanceof Iterable<?> items) {
-            for (Object item : items) {
-                if (containsQueryOperator(item)) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
     private static String parseObjectIdHex(Object value) {
         if (value instanceof ObjectId oid) {
             return oid.toHexString();
         }
-        if (value instanceof String s) {
-            String trimmed = s.trim();
-            if (ObjectId.isValid(trimmed)) {
-                return new ObjectId(trimmed).toHexString();
+        if (value instanceof String s && ObjectId.isValid(s)) {
+            return new ObjectId(s).toHexString();
+        }
+        if (value instanceof Map<?, ?> map && map.size() == 1 && map.containsKey("$oid")) {
+            Object oidVal = map.get("$oid");
+            if (oidVal instanceof String s && ObjectId.isValid(s)) {
+                return new ObjectId(s).toHexString();
             }
         }
         return null;
     }
 
-    private static <T> T runWithoutFreeAuth(UserDetail user, Supplier<T> action) {
-        boolean clearedFreeAuth = user.isFreeAuth();
-        RequestAttributes previousAttributes = RequestContextHolder.getRequestAttributes();
-        if (!clearedFreeAuth && previousAttributes == null) {
-            return action.get();
-        }
-        if (clearedFreeAuth) {
-            user.setAuth();
+    private static void restoreContext(UserDetail user,
+                                       boolean clearedFreeAuth,
+                                       RequestAttributes previousAttributes,
+                                       AtomicBoolean restored) {
+        if (!restored.compareAndSet(false, true)) {
+            return;
         }
         if (previousAttributes != null) {
-            RequestContextHolder.resetRequestAttributes();
+            RequestContextHolder.setRequestAttributes(previousAttributes);
         }
-        try {
-            return action.get();
-        } finally {
-            if (previousAttributes != null) {
-                RequestContextHolder.setRequestAttributes(previousAttributes);
-            }
-            if (clearedFreeAuth) {
-                user.setFreeAuth();
-            }
+        if (clearedFreeAuth) {
+            user.setFreeAuth();
         }
     }
 
@@ -563,9 +580,17 @@ public class InspectController extends BaseController {
     @PostMapping("update")
     public ResponseMessage<InspectDto> updateByWhere(@RequestParam("where") String whereJson, @RequestBody InspectDto inspect) {
         log.info("engine 调用了 updateByWhere.  where :{}  InspectDto:{} ", whereJson, JsonUtil.toJson(inspect));
-        whereJson = whereJson.replace("\"_id\"", "\"id\"");
         Where where = parseWhere(whereJson);
-        return authorizeInternalCallback(where, user -> success(inspectService.doExecuteInspect(where, inspect, user)));
+        List<DataPermissionActionEnums> requiredActions = new ArrayList<>();
+        requiredActions.add(DataPermissionActionEnums.Edit);
+        String status = inspect.getStatus();
+        if (InspectStatusEnum.SCHEDULING.getValue().equals(status)) {
+            requiredActions.add(DataPermissionActionEnums.Start);
+        } else if (InspectStatusEnum.STOPPING.getValue().equals(status)) {
+            requiredActions.add(DataPermissionActionEnums.Stop);
+        }
+        return authorizeInternalCallback(where, requiredActions, true,
+                user -> success(inspectService.doExecuteInspect(where, inspect, user)));
     }
 
     @Operation(summary = "详情页查询任务列表的时候，都会调用这个方法")
@@ -587,7 +612,7 @@ public class InspectController extends BaseController {
     public ResponseMessage<InspectDto> upsertByWhere(@RequestParam("where") String whereJson, @RequestBody InspectDto inspect) {
         log.info("engin upsertWithWhere whereJson:{}, inspect:{} ", whereJson, JSON.toJSONString(inspect));
         Where where = parseWhere(whereJson);
-        return authorizeInternalCallback(where, user -> {
+        return authorizeInternalCallback(where, Lists.newArrayList(DataPermissionActionEnums.Edit), false, user -> {
             inspectService.updateByWhere(where, inspect, user);
             return success(inspect);
         });
