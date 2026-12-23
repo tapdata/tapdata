@@ -20,6 +20,7 @@ import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.utils.MongoUtils;
+import com.tapdata.tm.utils.QueryUtil;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
@@ -41,8 +42,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -160,16 +162,36 @@ public class InspectResultController extends BaseController {
     }
 
     protected List<String> filterViewPermissionNotInspectId(Where where) {
-        InspectResultDto dto = inspectResultService.findOne(Query.query(Criteria.where("inspect_id").is(where.get("inspect_id"))));
-        if (null == dto) return new ArrayList<>();
-        Set<String> ids = new HashSet<>();
-        try {
-            String inspectId = dto.getInspect_id();
-            //过滤掉没有权限校验任务
-            checkInspect(inspectId, DataPermissionActionEnums.View);
-            ids.add(inspectId);
-        } catch (Exception e) {
-            log.warn(e.getMessage());
+        if (null == where) return new ArrayList<>();
+        Object inspectIdCond = where.get("inspect_id");
+        if (null == inspectIdCond) return new ArrayList<>();
+        Query query;
+        if (inspectIdCond instanceof Map<?, ?> condMap && condMap.containsKey("$in") && condMap.get("$in") instanceof Collection<?> inValues) {
+            if (inValues.isEmpty()) return new ArrayList<>();
+            query = Query.query(Criteria.where("inspect_id").in(inValues));
+        } else if (inspectIdCond instanceof Map<?, ?>) {
+            query = Query.query(QueryUtil.parseWhereToCriteria(Where.where("inspect_id", inspectIdCond)));
+        } else {
+            query = Query.query(Criteria.where("inspect_id").is(inspectIdCond));
+        }
+        query.fields().include("inspect_id");
+        List<InspectResultDto> dtos = inspectResultService.findAll(query);
+        if (null == dtos || dtos.isEmpty()) return new ArrayList<>();
+        Set<String> candidateIds = new LinkedHashSet<>();
+        for (InspectResultDto dto : dtos) {
+            if (null != dto && null != dto.getInspect_id()) {
+                candidateIds.add(dto.getInspect_id());
+            }
+        }
+        Set<String> ids = new LinkedHashSet<>();
+        for (String inspectId : candidateIds) {
+            try {
+                //过滤掉没有权限校验任务
+                checkInspect(inspectId, DataPermissionActionEnums.View);
+                ids.add(inspectId);
+            } catch (Exception e) {
+                log.warn(e.getMessage());
+            }
         }
         return new ArrayList<>(ids);
     }
@@ -203,7 +225,7 @@ public class InspectResultController extends BaseController {
     @PatchMapping("{id}")
     public ResponseMessage<InspectResultDto> updateById(@PathVariable("id") String id, @RequestBody InspectResultDto inspectResult) {
         log.info("InspectResultController--updateById。 inspectResult：{} ",  JSON.toJSONString(inspectResult));
-        InspectResultDto one = inspectResultService.findOne(Query.query(Criteria.where("_id").is(inspectResult.getId())));
+        InspectResultDto one = inspectResultService.findOne(Query.query(Criteria.where("_id").is(id)));
         if (null == one || null == one.getInspect_id()) {
             throw new BizException("inspect.result.not.exists", id);
         }
@@ -267,16 +289,42 @@ public class InspectResultController extends BaseController {
         if (filter == null) {
             filter = new Filter();
         }
-        Object id = filter.getWhere().get("id");
+        Where where = filter.getWhere();
+        if (where == null) {
+            where = new Where();
+            filter.setWhere(where);
+        }
+        Object id = where.get("id");
         if (null != id) {
             InspectResultDto one = inspectResultService.findOne(Query.query(Criteria.where("_id").is(id)));
             if (null == one || null == one.getInspect_id()) {
                 throw new BizException("inspect.result.not.exists", id);
             }
-            String inspectId = one.getInspect_id();
-            checkInspect(inspectId, DataPermissionActionEnums.Delete);
+            checkInspect(one.getInspect_id(), DataPermissionActionEnums.View);
+            return success(inspectResultService.findOne(filter, getLoginUser()));
         }
-        return success(inspectResultService.findOne(filter, getLoginUser()));
+        Object inspectIdObject = where.get("inspect_id");
+        if (inspectIdObject instanceof Map) {
+            List<String> idList = filterViewPermissionNotInspectId(where);
+            if (idList.isEmpty()) return success(null);
+            Map<String, Object> in = new HashMap<>();
+            in.put("$in", idList);
+            where.put("inspect_id", in);
+            return success(inspectResultService.findOne(filter, getLoginUser()));
+        }
+        if (null != inspectIdObject) {
+            checkInspect(String.valueOf(inspectIdObject), DataPermissionActionEnums.View);
+            return success(inspectResultService.findOne(filter, getLoginUser()));
+        }
+        InspectResultDto target = inspectResultService.findOne(filter, getLoginUser());
+        if (null == target) {
+            return success(null);
+        }
+        if (null == target.getInspect_id()) {
+            throw new BizException("insufficient.permissions", "", needAction(DataPermissionDataTypeEnums.INSPECT, DataPermissionActionEnums.View));
+        }
+        checkInspect(target.getInspect_id(), DataPermissionActionEnums.View);
+        return success(target);
     }
 
     /**
@@ -289,11 +337,35 @@ public class InspectResultController extends BaseController {
     public ResponseMessage<Map<String, Long>> updateByWhere(@RequestParam("where") String whereJson, @RequestBody UpdateInspectResultParam updateInspectResultParam) {
         log.info("InspectResultController--updateByWhere 。whereJson：{}， InspectDto：{} ", whereJson, JSON.toJSONString(updateInspectResultParam));
         Where where = parseWhere(whereJson);
-        InspectResultDto inspectResultDto= BeanUtil.copyProperties(updateInspectResultParam,InspectResultDto.class);
-        String inspectId = inspectResultDto.getInspect_id();
-        checkInspect(inspectId, DataPermissionActionEnums.Edit);
-        long count = inspectResultService.updateByWhere(where, inspectResultDto, getLoginUser());
+        if (null == where) {
+            where = new Where();
+        }
+        Filter queryFilter = new Filter(where);
+        queryFilter.setLimit(0);
+        queryFilter.setSkip(0);
+        List<InspectResultDto> targets = inspectResultService.findAll(queryFilter);
         HashMap<String, Long> countValue = new HashMap<>();
+        if (null == targets || targets.isEmpty()) {
+            countValue.put("count", 0L);
+            return success(countValue);
+        }
+        Set<String> targetInspectIds = new LinkedHashSet<>();
+        for (InspectResultDto target : targets) {
+            if (null == target) continue;
+            if (null == target.getInspect_id()) {
+                throw new BizException("insufficient.permissions", "", needAction(DataPermissionDataTypeEnums.INSPECT, DataPermissionActionEnums.Edit));
+            }
+            targetInspectIds.add(target.getInspect_id());
+        }
+        for (String targetInspectId : targetInspectIds) {
+            checkInspect(targetInspectId, DataPermissionActionEnums.Edit);
+        }
+        InspectResultDto inspectResultDto = BeanUtil.copyProperties(updateInspectResultParam, InspectResultDto.class);
+        String bodyInspectId = inspectResultDto.getInspect_id();
+        if (null != bodyInspectId && !bodyInspectId.isEmpty() && !targetInspectIds.contains(bodyInspectId)) {
+            checkInspect(bodyInspectId, DataPermissionActionEnums.Edit);
+        }
+        long count = inspectResultService.updateByWhere(where, inspectResultDto, getLoginUser());
         countValue.put("count", count);
         return success(countValue);
     }
