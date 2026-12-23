@@ -12,6 +12,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.*;
@@ -147,6 +148,67 @@ class TaskInspectUtilsTest {
             assertNotNull(future);
             future.get(); // This will block until the task is complete
             verify(runnable).run();
+        }
+    }
+
+    @Nested
+    class ToRowIdTest {
+
+        @Test
+        void shouldNormalizeCompositeKeyOrderWithoutMutatingInput() {
+            LinkedHashMap<String, Object> keys1 = new LinkedHashMap<>();
+            keys1.put("tenant_id", 1);
+            keys1.put("order_id", "A01");
+
+            LinkedHashMap<String, Object> keys2 = new LinkedHashMap<>();
+            keys2.put("order_id", "A01");
+            keys2.put("tenant_id", 1);
+
+            assertEquals(TaskInspectUtils.toRowId("orders", keys1), TaskInspectUtils.toRowId("orders", keys2));
+            assertEquals(List.of("tenant_id", "order_id"), new ArrayList<>(keys1.keySet()));
+            assertEquals(List.of("order_id", "tenant_id"), new ArrayList<>(keys2.keySet()));
+        }
+
+        @Test
+        void shouldNormalizeIntegerWrapperTypesAndKeepBoundaryValuesDistinct() {
+            String expected = TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", 1L)));
+            assertEquals(expected, TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", (byte) 1))));
+            assertEquals(expected, TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", (short) 1))));
+            assertEquals(expected, TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", 1))));
+            assertEquals(expected, TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", BigInteger.ONE))));
+            assertNotEquals(expected, TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", "1"))));
+
+            assertEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", Long.MIN_VALUE))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", BigInteger.valueOf(Long.MIN_VALUE))))
+            );
+            assertEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", Long.MAX_VALUE))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", BigInteger.valueOf(Long.MAX_VALUE))))
+            );
+            BigInteger overflow1 = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE);
+            BigInteger overflow2 = overflow1.add(BigInteger.ONE);
+            assertNotEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", overflow1))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", overflow2)))
+            );
+        }
+
+        @Test
+        void shouldHandleNullKeyNullValueAndDecimalTypes() {
+            LinkedHashMap<String, Object> nullKeyMap1 = new LinkedHashMap<>();
+            nullKeyMap1.put("b", 2);
+            nullKeyMap1.put(null, null);
+
+            LinkedHashMap<String, Object> nullKeyMap2 = new LinkedHashMap<>();
+            nullKeyMap2.put(null, null);
+            nullKeyMap2.put("b", 2L);
+
+            assertEquals(TaskInspectUtils.toRowId("orders", nullKeyMap1), TaskInspectUtils.toRowId("orders", nullKeyMap2));
+            assertNotEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", new BigDecimal("1.1")))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", "1.1")))
+            );
         }
     }
 
