@@ -30,14 +30,32 @@ public final class CustomQueryRunner {
     public static CustomQueryConfig.Snapshot execute(ConnectorNode node, CustomQueryRequest request,
             int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup,
             AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
-        AtomicBoolean submitted = new AtomicBoolean();
-        try { return executeInternal(node, request, maxRows, preview, summary, cleanup, submitted, externalCancelled, externalCancelRegistrar); }
-        finally { if (!submitted.get()) cleanup.run(); }
+        return executeWithExecutor(WORKERS, node, request, maxRows, preview, summary, cleanup, externalCancelled, externalCancelRegistrar);
     }
 
-    private static CustomQueryConfig.Snapshot executeInternal(ConnectorNode node, CustomQueryRequest request,
+    static CustomQueryConfig.Snapshot executeWithExecutor(ExecutorService executor, ConnectorNode node, CustomQueryRequest request,
             int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup,
-            AtomicBoolean submitted, AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
+            AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
+        AtomicBoolean submitted = new AtomicBoolean();
+        AtomicBoolean workerStarted = new AtomicBoolean();
+        AtomicBoolean cleaned = new AtomicBoolean();
+        Runnable runCleanupOnce = () -> { if (cleaned.compareAndSet(false, true)) cleanup.run(); };
+        AtomicReference<Future<?>> futureRef = new AtomicReference<>();
+        try {
+            return executeInternal(executor, node, request, maxRows, preview, summary,
+                    runCleanupOnce, submitted, workerStarted, futureRef, externalCancelled, externalCancelRegistrar);
+        } finally {
+            Future<?> future = futureRef.get();
+            if (!submitted.get() || (future != null && future.isCancelled() && !workerStarted.get())) {
+                runCleanupOnce.run();
+            }
+        }
+    }
+
+    private static CustomQueryConfig.Snapshot executeInternal(ExecutorService executor, ConnectorNode node, CustomQueryRequest request,
+            int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable runCleanupOnce,
+            AtomicBoolean submitted, AtomicBoolean workerStarted, AtomicReference<Future<?>> futureRef,
+            AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
         summary.setStatus("error");
         request.validate();
         String connectorId = node.getConnectorContext().getSpecification().getId().toLowerCase(Locale.ROOT);
@@ -48,7 +66,6 @@ public final class CustomQueryRunner {
         List<Map<String, Object>> rows = new ArrayList<>();
         List<CustomQueryConfig.Column> columns = new ArrayList<>();
         AtomicReference<Runnable> cancel = new AtomicReference<>();
-        AtomicBoolean cancelInvoked = new AtomicBoolean();
         AtomicReference<RuntimeException> failure = new AtomicReference<>();
         AtomicBoolean stopped = new AtomicBoolean();
         CustomQueryConfig.Snapshot snapshot = new CustomQueryConfig.Snapshot();
@@ -59,7 +76,12 @@ public final class CustomQueryRunner {
             summary.setDurationMillis(summary.getEndedAt() - summary.getStartedAt());
             throw new CancellationException("Custom query cancelled");
         }
-        Consumer<Runnable> registerCancel = action -> { cancel.updateAndGet(previous -> previous == null ? action : () -> { try { previous.run(); } finally { action.run(); } }); if (stopped.get()) action.run(); };
+        Consumer<Runnable> registerCancel = action -> {
+            AtomicBoolean invoked = new AtomicBoolean();
+            Runnable once = () -> { if (invoked.compareAndSet(false, true)) action.run(); };
+            cancel.updateAndGet(previous -> previous == null ? once : () -> { try { previous.run(); } finally { once.run(); } });
+            if (stopped.get()) once.run();
+        };
         Map<String, Object> params = new HashMap<>();
         // Fetch window only; maxRows is enforced separately on every returned row.
         params.put("sql", request.getQuery()); params.put("batchSize", preview ? 1 : Math.min(maxRows + 1, 1000));
@@ -82,9 +104,15 @@ public final class CustomQueryRunner {
         AtomicReference<Thread> executingThread = new AtomicReference<>();
         Future<?> future = null;
         try {
-            future = WORKERS.submit(() -> {
+            future = executor.submit(() -> {
+                if (!workerStarted.compareAndSet(false, true)) {
+                    return;
+                }
                 synchronized (executingThread) { executingThread.set(Thread.currentThread()); }
                 try {
+                    if (stopped.get()) {
+                        return;
+                    }
                     PDKInvocationMonitor.invoke(node, PDKMethod.EXECUTE_COMMAND, () -> node.getConnectorFunctions().getExecuteCommandFunction().execute(node.getConnectorContext(), execute, result -> {
                         if (failure.get() != null) throw failure.get();
                         if (preview && snapshot.isHasMore()) throw new PreviewComplete();
@@ -118,15 +146,16 @@ public final class CustomQueryRunner {
                     synchronized (executingThread) { executingThread.set(null); }
                     // Cancellation may have interrupted this thread. Cleanup must still be able to perform I/O.
                     Thread.interrupted();
-                    cleanup.run();
+                    runCleanupOnce.run();
                 }
             });
+            futureRef.set(future);
             submitted.set(true);
             Future<?> submittedFuture = future;
             Runnable abortAction = () -> {
                 stopped.set(true);
                 Runnable action = cancel.get();
-                if (action != null && cancelInvoked.compareAndSet(false, true)) {
+                if (action != null) {
                     try { action.run(); } catch (Exception ignored) { }
                 }
                 synchronized (executingThread) {
@@ -177,7 +206,7 @@ public final class CustomQueryRunner {
             stopped.set(true);
             if (future != null && !future.isDone()) {
                 Runnable action = cancel.get();
-                if (action != null && cancelInvoked.compareAndSet(false, true)) try { action.run(); } catch (Exception ignored) { }
+                if (action != null) try { action.run(); } catch (Exception ignored) { }
                 synchronized (executingThread) { Thread thread = executingThread.get(); if (thread != null) thread.interrupt(); }
             }
             summary.setEndedAt(System.currentTimeMillis()); summary.setDurationMillis(summary.getEndedAt() - summary.getStartedAt());

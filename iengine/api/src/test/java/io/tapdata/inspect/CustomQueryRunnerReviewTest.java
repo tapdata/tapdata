@@ -141,4 +141,113 @@ class CustomQueryRunnerReviewTest {
             caller.awaitTermination(3, TimeUnit.SECONDS);
         }
     }
+
+    @Test void cancellationBeforeWorkerStartsRunsCleanupOnce() throws Exception {
+        Queue<Runnable> deferred = new ConcurrentLinkedQueue<>();
+        ExecutorService manualExecutor = new AbstractExecutorService() {
+            @Override public void shutdown() { }
+            @Override public List<Runnable> shutdownNow() { return List.of(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+            @Override public void execute(Runnable command) { deferred.add(command); }
+        };
+
+        AtomicInteger executed = new AtomicInteger();
+        AtomicInteger cleanups = new AtomicInteger();
+        AtomicBoolean externalCancelled = new AtomicBoolean();
+        AtomicReference<Runnable> abortRef = new AtomicReference<>();
+        ConnectorNode node = node("postgres", (ctx, cmd, consumer) -> executed.incrementAndGet());
+        CustomQueryConfig.SideSummary summary = new CustomQueryConfig.SideSummary();
+
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<CustomQueryConfig.Snapshot> running = caller.submit(() ->
+                    CustomQueryRunner.executeWithExecutor(manualExecutor, node, request(), 20, true, summary,
+                            cleanups::incrementAndGet, externalCancelled, abortRef::set));
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (abortRef.get() == null && System.currentTimeMillis() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertNotNull(abortRef.get());
+            externalCancelled.set(true);
+            abortRef.get().run();
+
+            assertThrows(CancellationException.class, () -> {
+                try { running.get(5, TimeUnit.SECONDS); }
+                catch (ExecutionException e) { throw (RuntimeException) e.getCause(); }
+            });
+            assertEquals("cancelled", summary.getStatus());
+            assertEquals(1, cleanups.get());
+            assertEquals(0, executed.get());
+
+            Runnable queued = deferred.poll();
+            if (queued != null) queued.run();
+            assertEquals(1, cleanups.get());
+            assertEquals(0, executed.get());
+        } finally {
+            caller.shutdownNow();
+            caller.awaitTermination(3, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test void registerCancelRunsEachActionOnceConcurrentlyAndAfterStop() throws Exception {
+        AtomicInteger action1Runs = new AtomicInteger();
+        AtomicInteger action2Runs = new AtomicInteger();
+        CountDownLatch action1Registered = new CountDownLatch(1);
+        CountDownLatch proceedStop = new CountDownLatch(1);
+        CountDownLatch cleanupDone = new CountDownLatch(1);
+        AtomicBoolean externalCancelled = new AtomicBoolean();
+        AtomicReference<Runnable> abortRef = new AtomicReference<>();
+        AtomicReference<Consumer<Runnable>> registerRef = new AtomicReference<>();
+
+        ConnectorNode node = node("postgres", (ctx, cmd, consumer) -> {
+            @SuppressWarnings("unchecked")
+            Consumer<Runnable> registerCancel = (Consumer<Runnable>) cmd.getParams().get("inspectRegisterCancel");
+            registerRef.set(registerCancel);
+            registerCancel.accept(action1Runs::incrementAndGet);
+            action1Registered.countDown();
+            proceedStop.await(5, TimeUnit.SECONDS);
+        });
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            Future<CustomQueryConfig.Snapshot> running = pool.submit(() ->
+                    CustomQueryRunner.execute(node, request(), 20, true, new CustomQueryConfig.SideSummary(),
+                            cleanupDone::countDown, externalCancelled, abortRef::set));
+            assertTrue(action1Registered.await(5, TimeUnit.SECONDS));
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (abortRef.get() == null && System.currentTimeMillis() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertNotNull(abortRef.get());
+            externalCancelled.set(true);
+            CountDownLatch startGun = new CountDownLatch(1);
+            List<Future<?>> aborts = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                aborts.add(pool.submit(() -> {
+                    startGun.await();
+                    abortRef.get().run();
+                    return null;
+                }));
+            }
+            startGun.countDown();
+            for (Future<?> abort : aborts) abort.get(5, TimeUnit.SECONDS);
+            proceedStop.countDown();
+
+            assertThrows(CancellationException.class, () -> {
+                try { running.get(5, TimeUnit.SECONDS); }
+                catch (ExecutionException e) { throw (RuntimeException) e.getCause(); }
+            });
+            assertTrue(cleanupDone.await(5, TimeUnit.SECONDS));
+            assertEquals(1, action1Runs.get());
+
+            registerRef.get().accept(action2Runs::incrementAndGet);
+            assertEquals(1, action2Runs.get());
+        } finally {
+            proceedStop.countDown();
+            pool.shutdownNow();
+            pool.awaitTermination(3, TimeUnit.SECONDS);
+        }
+    }
 }
