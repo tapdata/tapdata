@@ -13,7 +13,6 @@ import com.tapdata.tm.inspect.vo.InspectRecoveryStartVerifyVo;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
-import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.utils.MessageUtil;
 import io.tapdata.modules.api.net.data.FileMeta;
@@ -33,6 +32,7 @@ import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -42,7 +42,9 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -72,7 +74,7 @@ class InspectControllerAutoRecoveryTest {
 
     @Test
     @DisplayName("TM-08.3-05 4 个自动修复/导出端点缺少 Start 权限时均抛 insufficient.permissions")
-    void shouldRejectAllFourEndpointsWithoutStartPermission() {
+    void shouldRejectAllFourEndpointsWithoutStartPermission() throws Throwable {
         String inspectId = new ObjectId().toHexString();
         String resultId = new ObjectId().toHexString();
 
@@ -96,6 +98,12 @@ class InspectControllerAutoRecoveryTest {
                     assertThrows(BizException.class, () -> controller.exportRecoverySql(request, inspectId, resultId)).getErrorCode());
             assertEquals("insufficient.permissions",
                     assertThrows(BizException.class, () -> controller.downloadRecoverSql(request, response, inspectId, resultId)).getErrorCode());
+
+            verify(inspectService, never()).findOne(any(Query.class));
+            verify(inspectService, never()).recoveryStart(any(), any(), any());
+            verify(inspectService, never()).recoveryStartVerity(any());
+            verify(inspectService, never()).exportRecoveryEventSql(any(), any(), any());
+            verify(taskService, never()).downloadEngineRpc(any(), any(), any(), any(), any(), any());
         }
     }
 
@@ -134,7 +142,7 @@ class InspectControllerAutoRecoveryTest {
             assertEquals("Inspect.RecoverSql.Notfound",
                     assertThrows(BizException.class, () -> controller.downloadRecoverSql(request, response, inspectId, resultId)).getMessage());
 
-            verify(inspectService, org.mockito.Mockito.times(4))
+            verify(inspectService, times(4))
                     .dataPermissionFindById(eq(new ObjectId(parentTaskId)), any());
 
             InspectDto existing = new InspectDto();
@@ -143,6 +151,10 @@ class InspectControllerAutoRecoveryTest {
             InspectRecoveryStartVerifyVo vo = new InspectRecoveryStartVerifyVo();
             when(inspectService.recoveryStartVerity(existing)).thenReturn(vo);
             assertEquals(vo, controller.recoveryStartVerify(request, inspectId).getData());
+
+            ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(inspectService, times(5)).findOne(queryCaptor.capture());
+            queryCaptor.getAllValues().forEach(q -> assertEquals(new ObjectId(inspectId), q.getQueryObject().get("_id")));
         }
     }
 
@@ -155,18 +167,22 @@ class InspectControllerAutoRecoveryTest {
         assertNotNull(exportAudit);
         assertEquals(AuditAction.INSPECT_EXPORT_RESULT, exportAudit.value());
         assertEquals("#inspectId", exportAudit.objectId());
+        assertEquals("'recover sql'", exportAudit.summary());
 
         Method repairMethod = InspectController.class.getMethod(
                 "recoveryStart", HttpServletRequest.class, String.class);
         Audited repairAudit = repairMethod.getAnnotation(Audited.class);
         assertNotNull(repairAudit);
         assertEquals(AuditAction.INSPECT_REPAIR, repairAudit.value());
+        assertEquals("#id", repairAudit.objectId());
 
         Method downloadMethod = InspectController.class.getMethod(
                 "downloadRecoverSql", HttpServletRequest.class, HttpServletResponse.class, String.class, String.class);
         Audited downloadAudit = downloadMethod.getAnnotation(Audited.class);
         assertNotNull(downloadAudit);
         assertEquals(AuditAction.INSPECT_EXPORT_RESULT, downloadAudit.value());
+        assertEquals("#inspectId", downloadAudit.objectId());
+        assertEquals("'recover sql download'", downloadAudit.summary());
     }
 
     @Test
@@ -224,12 +240,14 @@ class InspectControllerAutoRecoveryTest {
                     assertThrows(BizException.class,
                             () -> controller.downloadRecoverSql(request, response, inspectId, resultId)).getMessage());
 
-            doThrow(new RuntimeException("rpc timeout"))
+            RuntimeException rpcTimeout = new RuntimeException("rpc timeout");
+            doThrow(rpcTimeout)
                     .when(taskService).downloadEngineRpc(same(response), any(), eq("engine-1"),
                             eq("VfsDownloadRemoteService"), eq("downloadInspectRecoverSql"), eq(flowId), eq(resultId));
-            assertEquals("TaskInspect.ManualError",
-                    assertThrows(BizException.class,
-                            () -> controller.downloadRecoverSql(request, response, inspectId, resultId)).getMessage());
+            BizException manualError = assertThrows(BizException.class,
+                    () -> controller.downloadRecoverSql(request, response, inspectId, resultId));
+            assertEquals("TaskInspect.ManualError", manualError.getErrorCode());
+            assertSame(rpcTimeout, manualError.getCause());
         }
     }
 }
