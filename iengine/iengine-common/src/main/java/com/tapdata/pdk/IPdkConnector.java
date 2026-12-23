@@ -29,4 +29,7 @@ public interface IPdkConnector extends AutoCloseable {
     default ClassLoader getConnectorClassLoader() {
         throw new UnsupportedOperationException();
     }
+
+    default void cancelPending() {
+    }
 }
