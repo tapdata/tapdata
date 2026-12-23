@@ -4,17 +4,20 @@ import com.tapdata.entity.MysqlJson;
 import com.tapdata.exception.CompareException;
 import io.tapdata.entity.schema.value.DateTime;
 import org.bson.types.Decimal128;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +73,15 @@ class InspectHeterogeneousCompareTest {
         Decimal128 d2 = new Decimal128(new BigDecimal("12345678901234567890.12345679"));
         assertTrue(CommonUtil.compare(new BigDecimal("12345678901234567890.12345678"), d2, false, null, false));
         assertFalse(CommonUtil.compare(new BigDecimal("12345678901234567890.12345678"), d1, false, null, false));
+
+        Decimal128 negZeroScaled = Decimal128.parse("-0.0000");
+        assertFalse(CommonUtil.compare(Decimal128.NEGATIVE_ZERO, Decimal128.NEGATIVE_ZERO, false, null, false));
+        assertFalse(CommonUtil.compare(Decimal128.NEGATIVE_ZERO, 0, false, null, false));
+        assertFalse(CommonUtil.compare(Decimal128.NEGATIVE_ZERO, "0", false, null, false));
+        assertFalse(CommonUtil.compare(negZeroScaled, negZeroScaled, false, null, false));
+        assertFalse(CommonUtil.compare(negZeroScaled, 0, false, null, false));
+        assertFalse(CommonUtil.compare(negZeroScaled, "0", false, null, false));
+        assertTrue(CommonUtil.compare(Decimal128.parse("-1E-6176"), 0, false, null, false));
     }
 
     @Test
@@ -117,6 +129,15 @@ class InspectHeterogeneousCompareTest {
         assertFalse(CommonUtil.compare(mapWithNull, jsonWithEmpty, false, null, true));
         assertFalse(CommonUtil.compare(new MysqlJson("[\"a\",\"\"]"), Arrays.asList("a", null), false, null, true));
         assertFalse(CommonUtil.compare(new MysqlJson("[\"a\",\"\"]"), new Object[]{"a", null}, false, null, true));
+        assertFalse(CommonUtil.compare(new MysqlJson("{\"a\":\"\"}"), new MysqlJson("{\"a\":null}"), false, null, true));
+        assertTrue(CommonUtil.compare(new MysqlJson("{\"a\":\"\"}"), new MysqlJson("{\"a\":null}"), false, null, false));
+        assertFalse(CommonUtil.compare(Map.of("a", ""), "{\"a\":null}", false, null, true));
+        assertTrue(CommonUtil.compare(Map.of("a", ""), "{\"a\":null}", false, null, false));
+        assertFalse(CommonUtil.compare(List.of("a", ""), "[\"a\",null]", false, null, true));
+        assertFalse(CommonUtil.compare(new Object[]{"a", ""}, "[\"a\",null]", false, null, true));
+        assertTrue(CommonUtil.compare(new MysqlJson("[1.00000000000000001]"), new int[]{1}, false, null, false));
+        assertTrue(CommonUtil.compare(new MysqlJson("1"), new int[]{1}, false, null, false));
+        assertTrue(CommonUtil.compare(new MysqlJson("{\"a\":1}"), new MysqlJson("{\"a\":2}"), false, null, false));
     }
 
     @Test
@@ -153,6 +174,8 @@ class InspectHeterogeneousCompareTest {
         assertTrue(CommonUtil.compare(a, b, false, null, false),
                 "不同非法 UTF-8 字节序列必须报差，严禁转 String 全变 U+FFFD 碰撞");
         assertTrue(CommonUtil.compare(a, new byte[]{(byte) 0x80}, false, null, false));
+        assertTrue(CommonUtil.compare(new byte[]{(byte) 0x80}, "\uFFFD", false, null, false));
+        assertTrue(CommonUtil.compare("\uFFFD", new byte[]{(byte) 0x81}, false, null, false));
     }
 
     @Test
@@ -190,6 +213,25 @@ class InspectHeterogeneousCompareTest {
         assertFalse(CommonUtil.compare(odtBj, odtUtc.withNano(123_000_000), true, "HALF_UP", false));
         assertFalse(CommonUtil.compare(odtBj, zdtUtc.withNano(123_000_000), true, "HALF_UP", false));
         assertFalse(CommonUtil.compare(new DateTime(odtUtc.toInstant()), zdtUtc, true, "HALF_UP", false));
+        Date sameMsDate = Date.from(Instant.parse("2026-06-01T00:00:00.123Z"));
+        assertFalse(CommonUtil.compare(sameMsDate, OffsetDateTime.parse("2026-06-01T00:00:00.123Z"), true, "HALF_UP", false));
+        assertFalse(CommonUtil.compare(OffsetDateTime.parse("2026-06-01T00:00:00.123Z"), sameMsDate, true, "HALF_UP", false));
+        assertTrue(CommonUtil.compare(
+                OffsetDateTime.parse("2026-06-01T00:00:00Z"),
+                OffsetDateTime.parse("2026-06-01T00:00:30Z"), true, "HALF_UP", false));
+        assertTrue(CommonUtil.compare(
+                Instant.parse("2026-06-01T00:00:00Z"),
+                Instant.parse("2026-06-01T00:00:30Z"), true, "HALF_UP", false));
+
+        Object[] cyclicA = new Object[2];
+        Object[] cyclicB = new Object[2];
+        cyclicA[0] = cyclicA;
+        cyclicA[1] = 1;
+        cyclicB[0] = cyclicB;
+        cyclicB[1] = 1;
+        assertFalse(CommonUtil.compare(cyclicA, cyclicB, false, null, false));
+        cyclicB[1] = 2;
+        assertTrue(CommonUtil.compare(cyclicA, cyclicB, false, null, false));
     }
 
     @Test
@@ -203,10 +245,13 @@ class InspectHeterogeneousCompareTest {
         assertTrue(CommonUtil.compareObjects(
                 new Object[]{new BigDecimal("123456789012345678901234567890")},
                 new Object[]{new BigDecimal("123456789012345678901234567891")}, false, null) < 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{Decimal128.NEGATIVE_ZERO}, new Object[]{0}, false, null));
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{Decimal128.parse("-0.0000")}, new Object[]{0}, false, null));
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{Decimal128.NEGATIVE_ZERO}, new Object[]{Decimal128.parse("-0.0000")}, false, null));
         assertTrue(CommonUtil.compareObjects(new Object[]{100}, new Object[]{"A1"}, false, null) < 0);
         assertTrue(CommonUtil.compareObjects(new Object[]{"A1"}, new Object[]{100}, false, null) > 0);
-        assertEquals(0, CommonUtil.compareObjects(new Object[]{100}, new Object[]{"100"}, false, null));
-        assertEquals(0, CommonUtil.compareObjects(new Object[]{"100"}, new Object[]{100}, false, null));
+        assertTrue(CommonUtil.compareObjects(new Object[]{100}, new Object[]{"100"}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{"100"}, new Object[]{100}, false, null) > 0);
         assertTrue(CommonUtil.compareObjects(new Object[]{Double.NEGATIVE_INFINITY}, new Object[]{0}, false, null) < 0);
         assertTrue(CommonUtil.compareObjects(new Object[]{0}, new Object[]{Double.POSITIVE_INFINITY}, false, null) < 0);
         assertTrue(CommonUtil.compareObjects(new Object[]{Double.POSITIVE_INFINITY}, new Object[]{Double.NaN}, false, null) < 0);
@@ -218,9 +263,56 @@ class InspectHeterogeneousCompareTest {
         assertTrue(CommonUtil.compareObjects(new Object[]{k1}, new Object[]{k2}, false, null) < 0);
         assertEquals(0, CommonUtil.compareObjects(new Object[]{k1}, new Object[]{(byte[]) k1.clone()}, false, null));
         assertTrue(CommonUtil.compareObjects(new Object[]{new byte[]{0x7F}}, new Object[]{new byte[]{(byte) 0x80}}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{new byte[]{(byte) 0x80}}, new Object[]{"\uFFFD"}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{"\uFFFD"}, new Object[]{new byte[]{(byte) 0x81}}, false, null) > 0);
+
+        Date epochDate = new Date(0L);
+        Timestamp epochPlus1ns = new Timestamp(0L);
+        epochPlus1ns.setNanos(1);
+        assertTrue(CommonUtil.compareObjects(new Object[]{epochDate}, new Object[]{epochPlus1ns}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{epochPlus1ns}, new Object[]{epochDate}, false, null) > 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{epochDate}, new Object[]{epochDate.toString()}, false, null) != 0);
+        ObjectId oid = new ObjectId("66337fb973828322f83f7075");
+        assertTrue(CommonUtil.compareObjects(new Object[]{oid}, new Object[]{oid.toHexString()}, false, null) != 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{oid}, new Object[]{new ObjectId(oid.toHexString())}, false, null));
+        assertTrue(CommonUtil.compareObjects(
+                new Object[]{OffsetDateTime.parse("2026-06-01T00:00:00Z")},
+                new Object[]{OffsetDateTime.parse("2026-06-01T00:00:30Z")}, true, "HALF_UP") < 0);
+
         OffsetDateTime odtBj = OffsetDateTime.of(LocalDateTime.of(2026, 6, 15, 8, 30, 0, 123_456_000), ZoneOffset.ofHours(8));
         OffsetDateTime odtUtcRounded = odtBj.withOffsetSameInstant(ZoneOffset.UTC).withNano(123_000_000);
         assertEquals(0, CommonUtil.compareObjects(new Object[]{odtBj}, new Object[]{odtUtcRounded.atZoneSameInstant(ZoneOffset.UTC)}, true, "HALF_UP"));
         assertEquals(0, CommonUtil.compareObjects(new Object[]{odtUtcRounded.atZoneSameInstant(ZoneOffset.UTC)}, new Object[]{odtBj}, true, "HALF_UP"));
+
+        // TimSort 传递性与反对称回归：Codex 实测反例 {5, "2", "1x", 5, 5}
+        Object[] timSortSample = new Object[32];
+        Object[] cycleSeed = new Object[]{5, "2", "1x", 5, 5};
+        for (int i = 0; i < timSortSample.length; i++) {
+            timSortSample[i] = cycleSeed[i % cycleSeed.length];
+        }
+        Arrays.sort(timSortSample, (x, y) -> CommonUtil.compareObjects(new Object[]{x}, new Object[]{y}, false, null));
+        assertTrue(CommonUtil.compareObjects(new Object[]{false}, new Object[]{true}, false, null) < 0);
+        Object[] domain = new Object[]{null, 5, 10L, new BigDecimal("10.5"), Decimal128.NEGATIVE_ZERO,
+                Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN,
+                new byte[]{(byte) 0x80}, new byte[]{(byte) 0x81}, epochDate, epochPlus1ns,
+                "1x", "2", "5", "\uFFFD", oid, oid.toHexString()};
+        for (Object x : domain) {
+            assertEquals(0, CommonUtil.compareObjects(new Object[]{x}, new Object[]{x}, false, null));
+            for (Object y : domain) {
+                int xy = Integer.signum(CommonUtil.compareObjects(new Object[]{x}, new Object[]{y}, false, null));
+                int yx = Integer.signum(CommonUtil.compareObjects(new Object[]{y}, new Object[]{x}, false, null));
+                assertEquals(-xy, yx, "反对称 violated: " + x + " vs " + y);
+                for (Object z : domain) {
+                    int yz = Integer.signum(CommonUtil.compareObjects(new Object[]{y}, new Object[]{z}, false, null));
+                    int xz = Integer.signum(CommonUtil.compareObjects(new Object[]{x}, new Object[]{z}, false, null));
+                    if (xy <= 0 && yz <= 0) {
+                        assertTrue(xz <= 0, "传递性 violated: " + x + " <= " + y + " <= " + z);
+                    }
+                    if (xy == 0 && yz == 0) {
+                        assertEquals(0, xz, "等价传递 violated: " + x + " == " + y + " == " + z);
+                    }
+                }
+            }
+        }
     }
 }

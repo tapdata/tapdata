@@ -22,10 +22,10 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
-import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.Map;
 
@@ -34,6 +34,19 @@ public class CommonUtil {
 	private static final int NUM_FINITE = 0;
 	private static final int NUM_POS_INF = 1;
 	private static final int NUM_NAN = 2;
+
+	private static final int RANK_BOOLEAN = 1;
+	private static final int RANK_NUMBER = 2;
+	private static final int RANK_BINARY = 3;
+	private static final int RANK_INSTANT = 4;
+	private static final int RANK_STRING = 5;
+	private static final int RANK_OBJECT_ID = 6;
+	private static final int RANK_OTHER = 7;
+
+	private static final int SORT_TIME_PRECISION = 2;
+	private static final ObjectMapper COMPARE_JSON_MAPPER = JSONUtil.mapper.copy()
+			.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+			.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
 	/**
 	 * 比较版本号的大小,前者大则返回一个正数,后者大返回一个负数,相等则返回0
@@ -97,19 +110,6 @@ public class CommonUtil {
 					obj1 = null;
 				}
 			}
-			if (obj1 instanceof byte[] && obj2 instanceof byte[]) {
-				int result = Arrays.compareUnsigned((byte[]) obj1, (byte[]) obj2);
-				if (result != 0) {
-					return result;
-				}
-				continue;
-			}
-			if(obj1 instanceof byte[]){
-				obj1 = new String((byte[]) obj1, StandardCharsets.UTF_8);
-			}
-			if(obj2 instanceof byte[]){
-				obj2 = new String((byte[]) obj2, StandardCharsets.UTF_8);
-			}
 			if (obj1 == null && obj2 == null) {
 				continue; // Both are null, compare the next element
 			} else if (obj1 == null) {
@@ -118,80 +118,103 @@ public class CommonUtil {
 				return 1; // Only obj2 is null, considered greater than obj1
 			}
 
-			if (isNumeric(obj1) && isNumeric(obj2)) {
-				int result = compareNumbers(obj1, obj2);
-				if (result != 0) {
-					return result;
-				}
-				continue;
+			obj1 = normalizeSortKey(obj1, ignoreTimePrecision, roundingMode);
+			obj2 = normalizeSortKey(obj2, ignoreTimePrecision, roundingMode);
+			int rank1 = sortTypeRank(obj1);
+			int rank2 = sortTypeRank(obj2);
+			if (rank1 != rank2) {
+				return Integer.compare(rank1, rank2);
 			}
-			if ((isNumeric(obj1) && obj2 instanceof String) || (isNumeric(obj2) && obj1 instanceof String)) {
-				int result = compareNumberAndString(obj1, obj2);
-				if (result != 0) {
-					return result;
-				}
-				continue;
-			}
-
-			// Compare non-null elements using the compareTo method, assuming they implement the Comparable interface
-			if (obj1 instanceof Comparable<?> && obj2 instanceof Comparable<?>) {
-				if (ignoreTimePrecision) {
-					if (obj1 instanceof DateTime dateTime) {
-						obj1 = dateTime.toInstant();
-					} else if (obj1 instanceof OffsetDateTime offsetDateTime) {
-						obj1 = offsetDateTime.toInstant();
-					} else if (obj1 instanceof ZonedDateTime zonedDateTime) {
-						obj1 = zonedDateTime.toInstant();
-					}
-					if (obj2 instanceof DateTime dateTime) {
-						obj2 = dateTime.toInstant();
-					} else if (obj2 instanceof OffsetDateTime offsetDateTime) {
-						obj2 = offsetDateTime.toInstant();
-					} else if (obj2 instanceof ZonedDateTime zonedDateTime) {
-						obj2 = zonedDateTime.toInstant();
-					}
-					if (obj1 instanceof Instant && obj2 instanceof Instant) {
-						if (!compareInstant((Instant) obj1, (Instant) obj2, ignoreTimePrecision,roundingMode)) {
-							continue;
-						}
-
-					}
-				}
-				int result = ((Comparable<Object>) obj1).compareTo(obj2);
-				if (result != 0) {
-					return result; // If the comparison result is not 0, return the result
-				}
-			}else {
-				// If elements are not comparable, you can consider other comparison strategies
-				// Here, you can customize based on the specific scenario
-				// For example, you can compare string representations using the toString method
-				int result = obj1.toString().compareTo(obj2.toString());
-				if (result != 0) {
-					return result;
-				}
+			int result = compareSameRankSortKeys(rank1, obj1, obj2);
+			if (result != 0) {
+				return result;
 			}
 		}
 
 		return 0; // Both arrays are equal
 	}
 
+	private static Object normalizeSortKey(Object obj, boolean ignoreTimePrecision, String roundingMode) {
+		Instant instant = toInstantOrNull(obj);
+		if (instant != null) {
+			return ignoreTimePrecision ? normalizePrecision(instant, SORT_TIME_PRECISION, roundingMode) : instant;
+		}
+		if (obj instanceof DateTime dateTime && dateTime.isContainsIllegal()) {
+			return dateTime.getIllegalDate();
+		}
+		if (obj instanceof CharSequence) {
+			return obj.toString();
+		}
+		return obj;
+	}
+
+	private static Instant toInstantOrNull(Object obj) {
+		if (obj instanceof Instant instant) {
+			return instant;
+		}
+		if (obj instanceof DateTime dateTime) {
+			return dateTime.isContainsIllegal() ? null : dateTime.toInstant();
+		}
+		if (obj instanceof OffsetDateTime offsetDateTime) {
+			return offsetDateTime.toInstant();
+		}
+		if (obj instanceof ZonedDateTime zonedDateTime) {
+			return zonedDateTime.toInstant();
+		}
+		if (obj instanceof Date date) {
+			return date.toInstant();
+		}
+		return null;
+	}
+
+	private static int sortTypeRank(Object obj) {
+		if (obj instanceof Boolean) {
+			return RANK_BOOLEAN;
+		}
+		if (isNumeric(obj)) {
+			return RANK_NUMBER;
+		}
+		if (obj instanceof byte[]) {
+			return RANK_BINARY;
+		}
+		if (obj instanceof Instant) {
+			return RANK_INSTANT;
+		}
+		if (obj instanceof String) {
+			return RANK_STRING;
+		}
+		if (obj instanceof ObjectId) {
+			return RANK_OBJECT_ID;
+		}
+		return RANK_OTHER;
+	}
+
+	@SuppressWarnings("unchecked")
+	private static int compareSameRankSortKeys(int rank, Object obj1, Object obj2) {
+		return switch (rank) {
+			case RANK_BOOLEAN -> Boolean.compare((Boolean) obj1, (Boolean) obj2);
+			case RANK_NUMBER -> compareNumbers(obj1, obj2);
+			case RANK_BINARY -> Arrays.compareUnsigned((byte[]) obj1, (byte[]) obj2);
+			case RANK_INSTANT -> ((Instant) obj1).compareTo((Instant) obj2);
+			case RANK_STRING -> ((String) obj1).compareTo((String) obj2);
+			case RANK_OBJECT_ID -> ((ObjectId) obj1).compareTo((ObjectId) obj2);
+			default -> {
+				int classCmp = obj1.getClass().getName().compareTo(obj2.getClass().getName());
+				if (classCmp != 0) {
+					yield classCmp;
+				}
+				if (obj1 instanceof Comparable<?>) {
+					yield ((Comparable<Object>) obj1).compareTo(obj2);
+				}
+				yield obj1.toString().compareTo(obj2.toString());
+			}
+		};
+	}
+
 	public static boolean compareInstant(Instant val1, Instant val2, boolean ignoreTimePrecision, String roundingMode) {
 		Instant instant1 = val1;
 		Instant instant2 = val2;
 		if (ignoreTimePrecision) {
-			boolean secondAndNanoZero1 =
-					instant1.getEpochSecond() % 60 == 0
-							&& instant1.getNano() == 0;
-
-			boolean secondAndNanoZero2 =
-					instant2.getEpochSecond() % 60 == 0
-							&& instant2.getNano() == 0;
-
-			if (secondAndNanoZero1 || secondAndNanoZero2) {
-				Instant norm1 = instant1.truncatedTo(ChronoUnit.MINUTES);
-				Instant norm2 = instant2.truncatedTo(ChronoUnit.MINUTES);
-				return !norm1.equals(norm2);
-			}
 			int precision1 = CommonUtil.getValPrecision(instant1);
 			int precision2 = CommonUtil.getValPrecision(instant2);
 			int minPrecision = Math.min(precision1, precision2);
@@ -296,6 +319,11 @@ public class CommonUtil {
 	}
 
 	public static boolean compare(Object val1, Object val2, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull) throws CompareException {
+		return compare(val1, val2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, null);
+	}
+
+	private static boolean compare(Object val1, Object val2, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull,
+								   IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting) throws CompareException {
 		try {
 			if (treatEmptyStringAsNull) {
 				if (val1 instanceof String && ((String) val1).isEmpty()) val1 = null;
@@ -303,40 +331,34 @@ public class CommonUtil {
 			}
 			if (val1 == null && val2 == null) return false;
 			if (val1 == null || val2 == null) return true;
+			if (val1 == val2) return false;
 
-			if (val1 instanceof MysqlJson) return compare((MysqlJson) val1, val2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val2 instanceof MysqlJson) return compare((MysqlJson) val2, val1, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val1 instanceof Map) return compare((Map) val1, val2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val2 instanceof Map) return compare((Map) val2, val1, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val1 instanceof Collection) return compare((Collection) val1, val2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val2 instanceof Collection) return compare((Collection) val2, val1, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (val1 instanceof byte[] && val2 instanceof byte[]) return !Arrays.equals((byte[]) val1, (byte[]) val2);
-			if (!(val1 instanceof byte[]) && val1.getClass().isArray()) return compareArray(val1, val2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			if (!(val2 instanceof byte[]) && val2.getClass().isArray()) return compareArray(val2, val1, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
+			final Object left = val1;
+			final Object right = val2;
+			if (left instanceof MysqlJson) return compare((MysqlJson) left, right, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
+			if (right instanceof MysqlJson) return compare((MysqlJson) right, left, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
+			if (left instanceof Map) return compareWithCycleGuard(left, right, visiting, next -> compare((Map) left, right, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
+			if (right instanceof Map) return compareWithCycleGuard(right, left, visiting, next -> compare((Map) right, left, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
+			if (left instanceof Collection) return compareWithCycleGuard(left, right, visiting, next -> compare((Collection) left, right, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
+			if (right instanceof Collection) return compareWithCycleGuard(right, left, visiting, next -> compare((Collection) right, left, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
+			if (left instanceof byte[] && right instanceof byte[]) return !Arrays.equals((byte[]) left, (byte[]) right);
+			if (left instanceof byte[] || right instanceof byte[]) return true;
+			if (left.getClass().isArray()) return compareWithCycleGuard(left, right, visiting, next -> compareArray(left, right, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
+			if (right.getClass().isArray()) return compareWithCycleGuard(right, left, visiting, next -> compareArray(right, left, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, next));
 			if (val1 instanceof Boolean) return !compareBoolean((Boolean)val1,val2);
 			if (val2 instanceof Boolean) return !compareBoolean((Boolean)val2,val1);
 			if (ignoreTimePrecision) {
-				if (val1 instanceof DateTime) {
-					if (((DateTime) val1).isContainsIllegal()) {
-						val1 = ((DateTime) val1).getIllegalDate();
-					} else {
-						val1 = ((DateTime) val1).toInstant();
-					}
-				} else if (val1 instanceof OffsetDateTime offsetDateTime) {
-					val1 = offsetDateTime.toInstant();
-				} else if (val1 instanceof ZonedDateTime zonedDateTime) {
-					val1 = zonedDateTime.toInstant();
+				Instant i1 = toInstantOrNull(val1);
+				if (i1 != null) {
+					val1 = i1;
+				} else if (val1 instanceof DateTime dateTime && dateTime.isContainsIllegal()) {
+					val1 = dateTime.getIllegalDate();
 				}
-				if (val2 instanceof DateTime) {
-					if (((DateTime) val2).isContainsIllegal()) {
-						val2 = ((DateTime) val2).getIllegalDate();
-					} else {
-						val2 = ((DateTime) val2).toInstant();
-					}
-				} else if (val2 instanceof OffsetDateTime offsetDateTime) {
-					val2 = offsetDateTime.toInstant();
-				} else if (val2 instanceof ZonedDateTime zonedDateTime) {
-					val2 = zonedDateTime.toInstant();
+				Instant i2 = toInstantOrNull(val2);
+				if (i2 != null) {
+					val2 = i2;
+				} else if (val2 instanceof DateTime dateTime && dateTime.isContainsIllegal()) {
+					val2 = dateTime.getIllegalDate();
 				}
 				if (val1 instanceof Instant && val2 instanceof Instant) {
 					return CommonUtil.compareInstant((Instant) val1, (Instant) val2, ignoreTimePrecision, roundingMode);
@@ -354,9 +376,42 @@ public class CommonUtil {
 			}
 
 			return !val1.equals(val2);
+		} catch (CompareException e) {
+			throw e;
 		} catch (Throwable e) {
 			throw new CompareException(e).sourceValue(val1).targetValue(val2);
 		}
+	}
+
+	@FunctionalInterface
+	private interface CycleGuardedCompare {
+		boolean apply(IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting) throws CompareException;
+	}
+
+	private static boolean compareWithCycleGuard(Object a, Object b,
+												 IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting,
+												 CycleGuardedCompare fn) throws CompareException {
+		if (visiting == null) {
+			visiting = new IdentityHashMap<>();
+		}
+		if (isPairVisited(visiting, a, b) || isPairVisited(visiting, b, a)) {
+			return false;
+		}
+		IdentityHashMap<Object, Boolean> peers = visiting.computeIfAbsent(a, k -> new IdentityHashMap<>());
+		peers.put(b, Boolean.TRUE);
+		try {
+			return fn.apply(visiting);
+		} finally {
+			peers.remove(b);
+			if (peers.isEmpty()) {
+				visiting.remove(a);
+			}
+		}
+	}
+
+	private static boolean isPairVisited(IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting, Object a, Object b) {
+		IdentityHashMap<Object, Boolean> peers = visiting.get(a);
+		return peers != null && peers.containsKey(b);
 	}
 
 	private static boolean isNumeric(Object val) {
@@ -377,11 +432,36 @@ public class CommonUtil {
 		return NUM_FINITE;
 	}
 
+	private static boolean isDecimal128NegativeZero(Decimal128 d) {
+		if (!d.isNegative()) {
+			return false;
+		}
+		String s = d.toString();
+		boolean sawDigit = false;
+		for (int i = 1; i < s.length(); i++) {
+			char c = s.charAt(i);
+			if (c == 'e' || c == 'E') {
+				break;
+			}
+			if (c == '.') {
+				continue;
+			}
+			if (c != '0') {
+				return false;
+			}
+			sawDigit = true;
+		}
+		return sawDigit;
+	}
+
 	private static BigDecimal toFiniteBigDecimal(Object val) {
 		if (val instanceof BigDecimal bd) {
 			return bd;
 		}
 		if (val instanceof Decimal128 d) {
+			if (isDecimal128NegativeZero(d)) {
+				return BigDecimal.ZERO;
+			}
 			return d.bigDecimalValue();
 		}
 		if (val instanceof BigInteger bi) {
@@ -402,19 +482,8 @@ public class CommonUtil {
 		return toFiniteBigDecimal(a).compareTo(toFiniteBigDecimal(b));
 	}
 
-	private static int compareNumberAndString(Object obj1, Object obj2) {
-		boolean obj1IsNum = isNumeric(obj1);
-		Object num = obj1IsNum ? obj1 : obj2;
-		String str = (String) (obj1IsNum ? obj2 : obj1);
-		try {
-			int result = compareNumbers(num, new BigDecimal(str));
-			return obj1IsNum ? result : -result;
-		} catch (NumberFormatException ignored) {
-			return obj1IsNum ? -1 : 1;
-		}
-	}
-
-	private static boolean compare(Map val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull) throws CompareException {
+	private static boolean compare(Map val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull,
+								   IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting) throws CompareException {
 		if (obj instanceof Map) {
 			if (val.size() != ((Map) obj).size()) return true;
 			Map objVal = (Map) obj;
@@ -423,16 +492,17 @@ public class CommonUtil {
 				if (!objVal.containsKey(k)) return true;
 				v1 = val.get(k);
 				v2 = objVal.get(k);
-				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull)) return true;
+				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, visiting)) return true;
 			}
 			return false;
 		} else if (obj instanceof String) {
-			return obj2JsonCompare(val, obj, ignoreTimePrecision, roundingMode);
+			return obj2JsonCompare(val, obj, treatEmptyStringAsNull);
 		}
 		return true;
 	}
 
-	private static boolean compare(Collection val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull) throws CompareException {
+	private static boolean compare(Collection val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull,
+								   IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting) throws CompareException {
 		Object v1, v2;
 		if (obj instanceof Collection) {
 			if (val.size() != ((Collection) obj).size()) return true;
@@ -440,7 +510,7 @@ public class CommonUtil {
 			for (int i = 0, len = val.size(); i < len; i++) {
 				v1 = i1.next();
 				v2 = i2.next();
-				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull)) return true;
+				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, visiting)) return true;
 			}
 			return false;
 		} else if (obj != null && obj.getClass().isArray()) {
@@ -449,16 +519,17 @@ public class CommonUtil {
 			for (int i = 0, len = val.size(); i < len; i++) {
 				v1 = i1.next();
 				v2 = Array.get(obj, i);
-				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull)) return true;
+				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, visiting)) return true;
 			}
 			return false;
 		} else if (obj instanceof String) {
-			return obj2JsonCompare(val, obj, ignoreTimePrecision, roundingMode);
+			return obj2JsonCompare(val, obj, treatEmptyStringAsNull);
 		}
 		return true;
 	}
 
-	private static boolean compareArray(Object val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull) throws CompareException {
+	private static boolean compareArray(Object val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull,
+										IdentityHashMap<Object, IdentityHashMap<Object, Boolean>> visiting) throws CompareException {
 		int len = Array.getLength(val);
 		Object v1, v2;
 		if (obj instanceof Collection) {
@@ -467,7 +538,7 @@ public class CommonUtil {
 			for (int i = 0; i < len; i++) {
 				v1 = Array.get(val, i);
 				v2 = i2.next();
-				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull)) return true;
+				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, visiting)) return true;
 			}
 			return false;
 		} else if (obj != null && obj.getClass().isArray()) {
@@ -475,42 +546,56 @@ public class CommonUtil {
 			for (int i = 0; i < len; i++) {
 				v1 = Array.get(val, i);
 				v2 = Array.get(obj, i);
-				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull)) return true;
+				if (compare(v1, v2, ignoreTimePrecision, roundingMode, treatEmptyStringAsNull, visiting)) return true;
 			}
 			return false;
 		} else if (obj instanceof String) {
-			return obj2JsonCompare(val, obj, ignoreTimePrecision, roundingMode);
+			return obj2JsonCompare(val, obj, treatEmptyStringAsNull);
 		}
 		return true;
 	}
 
 	private static boolean compare(MysqlJson val, Object obj, boolean ignoreTimePrecision, String roundingMode, boolean treatEmptyStringAsNull) throws CompareException {
 		try {
-			if (obj instanceof Map) {
-				return compare((Map) obj, val.toObject(), ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			} else if (obj instanceof Collection) {
-				return compare((Collection) obj, val.toObject(), ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
-			} else if (obj != null && obj.getClass().isArray()) {
-				return compareArray(obj, val.toObject(), ignoreTimePrecision, roundingMode, treatEmptyStringAsNull);
+			String data = val.getData();
+			if (obj instanceof MysqlJson other) {
+				String otherData = other.getData();
+				if (data == null || otherData == null) {
+					return data != otherData;
+				}
+				try {
+					return !compareJsonNode(COMPARE_JSON_MAPPER.readTree(data), COMPARE_JSON_MAPPER.readTree(otherData), treatEmptyStringAsNull);
+				} catch (JsonProcessingException ignored) {
+					return !data.equals(otherData);
+				}
 			}
-			return !val.getData().equals(obj.toString());
+			if (obj instanceof Map || obj instanceof Collection || (obj != null && obj.getClass().isArray())) {
+				if (data == null) {
+					return true;
+				}
+				try {
+					JsonNode mysqlNode = COMPARE_JSON_MAPPER.readTree(data);
+					JsonNode objNode = COMPARE_JSON_MAPPER.readTree(COMPARE_JSON_MAPPER.writeValueAsString(obj));
+					return !compareJsonNode(mysqlNode, objNode, treatEmptyStringAsNull);
+				} catch (JsonProcessingException ignored) {
+					return true;
+				}
+			}
+			return !String.valueOf(data).equals(String.valueOf(obj));
 		} catch (Exception e) {
 			throw new CompareException(e).sourceValue(val).targetValue(obj);
 		}
 	}
 
-	private static boolean obj2JsonCompare(Object val, Object obj, boolean ignoreTimePrecision, String roundingMode) throws CompareException {
+	private static boolean obj2JsonCompare(Object val, Object obj, boolean treatEmptyStringAsNull) throws CompareException {
 		try {
-			ObjectMapper localJsonMapper = JSONUtil.mapper.copy();
-			localJsonMapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-			localJsonMapper.enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
-			String sourceJson = localJsonMapper.writeValueAsString(val);
+			String sourceJson = COMPARE_JSON_MAPPER.writeValueAsString(val);
 			String targetJson = obj.toString();
 			try {
-				JsonNode sourceJsonValue = localJsonMapper.readTree(sourceJson);
+				JsonNode sourceJsonValue = COMPARE_JSON_MAPPER.readTree(sourceJson);
 				try {
-					JsonNode targetJsonValue = localJsonMapper.readTree(targetJson);
-					return !compareJsonNode(sourceJsonValue, targetJsonValue);
+					JsonNode targetJsonValue = COMPARE_JSON_MAPPER.readTree(targetJson);
+					return !compareJsonNode(sourceJsonValue, targetJsonValue, treatEmptyStringAsNull);
 				} catch (JsonProcessingException ignored) {
 					return !sourceJson.equals(targetJson);
 				}
@@ -522,16 +607,18 @@ public class CommonUtil {
 		}
 	}
 
-	private static boolean compareJsonNode(JsonNode val1, JsonNode val2) {
-		if (null == val1 || null == val2) {
-			return val1 == val2;
+	private static boolean compareJsonNode(JsonNode val1, JsonNode val2, boolean treatEmptyStringAsNull) {
+		boolean null1 = val1 == null || val1.isNull() || (treatEmptyStringAsNull && val1.isTextual() && val1.asText().isEmpty());
+		boolean null2 = val2 == null || val2.isNull() || (treatEmptyStringAsNull && val2.isTextual() && val2.asText().isEmpty());
+		if (null1 || null2) {
+			return null1 && null2;
 		}
 		if (val1.isObject() && val2.isObject()) {
 			if (val1.size() != val2.size()) return false;
 			Iterator<String> fieldNames = val1.fieldNames();
 			while (fieldNames.hasNext()) {
 				String fieldName = fieldNames.next();
-				if (!val2.has(fieldName) || !compareJsonNode(val1.get(fieldName), val2.get(fieldName))) {
+				if (!val2.has(fieldName) || !compareJsonNode(val1.get(fieldName), val2.get(fieldName), treatEmptyStringAsNull)) {
 					return false;
 				}
 			}
@@ -540,7 +627,7 @@ public class CommonUtil {
 		if (val1.isArray() && val2.isArray()) {
 			if (val1.size() != val2.size()) return false;
 			for (int i = 0; i < val1.size(); i++) {
-				if (!compareJsonNode(val1.get(i), val2.get(i))) {
+				if (!compareJsonNode(val1.get(i), val2.get(i), treatEmptyStringAsNull)) {
 					return false;
 				}
 			}
@@ -557,12 +644,14 @@ public class CommonUtil {
 	}
 
 	private static Object try2String(Object val, boolean ignoreTimePrecision) {
-		if (val instanceof ObjectId) {
+		if (val instanceof Decimal128 d && isDecimal128NegativeZero(d)) {
+			return BigDecimal.ZERO;
+		} else if (val instanceof ObjectId) {
 			return ((ObjectId) val).toHexString();
 		} else if (val instanceof byte[]) {
 			return new String((byte[]) val, StandardCharsets.UTF_8);
 		} else if (val instanceof Date) {
-			return ((Date) val).toInstant().toString();
+			return try2IgnoreTimePrecision(((Date) val).toInstant().toString(), ignoreTimePrecision);
 		} else if (val instanceof Instant) {
 			return try2IgnoreTimePrecision(((Instant) val).toString(),ignoreTimePrecision);
 		} else if (val instanceof OffsetDateTime offsetDateTime) {
