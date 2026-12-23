@@ -192,6 +192,16 @@ class TaskInspectUtilsTest {
                 TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", overflow1))),
                 TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", overflow2)))
             );
+            BigInteger negOverflow1 = BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE);
+            BigInteger negOverflow2 = negOverflow1.subtract(BigInteger.ONE);
+            assertNotEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", negOverflow1))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", Long.MIN_VALUE)))
+            );
+            assertNotEquals(
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", negOverflow1))),
+                TaskInspectUtils.toRowId("orders", new LinkedHashMap<>(Map.of("id", negOverflow2)))
+            );
         }
 
         @Test
