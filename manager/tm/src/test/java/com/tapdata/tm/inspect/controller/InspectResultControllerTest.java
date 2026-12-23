@@ -11,11 +11,11 @@ import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionDataTypeEnums;
 import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.springframework.data.mongodb.core.query.Query;
 
@@ -125,22 +125,11 @@ class InspectResultControllerTest {
                     return ((Supplier<?>) inv.getArgument(allowed ? 5 : 6)).get();
                 });
 
-            // 拆分为两个独立 XFAIL，避免第一处失败遮蔽“无 id 按 inspect_id 跳过鉴权”的独立缺陷
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#42/TM-DEF-01",
-                    "findOne 带 id 只读查询误要求 Delete 权限导致仅具 View 权限用户被拒",
-                    "inspect.delete",
-                    () -> Assertions.assertDoesNotThrow(() -> controller.findOne("{\"where\":{\"id\":\"" + resA + "\"}}")));
+            Assertions.assertDoesNotThrow(() -> controller.findOne("{\"where\":{\"id\":\"" + resA + "\"}}"));
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#42/TM-DEF-01",
-                    "findOne 不带 id 仅按 inspect_id 查询时完全跳过权限校验，越权返回他人结果",
-                    "BizException",
-                    () -> {
-                        BizException ex = Assertions.assertThrows(BizException.class,
-                                () -> controller.findOne("{\"where\":{\"inspect_id\":\"" + inspectB + "\"}}"));
-                        Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
-                    });
+            BizException ex = Assertions.assertThrows(BizException.class,
+                    () -> controller.findOne("{\"where\":{\"inspect_id\":\"" + inspectB + "\"}}"));
+            Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
         }
     }
 
@@ -176,16 +165,10 @@ class InspectResultControllerTest {
                     return ((Supplier<?>) inv.getArgument(allowed ? 5 : 6)).get();
                 });
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#42/TM-DEF-01",
-                    "updateById 按请求体 ID 鉴权导致 IDOR 越权",
-                    "BizException",
-                    () -> {
-                        BizException ex = Assertions.assertThrows(BizException.class,
-                                () -> controller.updateById(pathVictimId.toHexString(), spoofBody));
-                        Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
-                        verify(inspectResultService, never()).save(any(InspectResultDto.class), any());
-                    });
+            BizException ex = Assertions.assertThrows(BizException.class,
+                    () -> controller.updateById(pathVictimId.toHexString(), spoofBody));
+            Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
+            verify(inspectResultService, never()).save(any(InspectResultDto.class), any());
         }
     }
 
@@ -226,11 +209,12 @@ class InspectResultControllerTest {
                     eq(DataPermissionDataTypeEnums.INSPECT), eq(inspectA1), any(Supplier.class), any(Supplier.class)));
             Assertions.assertTrue(permitted.contains(inspectA1), "必须先确认已进入授权分支并拿到首个允许项 inspectA1");
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#42/TM-DEF-01",
-                    "filterViewPermissionNotInspectId 仅调 findOne 截断为 1 个任务，漏掉同批有权的 inspectA2",
-                    "expected: <" + Set.of(inspectA1, inspectA2) + ">",
-                    () -> Assertions.assertEquals(Set.of(inspectA1, inspectA2), Set.copyOf(permitted)));
+            Assertions.assertEquals(Set.of(inspectA1, inspectA2), Set.copyOf(permitted));
+            ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(inspectResultService).findAll(queryCaptor.capture());
+            Assertions.assertEquals(1, queryCaptor.getValue().getFieldsObject().get("inspect_id"));
+            Assertions.assertInstanceOf(Map.class, queryCaptor.getValue().getQueryObject().get("inspect_id"));
+            Assertions.assertTrue(((Map<?, ?>) queryCaptor.getValue().getQueryObject().get("inspect_id")).containsKey("$in"));
         }
     }
 
@@ -253,16 +237,87 @@ class InspectResultControllerTest {
                     eq(DataPermissionDataTypeEnums.INSPECT), any(), any(Supplier.class), any(Supplier.class)))
                 .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(attackerInspectId.equals(inv.getArgument(4)) ? 5 : 6)).get());
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#42/TM-DEF-01",
-                    "updateByWhere 未校验 where 命中文档归属可被 body 伪造绕过",
-                    "BizException",
-                    () -> {
-                        BizException ex = Assertions.assertThrows(BizException.class,
-                                () -> controller.updateByWhere("{\"id\":\"" + victimDoc.getId().toHexString() + "\"}", param));
-                        Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
-                        verify(inspectResultService, never()).updateByWhere(any(Where.class), any(InspectResultDto.class), any());
-                    });
+            BizException ex = Assertions.assertThrows(BizException.class,
+                    () -> controller.updateByWhere("{\"id\":\"" + victimDoc.getId().toHexString() + "\"}", param));
+            Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
+            verify(inspectResultService, never()).updateByWhere(any(Where.class), any(InspectResultDto.class), any());
+        }
+    }
+
+    @Test
+    void testFindOneWithoutIdOrInspectIdChecksMatchedResultViewPermission() {
+        String inspectB = new ObjectId().toHexString();
+        InspectResultDto dtoB = new InspectResultDto();
+        dtoB.setId(new ObjectId());
+        dtoB.setInspect_id(inspectB);
+        when(inspectResultService.findOne(any(Filter.class), same(userDetail))).thenReturn(dtoB);
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(
+                    same(userDetail), eq(DataPermissionMenuEnums.INSPECT_TACK), eq(DataPermissionActionEnums.View),
+                    eq(DataPermissionDataTypeEnums.INSPECT), eq(inspectB), any(Supplier.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(6)).get());
+
+            BizException ex = Assertions.assertThrows(BizException.class,
+                    () -> controller.findOne("{\"where\":{\"status\":\"done\"}}"));
+            Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
+        }
+    }
+
+    @Test
+    void testFindOneWithInspectIdInMapReturnsNullWhenNonePermitted() {
+        String inspectB = new ObjectId().toHexString();
+        InspectResultDto dtoB = new InspectResultDto();
+        dtoB.setId(new ObjectId());
+        dtoB.setInspect_id(inspectB);
+        when(inspectResultService.findAll(any(Query.class))).thenReturn(List.of(dtoB));
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(
+                    same(userDetail), eq(DataPermissionMenuEnums.INSPECT_TACK), eq(DataPermissionActionEnums.View),
+                    eq(DataPermissionDataTypeEnums.INSPECT), eq(inspectB), any(Supplier.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(6)).get());
+
+            Assertions.assertNull(controller.findOne("{\"where\":{\"inspect_id\":{\"$in\":[\"" + inspectB + "\"]}}}").getData());
+            verify(inspectResultService, never()).findOne(any(Filter.class), any());
+        }
+    }
+
+    @Test
+    void testUpdateByWhereReturnsZeroWhenNoTargetsMatched() {
+        when(inspectResultService.findAll(any(Filter.class))).thenReturn(List.of());
+        UpdateInspectResultParam param = new UpdateInspectResultParam();
+        param.setInspect_id(new ObjectId().toHexString());
+        param.setStatus("done");
+
+        Map<String, Long> data = controller.updateByWhere("{\"id\":\"" + new ObjectId().toHexString() + "\"}", param).getData();
+        Assertions.assertEquals(0L, data.get("count"));
+        verify(inspectResultService, never()).updateByWhere(any(Where.class), any(InspectResultDto.class), any());
+    }
+
+    @Test
+    void testUpdateByWhereRejectsHijackedTargetInspectIdInBody() {
+        String ownInspectId = new ObjectId().toHexString();
+        String otherInspectId = new ObjectId().toHexString();
+        InspectResultDto ownDoc = new InspectResultDto();
+        ownDoc.setId(new ObjectId());
+        ownDoc.setInspect_id(ownInspectId);
+        when(inspectResultService.findAll(any(Filter.class))).thenReturn(List.of(ownDoc));
+
+        UpdateInspectResultParam param = new UpdateInspectResultParam();
+        param.setInspect_id(otherInspectId);
+        param.setStatus("moved");
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(
+                    same(userDetail), eq(DataPermissionMenuEnums.INSPECT_TACK), eq(DataPermissionActionEnums.Edit),
+                    eq(DataPermissionDataTypeEnums.INSPECT), any(), any(Supplier.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(ownInspectId.equals(inv.getArgument(4)) ? 5 : 6)).get());
+
+            BizException ex = Assertions.assertThrows(BizException.class,
+                    () -> controller.updateByWhere("{\"id\":\"" + ownDoc.getId().toHexString() + "\"}", param));
+            Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
+            verify(inspectResultService, never()).updateByWhere(any(Where.class), any(InspectResultDto.class), any());
         }
     }
 }
