@@ -395,6 +395,9 @@ public class TaskServiceImpl extends TaskService{
 
     private ExternalStorageService externalStorageService;
 
+    @Autowired
+    private SharedCacheBinding sharedCacheBinding;
+
 
 
 
@@ -480,6 +483,10 @@ public class TaskServiceImpl extends TaskService{
     //@Transactional
     public TaskDto create(TaskDto taskDto, UserDetail user) {
         clearIncomingCacheKeyRevisions(taskDto);
+        if (TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType()) && getCacheNode(taskDto) instanceof CacheNode cache
+                && sharedCacheBinding.bind(cache, null, user)) {
+            taskDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+        }
         //新增任务校验
         taskDto.setStatus(TaskDto.STATUS_EDIT);
         restrictNewTaskAlarmReceivers(taskDto, user);
@@ -762,6 +769,14 @@ public class TaskServiceImpl extends TaskService{
             }
         }
 
+        if (TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType()) && getCacheNode(taskDto) instanceof CacheNode cache) {
+            CacheNode previous = getCacheNode(oldTaskDto) instanceof CacheNode old ? old : null;
+            if (previous != null && TaskOpStatusEnum.to_start_status.v().contains(oldTaskDto.getStatus())) {
+                // A changed definition requires an empty collection because raw keys have no generation prefix.
+                boolean reuse = sameCacheDefinition(taskDto, oldTaskDto, cache, previous);
+                sharedCacheBinding.bind(cache, reuse ? previous : null, user);
+            }
+        }
         updateShareCacheKeyRevision(taskDto, oldTaskDto);
 
         //改名不能重复
@@ -1149,6 +1164,14 @@ public class TaskServiceImpl extends TaskService{
         }
     }
 
+    private boolean sameCacheDefinition(TaskDto task, TaskDto previousTask, CacheNode current, CacheNode previous) {
+        return Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
+                && new HashSet<>(CollectionUtils.emptyIfNull(current.getFields()))
+                        .equals(new HashSet<>(CollectionUtils.emptyIfNull(previous.getFields())))
+                && Objects.equals(current.getCacheName(), previous.getCacheName())
+                && sameShareCacheSource(task, previousTask);
+    }
+
     void updateShareCacheKeyRevision(TaskDto task, TaskDto previousTask) {
         task.setResetShareCacheTimestamps(false);
         clearIncomingCacheKeyRevisions(task);
@@ -1157,11 +1180,7 @@ public class TaskServiceImpl extends TaskService{
             return;
         }
         task.setShareCache(true);
-        boolean sameKeySpace = Objects.equals(current.getCacheKeys(), previous.getCacheKeys())
-                && new HashSet<>(CollectionUtils.emptyIfNull(current.getFields()))
-                        .equals(new HashSet<>(CollectionUtils.emptyIfNull(previous.getFields())))
-                && Objects.equals(current.getCacheName(), previous.getCacheName())
-                && sameShareCacheSource(task, previousTask);
+        boolean sameKeySpace = sameCacheDefinition(task, previousTask, current, previous);
         if (sameKeySpace && Objects.equals(current.getExternalStorageId(), previous.getExternalStorageId())) {
             current.setCacheKeyRevision(previous.getCacheKeyRevision());
             task.setType(previousTask.getType());

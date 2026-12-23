@@ -16,6 +16,7 @@ import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.logCollector.HazelCastImdgNode;
 import com.tapdata.tm.commons.dag.logCollector.LogCollectorNode;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.externalStorage.CacheCollection;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -296,6 +297,7 @@ public class ExternalStorageUtil {
 		if (null == externalStorageDto) {
 			externalStorageDto = getDefaultExternalStorage(externalStorageDtoMap, node);
 		}
+		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
 		return externalStorageDto;
 	}
 
@@ -360,6 +362,7 @@ public class ExternalStorageUtil {
 		if (null == externalStorageDto) {
 			externalStorageDto = getDefaultExternalStorage(node, clientMongoOperator);
 		}
+		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
 		return externalStorageDto;
 	}
 

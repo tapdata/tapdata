@@ -8,6 +8,7 @@ import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.*;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
@@ -241,6 +242,31 @@ public class CacheTaskController extends BaseController {
 
 
     @Operation(summary = "启动同步任务")
+    /** Rebind a stopped cache without rebuilding the DAG from a partial UI payload.
+     * Start is a separate, permission-checked operation. Never reset the old collection. */
+    @PostMapping("isolate/{id}")
+    @Audited(value = AuditAction.LIVE_CACHE_UPDATE, objectId = "#id")
+    public ResponseMessage<String> isolate(@PathVariable("id") String id,
+                                           @RequestParam("storageId") String storageId) {
+        UserDetail user = getLoginUser();
+        return success(dataPermissionCheckOfId(user, id, DataPermissionActionEnums.Edit, () -> {
+            TaskDto task = taskService.findById(MongoUtils.toObjectId(id));
+            if (task == null || !TaskDto.SYNC_TYPE_MEM_CACHE.equals(task.getSyncType())
+                    || !(TaskDto.STATUS_STOP.equals(task.getStatus()) || TaskDto.STATUS_WAIT_START.equals(task.getStatus()))
+                    || task.getDag().getCacheNode().size() != 1) {
+                throw new BizException("Task.StartStatusInvalid");
+            }
+            CacheNode cache = task.getDag().getCacheNode().getFirst();
+            String current = cache.getExternalStorageId();
+            boolean implicitDefault = current == null || current.isBlank();
+            if (implicitDefault ? !"default".equals(storageId) : !storageId.equals(current)) {
+                throw new BizException("Task.OldVersion");
+            }
+            taskService.updateById(task, user);
+            return task.getDag().getCacheNode().getFirst().getExternalStorageId();
+        }));
+    }
+
     @PutMapping("start/{id}")
     @Audited(value = AuditAction.TASK_START, objectId = "#id")
     public ResponseMessage<Void> start(@PathVariable("id") String id) {
