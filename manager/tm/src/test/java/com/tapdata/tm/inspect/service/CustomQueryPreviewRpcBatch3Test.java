@@ -5,7 +5,6 @@ import com.tapdata.tm.commons.inspect.CustomQueryRequest;
 import io.tapdata.modules.api.net.service.EngineMessageExecutionService;
 import io.tapdata.pdk.apis.entity.message.EngineMessage;
 import io.tapdata.pdk.apis.entity.message.ServiceCaller;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -104,20 +103,20 @@ class CustomQueryPreviewRpcBatch3Test {
         f3.complete(new CustomQueryConfig.Snapshot());
 
         Set<String> dispatchedIds;
+        Set<String> cancelledIds;
         synchronized (dispatched) {
             dispatchedIds = dispatched.stream()
                     .filter(c -> "test".equals(c.getMethod()))
                     .map(ServiceCaller::getId)
                     .collect(Collectors.toSet());
+            cancelledIds = dispatched.stream()
+                    .filter(c -> "cancel".equalsIgnoreCase(c.getMethod()))
+                    .map(c -> String.valueOf(c.getArgs()[0]))
+                    .collect(Collectors.toSet());
         }
-        assertTrue(dispatchedIds.size() >= 2, "必须捕获到 2 个已派发预览请求的唯一请求 ID");
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#152/TM-DEF-09",
-                "CustomQueryPreviewRpc.testAsync 真实 deadline 超时仅完成本地 Future 并释放本地配额，未按请求 ID 向 Engine 发送 cancel 导致远端活跃查询槽位持续泄漏",
-                "expected: <true> but was: <false>",
-                () -> assertTrue(cancelCalls.get() >= 2,
-                        "2 个真实超时请求(" + dispatchedIds + ")应向 Engine 传播至少 2 次取消调用，实际 cancelCalls=" + cancelCalls.get())
-        );
+        assertEquals(2, dispatchedIds.size(), "必须捕获到 2 个已派发预览请求的唯一请求 ID");
+        assertEquals(2, cancelCalls.get(),
+                "2 个真实超时请求(" + dispatchedIds + ")应向 Engine 传播 2 次取消调用，实际 cancelCalls=" + cancelCalls.get());
+        assertEquals(dispatchedIds, cancelledIds, "取消请求携带的 ID 必须与超时预览请求 ID 完全一致");
     }
 }

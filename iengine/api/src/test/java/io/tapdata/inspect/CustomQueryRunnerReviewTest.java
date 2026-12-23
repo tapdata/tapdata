@@ -8,7 +8,10 @@ import io.tapdata.pdk.apis.functions.connector.source.ExecuteCommandFunction;
 import io.tapdata.pdk.apis.entity.ExecuteResult;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -85,6 +88,57 @@ class CustomQueryRunnerReviewTest {
             // Empty rows intentionally lack schema; these accepted invocations may fail on completion.
             for (Future<?> future : running) try { future.get(3, TimeUnit.SECONDS); } catch (ExecutionException expected) { }
             callers.shutdownNow(); assertTrue(callers.awaitTermination(3, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test void externalCancellationStopsRunningQueryAndRunsDriverCancelAndCleanupOnce() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch cancelled = new CountDownLatch(1);
+        CountDownLatch cleanupDone = new CountDownLatch(1);
+        AtomicInteger driverCancels = new AtomicInteger();
+        AtomicInteger cleanups = new AtomicInteger();
+        AtomicBoolean externalCancelled = new AtomicBoolean();
+        AtomicReference<Runnable> abortRef = new AtomicReference<>();
+
+        ConnectorNode blocking = node("postgres", (ctx, cmd, consumer) -> {
+            @SuppressWarnings("unchecked")
+            Consumer<Runnable> registerCancel = (Consumer<Runnable>) cmd.getParams().get("inspectRegisterCancel");
+            registerCancel.accept(() -> {
+                driverCancels.incrementAndGet();
+                cancelled.countDown();
+            });
+            started.countDown();
+            cancelled.await(5, TimeUnit.SECONDS);
+        });
+
+        CustomQueryConfig.SideSummary summary = new CustomQueryConfig.SideSummary();
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<CustomQueryConfig.Snapshot> running = caller.submit(() ->
+                    CustomQueryRunner.execute(blocking, request(), 20, true, summary,
+                            () -> { cleanups.incrementAndGet(); cleanupDone.countDown(); },
+                            externalCancelled, abortRef::set));
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            long deadline = System.currentTimeMillis() + 5000L;
+            while (abortRef.get() == null && System.currentTimeMillis() < deadline) {
+                Thread.onSpinWait();
+            }
+            assertNotNull(abortRef.get());
+            externalCancelled.set(true);
+            abortRef.get().run();
+
+            assertThrows(CancellationException.class, () -> {
+                try { running.get(5, TimeUnit.SECONDS); }
+                catch (ExecutionException e) { throw (RuntimeException) e.getCause(); }
+            });
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            assertTrue(cleanupDone.await(5, TimeUnit.SECONDS));
+            assertEquals("cancelled", summary.getStatus());
+            assertEquals(1, driverCancels.get());
+            assertEquals(1, cleanups.get());
+        } finally {
+            caller.shutdownNow();
+            caller.awaitTermination(3, TimeUnit.SECONDS);
         }
     }
 }

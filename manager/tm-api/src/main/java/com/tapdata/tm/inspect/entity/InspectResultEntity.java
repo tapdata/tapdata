@@ -38,7 +38,7 @@ public class InspectResultEntity extends BaseEntity {
     private List<Stats> stats;         // 统计指标
     // 主键相等记录数、源库有目标库无的记录数，目标库有源库无的记录数，源库总记录数，目标库总记录数，循环比对次数，行数据校验相等记录数，行数据校验不相等记录数
 
-    private long spendMilli;
+    private Long spendMilli;
     private Long start;
     private Long end;
     private Date ttlTime;

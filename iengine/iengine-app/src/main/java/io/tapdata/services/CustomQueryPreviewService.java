@@ -17,6 +17,10 @@ import io.tapdata.schema.EmptyTapTableMap;
 import io.tapdata.service.skeleton.annotation.RemoteService;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import com.tapdata.tm.commons.inspect.CustomQueryConfig;
 import com.tapdata.tm.commons.inspect.CustomQueryRequest;
 import io.tapdata.inspect.CustomQueryRunner;
@@ -24,8 +28,24 @@ import org.apache.commons.collections4.MapUtils;
 
 @RemoteService
 public class CustomQueryPreviewService {
+    private static final ConcurrentHashMap<String, PreviewCancellation> ACTIVE_PREVIEWS = new ConcurrentHashMap<>();
+
+    public boolean cancel(String requestId) {
+        if (requestId == null || requestId.isBlank()) return false;
+        PreviewCancellation cancellation = ACTIVE_PREVIEWS.get(requestId);
+        if (cancellation == null) return false;
+        cancellation.cancel();
+        return true;
+    }
+
     public CustomQueryConfig.Snapshot test(CustomQueryRequest request) {
         request.validate();
+        String requestId = request.getRequestId();
+        PreviewCancellation cancellation = (requestId == null || requestId.isBlank()) ? null : new PreviewCancellation();
+        if (cancellation != null) {
+            PreviewCancellation previous = ACTIVE_PREVIEWS.putIfAbsent(requestId, cancellation);
+            if (previous != null) throw new IllegalStateException("Duplicate custom query preview request id");
+        }
         String associateId = "inspect_preview_" + UUID.randomUUID();
         ConnectorNode node = null;
         boolean cleanupTransferred = false;
@@ -39,10 +59,15 @@ public class CustomQueryPreviewService {
                 throw new IllegalStateException("Custom query preview requires the HTTP Mongo operator");
             node = createConnectorNode(associateId, (HttpClientMongoOperator) mongo, type, connection.getConfig());
             PDKInvocationMonitor.invoke(node, PDKMethod.INIT, node::connectorInit, getClass().getSimpleName());
+            if (cancellation != null && cancellation.isCancelled()) {
+                throw new CancellationException("Custom query cancelled");
+            }
             ConnectorNode previewNode = node;
             cleanupTransferred = true;
             CustomQueryConfig.Snapshot snapshot = CustomQueryRunner.execute(node, request, 20, true,
-                    new CustomQueryConfig.SideSummary(), () -> release(previewNode, associateId));
+                    new CustomQueryConfig.SideSummary(), () -> release(previewNode, associateId),
+                    cancellation == null ? null : cancellation.cancelled,
+                    cancellation == null ? null : cancellation::register);
             if (snapshot.getColumns().isEmpty()) throw new IllegalArgumentException("This empty query result has no discoverable columns; test with representative data or use a connector with result metadata support");
             snapshot.setTimezone(request.getTimezone());
             for (Map<String, Object> row : snapshot.getRows()) row.replaceAll((key, value) ->
@@ -51,12 +76,47 @@ public class CustomQueryPreviewService {
             CustomQueryConfig schemaConfig = new CustomQueryConfig();
             schemaConfig.setIgnoreCase(request.isIgnoreCase()); schemaConfig.columnNames(snapshot);
             return snapshot;
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | CancellationException e) {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException("Custom query test failed: " + e.getMessage(), e);
         } finally {
+            if (cancellation != null) ACTIVE_PREVIEWS.remove(requestId, cancellation);
             if (!cleanupTransferred) release(node, associateId);
+        }
+    }
+
+    static PreviewCancellation registerActiveForTest(String requestId) {
+        PreviewCancellation cancellation = new PreviewCancellation();
+        ACTIVE_PREVIEWS.put(requestId, cancellation);
+        return cancellation;
+    }
+
+    static void unregisterActiveForTest(String requestId, PreviewCancellation cancellation) {
+        ACTIVE_PREVIEWS.remove(requestId, cancellation);
+    }
+
+    static final class PreviewCancellation {
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicReference<Runnable> action = new AtomicReference<>();
+
+        boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        void register(Runnable runnable) {
+            action.set(runnable);
+            if (cancelled.get()) {
+                runnable.run();
+            }
+        }
+
+        void cancel() {
+            cancelled.set(true);
+            Runnable runnable = action.get();
+            if (runnable != null) {
+                runnable.run();
+            }
         }
     }
     static void resolveTimezone(CustomQueryRequest request, Connections connection) {

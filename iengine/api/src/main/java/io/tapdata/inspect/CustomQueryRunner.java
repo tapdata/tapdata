@@ -24,13 +24,20 @@ public final class CustomQueryRunner {
     /** Cleanup belongs to the executing worker, including when a driver ignores cancellation. */
     public static CustomQueryConfig.Snapshot execute(ConnectorNode node, CustomQueryRequest request,
             int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup) {
+        return execute(node, request, maxRows, preview, summary, cleanup, null, null);
+    }
+
+    public static CustomQueryConfig.Snapshot execute(ConnectorNode node, CustomQueryRequest request,
+            int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup,
+            AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
         AtomicBoolean submitted = new AtomicBoolean();
-        try { return executeInternal(node, request, maxRows, preview, summary, cleanup, submitted); }
+        try { return executeInternal(node, request, maxRows, preview, summary, cleanup, submitted, externalCancelled, externalCancelRegistrar); }
         finally { if (!submitted.get()) cleanup.run(); }
     }
 
     private static CustomQueryConfig.Snapshot executeInternal(ConnectorNode node, CustomQueryRequest request,
-            int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup, AtomicBoolean submitted) {
+            int maxRows, boolean preview, CustomQueryConfig.SideSummary summary, Runnable cleanup,
+            AtomicBoolean submitted, AtomicBoolean externalCancelled, Consumer<Runnable> externalCancelRegistrar) {
         summary.setStatus("error");
         request.validate();
         String connectorId = node.getConnectorContext().getSpecification().getId().toLowerCase(Locale.ROOT);
@@ -41,10 +48,17 @@ public final class CustomQueryRunner {
         List<Map<String, Object>> rows = new ArrayList<>();
         List<CustomQueryConfig.Column> columns = new ArrayList<>();
         AtomicReference<Runnable> cancel = new AtomicReference<>();
+        AtomicBoolean cancelInvoked = new AtomicBoolean();
         AtomicReference<RuntimeException> failure = new AtomicReference<>();
         AtomicBoolean stopped = new AtomicBoolean();
         CustomQueryConfig.Snapshot snapshot = new CustomQueryConfig.Snapshot();
         summary.setStartedAt(System.currentTimeMillis()); summary.setStatus("running");
+        if (externalCancelled != null && externalCancelled.get()) {
+            summary.setStatus("cancelled");
+            summary.setEndedAt(System.currentTimeMillis());
+            summary.setDurationMillis(summary.getEndedAt() - summary.getStartedAt());
+            throw new CancellationException("Custom query cancelled");
+        }
         Consumer<Runnable> registerCancel = action -> { cancel.updateAndGet(previous -> previous == null ? action : () -> { try { previous.run(); } finally { action.run(); } }); if (stopped.get()) action.run(); };
         Map<String, Object> params = new HashMap<>();
         // Fetch window only; maxRows is enforced separately on every returned row.
@@ -108,6 +122,27 @@ public final class CustomQueryRunner {
                 }
             });
             submitted.set(true);
+            Future<?> submittedFuture = future;
+            Runnable abortAction = () -> {
+                stopped.set(true);
+                Runnable action = cancel.get();
+                if (action != null && cancelInvoked.compareAndSet(false, true)) {
+                    try { action.run(); } catch (Exception ignored) { }
+                }
+                synchronized (executingThread) {
+                    Thread thread = executingThread.get();
+                    if (thread != null) thread.interrupt();
+                }
+                submittedFuture.cancel(true);
+            };
+            if (externalCancelRegistrar != null) {
+                externalCancelRegistrar.accept(abortAction);
+            }
+            if (externalCancelled != null && externalCancelled.get()) {
+                abortAction.run();
+                summary.setStatus("cancelled");
+                throw new CancellationException("Custom query cancelled");
+            }
             future.get(request.getTimeoutSeconds(), TimeUnit.SECONDS);
             // Document stores and older connectors have no declared schema: infer union from observed rows.
             if (columns.isEmpty()) {
@@ -120,6 +155,8 @@ public final class CustomQueryRunner {
                 throw new IllegalStateException("Empty query result did not include column metadata; this connector cannot prove the output structure");
             snapshot.setRowCount(summary.getRows()); snapshot.setColumns(columns); snapshot.setRows(rows); snapshot.setFingerprint(request.fingerprint());
             summary.setStatus("success"); return snapshot;
+        } catch (CancellationException e) {
+            summary.setStatus("cancelled"); throw e;
         } catch (InterruptedException e) {
             summary.setStatus("cancelled"); Thread.currentThread().interrupt(); throw new CancellationException("Custom query cancelled");
         } catch (TimeoutException e) {
@@ -138,7 +175,11 @@ public final class CustomQueryRunner {
             throw e;
         } finally {
             stopped.set(true);
-            if (future != null && !future.isDone()) { Runnable action = cancel.get(); if (action != null) try { action.run(); } catch (Exception ignored) { } synchronized (executingThread) { Thread thread = executingThread.get(); if (thread != null) thread.interrupt(); } }
+            if (future != null && !future.isDone()) {
+                Runnable action = cancel.get();
+                if (action != null && cancelInvoked.compareAndSet(false, true)) try { action.run(); } catch (Exception ignored) { }
+                synchronized (executingThread) { Thread thread = executingThread.get(); if (thread != null) thread.interrupt(); }
+            }
             summary.setEndedAt(System.currentTimeMillis()); summary.setDurationMillis(summary.getEndedAt() - summary.getStartedAt());
         }
     }
