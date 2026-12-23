@@ -47,6 +47,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntConsumer;
 import java.util.function.Predicate;
 
 import static org.springframework.data.mongodb.core.query.Criteria.where;
@@ -407,6 +408,13 @@ public class ClientMongoOperator implements Serializable {
 
 	public void insertList(List<? extends Object> list, String collection) {
 		mongoTemplate.insert(list, collection);
+	}
+
+	public void insertList(List<? extends Object> list, String collection, IntConsumer onInserted) {
+		insertList(list, collection);
+		if (onInserted != null && list != null) {
+			onInserted.accept(list.size());
+		}
 	}
 
 	public void insertMany(List<? extends Object> list, String collection) {
