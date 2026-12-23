@@ -1,13 +1,19 @@
 package com.tapdata.constant;
 
+import com.tapdata.entity.MysqlJson;
 import com.tapdata.exception.CompareException;
 import io.tapdata.entity.schema.value.DateTime;
+import org.bson.types.Decimal128;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -39,101 +45,50 @@ class InspectHeterogeneousCompareTest {
                 new BigInteger("18446744073709551614"), false, null, false));
     }
 
-    @FunctionalInterface
-    private interface CheckedRunnable {
-        void run() throws Throwable;
-    }
-
-    /** 精确 AssertionError 匹配的 Strict XFAIL：拒绝吞掉非预期异常与无关失败，修复后立即 XPASS 报错。 */
-    private static void expectKnownDefectAssertion(String defectRef, String summary, String expectedSnippet, CheckedRunnable strictAssertion) {
-        try {
-            strictAssertion.run();
-        } catch (VirtualMachineError | LinkageError | ThreadDeath fatal) {
-            throw fatal;
-        } catch (AssertionError observed) {
-            if (expectedSnippet != null && !expectedSnippet.isEmpty()
-                    && (observed.getMessage() == null || !observed.getMessage().contains(expectedSnippet))) {
-                throw new AssertionError("已知缺陷 [" + defectRef + "] 断言失败消息不符合预期特征(" + expectedSnippet
-                        + "): " + observed.getMessage(), observed);
-            }
-            System.out.println("[KNOWN-DEFECT][" + defectRef + "] " + summary
-                    + " | observed=" + observed.getClass().getSimpleName() + ": " + observed.getMessage());
-            return;
-        } catch (Throwable unexpected) {
-            throw new AssertionError("已知缺陷 [" + defectRef + "] 预期抛出 AssertionError，实际抛出非预期异常 "
-                    + unexpected.getClass().getName() + ": " + unexpected.getMessage(), unexpected);
-        }
-        throw new AssertionError("已知缺陷 [" + defectRef + "] (" + summary + ") 已修复，请移除 expectKnownDefect 升级为硬断言");
-    }
-
-    private static <T extends Throwable> void expectKnownDefectException(
-            String defectRef, String summary, Class<T> expectedType, CheckedRunnable strictAssertion) {
-        try {
-            strictAssertion.run();
-        } catch (VirtualMachineError | LinkageError | ThreadDeath fatal) {
-            throw fatal;
-        } catch (Throwable observed) {
-            if (!expectedType.isInstance(observed)) {
-                throw new AssertionError("已知缺陷 [" + defectRef + "] 预期抛出 " + expectedType.getName()
-                        + "，实际抛出非预期异常 " + observed.getClass().getName() + ": " + observed.getMessage(), observed);
-            }
-            System.out.println("[KNOWN-DEFECT][" + defectRef + "] " + summary
-                    + " | observed=" + observed.getClass().getSimpleName() + ": " + observed.getMessage());
-            return;
-        }
-        throw new AssertionError("已知缺陷 [" + defectRef + "] (" + summary + ") 已修复，请移除 expectKnownDefect 升级为硬断言");
-    }
-
     @Test
     @DisplayName("DI-04-02 整数 vs 带小数部分（Long 10 vs BigDecimal 10.5 必报差，10.00 一致）")
     void shouldDetectIntegerVsFractionalDecimalMismatchWithoutTruncation() throws CompareException {
         assertFalse(CommonUtil.compare(10L, new BigDecimal("10.00"), false, null, false),
                 "10 与 10.00 数学值等价应判一致");
-        boolean longVsDec = CommonUtil.compare(10L, new BigDecimal("10.5"), false, null, false);
-        boolean decVsInt = CommonUtil.compare(new BigDecimal("10.5"), 10, false, null, false);
-        boolean longVsDouble = CommonUtil.compare(10L, 10.25d, false, null, false);
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "Long(10) vs BigDecimal(10.5) 截断误判相等",
-                "截断成 longValue",
-                () -> assertTrue(longVsDec, "Long(10) 与 BigDecimal(10.5) 严禁截断成 longValue 漏报差异"));
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "BigDecimal(10.5) vs Integer(10) 对称方向截断误判相等",
-                "对称方向",
-                () -> assertTrue(decVsInt, "对称方向 BigDecimal(10.5) 与 Integer(10) 也必须报差"));
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "Long(10) vs Double(10.25) 截断误判相等",
-                "Double(10.25)",
-                () -> assertTrue(longVsDouble, "Long(10) 与 Double(10.25) 必须报差"));
+        assertTrue(CommonUtil.compare(10L, new BigDecimal("10.5"), false, null, false),
+                "Long(10) 与 BigDecimal(10.5) 严禁截断成 longValue 漏报差异");
+        assertTrue(CommonUtil.compare(new BigDecimal("10.5"), 10, false, null, false),
+                "对称方向 BigDecimal(10.5) 与 Integer(10) 也必须报差");
+        assertTrue(CommonUtil.compare(10L, 10.25d, false, null, false),
+                "Long(10) 与 Double(10.25) 必须报差");
     }
 
     @Test
-    @DisplayName("DI-04-03 超高精度 DECIMAL(38,10) 超 17 位有效数字末位差 1 必须检出")
+    @DisplayName("DI-04-03 超高精度 DECIMAL(38,10) 与 Decimal128 末位差 1 必须检出")
     void shouldPreserveFullBigDecimalPrecisionBeyondDoubleRange() throws CompareException {
         BigDecimal a = new BigDecimal("123456789012345678.01");
         BigDecimal b = new BigDecimal("123456789012345678.02");
         assertFalse(CommonUtil.compare(a, new BigDecimal("123456789012345678.0100"), false, null, false));
-        boolean diff = CommonUtil.compare(a, b, false, null, false);
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "大 BigDecimal 转 double 丢尾漏报 0.01 差异",
-                "严禁转 double",
-                () -> assertTrue(diff, "超高精度 BigDecimal 末位差 0.01 严禁转 double 抹平"));
+        assertTrue(CommonUtil.compare(a, b, false, null, false),
+                "超高精度 BigDecimal 末位差 0.01 严禁转 double 抹平");
+        Decimal128 d1 = new Decimal128(new BigDecimal("12345678901234567890.12345678"));
+        Decimal128 d2 = new Decimal128(new BigDecimal("12345678901234567890.12345679"));
+        assertTrue(CommonUtil.compare(new BigDecimal("12345678901234567890.12345678"), d2, false, null, false));
+        assertFalse(CommonUtil.compare(new BigDecimal("12345678901234567890.12345678"), d1, false, null, false));
     }
 
     @Test
-    @DisplayName("DI-04-06 浮点 NaN 与正负无穷边界不崩溃且符号区分")
+    @DisplayName("DI-04-06 浮点/Decimal128 NaN 与正负无穷边界不崩溃且符号区分")
     void shouldHandleSpecialFloatValuesSafely() throws CompareException {
-        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "±Infinity 进入 new BigDecimal(double.toString()) 抛出 CompareException(NumberFormatException)",
-                CompareException.class,
-                () -> assertTrue(CommonUtil.compare(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, false, null, false)));
-        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "Double.NaN 进入 new BigDecimal(\"NaN\") 抛出 CompareException(NumberFormatException)",
-                CompareException.class,
-                () -> assertTrue(CommonUtil.compare(Double.NaN, 0.0d, false, null, false)));
+        assertTrue(CommonUtil.compare(Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, false, null, false));
+        assertFalse(CommonUtil.compare(Double.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, false, null, false));
+        assertFalse(CommonUtil.compare(Double.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, false, null, false));
+        assertTrue(CommonUtil.compare(Double.NaN, 0.0d, false, null, false));
+        assertFalse(CommonUtil.compare(Double.NaN, Float.NaN, false, null, false));
+        assertFalse(CommonUtil.compare(Double.NaN, Decimal128.NaN, false, null, false));
+        assertFalse(CommonUtil.compare(Double.POSITIVE_INFINITY, Decimal128.POSITIVE_INFINITY, false, null, false));
+        assertFalse(CommonUtil.compare(Double.NEGATIVE_INFINITY, Decimal128.NEGATIVE_INFINITY, false, null, false));
+        assertTrue(CommonUtil.compare(Decimal128.POSITIVE_INFINITY, Decimal128.NEGATIVE_INFINITY, false, null, false));
+        assertTrue(CommonUtil.compare(Float.POSITIVE_INFINITY, 1.0f, false, null, false));
     }
 
     @Test
-    @DisplayName("DI-04-10/11 顶层与嵌套 Map/List 空串 vs NULL 均遵循 treatEmptyStringAsNull 开关")
+    @DisplayName("DI-04-10/11 顶层与嵌套 Map/List/数组/MysqlJson 空串 vs NULL 均遵循 treatEmptyStringAsNull 开关")
     void shouldPropagateTreatEmptyStringAsNullIntoNestedMapsAndLists() throws CompareException {
         assertFalse(CommonUtil.compare("", null, false, null, true));
         assertTrue(CommonUtil.compare("", null, false, null, false));
@@ -147,11 +102,21 @@ class InspectHeterogeneousCompareTest {
 
         assertTrue(CommonUtil.compare(srcMap, tgtMap, false, null, false),
                 "treatEmptyStringAsNull=false 时嵌套 Map/List 内的空串与 null 必须报差");
-        boolean nestedDiff = CommonUtil.compare(srcMap, tgtMap, false, null, true);
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "treatEmptyStringAsNull=true 未递归透传嵌套 Map/List",
-                "嵌套 Map/List",
-                () -> assertFalse(nestedDiff, "treatEmptyStringAsNull=true 时嵌套 Map/List 内的空串与 null 应判一致"));
+        assertFalse(CommonUtil.compare(srcMap, tgtMap, false, null, true),
+                "treatEmptyStringAsNull=true 时嵌套 Map/List 内的空串与 null 应判一致");
+        assertFalse(CommonUtil.compare(new Object[]{"a", ""}, new Object[]{"a", null}, false, null, true));
+        assertTrue(CommonUtil.compare(new Object[]{"a", ""}, new Object[]{"a", null}, false, null, false));
+        assertFalse(CommonUtil.compare(new Object[]{"a", ""}, Arrays.asList("a", null), false, null, true));
+        assertFalse(CommonUtil.compare(Arrays.asList("a", ""), new Object[]{"a", null}, false, null, true));
+
+        MysqlJson jsonWithEmpty = new MysqlJson("{\"note\":\"\"}");
+        Map<String, Object> mapWithNull = new LinkedHashMap<>();
+        mapWithNull.put("note", null);
+        assertFalse(CommonUtil.compare(jsonWithEmpty, mapWithNull, false, null, true));
+        assertTrue(CommonUtil.compare(jsonWithEmpty, mapWithNull, false, null, false));
+        assertFalse(CommonUtil.compare(mapWithNull, jsonWithEmpty, false, null, true));
+        assertFalse(CommonUtil.compare(new MysqlJson("[\"a\",\"\"]"), Arrays.asList("a", null), false, null, true));
+        assertFalse(CommonUtil.compare(new MysqlJson("[\"a\",\"\"]"), new Object[]{"a", null}, false, null, true));
     }
 
     @Test
@@ -185,15 +150,13 @@ class InspectHeterogeneousCompareTest {
         byte[] a = new byte[]{(byte) 0x80, (byte) 0xFF};
         byte[] b = new byte[]{(byte) 0x81, (byte) 0xFE};
         assertFalse(CommonUtil.compare(a, new byte[]{(byte) 0x80, (byte) 0xFF}, false, null, false));
-        boolean binDiff = CommonUtil.compare(a, b, false, null, false);
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "非 UTF-8 byte[] 转 String 碰撞误判一致",
-                "严禁转 String",
-                () -> assertTrue(binDiff, "不同非法 UTF-8 字节序列必须报差，严禁转 String 全变 U+FFFD 碰撞"));
+        assertTrue(CommonUtil.compare(a, b, false, null, false),
+                "不同非法 UTF-8 字节序列必须报差，严禁转 String 全变 U+FFFD 碰撞");
+        assertTrue(CommonUtil.compare(a, new byte[]{(byte) 0x80}, false, null, false));
     }
 
     @Test
-    @DisplayName("DI-04-29/33/36 JSON 键序免疫、数组顺序敏感与不兼容类型报差不崩")
+    @DisplayName("DI-04-29/33/36/37/38 JSON 键序免疫、等长 null 键名区分、原生数组与跨偏移时间")
     void shouldCompareNestedJsonOrderInsensitiveArraysOrderSensitiveAndIncompatibleTypes() throws CompareException {
         Map<String, Object> m1 = new LinkedHashMap<>();
         m1.put("a", 1);
@@ -203,35 +166,61 @@ class InspectHeterogeneousCompareTest {
         m2.put("a", 1);
         assertFalse(CommonUtil.compare(m1, m2, false, null, false));
 
+        Map<String, Object> nullA = new LinkedHashMap<>();
+        nullA.put("a", null);
+        Map<String, Object> nullB = new LinkedHashMap<>();
+        nullB.put("b", null);
+        assertTrue(CommonUtil.compare(nullA, nullB, false, null, false));
+
+        assertFalse(CommonUtil.compare(new int[]{1, 2, 3}, new int[]{1, 2, 3}, false, null, false));
+        assertTrue(CommonUtil.compare(new int[]{1, 2, 3}, new int[]{1, 2, 4}, false, null, false));
+        assertTrue(CommonUtil.compare(new int[]{1, 2}, new int[]{1, 2, 3}, false, null, false));
+        assertTrue(CommonUtil.compare(List.of(1, 2), new int[]{1, 2, 3}, false, null, false));
+        assertTrue(CommonUtil.compare(new int[]{1, 2}, 123, false, null, false));
         assertTrue(CommonUtil.compare(List.of(1, 2), List.of(2, 1), false, null, false));
         assertTrue(CommonUtil.compare(List.of(), null, false, null, false));
         assertTrue(CommonUtil.compare(m1, 123, false, null, false));
+        assertTrue(CommonUtil.compare("ABC", "ABC ", false, null, false));
+
+        OffsetDateTime odtBj = OffsetDateTime.of(LocalDateTime.of(2026, 6, 15, 8, 30, 0, 123_456_000), ZoneOffset.ofHours(8));
+        OffsetDateTime odtUtc = OffsetDateTime.of(LocalDateTime.of(2026, 6, 15, 0, 30, 0, 123_456_000), ZoneOffset.UTC);
+        ZonedDateTime zdtUtc = odtUtc.atZoneSameInstant(ZoneOffset.UTC);
+        assertFalse(CommonUtil.compare(odtBj, odtUtc, false, null, false));
+        assertFalse(CommonUtil.compare(odtBj, zdtUtc, false, null, false));
+        assertFalse(CommonUtil.compare(odtBj, odtUtc.withNano(123_000_000), true, "HALF_UP", false));
+        assertFalse(CommonUtil.compare(odtBj, zdtUtc.withNano(123_000_000), true, "HALF_UP", false));
+        assertFalse(CommonUtil.compare(new DateTime(odtUtc.toInstant()), zdtUtc, true, "HALF_UP", false));
     }
 
     @Test
-    @DisplayName("DI-03-07/09/10/11/23 复合排序键 compareObjects 覆盖 NULL、非数字混型、大整数、负数与非 UTF-8 字节键")
+    @DisplayName("DI-03-04/07/09/10/11/23 复合排序键 compareObjects 全矩阵安全比较")
     void shouldCompareSortKeysSafelyAcrossHeterogeneousTypes() {
         assertTrue(CommonUtil.compareObjects(new Object[]{1, null}, new Object[]{1, "a"}, false, null) < 0);
         assertEquals(0, CommonUtil.compareObjects(new Object[]{null, null}, new Object[]{null, null}, false, null));
         assertTrue(CommonUtil.compareObjects(new Object[]{-100}, new Object[]{-2}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{10L}, new Object[]{new BigDecimal("10.5")}, false, null) < 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{10L}, new Object[]{new BigDecimal("10.00")}, false, null));
         assertTrue(CommonUtil.compareObjects(
                 new Object[]{new BigDecimal("123456789012345678901234567890")},
                 new Object[]{new BigDecimal("123456789012345678901234567891")}, false, null) < 0);
-        // 源为数值、目标含字母字符串时不抛 NumberFormatException
-        expectKnownDefectException("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "compareObjects 数值与非数字字符串混型抛 NumberFormatException",
-                NumberFormatException.class,
-                () -> {
-                    int mixed = CommonUtil.compareObjects(new Object[]{100}, new Object[]{"A1"}, false, null);
-                    assertTrue(mixed != 0);
-                });
-        // 二进制非 UTF-8 字节主键按无符号字节序比较不碰撞
+        assertTrue(CommonUtil.compareObjects(new Object[]{100}, new Object[]{"A1"}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{"A1"}, new Object[]{100}, false, null) > 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{100}, new Object[]{"100"}, false, null));
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{"100"}, new Object[]{100}, false, null));
+        assertTrue(CommonUtil.compareObjects(new Object[]{Double.NEGATIVE_INFINITY}, new Object[]{0}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{0}, new Object[]{Double.POSITIVE_INFINITY}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{Double.POSITIVE_INFINITY}, new Object[]{Double.NaN}, false, null) < 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{Decimal128.NaN}, new Object[]{Double.NaN}, false, null));
+        assertTrue(CommonUtil.compareObjects(new Object[]{"a"}, new Object[]{"a "}, false, null) < 0);
+        assertTrue(CommonUtil.compareObjects(new Object[]{"a "}, new Object[]{"a"}, false, null) > 0);
         byte[] k1 = new byte[]{(byte) 0x80, (byte) 0xFF};
         byte[] k2 = new byte[]{(byte) 0x81, (byte) 0xFE};
-        int binCmp = CommonUtil.compareObjects(new Object[]{k1}, new Object[]{k2}, false, null);
-        expectKnownDefectAssertion("tapdata/tapdata-baseit#151/ENG-DEF-01",
-                "compareObjects 非 UTF-8 byte[] 主键碰撞误判相等",
-                "无符号字节序",
-                () -> assertTrue(binCmp < 0, "不同非 UTF-8 字节主键必须按无符号字节序区分，实际=" + binCmp));
+        assertTrue(CommonUtil.compareObjects(new Object[]{k1}, new Object[]{k2}, false, null) < 0);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{k1}, new Object[]{(byte[]) k1.clone()}, false, null));
+        assertTrue(CommonUtil.compareObjects(new Object[]{new byte[]{0x7F}}, new Object[]{new byte[]{(byte) 0x80}}, false, null) < 0);
+        OffsetDateTime odtBj = OffsetDateTime.of(LocalDateTime.of(2026, 6, 15, 8, 30, 0, 123_456_000), ZoneOffset.ofHours(8));
+        OffsetDateTime odtUtcRounded = odtBj.withOffsetSameInstant(ZoneOffset.UTC).withNano(123_000_000);
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{odtBj}, new Object[]{odtUtcRounded.atZoneSameInstant(ZoneOffset.UTC)}, true, "HALF_UP"));
+        assertEquals(0, CommonUtil.compareObjects(new Object[]{odtUtcRounded.atZoneSameInstant(ZoneOffset.UTC)}, new Object[]{odtBj}, true, "HALF_UP"));
     }
 }
