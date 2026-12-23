@@ -156,7 +156,9 @@ public class TaskNodePdkConnector implements IPdkConnector {
 
         activeInvokers.add(invoker);
         if (stopped) {
+            activeInvokers.remove(invoker);
             invoker.cancelRetry();
+            throw new FindOneByKeysException(new IllegalStateException("PDK connector is stopped"), tableName, keys);
         }
         try {
             PDKInvocationMonitor.invoke(connectorNode, PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER, invoker);

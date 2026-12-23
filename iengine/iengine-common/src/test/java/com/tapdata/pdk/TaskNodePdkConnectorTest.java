@@ -509,21 +509,72 @@ class TaskNodePdkConnectorTest {
         }
 
         @Test
-        void shouldZeroRetryBudgetWhenInvokerAddedWhileStopping() throws Exception {
+        void shouldZeroRetryBudgetWhenInvokerCancelledDuringInvoke() throws Exception {
             ConnectorNode connectorNode = mock(ConnectorNode.class);
             TaskRetryConfig retryConfig = TaskRetryConfig.create().retryIntervalSecond(5L).maxRetryTimeSecond(1200L);
             Set<PDKMethodInvoker> activeInvokers = java.util.concurrent.ConcurrentHashMap.newKeySet();
-            PDKMethodInvoker invoker = PDKMethodInvoker.create()
-                .retryPeriodSeconds(retryConfig.getRetryIntervalSecond())
-                .maxRetryTimeMinute(retryConfig.getMaxRetryTime(java.util.concurrent.TimeUnit.MINUTES));
-            activeInvokers.add(invoker);
-            invoker.cancelRetry();
+            AtomicReference<PDKMethodInvoker> capturedInvoker = new AtomicReference<>();
 
-            PDKInvocationMonitor.invokerRetrySetter(invoker);
-            assertEquals(0L, invoker.getRetryTimes());
-            assertEquals(0L, invoker.getMaxRetryTimeMinute());
-            assertTrue(activeInvokers.contains(invoker));
-            assertNotNull(connectorNode);
+            try (
+                TaskNodePdkConnector pdkConnector = mock(TaskNodePdkConnector.class);
+                MockedStatic<PDKInvocationMonitor> monitorMock = mockStatic(PDKInvocationMonitor.class)
+            ) {
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "connectorNode", connectorNode);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "taskRetryConfig", retryConfig);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "activeInvokers", activeInvokers);
+                doCallRealMethod().when(pdkConnector).cancelPending();
+                doCallRealMethod().when(pdkConnector).findOneByKeys(anyString(), any(), anyList());
+
+                monitorMock.when(() -> PDKInvocationMonitor.invoke(
+                    eq(connectorNode), eq(PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER), any(PDKMethodInvoker.class)
+                )).thenAnswer(inv -> {
+                    PDKMethodInvoker invoker = inv.getArgument(2);
+                    capturedInvoker.set(invoker);
+                    pdkConnector.cancelPending();
+                    PDKInvocationMonitor.invokerRetrySetter(invoker);
+                    return null;
+                });
+                monitorMock.when(() -> PDKInvocationMonitor.invokerRetrySetter(any(PDKMethodInvoker.class)))
+                    .thenCallRealMethod();
+
+                assertNull(pdkConnector.findOneByKeys("t", new LinkedHashMap<>(), List.of("id")));
+
+                assertNotNull(capturedInvoker.get());
+                assertEquals(0L, capturedInvoker.get().getRetryTimes());
+                assertEquals(0L, capturedInvoker.get().getMaxRetryTimeMinute());
+                assertTrue(activeInvokers.isEmpty());
+                monitorMock.verify(() -> PDKInvocationMonitor.stop(connectorNode));
+            }
+        }
+
+        @Test
+        void shouldFailFastWithoutInvokeWhenStoppedWhileBuildingInvoker() throws Exception {
+            ConnectorNode connectorNode = mock(ConnectorNode.class);
+            TaskRetryConfig retryConfig = mock(TaskRetryConfig.class);
+            Set<PDKMethodInvoker> activeInvokers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+            try (
+                TaskNodePdkConnector pdkConnector = mock(TaskNodePdkConnector.class);
+                MockedStatic<PDKInvocationMonitor> monitorMock = mockStatic(PDKInvocationMonitor.class)
+            ) {
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "connectorNode", connectorNode);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "taskRetryConfig", retryConfig);
+                UnitTestUtils.injectField(TaskNodePdkConnector.class, pdkConnector, "activeInvokers", activeInvokers);
+                doCallRealMethod().when(pdkConnector).cancelPending();
+                doCallRealMethod().when(pdkConnector).findOneByKeys(anyString(), any(), anyList());
+
+                when(retryConfig.getRetryIntervalSecond()).thenReturn(5L);
+                when(retryConfig.getMaxRetryTime(java.util.concurrent.TimeUnit.MINUTES)).thenAnswer(inv -> {
+                    pdkConnector.cancelPending();
+                    return 20L;
+                });
+
+                FindOneByKeysException thrown = assertThrows(FindOneByKeysException.class,
+                    () -> pdkConnector.findOneByKeys("t", new LinkedHashMap<>(), List.of("id")));
+                assertInstanceOf(IllegalStateException.class, thrown.getCause());
+                assertTrue(activeInvokers.isEmpty());
+                monitorMock.verify(() -> PDKInvocationMonitor.invoke(eq(connectorNode), eq(PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER), any(PDKMethodInvoker.class)), never());
+            }
         }
     }
 }
