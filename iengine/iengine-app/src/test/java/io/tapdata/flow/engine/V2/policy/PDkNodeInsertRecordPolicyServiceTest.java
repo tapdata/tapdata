@@ -13,6 +13,8 @@ import io.tapdata.observable.logging.ObsLoggerFactory;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.ConnectionOptions;
 import io.tapdata.pdk.apis.entity.ConnectorCapabilities;
+import io.tapdata.pdk.apis.entity.merge.MergeInfo;
+import io.tapdata.pdk.apis.entity.merge.MergeTableProperties;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -24,6 +26,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,5 +206,44 @@ class PDkNodeInsertRecordPolicyServiceTest {
 				}
 		));
 		assertSame(error, exception);
+	}
+
+	private TapRecordEvent arrayInsert(boolean nested) {
+		MergeTableProperties property = new MergeTableProperties();
+		property.setIsArray(nested);
+		property.setMergeType(MergeTableProperties.MergeType.updateIntoArray);
+		MergeInfo info = new MergeInfo();
+		info.setCurrentProperty(property);
+		TapRecordEvent event = TapInsertRecordEvent.create().after(new Document("id", 2));
+		event.addInfo(MergeInfo.EVENT_INFO_KEY, info);
+		return event;
+	}
+
+	private void assertWritePolicy(DmlPolicyEnum expected, TapRecordEvent... events) throws Throwable {
+		AtomicInteger calls = new AtomicInteger();
+		policyService.writeRecordWithPolicyControl("test", Arrays.asList(events), batch -> {
+			calls.incrementAndGet();
+			assertEquals(expected.name(), connectorCapabilities.getCapabilityAlternative(ConnectionOptions.DML_INSERT_POLICY));
+			return null;
+		});
+		assertEquals(1, calls.get());
+	}
+
+	@Test
+	void preservesArrayPolicyWithoutDisablingOrdinaryInsertOptimization() throws Throwable {
+		TapRecordEvent plain = TapInsertRecordEvent.create().after(new Document("id", 1));
+		assertWritePolicy(DmlPolicyEnum.just_insert, plain);
+		assertWritePolicy(DmlPolicyEnum.update_on_exists, plain, arrayInsert(false));
+		assertWritePolicy(DmlPolicyEnum.update_on_exists, arrayInsert(false));
+		assertWritePolicy(DmlPolicyEnum.just_insert, plain);
+		assertWritePolicy(DmlPolicyEnum.just_insert, arrayInsert(true));
+	}
+
+	@Test
+	void respectsExplicitInsertOnlyForArrays() throws Throwable {
+		node.getDmlPolicy().setInsertPolicy(DmlPolicyEnum.just_insert);
+		policyService = new PDkNodeInsertRecordPolicyService(taskDto, node, associateId);
+		connectorCapabilities.alternative(ConnectionOptions.DML_INSERT_POLICY, DmlPolicyEnum.just_insert.name());
+		assertWritePolicy(DmlPolicyEnum.just_insert, arrayInsert(false));
 	}
 }
