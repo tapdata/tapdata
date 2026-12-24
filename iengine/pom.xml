@@ -65,6 +65,8 @@
         <!-- Testing -->
         <version.junit>4.12</version.junit>
         <version.fest>1.4</version.fest>
+        <surefireArgLine></surefireArgLine>
+        <failsafeArgLine></failsafeArgLine>
 
         <!-- Maven Plugins -->
         <version.resources.plugin>2.7</version.resources.plugin>
@@ -1045,7 +1047,7 @@
                             --add-opens=java.management/sun.management=ALL-UNNAMED
                             --add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED
                             --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED
-                            ${surefireArgLine}
+                            @{surefireArgLine}
                         </argLine>
                     </configuration>
                 </plugin>
@@ -1062,6 +1064,7 @@
                             </goals>
                             <configuration>
                                 <propertyName>surefireArgLine</propertyName>
+                                <destFile>${project.build.directory}/jacoco.exec</destFile>
                             </configuration>
                         </execution>
                         <!--second execution : for creating code coverage reports-->
@@ -1072,6 +1075,47 @@
                                 <goal>report</goal>
                             </goals>
                             <configuration>
+                                <formats>XML</formats>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>prepare-agent-integration</id>
+                            <phase>pre-integration-test</phase>
+                            <goals>
+                                <goal>prepare-agent-integration</goal>
+                            </goals>
+                            <configuration>
+                                <propertyName>failsafeArgLine</propertyName>
+                                <destFile>${project.build.directory}/jacoco-it.exec</destFile>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>merge-results</id>
+                            <phase>post-integration-test</phase>
+                            <goals>
+                                <goal>merge</goal>
+                            </goals>
+                            <configuration>
+                                <fileSets>
+                                    <fileSet>
+                                        <directory>${project.build.directory}</directory>
+                                        <includes>
+                                            <include>jacoco.exec</include>
+                                            <include>jacoco-it.exec</include>
+                                        </includes>
+                                    </fileSet>
+                                </fileSets>
+                                <destFile>${project.build.directory}/jacoco-merged.exec</destFile>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>report-merged</id>
+                            <phase>verify</phase>
+                            <goals>
+                                <goal>report</goal>
+                            </goals>
+                            <configuration>
+                                <dataFile>${project.build.directory}/jacoco-merged.exec</dataFile>
                                 <formats>XML</formats>
                             </configuration>
                         </execution>

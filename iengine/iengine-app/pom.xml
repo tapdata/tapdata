@@ -586,6 +586,7 @@
                         --add-opens=java.management/sun.management=ALL-UNNAMED
                         --add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED
                         --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED
+                        @{failsafeArgLine}
                     </argLine>
                     <!-- 引擎 IT：mock TM 交互，引擎以 DAAS 形态运行（isCloud=false）；集合读写仍全走 MockTM REST 代理，
                          任务状态存储（PdkStateMap external storage）用嵌入式 RocksDB（落 TAPDATA_WORK_DIR），不再硬性依赖 MongoDB；

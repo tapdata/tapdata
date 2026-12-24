@@ -18,6 +18,7 @@
 		<tm.skipITs>${skipITs}</tm.skipITs>
 		<!-- 默认留空，确保单独执行 failsafe:integration-test（未触发 jacoco:prepare-agent）时不传字面量 ${surefireArgLine} -->
 		<surefireArgLine></surefireArgLine>
+		<failsafeArgLine></failsafeArgLine>
 		<tm.it.groups></tm.it.groups>
 		<tm.it.excludedGroups></tm.it.excludedGroups>
 		<dbforge.sdk.version>0.6.13-SNAPSHOT</dbforge.sdk.version>
@@ -822,7 +823,7 @@
 				<version>3.0.0</version>
 				<configuration>
 					<skipITs>${tm.skipITs}</skipITs>
-					<argLine>${tm.test.jvmArgs} ${surefireArgLine}</argLine>
+					<argLine>${tm.test.jvmArgs} @{failsafeArgLine}</argLine>
 					<groups>${tm.it.groups}</groups>
 					<excludedGroups>${tm.it.excludedGroups}</excludedGroups>
 					<environmentVariables>

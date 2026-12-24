@@ -109,8 +109,11 @@ jobs:
           IENGINE_CHANGED=false
           while IFS= read -r f; do
             [[ -n "$f" ]] || continue
-            # [[ == ]] 的 * 可匹配斜杠：iengine/ 任意深度文件 + 根聚合 pom.xml 均视为 iengine 变更
-            if [[ "$f" == iengine/* ]] || [[ "$f" == pom.xml ]]; then
+            # [[ == ]] 的 * 可匹配斜杠：iengine/ 任意深度文件、根聚合 pom.xml 与 IT 分类/门禁变更均触发引擎 IT
+            if [[ "$f" == iengine/* ]] || [[ "$f" == pom.xml ]] \
+              || [[ "$f" == .github/workflows/engine-it.yml ]] \
+              || [[ "$f" == .github/scripts/verify-it-reports.py ]] \
+              || [[ "$f" == .github/it-classification.json ]]; then
               IENGINE_CHANGED=true
             fi
           done <<< "${CHANGED_FILES}"
@@ -287,15 +290,30 @@ jobs:
             -DskipITs=true -DskipTests -Dmaven.javadoc.skip=true -q \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
-      # 仅 iengine-app 执行 failsafe 集成测试（workflow 级 env 的 IT_* 变量已自动注入）
+      # 走完整 -Pit verify 生命周期执行 iengine-app Failsafe IT，同步触发 JaCoCo 采集与合并报告
       - name: Run engine integration tests
         shell: bash
         run: |
-          cd iengine/iengine-app
-          mvn -B test-compile failsafe:integration-test failsafe:verify -DskipITs=false \
+          mvn -B -Pit -pl iengine/iengine-app verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
-      # 报告打包上传（失败也上传），artifact 名称关联仓库 owner 与 commit SHA
+      # 分类完整性、pr-required 零跳过/零漏跑、XFAIL 透视与 JaCoCo 覆盖率汇总
+      - name: Verify Engine IT classification & reports
+        shell: bash
+        run: |
+          python3 .github/scripts/verify-it-reports.py check-classification --root .
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports iengine/iengine-app/target/failsafe-reports \
+            --module iengine/iengine-app \
+            --policies pr-required \
+            --edition oss \
+            --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+      # 报告与 JaCoCo XML 打包上传（失败也上传），artifact 名称关联仓库 owner 与 commit SHA
       - name: Upload failsafe reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -304,6 +322,7 @@ jobs:
           path: |
             iengine/iengine-app/target/failsafe-reports/**
             iengine/iengine-app/target/surefire-reports/**
+            iengine/iengine-app/target/site/jacoco/jacoco.xml
           if-no-files-found: ignore
 
       - name: Summarize results

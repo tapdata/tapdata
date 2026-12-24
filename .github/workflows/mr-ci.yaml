@@ -255,6 +255,19 @@ jobs:
           cd tapdata
           find ./ -name jacoco | grep iengine
           find ./ -name jacoco | grep manager
+      - name: Verify TM IT classification & reports
+        run: |
+          cd tapdata
+          python3 .github/scripts/verify-it-reports.py check-classification --root .
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports manager/tm/target/failsafe-reports \
+            --module manager/tm \
+            --policies pr-required \
+            --edition oss \
+            --jacoco-xml manager/tm/target/site/jacoco/jacoco.xml \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
       - name: Install Dependens
         run: |
           apt install -y jq
@@ -271,7 +284,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tm-failsafe-reports-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: tapdata/manager/tm/target/failsafe-reports/
+          path: |
+            tapdata/manager/tm/target/failsafe-reports/
+            tapdata/manager/tm/target/site/jacoco/jacoco.xml
           if-no-files-found: warn
       - name: Send SonarQube Quality Gate to Pr Comment
         if: ${{ always() && steps.sonar.outcome == 'failure' }}
