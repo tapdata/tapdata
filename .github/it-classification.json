@@ -94,6 +94,21 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.CustomSqlFilterPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.StreamReadModesAndProxyFakePdkIT",
       "layer": "engine-l1-lite",
       "policy": "pr-required",
@@ -136,6 +151,21 @@
       ],
       "requires_mongo": false,
       "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlFilterPoliciesPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
     },
     {
       "module": "iengine/iengine-app",

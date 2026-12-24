@@ -68,7 +68,7 @@ public final class EngineFeatureHarness implements AutoCloseable {
 
     /** 启动使用默认 RocksDB 外存的轻量引擎专项底座。 */
     public static EngineFeatureHarness open() throws Exception {
-        DbForgeTestGate.requireOrSkip(DbForgeProvisioner.enabled(), "DBForge",
+        DbForgeTestGate.requireOrSkip(DbForgeTestGate.isDbForgeConfigured(), "DBForge",
                 "请在 ~/.tapdata/it.env 或环境变量中配置 DBF_IT_ENDPOINT 与 DBF_IT_ADMIN_KEY。");
         EngineRuntime.EngineRuntimeConfig cfg = new EngineRuntime.EngineRuntimeConfig();
         cfg.connectorJarDir = resolveConnectorDir();
@@ -79,7 +79,7 @@ public final class EngineFeatureHarness implements AutoCloseable {
 
     /** 启动使用真实 DBForge 副本集 MongoDB 外存的引擎底座（支持同外存重启、共享挖掘与共享缓存测试）。 */
     public static EngineFeatureHarness openWithMongoExternalStorage() throws Exception {
-        DbForgeTestGate.requireOrSkip(DbForgeProvisioner.enabled(), "DBForge",
+        DbForgeTestGate.requireOrSkip(DbForgeTestGate.isDbForgeConfigured(), "DBForge",
                 "请在 ~/.tapdata/it.env 或环境变量中配置 DBF_IT_ENDPOINT 与 DBF_IT_ADMIN_KEY。");
         DbForgeLeasePool.LeaseEndpoint extMongo = DbForgeProvisioner.acquireSlot("ext_mongo", DbType.MONGODB);
         String mongoUri = TaskFixture.mongoUri(
