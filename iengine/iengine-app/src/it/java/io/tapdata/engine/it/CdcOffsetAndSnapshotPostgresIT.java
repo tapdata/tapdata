@@ -154,10 +154,14 @@ class CdcOffsetAndSnapshotPostgresIT {
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                             List.of(TaskFixture.TableModelSpec.table(noTsTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
             String noTsTaskId = harness.runtime().submitTask(noTsTask);
-            harness.awaitTaskError(noTsTaskId, 60);
-            String errText = String.valueOf(harness.awaitErrorEvents(noTsTaskId, Duration.ofSeconds(15)));
-            assertTrue(errText.contains("start point offset is null"),
-                    "红线 #10：缺 timestampToStreamOffset 纯增量必须显式报错快败，实际=" + errText);
+            try {
+                harness.awaitTaskError(noTsTaskId, 60);
+                String errText = String.valueOf(harness.awaitErrorEvents(noTsTaskId, Duration.ofSeconds(15)));
+                assertTrue(errText.contains("start point offset is null"),
+                        "红线 #10：缺 timestampToStreamOffset 纯增量必须显式报错快败，实际=" + errText);
+            } finally {
+                harness.stopIfRunning(noTsTaskId);
+            }
         } finally {
             restoreProp(FakePdkConnector.DISABLED_CAPS_PROP, prevDisabled);
         }
@@ -307,89 +311,104 @@ class CdcOffsetAndSnapshotPostgresIT {
     @Test
     @DisplayName("ENG-03.2-14 PG 共享挖掘不可用时 enforceShareCdc=false 自动降级普通 CDC vs true 强制报 13001")
     void eng03_2_14_pgShareCdcUnavailableFallbackNormalVsEnforceFail() throws Exception {
+        String settingId = "setting-global_share_cdc_enable";
+        Map<String, Object> prevSetting = harness.tm().findById("Settings", settingId);
         harness.tm().upsert("Settings", new LinkedHashMap<>(Map.of(
-                "_id", "setting-global_share_cdc_enable",
+                "_id", settingId,
                 "key", "global_share_cdc_enable",
                 "value", "true",
                 "default_value", "true"
         )));
-        // 1. enforceShareCdc=false：ensureShareCdcTablesReady 抛 ENSURE_TABLES_FAILED -> ShareCdcUnsupportedException(continueWithNormalCdc=true) -> 自动降级 doNormalCDC
-        EngineFeatureHarness.DbPair fallbackPair = newPgPair("off14_fb");
-        String fbTable = fallbackPair.table();
-        fallbackPair.sourceJdbc().execute("CREATE TABLE \"" + fbTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        fallbackPair.sourceJdbc().executeUpdate("INSERT INTO \"" + fbTable + "\" (id, name) VALUES (?, ?)", 1, "fb_init");
-
-        TaskDto fbTask = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng032-14-pg-share-fallback",
-                fallbackPair.sourceSpec().id, fallbackPair.targetSpec().id, List.of(fbTable));
-        TaskDtoBuilder.configureShareCdc(fbTask, true, false);
-
-        harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
-        String fbTaskId = null;
         try {
-            fbTaskId = harness.prepareAndStartCdc(fallbackPair, fbTask, simplePgFields(), "pg-src-" + fbTable);
-            EngineFeatureHarness.awaitRowCount(fallbackPair.targetJdbc(), fbTable, 1L, Duration.ofSeconds(60));
-            // RestTemplateOperator 对 400 重试耗尽后才触发降级普通 CDC 并创建新逻辑复制槽；等待 INFO 级建槽与增量启动日志后再写 CDC 行
-            String finalFbTaskId = fbTaskId;
-            ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300),
-                    () -> countMonitoringLogs(finalFbTaskId, "new logical replication slot created") > 0
-                            && countMonitoringLogs(finalFbTaskId, "Starting incremental sync using database log parser") > 0,
-                    "enforceShareCdc=false 应在共享挖掘不可用时降级普通 CDC 并创建逻辑复制槽");
-            int progressAfterFallback = harness.tm().getSyncProgressHistory(finalFbTaskId).size();
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(250),
-                    () -> harness.tm().getSyncProgressHistory(finalFbTaskId).size() > progressAfterFallback,
-                    "降级普通 CDC 后应产出心跳确认 PG 复制流已就绪");
-            fallbackPair.sourceJdbc().executeUpdate("INSERT INTO \"" + fbTable + "\" (id, name) VALUES (?, ?)", 2, "fb_cdc_normal");
-            EngineFeatureHarness.awaitRowEquals(fallbackPair.targetJdbc(), fbTable, "id", 2,
-                    Map.of("name", "fb_cdc_normal"), Duration.ofSeconds(60));
-            assertTrue(harness.tm().getErrorEvents(fbTaskId).isEmpty(), "降级普通 CDC 后不应产生错误事件");
+            // 1. enforceShareCdc=false：ensureShareCdcTablesReady 抛 ENSURE_TABLES_FAILED -> ShareCdcUnsupportedException(continueWithNormalCdc=true) -> 自动降级 doNormalCDC
+            EngineFeatureHarness.DbPair fallbackPair = newPgPair("off14_fb");
+            String fbTable = fallbackPair.table();
+            fallbackPair.sourceJdbc().execute("CREATE TABLE \"" + fbTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            fallbackPair.sourceJdbc().executeUpdate("INSERT INTO \"" + fbTable + "\" (id, name) VALUES (?, ?)", 1, "fb_init");
+
+            TaskDto fbTask = TaskDtoBuilder.buildMigrateTask(
+                    harness.newObjectIdHex(), "it-eng032-14-pg-share-fallback",
+                    fallbackPair.sourceSpec().id, fallbackPair.targetSpec().id, List.of(fbTable));
+            TaskDtoBuilder.configureShareCdc(fbTask, true, false);
+
+            harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
+            String fbTaskId = null;
+            try {
+                fbTaskId = harness.prepareAndStartCdc(fallbackPair, fbTask, simplePgFields(), "pg-src-" + fbTable);
+                EngineFeatureHarness.awaitRowCount(fallbackPair.targetJdbc(), fbTable, 1L, Duration.ofSeconds(60));
+                // RestTemplateOperator 对 400 重试耗尽后才触发降级普通 CDC 并创建新逻辑复制槽；等待 INFO 级建槽与增量启动日志后再写 CDC 行
+                String finalFbTaskId = fbTaskId;
+                ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300),
+                        () -> countMonitoringLogs(finalFbTaskId, "new logical replication slot created") > 0
+                                && countMonitoringLogs(finalFbTaskId, "Starting incremental sync using database log parser") > 0,
+                        "enforceShareCdc=false 应在共享挖掘不可用时降级普通 CDC 并创建逻辑复制槽");
+                int progressAfterFallback = harness.tm().getSyncProgressHistory(finalFbTaskId).size();
+                ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(250),
+                        () -> harness.tm().getSyncProgressHistory(finalFbTaskId).size() > progressAfterFallback,
+                        "降级普通 CDC 后应产出心跳确认 PG 复制流已就绪");
+                fallbackPair.sourceJdbc().executeUpdate("INSERT INTO \"" + fbTable + "\" (id, name) VALUES (?, ?)", 2, "fb_cdc_normal");
+                EngineFeatureHarness.awaitRowEquals(fallbackPair.targetJdbc(), fbTable, "id", 2,
+                        Map.of("name", "fb_cdc_normal"), Duration.ofSeconds(60));
+                assertTrue(harness.tm().getErrorEvents(fbTaskId).isEmpty(), "降级普通 CDC 后不应产生错误事件");
+            } finally {
+                harness.tm().clearHttpFaults();
+                if (fbTaskId != null) {
+                    stopAndCleanupPg(fbTaskId, fallbackPair, fbTable);
+                } else {
+                    fallbackPair.sourceJdbc().dropTableIfExists(fbTable);
+                    fallbackPair.targetJdbc().dropTableIfExists(fbTable);
+                }
+            }
+
+            // 2. enforceShareCdc=true：禁止降级，直接抛 ShareCdcReaderExCode_13.UNKNOWN_ERROR (13001)
+            EngineFeatureHarness.DbPair enforcePair = newPgPair("off14_enf");
+            String enfTable = enforcePair.table();
+            enforcePair.sourceJdbc().execute("CREATE TABLE \"" + enfTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            enforcePair.sourceJdbc().executeUpdate("INSERT INTO \"" + enfTable + "\" (id, name) VALUES (?, ?)", 1, "enf_init");
+
+            String enfSrcNodeId = "pg-src-" + enfTable;
+            TaskDto enfTask = TaskDtoBuilder.buildMigrateTask(
+                    harness.newObjectIdHex(), "it-eng032-14-pg-share-enforce",
+                    enforcePair.sourceSpec().id, enforcePair.targetSpec().id, List.of(enfTable));
+            TaskDtoBuilder.configureShareCdc(enfTask, true, true);
+            TaskDtoBuilder.findNode(enfTask, TaskDtoBuilder.SOURCE_NODE_ID).setId(enfSrcNodeId);
+            enfTask.getDag().getEdges().forEach(e -> {
+                if (TaskDtoBuilder.SOURCE_NODE_ID.equals(e.getSource())) {
+                    e.setSource(enfSrcNodeId);
+                }
+            });
+            enfTask.setDag(com.tapdata.tm.commons.dag.DAG.build(enfTask.getDag().toDag()));
+
+            harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
+            String enfTaskId = null;
+            try {
+                TaskFixture.prepareCustom(
+                        harness.runtime(), enfTask,
+                        List.of(enforcePair.sourceSpec(), enforcePair.targetSpec()),
+                        Map.of(enfSrcNodeId, List.of(TaskFixture.TableModelSpec.table(enfTable, simplePgFields()))));
+                enfTaskId = harness.runtime().submitTask(enfTask);
+                harness.awaitTaskError(enfTaskId, 90);
+                String errors = String.valueOf(harness.awaitErrorEvents(enfTaskId, Duration.ofSeconds(15)));
+                assertTrue(errors.contains(ShareCdcReaderExCode_13.UNKNOWN_ERROR),
+                        "enforceShareCdc=true 时共享挖掘不可用应精确报 13001，实际=" + errors);
+            } finally {
+                harness.tm().clearHttpFaults();
+                try {
+                    harness.stopIfRunning(enfTaskId);
+                } finally {
+                    enforcePair.sourceJdbc().dropTableIfExists(enfTable);
+                    enforcePair.targetJdbc().dropTableIfExists(enfTable);
+                    enforcePair.sourceJdbc().executeQuietly(
+                            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+                                    + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+                }
+            }
         } finally {
-            harness.tm().clearHttpFaults();
-            if (fbTaskId != null) {
-                stopAndCleanupPg(fbTaskId, fallbackPair, fbTable);
+            if (prevSetting != null) {
+                harness.tm().upsert("Settings", new LinkedHashMap<>(prevSetting));
             } else {
-                fallbackPair.sourceJdbc().dropTableIfExists(fbTable);
-                fallbackPair.targetJdbc().dropTableIfExists(fbTable);
+                harness.tm().deleteById("Settings", settingId);
             }
-        }
-
-        // 2. enforceShareCdc=true：禁止降级，直接抛 ShareCdcReaderExCode_13.UNKNOWN_ERROR (13001)
-        EngineFeatureHarness.DbPair enforcePair = newPgPair("off14_enf");
-        String enfTable = enforcePair.table();
-        enforcePair.sourceJdbc().execute("CREATE TABLE \"" + enfTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        enforcePair.sourceJdbc().executeUpdate("INSERT INTO \"" + enfTable + "\" (id, name) VALUES (?, ?)", 1, "enf_init");
-
-        String enfSrcNodeId = "pg-src-" + enfTable;
-        TaskDto enfTask = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng032-14-pg-share-enforce",
-                enforcePair.sourceSpec().id, enforcePair.targetSpec().id, List.of(enfTable));
-        TaskDtoBuilder.configureShareCdc(enfTask, true, true);
-        TaskDtoBuilder.findNode(enfTask, TaskDtoBuilder.SOURCE_NODE_ID).setId(enfSrcNodeId);
-        enfTask.getDag().getEdges().forEach(e -> {
-            if (TaskDtoBuilder.SOURCE_NODE_ID.equals(e.getSource())) {
-                e.setSource(enfSrcNodeId);
-            }
-        });
-        enfTask.setDag(com.tapdata.tm.commons.dag.DAG.build(enfTask.getDag().toDag()));
-
-        harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
-        try {
-            TaskFixture.prepareCustom(
-                    harness.runtime(), enfTask,
-                    List.of(enforcePair.sourceSpec(), enforcePair.targetSpec()),
-                    Map.of(enfSrcNodeId, List.of(TaskFixture.TableModelSpec.table(enfTable, simplePgFields()))));
-            String enfTaskId = harness.runtime().submitTask(enfTask);
-            harness.awaitTaskError(enfTaskId, 90);
-            String errors = String.valueOf(harness.awaitErrorEvents(enfTaskId, Duration.ofSeconds(15)));
-            assertTrue(errors.contains(ShareCdcReaderExCode_13.UNKNOWN_ERROR),
-                    "enforceShareCdc=true 时共享挖掘不可用应精确报 13001，实际=" + errors);
-        } finally {
-            harness.tm().clearHttpFaults();
-            enforcePair.sourceJdbc().dropTableIfExists(enfTable);
-            enforcePair.targetJdbc().dropTableIfExists(enfTable);
-            enforcePair.sourceJdbc().executeQuietly(
-                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                            + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
         }
     }
 

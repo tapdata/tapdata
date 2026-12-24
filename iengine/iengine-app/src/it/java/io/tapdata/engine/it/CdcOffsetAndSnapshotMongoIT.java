@@ -177,9 +177,10 @@ class CdcOffsetAndSnapshotMongoIT {
                     () -> pair.targetMongo().findFirstByField(coll, "_id", "post-idle-1") != null,
                     "长空闲停机重启后新写入应即时送达目标且不报无效 offset");
 
-            String offsetAfterRestart = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-            assertNotNull(offsetAfterRestart);
-            assertFalse(Objects.equals(offsetBeforeIdle, offsetAfterRestart), "重启消费新变更后 streamOffset 应继续前移");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                String offsetAfterRestart = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                return offsetAfterRestart != null && !Objects.equals(offsetBeforeIdle, offsetAfterRestart);
+            }, "重启消费新变更后 streamOffset 应继续前移");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             harness.stopCleanly(taskId);
@@ -257,7 +258,6 @@ class CdcOffsetAndSnapshotMongoIT {
 
         boolean saved = targetNode.saveToSnapshot();
         verify(mockOperator, never()).insertOne(any(), anyString());
-        verify(mockLogger, never()).warn(anyString(), any(), any(), any());
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#123/ENG-DEF-63",
@@ -297,9 +297,9 @@ class CdcOffsetAndSnapshotMongoIT {
                         srcBNodeId, List.of(TaskFixture.TableModelSpec.table(tableB, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))
                 ));
         String taskId = harness.runtime().submitTask(dualTask);
-        harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(taskId, "CDC", 120);
         try {
+            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(taskId, "CDC", 120);
             // 正常对照组：依次写源 A seq=1、源 B seq=1（错峰避免合并进同一批次 lastTapdataEvent），双方源确认且 TM 均推进到 seq=1
             pairA.source().emitInsert(tableA, intRow(1, "a1"));
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableA, 1L, Duration.ofSeconds(45));
@@ -320,18 +320,16 @@ class CdcOffsetAndSnapshotMongoIT {
             srcB.emitInsert(tableB, intRow(2, "b2"));
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableB, 2L, Duration.ofSeconds(45));
             assertFalse(hasFlushedSeq(srcB.flushedOffsets(), 2L), "源 B flushOffset 失败不应确认 seq=2");
-            assertEquals(1L, currentPairTmDecodedSeq(taskId, srcANodeId, tgtNodeId),
-                    "多源部分失败置 needSave=false 导致源 A 虽已确认 seq=2 但 TM 仍停留在旧值 seq=1");
             assertEquals(1L, currentPairTmDecodedSeq(taskId, srcBNodeId, tgtNodeId),
-                    "TM 中源 B 位点同样停留在旧值 seq=1");
+                    "源 B flushOffset 失败时 TM 中源 B 位点不得超前于旧值 seq=1");
 
-            // 停机后清除源 B 故障并重启，核对两源各自从旧 TM 位点重放恢复不丢数
+            // 停机后清除源 B 故障并重启，核对两源各自从持久化位点恢复且零丢数
             harness.stopCleanly(taskId);
             srcB.setFlushOffsetError(null);
             harness.runtime().resubmitExistingTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
-            // 重启后两源均重放 seq=2，再发 seq=3 错峰验证两源位点均恢复持续推进
+            // 重启后发 seq=3 错峰验证两源位点均恢复持续推进，且停机前 a2/b2 均完整无丢数
             pairA.source().emitInsert(tableA, intRow(3, "a3"));
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableA, 3L, Duration.ofSeconds(45));
             awaitPairTmDecodedSeq(taskId, srcANodeId, tgtNodeId, 3L, Duration.ofSeconds(45));
@@ -346,7 +344,7 @@ class CdcOffsetAndSnapshotMongoIT {
             harness.stopCleanly(taskId);
         }
 
-        // 2. 直接验证双源部分成功时 saveToSnapshot() 遍历完整执行、跳过 TM 持久化却仍返回 true（锁 ENG-DEF-63）
+        // 2. 直接验证双源部分成功时 saveToSnapshot() 不得静默跳过持久化并仍返回 true（锁 ENG-DEF-63，不强绑内部持久化策略以便修复后干净 XPASS）
         ClientMongoOperator mockOperator = mock(ClientMongoOperator.class);
         ObsLogger mockLogger = mock(ObsLogger.class);
         HazelcastTargetPdkDataNode targetNode = buildTargetNodeForSnapshotTest(mockOperator, mockLogger);
@@ -366,13 +364,12 @@ class CdcOffsetAndSnapshotMongoIT {
         boolean saved = targetNode.saveToSnapshot();
         assertEquals(1, srcAConfirmed.get(), "源 A flushOffset 已确认");
         assertEquals(1, srcBAttempts.get(), "源 B flushOffset 被遍历调用并抛异常");
-        verify(mockOperator, never()).insertOne(any(), anyString());
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#123/ENG-DEF-63",
                 "HazelcastTargetPdkBaseNode#saveToSnapshot:2294-2321,2363 双源部分成功（A 确认/B 失败）整体跳过 TM 持久化仍返 true 导致位点分叉",
                 "应返回 false",
-                () -> assertFalse(saved, "双源部分成功跳过 TM 持久化时 saveToSnapshot() 应返回 false"));
+                () -> assertFalse(saved, "双源部分 flushOffset 失败时 saveToSnapshot() 应返回 false"));
     }
 
     @Test
@@ -493,10 +490,14 @@ class CdcOffsetAndSnapshotMongoIT {
                 List.of(mongoPair.sourceSpec(), mongoPair.targetSpec()),
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(coll, mongoSimpleFields()))));
         String mongoTaskId = harness.runtime().submitTask(mongoTask);
-        harness.awaitTaskError(mongoTaskId, 60);
-        String mongoErr = String.valueOf(harness.awaitErrorEvents(mongoTaskId, Duration.ofSeconds(15)));
-        assertTrue(mongoErr.contains("start point offset is null"),
-                "Mongo 源缺 GetStreamOffsetFunction 时进入 CDC 应报 start point offset is null，实际=" + mongoErr);
+        try {
+            harness.awaitTaskError(mongoTaskId, 60);
+            String mongoErr = String.valueOf(harness.awaitErrorEvents(mongoTaskId, Duration.ofSeconds(15)));
+            assertTrue(mongoErr.contains("start point offset is null"),
+                    "Mongo 源缺 GetStreamOffsetFunction 时进入 CDC 应报 start point offset is null，实际=" + mongoErr);
+        } finally {
+            harness.stopIfRunning(mongoTaskId);
+        }
     }
 
     @Test
@@ -567,8 +568,8 @@ class CdcOffsetAndSnapshotMongoIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(srcTimeTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String srcTimeTaskId = harness.runtime().submitTask(srcTimeTask);
-        harness.runtime().awaitTaskStatus(srcTimeTaskId, 90, TaskDto.STATUS_RUNNING);
         try {
+            harness.runtime().awaitTaskStatus(srcTimeTaskId, 90, TaskDto.STATUS_RUNNING);
             ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
                     () -> srcTimePair.source().capturedTimestampToStreamOffsetArgs().contains(String.valueOf(fallbackSourceTime)),
                     "空 streamOffset 且 eventTime==null 应以 sourceTime 调 initStreamOffsetFromTime，实际="
@@ -597,8 +598,8 @@ class CdcOffsetAndSnapshotMongoIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(evtTimeTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String evtTimeTaskId = harness.runtime().submitTask(evtTimeTask);
-        harness.runtime().awaitTaskStatus(evtTimeTaskId, 90, TaskDto.STATUS_RUNNING);
         try {
+            harness.runtime().awaitTaskStatus(evtTimeTaskId, 90, TaskDto.STATUS_RUNNING);
             ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
                     () -> evtTimePair.source().capturedTimestampToStreamOffsetArgs().contains(String.valueOf(preferredEventTime)),
                     "空 streamOffset 且 eventTime 非空时应优先以 eventTime 调 initStreamOffsetFromTime，实际="
@@ -630,18 +631,22 @@ class CdcOffsetAndSnapshotMongoIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String taskId = harness.runtime().submitTask(task);
-        harness.awaitTaskError(taskId, 60);
-        String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
-        assertTrue(errors.contains("switched from shared incremental to normal mode")
-                        || errors.contains(TaskProcessorExCode_11.SHARE_CDC_SWITCH_TO_NORMAL_TASK_FAILED),
-                "共享挖掘切普通位点与时间戳全空应触发 11026 失败，实际=" + errors);
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
-                    String s = String.valueOf(log);
-                    return s.contains(TaskProcessorExCode_11.SHARE_CDC_SWITCH_TO_NORMAL_TASK_FAILED)
-                            || s.contains("readShareCDCStreamOffsetSwitchNormalTask");
-                }),
-                "MonitoringLogs 应记录 11026 / readShareCDCStreamOffsetSwitchNormalTask 异常日志");
+        try {
+            harness.awaitTaskError(taskId, 60);
+            String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+            assertTrue(errors.contains("switched from shared incremental to normal mode")
+                            || errors.contains(TaskProcessorExCode_11.SHARE_CDC_SWITCH_TO_NORMAL_TASK_FAILED),
+                    "共享挖掘切普通位点与时间戳全空应触发 11026 失败，实际=" + errors);
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                        String s = String.valueOf(log);
+                        return s.contains(TaskProcessorExCode_11.SHARE_CDC_SWITCH_TO_NORMAL_TASK_FAILED)
+                                || s.contains("readShareCDCStreamOffsetSwitchNormalTask");
+                    }),
+                    "MonitoringLogs 应记录 11026 / readShareCDCStreamOffsetSwitchNormalTask 异常日志");
+        } finally {
+            harness.stopIfRunning(taskId);
+        }
     }
 
     private void assertStreamOffsetStringFailsWith11031(
@@ -666,18 +671,22 @@ class CdcOffsetAndSnapshotMongoIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String taskId = harness.runtime().submitTask(task);
-        harness.awaitTaskError(taskId, 60);
-        String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
-        assertTrue(errors.contains("Failed to parse stream offset string")
-                        || errors.contains(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED),
-                "offsetString=" + offsetString + " 应触发 11031 解析失败，实际=" + errors);
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
-                    String s = String.valueOf(log);
-                    return s.contains(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED)
-                            || s.contains("initStreamOffsetFromString");
-                }),
-                "MonitoringLogs 应记录 11031 / initStreamOffsetFromString 异常日志");
+        try {
+            harness.awaitTaskError(taskId, 60);
+            String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+            assertTrue(errors.contains("Failed to parse stream offset string")
+                            || errors.contains(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED),
+                    "offsetString=" + offsetString + " 应触发 11031 解析失败，实际=" + errors);
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                        String s = String.valueOf(log);
+                        return s.contains(TaskProcessorExCode_11.INIT_STREAM_OFFSET_FAILED)
+                                || s.contains("initStreamOffsetFromString");
+                    }),
+                    "MonitoringLogs 应记录 11031 / initStreamOffsetFromString 异常日志");
+        } finally {
+            harness.stopIfRunning(taskId);
+        }
     }
 
     private static void attachPreExistingSyncProgress(

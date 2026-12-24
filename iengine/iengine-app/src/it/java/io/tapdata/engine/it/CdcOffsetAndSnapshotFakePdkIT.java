@@ -116,10 +116,14 @@ class CdcOffsetAndSnapshotFakePdkIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(table1, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String taskId1 = harness.runtime().submitTask(task1);
-        harness.awaitTaskError(taskId1, 60);
-        String err1 = String.valueOf(harness.awaitErrorEvents(taskId1, Duration.ofSeconds(15)));
-        assertTrue(err1.contains("Unknown task type: UNIT_TEST") && err1.contains("readStreamOffset"),
-                "未知 SyncProgress.Type 端到端应经 readStreamOffset 快败，实际=" + err1);
+        try {
+            harness.awaitTaskError(taskId1, 60);
+            String err1 = String.valueOf(harness.awaitErrorEvents(taskId1, Duration.ofSeconds(15)));
+            assertTrue(err1.contains("Unknown task type: UNIT_TEST") && err1.contains("readStreamOffset"),
+                    "未知 SyncProgress.Type 端到端应经 readStreamOffset 快败，实际=" + err1);
+        } finally {
+            harness.stopIfRunning(taskId1);
+        }
         // 核验内层 readStreamOffset 精确抛出 11023（HazelcastSourcePdkDataNode#doInit:238 外包为 11001）
         TestableSourceOffsetNode directNode = buildDirectOffsetProbe(task1, unknownSp);
         TapCodeException ex11023 = assertThrows(TapCodeException.class, () -> directNode.invokeReadStreamOffset(task1));
@@ -145,14 +149,18 @@ class CdcOffsetAndSnapshotFakePdkIT {
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                             List.of(TaskFixture.TableModelSpec.table(table2, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
             String taskId2 = harness.runtime().submitTask(task2);
-            harness.awaitTaskError(taskId2, 60);
-            String err2 = String.valueOf(harness.awaitErrorEvents(taskId2, Duration.ofSeconds(15)));
-            assertTrue(err2.contains("start point offset is null"),
-                    "缺 GetStreamOffsetFunction 留空 streamOffsetObj 后进入 CDC 应抛 'start point offset is null'，实际=" + err2);
-            boolean hasWarnInLogs = logs.contains("WARN", "does not support string to stream offset function")
-                    || harness.tm().getMonitoringLogs(taskId2).stream()
-                    .anyMatch(m -> String.valueOf(m.get("message")).contains("does not support string to stream offset function"));
-            assertTrue(hasWarnInLogs, "缺 GetStreamOffsetFunction 应输出 warn 提示");
+            try {
+                harness.awaitTaskError(taskId2, 60);
+                String err2 = String.valueOf(harness.awaitErrorEvents(taskId2, Duration.ofSeconds(15)));
+                assertTrue(err2.contains("start point offset is null"),
+                        "缺 GetStreamOffsetFunction 留空 streamOffsetObj 后进入 CDC 应抛 'start point offset is null'，实际=" + err2);
+                boolean hasWarnInLogs = logs.contains("WARN", "does not support string to stream offset function")
+                        || harness.tm().getMonitoringLogs(taskId2).stream()
+                        .anyMatch(m -> String.valueOf(m.get("message")).contains("does not support string to stream offset function"));
+                assertTrue(hasWarnInLogs, "缺 GetStreamOffsetFunction 应输出 warn 提示");
+            } finally {
+                harness.stopIfRunning(taskId2);
+            }
         } finally {
             restoreProp(FakePdkConnector.DISABLED_CAPS_PROP, prevDisabled);
         }
@@ -178,13 +186,17 @@ class CdcOffsetAndSnapshotFakePdkIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(initTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String initTaskId = harness.runtime().submitTask(initTask);
-        // 先验证全量数据真实送达目标，再验证任务报错终止且不进入 streamRead
-        initPair.target().awaitTargetRowCount(initTable, 2L, Duration.ofSeconds(45));
-        harness.awaitTaskError(initTaskId, 60);
-        String initErr = String.valueOf(harness.awaitErrorEvents(initTaskId, Duration.ofSeconds(15)));
-        assertTrue(initErr.contains("it-ts-offset-init-boom"),
-                "全量完成后应通过 TapdataTaskErrorEvent 上报原始 offsetFromTimeError，实际=" + initErr);
-        assertEquals(0, initPair.source().streamReadInvocations(), "不得伪装进入 CDC streamRead");
+        try {
+            // 先验证全量数据真实送达目标，再验证任务报错终止且不进入 streamRead
+            initPair.target().awaitTargetRowCount(initTable, 2L, Duration.ofSeconds(45));
+            harness.awaitTaskError(initTaskId, 60);
+            String initErr = String.valueOf(harness.awaitErrorEvents(initTaskId, Duration.ofSeconds(15)));
+            assertTrue(initErr.contains("it-ts-offset-init-boom"),
+                    "全量完成后应通过 TapdataTaskErrorEvent 上报原始 offsetFromTimeError，实际=" + initErr);
+            assertEquals(0, initPair.source().streamReadInvocations(), "不得伪装进入 CDC streamRead");
+        } finally {
+            harness.stopIfRunning(initTaskId);
+        }
 
         // 2. 纯增量模式：启动初始化阶段立即抛 NodeException 快败
         EngineFeatureHarness.FakePdkPair cdcPair = harness.fakePdkToFakePdk("off10_pure_cdc");
@@ -201,12 +213,16 @@ class CdcOffsetAndSnapshotFakePdkIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(cdcTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String cdcTaskId = harness.runtime().submitTask(cdcTask);
-        harness.awaitTaskError(cdcTaskId, 60);
-        String cdcErr = String.valueOf(harness.awaitErrorEvents(cdcTaskId, Duration.ofSeconds(15)));
-        assertTrue(cdcErr.contains("Call timestamp to stream offset function failed")
-                        && cdcErr.contains("it-ts-offset-pure-cdc-boom"),
-                "纯增量模式下 timestampToStreamOffset 失败应立即抛 NodeException，实际=" + cdcErr);
-        assertEquals(0, cdcPair.source().streamReadInvocations());
+        try {
+            harness.awaitTaskError(cdcTaskId, 60);
+            String cdcErr = String.valueOf(harness.awaitErrorEvents(cdcTaskId, Duration.ofSeconds(15)));
+            assertTrue(cdcErr.contains("Call timestamp to stream offset function failed")
+                            && cdcErr.contains("it-ts-offset-pure-cdc-boom"),
+                    "纯增量模式下 timestampToStreamOffset 失败应立即抛 NodeException，实际=" + cdcErr);
+            assertEquals(0, cdcPair.source().streamReadInvocations());
+        } finally {
+            harness.stopIfRunning(cdcTaskId);
+        }
     }
 
     @Test
@@ -316,14 +332,18 @@ class CdcOffsetAndSnapshotFakePdkIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
                         List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
         String taskId = harness.runtime().submitTask(task);
-        harness.awaitTaskError(taskId, 60);
-        // 1. 核验端到端 MonitoringLogs 记录了 initStreamOffsetCDC 抛出的精确异常栈（11027 为无 message 构造，saveErrorEvent:1122 跳过空消息不入 errorEvents）
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
-                    String text = String.valueOf(log);
-                    return text.contains(expectedErrorCode) || text.contains("initStreamOffsetCDC");
-                }),
-                "pointType=" + pointType + " 应在 MonitoringLogs 中记录 initStreamOffsetCDC 失败日志");
+        try {
+            harness.awaitTaskError(taskId, 60);
+            // 1. 核验端到端 MonitoringLogs 记录了 initStreamOffsetCDC 抛出的精确异常栈（11027 为无 message 构造，saveErrorEvent:1122 跳过空消息不入 errorEvents）
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                        String text = String.valueOf(log);
+                        return text.contains(expectedErrorCode) || text.contains("initStreamOffsetCDC");
+                    }),
+                    "pointType=" + pointType + " 应在 MonitoringLogs 中记录 initStreamOffsetCDC 失败日志");
+        } finally {
+            harness.stopIfRunning(taskId);
+        }
         // 2. 精确核验 initStreamOffsetCDC 抛出对应错误码（doInit:238 外层包装为 11001）
         TestableSourceOffsetNode directNode = buildDirectOffsetProbe(task, new SyncProgress());
         TapCodeException directEx = assertThrows(TapCodeException.class, () -> directNode.invokeInitStreamOffsetCDC(task));

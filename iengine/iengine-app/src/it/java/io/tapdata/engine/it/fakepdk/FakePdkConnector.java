@@ -1079,21 +1079,6 @@ public class FakePdkConnector implements TapConnector {
                 if (alertMissingBefore && (upd.getBefore() == null || upd.getBefore().isEmpty()) && ctx != null && ctx.getLog() != null) {
                     ctx.getLog().alert("Missing before-image in CDC update for table " + tableId);
                 }
-                boolean strictAfter = state.get("strictUpdateAfterCheck") instanceof AtomicBoolean ab && ab.get();
-                if (strictAfter && upd.getAfter() != null && table != null && table.getNameFieldMap() != null) {
-                    List<String> missing = new ArrayList<>();
-                    for (String fieldName : table.getNameFieldMap().keySet()) {
-                        if (!upd.getAfter().containsKey(fieldName)) {
-                            missing.add(fieldName);
-                        }
-                    }
-                    if (!missing.isEmpty()) {
-                        if (ctx != null && ctx.getLog() != null) {
-                            ctx.getLog().alert("Sparse UPDATE_AFTER missing fields " + missing + " on table " + tableId);
-                        }
-                        continue;
-                    }
-                }
                 if (tableStore != null && upd.getAfter() != null) {
                     if (upd.getBefore() != null) {
                         String oldKey = extractCompositeKey(upd.getBefore(), pkFields, -1);

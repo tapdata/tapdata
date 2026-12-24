@@ -421,48 +421,59 @@ class FanoutAndSnapshotOrderPostgresIT {
             EngineFeatureHarness.awaitRowEquals(subFirstPair.targetJdbc(), tgtTable, "id", 1,
                     Map.of("main_name", "order_1"), Duration.ofSeconds(60));
 
-            // 实证 SnapshotOrderController#create(61-63) 丢弃了 setMergeTableNode，控制器内 mergeTableNode 竟为 null
+            // 采集首次启动后的控制器 mergeTableNode 引用（修复 ENG-DEF-64 后应非空，避免在外层写反断言阻断 XPASS）
             SnapshotOrderController firstCtrl = SnapshotOrderService.getInstance().getController(subTaskId);
             assertNotNull(firstCtrl);
-            assertNull(firstCtrl.getMergeTableNode(),
-                    "复现根因：SnapshotOrderController#create:61-63 new 两次丢弃了 setMergeTableNode 导致 mergeTableNode==null");
+            MergeTableNode firstMergeNode = firstCtrl.getMergeTableNode();
 
-            // 停止任务不重置直接重启：因首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，重启触发 21009 并被包装为 21001
+            // 停止任务不重置直接重启：未修复时因首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE 触发 21009/21001，修复后应真正重启进入 CDC
+            long cdcStartLogsBeforeRestart = harness.tm().getMonitoringLogs(subTaskId).stream()
+                    .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                    .count();
             harness.stopCleanly(subTaskId);
             harness.runtime().resubmitExistingTask(subTaskId);
 
             String finalSubTaskId = subTaskId;
-            ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(300), () -> {
+            ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300), () -> {
                 String st = harness.runtime().getTaskStatus(finalSubTaskId);
-                return TaskDto.STATUS_RUNNING.equals(st) || TaskDto.STATUS_ERROR.equals(st) || "runError".equals(st);
-            }, "等待 SUB_TABLE_FIRST_MERGE_MODE 重启进入终态");
+                if (TaskDto.STATUS_ERROR.equals(st) || "runError".equals(st)) {
+                    return true;
+                }
+                if (TaskDto.STATUS_RUNNING.equals(st)) {
+                    long cdcStartLogsNow = harness.tm().getMonitoringLogs(finalSubTaskId).stream()
+                            .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                            .count();
+                    return cdcStartLogsNow > cdcStartLogsBeforeRestart;
+                }
+                return false;
+            }, "等待 SUB_TABLE_FIRST_MERGE_MODE 重启进入 error/runError 或真正重启进入 CDC");
 
             String restartStatus = harness.runtime().getTaskStatus(subTaskId);
-            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                    () -> harness.tm().getMonitoringLogs(finalSubTaskId).stream().anyMatch(log -> {
-                        String s = String.valueOf(log);
-                        return s.contains(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET)
-                                || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
-                                || s.contains("initSnapshotOrder");
-                    }),
-                    "无重置重启应在 MonitoringLogs 中复现 21009/21001/initSnapshotOrder 异常，status=" + restartStatus);
+            if (!TaskDto.STATUS_RUNNING.equals(restartStatus)) {
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                        () -> harness.tm().getMonitoringLogs(finalSubTaskId).stream().anyMatch(log -> {
+                            String s = String.valueOf(log);
+                            return s.contains(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET)
+                                    || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
+                                    || s.contains("initSnapshotOrder");
+                        }),
+                        "无重置重启失败时 MonitoringLogs 应记录 21009/21001/initSnapshotOrder 异常，status=" + restartStatus);
+            }
 
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#127/ENG-DEF-64",
                     "SnapshotOrderController#create:61-63 丢弃 setMergeTableNode 导致 SUB_TABLE_FIRST_MERGE_MODE 首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，无重置重启必报 21009/21001",
-                    "应保持 running",
-                    () -> assertEquals(TaskDto.STATUS_RUNNING, restartStatus,
-                            "SUB_TABLE_FIRST_MERGE_MODE 无重置重启应保持 running，实际=" + restartStatus));
+                    "ENG-DEF-64 SUB_TABLE_FIRST",
+                    () -> {
+                        assertNotNull(firstMergeNode, "ENG-DEF-64 SUB_TABLE_FIRST: SnapshotOrderController#create 必须保留 mergeTableNode 引用");
+                        assertEquals(TaskDto.STATUS_RUNNING, restartStatus,
+                                "ENG-DEF-64 SUB_TABLE_FIRST: SUB_TABLE_FIRST_MERGE_MODE 无重置重启应保持 running，实际=" + restartStatus);
+                    });
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);
-            if (subTaskId != null) {
-                String st = harness.runtime().getTaskStatus(subTaskId);
-                if (!TaskDto.STATUS_ERROR.equals(st) && !"runError".equals(st)) {
-                    stopAndCleanupPg(subTaskId, subFirstPair, mainTable, subTable, tgtTable);
-                } else {
-                    cleanupPgOnly(subFirstPair, mainTable, subTable, tgtTable);
-                }
-            } else {
+            try {
+                harness.stopIfRunning(subTaskId);
+            } finally {
                 cleanupPgOnly(subFirstPair, mainTable, subTable, tgtTable);
             }
         }

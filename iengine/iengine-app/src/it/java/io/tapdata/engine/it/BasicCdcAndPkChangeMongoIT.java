@@ -1,5 +1,6 @@
 package io.tapdata.engine.it;
 
+import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.tm.commons.dag.DmlPolicy;
 import com.tapdata.tm.commons.dag.DmlPolicyEnum;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -14,6 +15,8 @@ import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.schema.type.TapMap;
 import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapString;
+import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
+import io.tapdata.flow.engine.V2.util.TargetTapEventFilter;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
@@ -24,6 +27,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -38,6 +42,9 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * ENG-03.1 基础 CDC 增删改、高频同键保序、自动调批聚批、嵌套删除条件、appendWrite 与无主键虚拟哈希（MongoDB 副本集真库端到端）。
@@ -232,13 +239,74 @@ class BasicCdcAndPkChangeMongoIT {
         } finally {
             harness.stopCleanly(taskId);
         }
+
+        // 第 2 轨实测：真 MongoDB -> 真 MongoDB 开启 autoIncrementalBatchSize=true，因 mongodb-connector-2.12.0 未注册
+        // StreamReadOneByOneFunction 自动安全回退 StreamReadConsumer，增量 I/U/D 零报错完整落库
+        EngineFeatureHarness.DbPair mongoFallbackPair = harness.mongoToMongoWithGate("cdc03_mongo_fb");
+        String fbColl = mongoFallbackPair.table();
+        mongoFallbackPair.sourceMongo().collection(fbColl)
+                .insertOne(new Document("_id", "fb-init").append("name", "init").append("qty", 1));
+
+        TaskDto fbTask = TaskDtoBuilder.buildMigrateTask(
+                harness.newObjectIdHex(), "it-eng031-03-mongo-fallback",
+                mongoFallbackPair.sourceSpec().id, mongoFallbackPair.targetSpec().id, List.of(fbColl));
+        fbTask.setAutoIncrementalBatchSize(true);
+        TaskDtoBuilder.configureBatchAndConcurrency(fbTask, 50, 50, 200L, null, null);
+
+        String fbTaskId = harness.prepareAndStartCdc(mongoFallbackPair, fbTask, mongoDocFields());
+        try {
+            EngineFeatureHarness.awaitMongoCount(mongoFallbackPair.targetMongo(), fbColl, 1L, Duration.ofSeconds(45));
+            String fbOffsetBefore = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), fbTaskId);
+
+            mongoFallbackPair.sourceMongo().collection(fbColl)
+                    .insertOne(new Document("_id", "fb-k1").append("name", "v1").append("qty", 10));
+            mongoFallbackPair.sourceMongo().collection(fbColl)
+                    .updateOne(new Document("_id", "fb-k1"), new Document("$set", new Document("name", "v2").append("qty", 20)));
+            mongoFallbackPair.sourceMongo().collection(fbColl)
+                    .deleteOne(new Document("_id", "fb-init"));
+            mongoFallbackPair.sourceMongo().collection(fbColl)
+                    .insertOne(new Document("_id", "fb-k2").append("name", "alive").append("qty", 30));
+
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200), () -> {
+                Document k1 = mongoFallbackPair.targetMongo().findFirstByField(fbColl, "_id", "fb-k1");
+                return mongoFallbackPair.targetMongo().count(fbColl) == 2L
+                        && k1 != null && "v2".equals(k1.getString("name"))
+                        && Integer.valueOf(20).equals(k1.getInteger("qty"))
+                        && mongoFallbackPair.targetMongo().findFirstByField(fbColl, "_id", "fb-init") == null
+                        && mongoFallbackPair.targetMongo().findFirstByField(fbColl, "_id", "fb-k2") != null;
+            }, "真 MongoDB 开启 autoIncrementalBatchSize=true 安全回退 StreamReadConsumer 后增量 I/U/D 应精确收敛");
+
+            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
+                String after = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), fbTaskId);
+                return after != null && !Objects.equals(fbOffsetBefore, after);
+            }, "MongoDB 回退普通流读消费后 streamOffset 应持续前移");
+            assertTrue(harness.tm().getErrorEvents(fbTaskId).isEmpty());
+        } finally {
+            harness.stopCleanly(fbTaskId);
+        }
     }
 
     @Test
     @DisplayName("ENG-03.1-04 Mongo 嵌套 updateConditionFields（x.y）DELETE 实跑验证（源码核验 DeleteConditionFieldFilter 已停用不误删）")
     void eng03_1_04_mongoNestedUpdateConditionFieldDeleteEndToEnd() {
-        // 源码审计纠偏：HazelcastTargetPdkBaseNode#initTapEventFilter:1035 已于 commit 0a4acbb89c 注释停用 DeleteConditionFieldFilter，
-        // 真实生产路径下合法嵌套 x.y 的 TapDeleteRecordEvent 不会被误忽略，且可精准命中 MongoDB 目标按 x.y 删除
+        // 1. 源码审计核验：HazelcastTargetPdkBaseNode#initTapEventFilter:1035 已于 commit 0a4acbb89c 注释停用 DeleteConditionFieldFilter
+        DataProcessorContext filterCtx = mock(DataProcessorContext.class);
+        TaskDto filterTask = new TaskDto();
+        filterTask.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+        TableNode filterNode = new TableNode();
+        filterNode.setId("mongo-tgt-filter-probe");
+        when(filterCtx.getTaskDto()).thenReturn(filterTask);
+        doReturn(filterNode).when(filterCtx).getNode();
+        TestableTargetFilterNode probeNode = new TestableTargetFilterNode(filterCtx);
+        probeNode.invokeInitTapEventFilter();
+        TargetTapEventFilter filter = (TargetTapEventFilter) ReflectionTestUtils.getField(probeNode, "targetTapEventFilter");
+        assertNotNull(filter);
+        @SuppressWarnings("unchecked")
+        List<?> predicates = (List<?>) ReflectionTestUtils.getField(filter, "predicates");
+        assertTrue(predicates == null || predicates.isEmpty(),
+                "生产 initTapEventFilter() 不再注册 DeleteConditionFieldFilter（已停用死代码）");
+
+        // 2. 端到端真 MongoDB：源表存储真实嵌套文档 {x: {y: "k1"}}，配置 updateConditionFields=["x.y"] 验证合法 DELETE 精准删库不误判
         EngineFeatureHarness.FakePdkToMongoPair pair = harness.fakePdkToMongoWithGate("cdc04_nested");
         String table = pair.table();
         pair.source().withTable(nestedTapTable(table));
@@ -258,6 +326,9 @@ class BasicCdcAndPkChangeMongoIT {
             pair.source().emitInsert(table, nestedRow("doc-1", "k1", 100));
             pair.source().emitInsert(table, nestedRow("doc-2", "k2", 200));
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), table, 2L, Duration.ofSeconds(45));
+            Document doc2BeforeDel = pair.targetMongo().findFirstByField(table, "doc_id", "doc-2");
+            assertNotNull(doc2BeforeDel);
+            assertEquals("k2", ((Document) doc2BeforeDel.get("x")).getString("y"), "目标文档应以真实嵌套子文档 x.y 落盘");
 
             // 发送携带嵌套 x.y 的 DELETE 事件（同时带 x.y 键供 MongodbWriter.getPkFilter 构造 {"x.y": "k1"} 精准匹配目标嵌套文档）+ 哨兵 INSERT
             Map<String, Object> deleteBefore = nestedRow("doc-1", "k1", 100);
@@ -271,8 +342,12 @@ class BasicCdcAndPkChangeMongoIT {
                     "包含合法嵌套字段 x.y 的 DELETE 不应被停用的过滤器静默丢弃，应精准删除 doc-1");
 
             assertEquals(2L, pair.targetMongo().count(table));
-            assertNotNull(pair.targetMongo().findFirstByField(table, "doc_id", "doc-2"));
-            assertNotNull(pair.targetMongo().findFirstByField(table, "doc_id", "doc-3"));
+            Document remainDoc2 = pair.targetMongo().findFirstByField(table, "doc_id", "doc-2");
+            assertNotNull(remainDoc2);
+            assertEquals("k2", ((Document) remainDoc2.get("x")).getString("y"));
+            Document remainDoc3 = pair.targetMongo().findFirstByField(table, "doc_id", "doc-3");
+            assertNotNull(remainDoc3);
+            assertEquals("k3", ((Document) remainDoc3.get("x")).getString("y"));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             harness.stopCleanly(taskId);
@@ -430,5 +505,15 @@ class BasicCdcAndPkChangeMongoIT {
         m.put("id", id);
         m.put("name", name);
         return m;
+    }
+
+    private static final class TestableTargetFilterNode extends HazelcastTargetPdkDataNode {
+        TestableTargetFilterNode(DataProcessorContext ctx) {
+            super(ctx);
+        }
+
+        void invokeInitTapEventFilter() {
+            initTapEventFilter();
+        }
     }
 }

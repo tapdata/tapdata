@@ -439,6 +439,31 @@ public final class EngineFeatureHarness implements AutoCloseable {
         startedTaskIds.remove(taskId);
     }
 
+    /**
+     * 仅用于负例测试的 {@code finally} 兜底清理：若任务尚未进入终态（{@code error/runError/stop/stopped}），
+     * 主动请求停机并等待退出，防止超时或断言提前失败时后台任务泄漏（不替代正向测试的 {@link #stopCleanly(String)}）。
+     */
+    public void stopIfRunning(String taskId) {
+        if (taskId == null) {
+            return;
+        }
+        String current = runtime.getTaskStatus(taskId);
+        if (current == null
+                || TaskDto.STATUS_ERROR.equals(current)
+                || "runError".equals(current)
+                || TaskDto.STATUS_STOP.equals(current)
+                || "stopped".equals(current)) {
+            startedTaskIds.remove(taskId);
+            return;
+        }
+        try {
+            runtime.requestStopTask(taskId);
+            runtime.awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, "runError");
+        } finally {
+            startedTaskIds.remove(taskId);
+        }
+    }
+
     /** 等待任务进入错误终态（兼容引擎上报 {@code error} 与 {@code runError}）。 */
     public void awaitTaskError(String taskId, long timeoutSeconds) {
         runtime.awaitTaskStatus(taskId, timeoutSeconds, TaskDto.STATUS_ERROR, "runError");

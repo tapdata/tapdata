@@ -175,6 +175,7 @@ class BasicCdcAndPkChangePostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("cdc07_pkchg");
         String table = pair.table();
         pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+        pair.sourceJdbc().execute("ALTER TABLE \"" + table + "\" REPLICA IDENTITY FULL");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 1, "old_key_row");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 2, "untouched");
 

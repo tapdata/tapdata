@@ -72,13 +72,17 @@ class BasicCdcAndPkChangeFakePdkIT {
                             List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
 
             String taskId = harness.runtime().submitTask(task);
-            harness.awaitTaskError(taskId, 60);
-            List<Map<String, Object>> errors = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
-            String errText = String.valueOf(errors);
-            assertTrue(errText.contains("PDK node does not support stream read"),
-                    "缺全部 streamRead 函数应抛出包含 'PDK node does not support stream read' 的 NodeException，实际=" + errText);
-            assertEquals(0, pair.source().streamReadInvocations());
-            assertEquals(0, pair.source().streamReadOneByOneInvocations());
+            try {
+                harness.awaitTaskError(taskId, 60);
+                List<Map<String, Object>> errors = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
+                String errText = String.valueOf(errors);
+                assertTrue(errText.contains("PDK node does not support stream read"),
+                        "缺全部 streamRead 函数应抛出包含 'PDK node does not support stream read' 的 NodeException，实际=" + errText);
+                assertEquals(0, pair.source().streamReadInvocations());
+                assertEquals(0, pair.source().streamReadOneByOneInvocations());
+            } finally {
+                harness.stopIfRunning(taskId);
+            }
         } finally {
             restoreProp(FakePdkConnector.DISABLED_CAPS_PROP, prevDisabled);
         }
@@ -95,21 +99,24 @@ class BasicCdcAndPkChangeFakePdkIT {
                 normalPair.sourceSpec().id, normalPair.targetSpec().id, List.of(normalTable));
         String normalTaskId = harness.prepareAndStartCdc(
                 normalPair, normalTask, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
+        try {
+            normalPair.source().emitInsert(normalTable, row(1, "healthy_normal"));
+            normalPair.target().awaitTargetRowCount(normalTable, 1L, Duration.ofSeconds(20));
 
-        normalPair.source().emitInsert(normalTable, row(1, "healthy_normal"));
-        normalPair.target().awaitTargetRowCount(normalTable, 1L, Duration.ofSeconds(20));
+            TapInsertRecordEvent nullTimeNormal = TapInsertRecordEvent.create()
+                    .table(normalTable)
+                    .after(row(2, "bad_null_time"))
+                    .referenceTime(System.currentTimeMillis());
+            nullTimeNormal.setTime(null);
+            normalPair.source().emitRawEvent(nullTimeNormal);
 
-        TapInsertRecordEvent nullTimeNormal = TapInsertRecordEvent.create()
-                .table(normalTable)
-                .after(row(2, "bad_null_time"))
-                .referenceTime(System.currentTimeMillis());
-        nullTimeNormal.setTime(null);
-        normalPair.source().emitRawEvent(nullTimeNormal);
-
-        harness.awaitTaskError(normalTaskId, 60);
-        String normalErr = String.valueOf(harness.awaitErrorEvents(normalTaskId, Duration.ofSeconds(15)));
-        assertTrue(normalErr.contains("Invalid TapEvent, `TapEvent.time` should be NonNUll"),
-                "普通路径 TapEvent.time==null 应抛精确强校验异常，实际=" + normalErr);
+            harness.awaitTaskError(normalTaskId, 60);
+            String normalErr = String.valueOf(harness.awaitErrorEvents(normalTaskId, Duration.ofSeconds(15)));
+            assertTrue(normalErr.contains("Invalid TapEvent, `TapEvent.time` should be NonNUll"),
+                    "普通路径 TapEvent.time==null 应抛精确强校验异常，实际=" + normalErr);
+        } finally {
+            harness.stopIfRunning(normalTaskId);
+        }
 
         // 2. 节流路径（generateStreamReadConsumer:1333-1335）
         EngineFeatureHarness.FakePdkPair throttlePair = harness.fakePdkToFakePdk("cdc02_nulltime_throttle");
@@ -135,8 +142,9 @@ class BasicCdcAndPkChangeFakePdkIT {
         TaskThrottleRuntimeRegistry registry = TaskThrottleRuntimeRegistry.getInstance();
         registry.openRuntime(
                 new TaskRunKey("it-tenant", TaskDto.SYNC_TYPE_MIGRATE, throttleTaskIdHex, 1L), policy, true);
+        String throttleTaskId = null;
         try {
-            String throttleTaskId = harness.prepareAndStartCdc(
+            throttleTaskId = harness.prepareAndStartCdc(
                     throttlePair, throttleTask, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
 
             throttlePair.source().emitInsert(throttleTable, row(10, "healthy_throttled"));
@@ -154,7 +162,11 @@ class BasicCdcAndPkChangeFakePdkIT {
             assertTrue(throttleErr.contains("Invalid TapEvent, `TapEvent.time` should be NonNUll"),
                     "节流路径 TapEvent.time==null 应抛精确强校验异常，实际=" + throttleErr);
         } finally {
-            registry.closeRuntime(throttleTaskIdHex, true, "it-cleanup");
+            try {
+                harness.stopIfRunning(throttleTaskId);
+            } finally {
+                registry.closeRuntime(throttleTaskIdHex, true, "it-cleanup");
+            }
         }
     }
 

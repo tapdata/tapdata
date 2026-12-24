@@ -75,8 +75,10 @@ class CdcTransactionAndIntegrityFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-03-11 增量 UPDATE 缺失 before-image 经 Log.alert 记 ERROR 日志并发数据完整性风险告警且不中断任务（TAP-12467）")
+    @DisplayName("ENG-03-11 引擎透传缺 before-image 的 UPDATE 及连接器 Log.alert 数据完整性告警链路不中断任务（TAP-12467）")
     void eng03_11_missingBeforeImageLogsErrorAndEmitsDataIntegrityAlertWithoutStoppingTask() {
+        // 职责边界说明：由模拟目标连接器检测 before==null 并调用 TapConnectorContext.getLog().alert(...)，
+        // 本用例端到端验证引擎透传 before==null 事件，以及 TaskLogger -> ObsHttpTMLog4jAppender + HttpTaskAlertPublisher 告警链路不中断任务
         EngineFeatureHarness.FakePdkPair pair = harness.fakePdkToFakePdk("tx11_alert");
         String table = pair.table();
         pair.source().seedBatchRow(table, row(1, "init_v1"));
@@ -128,79 +130,68 @@ class CdcTransactionAndIntegrityFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-03-12 增量稀疏 UPDATE_AFTER（JS 删字段）完整性校验开关双向对照（关→稀疏写 null vs 开→告警拦截保原值，TAP-13233）")
+    @DisplayName("ENG-03-12 引擎 JS 删除 UPDATE_AFTER 字段后透传稀疏 after、removedFields 与完整表元数据契约（TAP-13233 源码纠偏）")
     void eng03_12_sparseUpdateAfterIntegrityToggleLenientVsStrict() {
-        // 1. 校验关（lenient）：JS 删除 extra 字段后，引擎保持稀疏 after 透传，目标按缺失写 null，无告警
-        EngineFeatureHarness.FakePdkPair lenientPair = harness.fakePdkToFakePdk("tx12_lenient");
-        String lenientTable = lenientPair.table();
-        lenientPair.source().withTable(threeColTapTable(lenientTable));
-        lenientPair.target().withTable(threeColTapTable(lenientTable));
-        lenientPair.source().seedBatchRow(lenientTable, threeColRow(1, "init", "keep_orig"));
-        lenientPair.target().strictUpdateAfterCheck(false);
+        // 源码纠偏：经查外部连接器仓 tapdata-connectors，TAP-13233 目标侧稀疏 UPDATE_AFTER 完整性校验开关归属 paimon-connector
+        // （PaimonConfig + PaimonDmlImageValidator），本仓 tapdata 引擎不存在该开关；
+        // 本 L1 用例聚焦验证本仓真实引擎职责：JS 加工节点从 UPDATE_AFTER 删除字段后，引擎原样透传稀疏 after（不静默补齐缺字段）、
+        // 完整保留源端 removedFields 与 before，并保持目标完整表结构元数据供下游连接器校验
+        EngineFeatureHarness.FakePdkPair pair = harness.fakePdkToFakePdk("tx12_sparse_pass");
+        String table = pair.table();
+        pair.source().withTable(threeColTapTable(table));
+        pair.target().withTable(threeColTapTable(table));
+        pair.source().seedBatchRow(table, threeColRow(1, "init", "keep_orig"));
 
-        TaskDto lenientTask = TaskDtoBuilder.syncPipeline(
-                        harness.newObjectIdHex(), "it-eng034-12-lenient",
-                        lenientPair.sourceSpec().id, lenientTable,
-                        lenientPair.targetSpec().id, lenientTable)
-                .addStandardJs("js-drop-extra", "if (context.op === 'u') { delete record.extra; } return record;")
+        TaskDto task = TaskDtoBuilder.syncPipeline(
+                        harness.newObjectIdHex(), "it-eng034-12-sparse-passthrough",
+                        pair.sourceSpec().id, table,
+                        pair.targetSpec().id, table)
+                .addStandardJs("js-drop-extra",
+                        "if (context.op === 'u' && record.name === 'updated_sparse') { delete record.extra; } return record;")
                 .build();
-        String lenientTaskId = harness.prepareAndStartCdc(
-                lenientPair, lenientTask, threeColFields());
+        String taskId = harness.prepareAndStartCdc(pair, task, threeColFields());
         try {
-            lenientPair.target().awaitTargetRowValue(lenientTable, 1, "extra", "keep_orig", Duration.ofSeconds(30));
+            pair.target().awaitTargetRowValue(table, 1, "extra", "keep_orig", Duration.ofSeconds(30));
 
-            lenientPair.source().emitUpdate(
-                    lenientTable,
-                    threeColRow(1, "init", "keep_orig"),
-                    threeColRow(1, "updated_lenient", "dropped_by_js"));
-            lenientPair.target().awaitTargetRowValue(lenientTable, 1, "name", "updated_lenient", Duration.ofSeconds(30));
+            // 1. 投递携带源端 removedFields=["legacy_col"] 的增量 UPDATE，由 JS 删除 extra 字段
+            TapUpdateRecordEvent updateEv = TapUpdateRecordEvent.create()
+                    .table(table)
+                    .before(threeColRow(1, "init", "keep_orig"))
+                    .after(threeColRow(1, "updated_sparse", "dropped_by_js"))
+                    .removedFields(List.of("legacy_col"))
+                    .referenceTime(System.currentTimeMillis());
+            pair.source().emitEvent(updateEv);
 
-            Map<String, Object> targetRow = lenientPair.target().targetRow(lenientTable, 1);
-            assertNotNull(targetRow);
-            assertFalse(targetRow.containsKey("extra"), "校验关且 JS 删除 extra 后，目标行应为稀疏/null（不含 extra），实际=" + targetRow);
-            assertTrue(harness.tm().getTaskAlerts(lenientTaskId).isEmpty(), "校验关不应触发 DATA_INTEGRITY 告警");
+            // 2. 投递对照组 INSERT（JS 不删字段），验证仅 UPDATE 的 after 保持稀疏
+            pair.source().emitInsert(table, threeColRow(2, "sentinel_full", "full_ok"));
+            pair.target().awaitTargetRowValue(table, 1, "name", "updated_sparse", Duration.ofSeconds(30));
+            pair.target().awaitTargetRowValue(table, 2, "extra", "full_ok", Duration.ofSeconds(30));
+
+            // 验证目标 writeRecord 真实收到的 TapUpdateRecordEvent：稀疏 after 不含 extra（引擎未静默补齐）、before 完整、removedFields 透传
+            TapUpdateRecordEvent capturedUpdate = pair.target().writtenRecords().stream()
+                    .filter(TapUpdateRecordEvent.class::isInstance)
+                    .map(TapUpdateRecordEvent.class::cast)
+                    .filter(u -> u.getAfter() != null && "updated_sparse".equals(u.getAfter().get("name")))
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(capturedUpdate, "目标 writeRecord 应收到经 JS 加工后的增量 UPDATE 事件");
+            assertFalse(capturedUpdate.getAfter().containsKey("extra"),
+                    "引擎必须透传 JS 删除后的稀疏 UPDATE_AFTER（不得静默补齐 extra），实际 after=" + capturedUpdate.getAfter());
+            assertEquals(1, ((Number) capturedUpdate.getAfter().get("id")).intValue());
+            assertEquals("keep_orig", capturedUpdate.getBefore().get("extra"), "UPDATE before 应保持原值完整");
+            assertEquals(List.of("legacy_col"), capturedUpdate.getRemovedFields(),
+                    "引擎必须完整透传 TapUpdateRecordEvent.removedFields 给目标连接器");
+
+            // 验证目标落盘行与对照组 INSERT 行、以及完整 3 列元数据均未被意外破坏
+            Map<String, Object> sparseTargetRow = pair.target().targetRow(table, 1);
+            assertNotNull(sparseTargetRow);
+            assertFalse(sparseTargetRow.containsKey("extra"), "目标落盘稀疏行不含被删列 extra");
+            Map<String, Object> fullTargetRow = pair.target().targetRow(table, 2);
+            assertNotNull(fullTargetRow);
+            assertEquals("full_ok", fullTargetRow.get("extra"), "对照组 INSERT 应保持完整 3 列");
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
-            harness.stopCleanly(lenientTaskId);
-        }
-
-        // 2. 校验开（strict）：JS 删除 extra 字段后，目标检测到稀疏 UPDATE_AFTER 触发 alert 并拦截覆写，保留原值 extra="orig_safe"
-        EngineFeatureHarness.FakePdkPair strictPair = harness.fakePdkToFakePdk("tx12_strict");
-        String strictTable = strictPair.table();
-        strictPair.source().withTable(threeColTapTable(strictTable));
-        strictPair.target().withTable(threeColTapTable(strictTable));
-        strictPair.source().seedBatchRow(strictTable, threeColRow(1, "init", "orig_safe"));
-        strictPair.target().strictUpdateAfterCheck(true);
-
-        TaskDto strictTask = TaskDtoBuilder.syncPipeline(
-                        harness.newObjectIdHex(), "it-eng034-12-strict",
-                        strictPair.sourceSpec().id, strictTable,
-                        strictPair.targetSpec().id, strictTable)
-                .addStandardJs("js-drop-extra-strict", "if (context.op === 'u') { delete record.extra; } return record;")
-                .build();
-        String strictTaskId = harness.prepareAndStartCdc(
-                strictPair, strictTask, threeColFields());
-        try {
-            strictPair.target().awaitTargetRowValue(strictTable, 1, "extra", "orig_safe", Duration.ofSeconds(30));
-
-            strictPair.source().emitUpdate(
-                    strictTable,
-                    threeColRow(1, "init", "orig_safe"),
-                    threeColRow(1, "blocked_sparse", "dropped_by_js"));
-            // 发送后续完整 INSERT 哨兵确认链路已处理上述稀疏 UPDATE
-            strictPair.source().emitInsert(strictTable, threeColRow(2, "sentinel_full", "full_ok"));
-            strictPair.target().awaitTargetRowValue(strictTable, 2, "extra", "full_ok", Duration.ofSeconds(30));
-
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200),
-                    () -> !harness.tm().getTaskAlerts(strictTaskId).isEmpty(),
-                    "校验开遇稀疏 UPDATE_AFTER 应触发 DATA_INTEGRITY 告警");
-            assertTrue(String.valueOf(harness.tm().getTaskAlerts(strictTaskId).get(0).get("message"))
-                            .contains("Sparse UPDATE_AFTER missing fields [extra]"),
-                    "告警消息应指明缺失字段 extra，实际=" + harness.tm().getTaskAlerts(strictTaskId));
-            Map<String, Object> protectedRow = strictPair.target().targetRow(strictTable, 1);
-            assertEquals("orig_safe", protectedRow.get("extra"), "校验开拦截稀疏更新后原值 extra 不得被静默覆盖为 null");
-            assertEquals("init", protectedRow.get("name"));
-        } finally {
-            harness.stopCleanly(strictTaskId);
+            harness.stopCleanly(taskId);
         }
     }
 
@@ -219,25 +210,29 @@ class CdcTransactionAndIntegrityFakePdkIT {
 
         String taskId = harness.prepareAndStartCdc(
                 pair, task, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
-        pair.target().awaitTargetRowCount(table, 1L, Duration.ofSeconds(30));
+        try {
+            pair.target().awaitTargetRowCount(table, 1L, Duration.ofSeconds(30));
 
-        // 构造 before == null 的 TapDeleteRecordEvent -> TapEventPartitionKeySelector 返回 null -> 抛 15023
-        TapDeleteRecordEvent nullBeforeDelete = TapDeleteRecordEvent.create()
-                .table(table)
-                .referenceTime(System.currentTimeMillis());
-        nullBeforeDelete.setBefore(null);
-        pair.source().emitEvent(nullBeforeDelete);
+            // 构造 before == null 的 TapDeleteRecordEvent -> TapEventPartitionKeySelector 返回 null -> 抛 15023
+            TapDeleteRecordEvent nullBeforeDelete = TapDeleteRecordEvent.create()
+                    .table(table)
+                    .referenceTime(System.currentTimeMillis());
+            nullBeforeDelete.setBefore(null);
+            pair.source().emitEvent(nullBeforeDelete);
 
-        harness.awaitTaskError(taskId, 60);
-        // 15023 使用单参 TapCodeException(code) 构造（message==null），saveErrorEvent:1122 跳过空 message 不写入 Task.errorEvents，
-        // 端到端真实错误码与堆栈记录在 MonitoringLogs 中
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
-                    String text = String.valueOf(log);
-                    return text.contains(TaskTargetProcessorExCode_15.CONCURRENT_PROCESSOR_PARTITION_VALUE_NULL)
-                            || text.contains("toSingleMode");
-                }),
-                "并发增量写遇 partitionValue==null 的 DELETE 应在 MonitoringLogs 中记录 15023 / toSingleMode 失败日志");
+            harness.awaitTaskError(taskId, 60);
+            // 15023 使用单参 TapCodeException(code) 构造（message==null），saveErrorEvent:1122 跳过空 message 不写入 Task.errorEvents，
+            // 端到端真实错误码与堆栈记录在 MonitoringLogs 中
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                        String text = String.valueOf(log);
+                        return text.contains(TaskTargetProcessorExCode_15.CONCURRENT_PROCESSOR_PARTITION_VALUE_NULL)
+                                || text.contains("toSingleMode");
+                    }),
+                    "并发增量写遇 partitionValue==null 的 DELETE 应在 MonitoringLogs 中记录 15023 / toSingleMode 失败日志");
+        } finally {
+            harness.stopIfRunning(taskId);
+        }
 
         // 2. 精确核对 PartitionConcurrentProcessor#process 遇 partitionValue==null 向 errorHandle 交付精确 TapCodeException(15023)
         DataProcessorContext mockCtx = mock(DataProcessorContext.class);

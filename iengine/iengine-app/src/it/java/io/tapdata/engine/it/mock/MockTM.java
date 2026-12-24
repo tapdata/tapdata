@@ -282,6 +282,17 @@ public class MockTM {
 		}
 	}
 
+	/** 按 {@code _id} 删除集合内单条文档（线程安全）。 */
+	public void deleteById(String collection, String id) {
+		synchronized (storeLock) {
+			List<Map<String, Object>> list = collections.get(collection);
+			if (list == null) {
+				return;
+			}
+			list.removeIf(doc -> id.equals(String.valueOf(doc.get("_id"))));
+		}
+	}
+
 	/** 就地更新集合内指定文档的字段（线程安全）。 */
 	public void updateField(String collection, String id, String field, Object value) {
 		synchronized (storeLock) {

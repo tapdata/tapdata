@@ -200,7 +200,6 @@ public final class FakePdkHub {
         private final List<String> capturedTimestampToStreamOffsetArgs = new CopyOnWriteArrayList<>();
         private final AtomicReference<String> streamOffsetPadding = new AtomicReference<>();
         private final AtomicBoolean alertOnMissingBefore = new AtomicBoolean(false);
-        private final AtomicBoolean strictUpdateAfterCheck = new AtomicBoolean(false);
 
         Endpoint(String hubKey) {
             this.hubKey = hubKey;
@@ -239,7 +238,6 @@ public final class FakePdkHub {
             rawState.put("capturedTimestampToStreamOffsetArgs", capturedTimestampToStreamOffsetArgs);
             rawState.put("streamOffsetPadding", streamOffsetPadding);
             rawState.put("alertOnMissingBefore", alertOnMissingBefore);
-            rawState.put("strictUpdateAfterCheck", strictUpdateAfterCheck);
             inspectProfile.put("defaultSortMode", "BINARY");
             inspectProfile.put("defaultNullSort", "NULLS_FIRST");
             inspectProfile.put("honorCollate", Boolean.TRUE);
@@ -540,11 +538,6 @@ public final class FakePdkHub {
 
         public Endpoint alertOnMissingBefore(boolean enabled) {
             alertOnMissingBefore.set(enabled);
-            return this;
-        }
-
-        public Endpoint strictUpdateAfterCheck(boolean enabled) {
-            strictUpdateAfterCheck.set(enabled);
             return this;
         }
 

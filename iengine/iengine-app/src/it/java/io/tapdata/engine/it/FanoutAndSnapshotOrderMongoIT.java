@@ -136,16 +136,15 @@ class FanoutAndSnapshotOrderMongoIT {
         assertSame(sharedNestedList, cloned.getInfo("mutableList"), "info 内层值为浅拷贝引用");
         assertSame(transformRes, cloned.getTransformToTapValueResult(), "transformToTapValueResult 复用原引用");
 
-        // 核验 toTapValue 后的 TapMapValue 在 TapdataEvent#clone -> TapUtilsImpl#clone:73 落入 else 返回同一引用（ENG-DEF-65 根因）
+        // 采集 toTapValue 后的 TapMapValue 克隆引用（正向隔离期望统一收入 expectKnownDefectAssertion，确保修复 ENG-DEF-65 后干净 XPASS）
         Map<String, Object> tapValAfter = new LinkedHashMap<>();
         tapValAfter.put("_id", "u2");
         tapValAfter.put("profile", new TapMapValue(new LinkedHashMap<>(Map.of("city", "sh"))));
         TapdataEvent tapValOrigin = new TapdataEvent();
         tapValOrigin.setTapEvent(TapInsertRecordEvent.create().table("t").after(tapValAfter).referenceTime(System.currentTimeMillis()));
         TapdataEvent tapValCloned = (TapdataEvent) tapValOrigin.clone();
+        Object origProfileVal = tapValAfter.get("profile");
         Object clonedProfileVal = ((TapInsertRecordEvent) tapValCloned.getTapEvent()).getAfter().get("profile");
-        assertSame(tapValAfter.get("profile"), clonedProfileVal,
-                "复现 ENG-DEF-65 根因：TapUtilsImpl#clone 对 TapMapValue 未深拷贝，直接返回同一引用");
 
         // 2. 端到端真 MongoDB 单源（含嵌套文档与数组字段）扇出至 3 个下游目标分支（同目标库 3 独立集合，兼容本地 rs0 与 DBForge）
         EngineFeatureHarness.DbPair basePair = harness.mongoToMongoWithGate("fan01_m1");
@@ -174,9 +173,9 @@ class FanoutAndSnapshotOrderMongoIT {
                 List.of(basePair.sourceSpec(), basePair.targetSpec()),
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(coll, mongoNestedFields()))));
         String taskId = harness.runtime().submitTask(fanoutTask);
-        harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(taskId, "CDC", 120);
         try {
+            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(taskId, "CDC", 120);
             EngineFeatureHarness.awaitMongoCount(basePair.targetMongo(), tgtColl1, 1L, Duration.ofSeconds(45));
             EngineFeatureHarness.awaitMongoCount(basePair.targetMongo(), tgtColl2, 1L, Duration.ofSeconds(45));
             EngineFeatureHarness.awaitMongoCount(basePair.targetMongo(), tgtColl3, 1L, Duration.ofSeconds(45));
@@ -211,13 +210,17 @@ class FanoutAndSnapshotOrderMongoIT {
             assertNull(b3.get("branch2_flag"));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
 
-            // 嵌套 TapMapValue 跨分支污染实证（ENG-DEF-65）：因 TapUtilsImpl#clone:73 未深拷贝 TapMapValue，分支 1 改写 profile.city 污染分支 3
+            // 嵌套 TapMapValue 跨分支隔离正向期望（锁定 ENG-DEF-65；两项断言共用前缀，任一未修即精确锁定，全修后干净触发 XPASS）
             String b3City = ((Document) b3.get("profile")).getString("city");
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#127/ENG-DEF-65",
                     "TapdataEvent#clone -> TapUtilsImpl#clone:46-75 对经 toTapValue 包装的 TapMapValue/TapArrayValue 落入 else 返回原引用，1→N 扇出任一分支 JS 原地改写嵌套文档直接污染直通分支真实数据",
-                    "分支 3 嵌套文档必须与源端完全一致",
-                    () -> assertEquals("sh", b3City, "分支 3 嵌套文档必须与源端完全一致"));
+                    "ENG-DEF-65 嵌套克隆隔离",
+                    () -> {
+                        assertEquals("sh", b3City, "ENG-DEF-65 嵌套克隆隔离：分支 3 嵌套文档必须与源端完全一致");
+                        assertNotSame(origProfileVal, clonedProfileVal,
+                                "ENG-DEF-65 嵌套克隆隔离：TapdataEvent#clone 必须深拷贝 TapMapValue，不得返回同一引用");
+                    });
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -281,9 +284,9 @@ class FanoutAndSnapshotOrderMongoIT {
                 List.of(pair.sourceSpec(), pair.targetSpec(), slowTargetSpec),
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(coll, mongoSimpleFields()))));
         String taskId = harness.runtime().submitTask(task);
-        harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(taskId, "CDC", 120);
         try {
+            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(taskId, "CDC", 120);
             Set<String> expectedIds = new HashSet<>();
             List<Document> batch = new ArrayList<>();
             for (int i = 1; i <= 15; i++) {
@@ -345,16 +348,20 @@ class FanoutAndSnapshotOrderMongoIT {
                         "merge-sub-src", List.of(TaskFixture.TableModelSpec.table(subColl, mergeSubFields()))
                 ));
         String badTaskId = harness.runtime().submitTask(badOrderTask);
-        harness.awaitTaskError(badTaskId, 60);
-        // initSnapshotOrder 在 Jet 启动前同步失败，错误日志与异常栈记录在 MonitoringLogs 中
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                () -> harness.tm().getMonitoringLogs(badTaskId).stream().anyMatch(log -> {
-                    String s = String.valueOf(log);
-                    return s.contains(SnapshotOrderControllerExCode_21.SNAPSHOT_ORDER_LIST_FORMAT_ERROR)
-                            || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
-                            || s.contains("initSnapshotOrder");
-                }),
-                "非法 SNAPSHOT_ORDER_LIST 格式应在 MonitoringLogs 中记录 21008/21001/initSnapshotOrder 失败日志");
+        try {
+            harness.awaitTaskError(badTaskId, 60);
+            // initSnapshotOrder 在 Jet 启动前同步失败，错误日志与异常栈记录在 MonitoringLogs 中
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(badTaskId).stream().anyMatch(log -> {
+                        String s = String.valueOf(log);
+                        return s.contains(SnapshotOrderControllerExCode_21.SNAPSHOT_ORDER_LIST_FORMAT_ERROR)
+                                || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
+                                || s.contains("initSnapshotOrder");
+                    }),
+                    "非法 SNAPSHOT_ORDER_LIST 格式应在 MonitoringLogs 中记录 21008/21001/initSnapshotOrder 失败日志");
+        } finally {
+            harness.stopIfRunning(badTaskId);
+        }
 
         // 同时直接校验 SnapshotOrderService#addController 精确抛出 21008
         TapCodeException directEx = assertThrows(TapCodeException.class,
@@ -379,9 +386,9 @@ class FanoutAndSnapshotOrderMongoIT {
                         "merge-sub-src", List.of(TaskFixture.TableModelSpec.table(subColl, mergeSubFields()))
                 ));
         String okTaskId = harness.runtime().submitTask(okMergeTask);
-        harness.runtime().awaitTaskStatus(okTaskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(okTaskId, "CDC", 120);
         try {
+            harness.runtime().awaitTaskStatus(okTaskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(okTaskId, "CDC", 120);
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), tgtColl, 1L, Duration.ofSeconds(45));
             Map<String, Object> storedTask = harness.tm().findById(EngineRuntime.TASK_COLLECTION, okTaskId);
             assertNotNull(storedTask);
