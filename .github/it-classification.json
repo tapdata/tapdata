@@ -1306,6 +1306,78 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.statemachine.TaskStateMachineTopologyIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/statemachine/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.statemachine.TaskStateMachineMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/statemachine/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskStartAndStatusFencingMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/task/**",
+        "manager/tm/**/statemachine/**",
+        "manager/tm/**/throttle/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.throttle.TaskThrottleExecutionGuardMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/throttle/**",
+        "manager/tm/**/schedule/**",
+        "manager/tm/**/task/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
