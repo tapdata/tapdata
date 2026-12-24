@@ -34,6 +34,8 @@ public class InspectResultDto extends BaseDto {
     /**  */
     private int threads;
     /**  */
+    private String agentName;
+    private String agentIp;
     private String agentId;
     /**  */
     private String errorMsg;

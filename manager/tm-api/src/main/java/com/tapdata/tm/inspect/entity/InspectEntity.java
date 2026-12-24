@@ -24,6 +24,8 @@ import java.util.List;
 @Data
 @Document("Inspect")
 public class InspectEntity extends SchedulableEntity implements IDataPermissionEntity {
+	/** Blank selects automatic scheduling. Never inferred from the previous run. */
+	private String preferredAgentId;
 	private String name;        // 校验任务名称
 	private String flowId;      // 任务ID
 	private String mode;        // 运行方式: 手工执行, 定时调度执行, manual/cron

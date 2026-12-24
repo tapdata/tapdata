@@ -24,9 +24,8 @@ import java.util.List;
 @EqualsAndHashCode(callSuper = true)
 @Data
 public class InspectDto extends SchedulableDto implements IDataPermissionDto {
-	/**
-	 *
-	 */
+	/** Blank selects automatic scheduling. Never inferred from the previous run. */
+	private String preferredAgentId;
 	private String name;
 	/**
 	 *
