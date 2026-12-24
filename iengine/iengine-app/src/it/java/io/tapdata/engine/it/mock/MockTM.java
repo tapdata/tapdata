@@ -8,7 +8,6 @@ import io.undertow.Undertow;
 import io.undertow.server.HttpHandler;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.Headers;
-import io.undertow.websockets.WebSocketConnectionCallback;
 import io.undertow.websockets.WebSocketProtocolHandshakeHandler;
 import io.undertow.websockets.core.AbstractReceiveListener;
 import io.undertow.websockets.core.BufferedTextMessage;
@@ -1247,6 +1246,22 @@ public class MockTM {
 			}
 			long count = find(collection).stream().filter(doc -> matches(whereMap, doc)).count();
 			return ok(Collections.singletonMap("count", count));
+		}
+		// Task/errorEvents/{taskId}：记录引擎上报的错误事件列表到对应 Task 文档
+		if ("Task".equals(collection) && sub != null && sub.startsWith("errorEvents/")) {
+			String taskId = sub.substring("errorEvents/".length());
+			JsonNode bodyNode = parseJson(body);
+			if (bodyNode != null) {
+				Object errVal = bodyNode.has("$set") && bodyNode.get("$set").has("errorEvents")
+						? convertJsonNode(bodyNode.get("$set").get("errorEvents"))
+						: (bodyNode.has("errorEvents") ? convertJsonNode(bodyNode.get("errorEvents")) : convertJsonNode(bodyNode));
+				if (errVal instanceof List<?> errList) {
+					updateField("Task", taskId, "errorEvents", errList);
+				} else if (errVal instanceof Map<?, ?> errMap) {
+					updateField("Task", taskId, "errorEvents", Collections.singletonList(errMap));
+				}
+			}
+			return ok(Collections.emptyList());
 		}
 		// {collection}/logSetting/{level}/{taskId}：按 id 更新
 		if (sub != null && sub.startsWith("logSetting/")) {

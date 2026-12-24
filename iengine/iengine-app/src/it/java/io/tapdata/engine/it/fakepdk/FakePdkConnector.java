@@ -2,6 +2,8 @@ package io.tapdata.engine.it.fakepdk;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.control.ControlEvent;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapClearTableEvent;
@@ -18,6 +20,7 @@ import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.TapConnector;
 import io.tapdata.pdk.apis.annotations.TapConnectorClass;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
+import io.tapdata.pdk.apis.consumer.StreamReadOneByOneConsumer;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.Collate;
@@ -42,7 +45,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -52,10 +54,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -152,6 +154,12 @@ public class FakePdkConnector implements TapConnector {
         }
         if (!disabled.contains("streamRead")) {
             functions.supportStreamRead(this::streamRead);
+        }
+        if (!disabled.contains("streamReadOneByOne")) {
+            functions.supportOneByOneStreamRead(this::streamReadOneByOne);
+        }
+        if (!disabled.contains("processControl")) {
+            functions.supportProcessControlFunction(this::processControl);
         }
         if (!disabled.contains("timestampToStreamOffset")) {
             functions.supportTimestampToStreamOffset(this::timestampToStreamOffset);
@@ -784,6 +792,7 @@ public class FakePdkConnector implements TapConnector {
             int recordSize,
             StreamReadConsumer consumer) throws Throwable {
         Map<String, Object> state = stateOf(ctx);
+        recordStreamStart(state, "streamReadInvocations", tableList);
         @SuppressWarnings("unchecked")
         List<TapEvent> streamLog = (List<TapEvent>) state.get("streamLog");
         Object streamSignal = state.get("streamSignal");
@@ -818,6 +827,83 @@ public class FakePdkConnector implements TapConnector {
             Thread.currentThread().interrupt();
         } finally {
             consumer.streamReadEnded();
+        }
+    }
+
+    private void streamReadOneByOne(
+            TapConnectorContext ctx,
+            List<String> tableList,
+            Object offsetState,
+            StreamReadOneByOneConsumer consumer) throws Throwable {
+        Map<String, Object> state = stateOf(ctx);
+        recordStreamStart(state, "streamReadOneByOneInvocations", tableList);
+        @SuppressWarnings("unchecked")
+        List<TapEvent> streamLog = (List<TapEvent>) state.get("streamLog");
+        Object streamSignal = state.get("streamSignal");
+        int cursor = resolveStartSeq(offsetState);
+        consumer.streamReadStarted();
+        try {
+            while (!stopped.get() && !Thread.currentThread().isInterrupted()) {
+                maybeThrowOnce(state, "streamReadError");
+                int available = streamLog == null ? 0 : streamLog.size();
+                if (available <= cursor) {
+                    if (streamSignal != null) {
+                        synchronized (streamSignal) {
+                            if (streamLog.size() <= cursor && !stopped.get()) {
+                                streamSignal.wait(100L);
+                            }
+                        }
+                    } else {
+                        Thread.sleep(50L);
+                    }
+                    continue;
+                }
+                while (cursor < available && !stopped.get() && !Thread.currentThread().isInterrupted()) {
+                    TapEvent ev = streamLog.get(cursor);
+                    cursor++;
+                    consumer.accept(ev, new LinkedHashMap<>(Map.of("seq", (long) cursor)));
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            consumer.streamReadEnded();
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void processControl(TapConnectorContext ctx, ControlEvent controlEvent) throws Throwable {
+        Map<String, Object> state = stateOf(ctx);
+        maybeThrowOnce(state, "processControlError");
+        List<Map<String, Object>> captured = (List<Map<String, Object>>) state.get("processControlEvents");
+        if (captured != null && controlEvent != null) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("type", controlEvent.getClass().getSimpleName());
+            if (controlEvent instanceof HeartbeatEvent hb) {
+                entry.put("referenceTime", hb.getReferenceTime());
+            }
+            if (controlEvent.getInfo() != null) {
+                Map<String, Object> infoCopy = new LinkedHashMap<>();
+                controlEvent.getInfo().forEach((k, v) -> infoCopy.put(String.valueOf(k), deepCopyValue(v)));
+                entry.put("info", infoCopy);
+            }
+            captured.add(Collections.unmodifiableMap(entry));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void recordStreamStart(Map<String, Object> state, String counterKey, List<String> tableList) {
+        Object counterObj = state.get(counterKey);
+        if (counterObj instanceof AtomicInteger ai) {
+            ai.incrementAndGet();
+        }
+        Object tablesObj = state.get("lastStreamReadTables");
+        if (tablesObj instanceof List<?> list) {
+            List<String> target = (List<String>) list;
+            target.clear();
+            if (tableList != null) {
+                target.addAll(tableList);
+            }
         }
     }
 

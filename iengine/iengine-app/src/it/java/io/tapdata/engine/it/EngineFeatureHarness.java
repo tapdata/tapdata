@@ -8,6 +8,7 @@ import io.tapdata.engine.it.mock.MockTM;
 import io.tapdata.testsupport.DbForgeLeasePool;
 import io.tapdata.testsupport.DbForgeTestGate;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.MongoTestGate;
 import io.tapdata.testsupport.RealConnectorGate;
 
 import java.io.File;
@@ -124,6 +125,93 @@ public final class EngineFeatureHarness implements AutoCloseable {
         onClose(srcEp::close);
         onClose(tgtEp::close);
         return new FakePdkPair(table, srcSpec, tgtSpec, srcEp, tgtEp);
+    }
+
+    /** 基于 MongoTestGate / DBForge 申请源/目标物理隔离副本集 MongoDB（DBForge 双槽位优先，否则走本地多库随机隔离）。 */
+    public DbPair mongoToMongoWithGate(String tablePrefix) {
+        if (DbForgeTestGate.isDbForgeConfigured()) {
+            return mongoToMongo(tablePrefix);
+        }
+        RealConnectorGate.require("mongodb");
+        MongoTestGate.IsolatedMongoDatabase srcDb = MongoTestGate.openReplicaSetDatabase("src_" + tablePrefix);
+        MongoTestGate.IsolatedMongoDatabase tgtDb = MongoTestGate.openReplicaSetDatabase("tgt_" + tablePrefix);
+        String table = uniqueTable(tablePrefix);
+        TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), srcDb.uri(), srcDb.databaseName())
+                .name("mongo-src-" + table);
+        TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), tgtDb.uri(), tgtDb.databaseName())
+                .name("mongo-tgt-" + table);
+        DirectDbVerifiers.DirectMongoVerifier srcMongo = DirectDbVerifiers.mongo(srcDb.uri(), srcDb.databaseName());
+        DirectDbVerifiers.DirectMongoVerifier tgtMongo = DirectDbVerifiers.mongo(tgtDb.uri(), tgtDb.databaseName());
+        DbPair pair = new DbPair(table, srcSpec, tgtSpec, null, null, srcMongo, tgtMongo);
+        onClose(() -> {
+            srcMongo.close();
+            tgtMongo.close();
+            srcDb.close();
+            tgtDb.close();
+        });
+        return pair;
+    }
+
+    /** 申请真 MongoDB 源 + Fake-PDK 目标混合对（服务需目标特殊能力如 ProcessControlFunction 的真库端到端用例）。 */
+    public MongoToFakePdkPair mongoToFakePdkWithGate(String tablePrefix) {
+        RealConnectorGate.require("mongodb");
+        String table = uniqueTable(tablePrefix);
+        FakePdkHub.Endpoint tgtEp = FakePdkHub.createEndpoint("tgt_" + tablePrefix).withDefaultTable(table);
+        TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.fakePdk(newObjectIdHex(), tgtEp.hubKey()).name("fake-tgt-" + table);
+        if (DbForgeTestGate.isDbForgeConfigured()) {
+            DbForgeLeasePool.LeaseEndpoint src = DbForgeProvisioner.acquireSlot("mongo_src", DbType.MONGODB);
+            TaskFixture.ConnSpec srcSpec = toMongoSpec(newObjectIdHex(), "mongo-src-" + table, src);
+            DirectDbVerifiers.DirectMongoVerifier srcMongo = DirectDbVerifiers.mongo(
+                    TaskFixture.mongoUri(src.host(), src.port(), src.username(), src.password(), src.database()),
+                    src.database());
+            onClose(() -> {
+                tgtEp.close();
+                srcMongo.dropCollection(table);
+                srcMongo.close();
+            });
+            return new MongoToFakePdkPair(table, srcSpec, tgtSpec, srcMongo, tgtEp);
+        }
+        MongoTestGate.IsolatedMongoDatabase srcDb = MongoTestGate.openReplicaSetDatabase("src_" + tablePrefix);
+        TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), srcDb.uri(), srcDb.databaseName())
+                .name("mongo-src-" + table);
+        DirectDbVerifiers.DirectMongoVerifier srcMongo = DirectDbVerifiers.mongo(srcDb.uri(), srcDb.databaseName());
+        onClose(() -> {
+            tgtEp.close();
+            srcMongo.close();
+            srcDb.close();
+        });
+        return new MongoToFakePdkPair(table, srcSpec, tgtSpec, srcMongo, tgtEp);
+    }
+
+    /** 申请 Fake-PDK 源 + 真 MongoDB 目标混合对（服务需源特殊能力如 StreamReadOneByOneFunction 落真库端到端用例）。 */
+    public FakePdkToMongoPair fakePdkToMongoWithGate(String tablePrefix) {
+        RealConnectorGate.require("mongodb");
+        String table = uniqueTable(tablePrefix);
+        FakePdkHub.Endpoint srcEp = FakePdkHub.createEndpoint("src_" + tablePrefix).withDefaultTable(table);
+        TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.fakePdk(newObjectIdHex(), srcEp.hubKey()).name("fake-src-" + table);
+        if (DbForgeTestGate.isDbForgeConfigured()) {
+            DbForgeLeasePool.LeaseEndpoint tgt = DbForgeProvisioner.acquireSlot("mongo_tgt", DbType.MONGODB);
+            TaskFixture.ConnSpec tgtSpec = toMongoSpec(newObjectIdHex(), "mongo-tgt-" + table, tgt);
+            DirectDbVerifiers.DirectMongoVerifier tgtMongo = DirectDbVerifiers.mongo(
+                    TaskFixture.mongoUri(tgt.host(), tgt.port(), tgt.username(), tgt.password(), tgt.database()),
+                    tgt.database());
+            onClose(() -> {
+                srcEp.close();
+                tgtMongo.dropCollection(table);
+                tgtMongo.close();
+            });
+            return new FakePdkToMongoPair(table, srcSpec, tgtSpec, srcEp, tgtMongo);
+        }
+        MongoTestGate.IsolatedMongoDatabase tgtDb = MongoTestGate.openReplicaSetDatabase("tgt_" + tablePrefix);
+        TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), tgtDb.uri(), tgtDb.databaseName())
+                .name("mongo-tgt-" + table);
+        DirectDbVerifiers.DirectMongoVerifier tgtMongo = DirectDbVerifiers.mongo(tgtDb.uri(), tgtDb.databaseName());
+        onClose(() -> {
+            srcEp.close();
+            tgtMongo.close();
+            tgtDb.close();
+        });
+        return new FakePdkToMongoPair(table, srcSpec, tgtSpec, srcEp, tgtMongo);
     }
 
     /** 申请三载体标准组合：DBForge MongoDB 源 + MongoDB 目标（Engine 默认文档型载体）。 */
@@ -303,8 +391,23 @@ public final class EngineFeatureHarness implements AutoCloseable {
 
     /** 优雅停止任务并等待进入终态。 */
     public void stopCleanly(String taskId) {
+        String current = runtime.getTaskStatus(taskId);
+        if (TaskDto.STATUS_STOP.equals(current)
+                || "stopped".equals(current)
+                || TaskDto.STATUS_ERROR.equals(current)
+                || "runError".equals(current)
+                || TaskDto.STATUS_COMPLETE.equals(current)) {
+            startedTaskIds.remove(taskId);
+            return;
+        }
         runtime.requestStopTask(taskId);
-        runtime.awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
+        runtime.awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, "runError");
+        startedTaskIds.remove(taskId);
+    }
+
+    /** 等待任务进入错误终态（兼容引擎上报 {@code error} 与 {@code runError}）。 */
+    public void awaitTaskError(String taskId, long timeoutSeconds) {
+        runtime.awaitTaskStatus(taskId, timeoutSeconds, TaskDto.STATUS_ERROR, "runError");
         startedTaskIds.remove(taskId);
     }
 
@@ -366,8 +469,16 @@ public final class EngineFeatureHarness implements AutoCloseable {
         Throwable failure = null;
         for (String taskId : new ArrayList<>(startedTaskIds)) {
             try {
+                String current = runtime.getTaskStatus(taskId);
+                if (TaskDto.STATUS_STOP.equals(current)
+                        || "stopped".equals(current)
+                        || TaskDto.STATUS_ERROR.equals(current)
+                        || "runError".equals(current)
+                        || TaskDto.STATUS_COMPLETE.equals(current)) {
+                    continue;
+                }
                 runtime.requestStopTask(taskId);
-                runtime.awaitTaskStatus(taskId, 30, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, TaskDto.STATUS_COMPLETE);
+                runtime.awaitTaskStatus(taskId, 30, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, "runError", TaskDto.STATUS_COMPLETE);
             } catch (Throwable t) {
                 failure = recordFailure(failure, t);
             }
@@ -508,5 +619,21 @@ public final class EngineFeatureHarness implements AutoCloseable {
             TaskFixture.ConnSpec targetSpec,
             FakePdkHub.Endpoint source,
             FakePdkHub.Endpoint target) {
+    }
+
+    public record MongoToFakePdkPair(
+            String table,
+            TaskFixture.ConnSpec sourceSpec,
+            TaskFixture.ConnSpec targetSpec,
+            DirectDbVerifiers.DirectMongoVerifier sourceMongo,
+            FakePdkHub.Endpoint target) {
+    }
+
+    public record FakePdkToMongoPair(
+            String table,
+            TaskFixture.ConnSpec sourceSpec,
+            TaskFixture.ConnSpec targetSpec,
+            FakePdkHub.Endpoint source,
+            DirectDbVerifiers.DirectMongoVerifier targetMongo) {
     }
 }

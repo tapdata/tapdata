@@ -71,6 +71,8 @@ public class TaskFixture {
 		public String pdkType;
 		/** PDK 连接配置（connector 读取的 config，如 host/port/user/password/database） */
 		public Map<String, Object> config;
+		public Boolean heartbeatEnable;
+		public List<String> capabilityIds;
 
 		public ConnSpec id(String id) {
 			this.id = id;
@@ -104,6 +106,16 @@ public class TaskFixture {
 
 		public ConnSpec config(Map<String, Object> config) {
 			this.config = config;
+			return this;
+		}
+
+		public ConnSpec heartbeatEnable(Boolean heartbeatEnable) {
+			this.heartbeatEnable = heartbeatEnable;
+			return this;
+		}
+
+		public ConnSpec capabilityIds(List<String> capabilityIds) {
+			this.capabilityIds = capabilityIds == null ? null : new ArrayList<>(capabilityIds);
 			return this;
 		}
 
@@ -143,6 +155,36 @@ public class TaskFixture {
 				config.put("user", user);
 				config.put("password", password);
 			}
+			return new ConnSpec()
+					.id(id)
+					.name(id)
+					.databaseType("mongodb")
+					.pdkHash("mongodb-pdk-hash")
+					.pdkType("pdk")
+					.config(config);
+		}
+
+		/** 基于完整 MongoDB URI 构造连接规格（支持 replicaSet=rs0 与本地/动态供应实例）。 */
+		public static ConnSpec mongodbUri(String id, String uri, String database) {
+			com.mongodb.ConnectionString cs = new com.mongodb.ConnectionString(uri);
+			String host = "127.0.0.1";
+			int port = 27017;
+			if (!cs.getHosts().isEmpty()) {
+				String first = cs.getHosts().get(0);
+				int colon = first.lastIndexOf(':');
+				if (colon > 0) {
+					host = first.substring(0, colon);
+					port = Integer.parseInt(first.substring(colon + 1));
+				} else {
+					host = first;
+				}
+			}
+			Map<String, Object> config = new LinkedHashMap<>();
+			config.put("isUri", true);
+			config.put("uri", uri);
+			config.put("host", host);
+			config.put("port", port);
+			config.put("database", database);
 			return new ConnSpec()
 					.id(id)
 					.name(id)
@@ -379,6 +421,18 @@ public class TaskFixture {
 		doc.put("pdkHash", spec.pdkHash);
 		doc.put("pdkType", spec.pdkType);
 		doc.put("config", spec.config != null ? new LinkedHashMap<>(spec.config) : new LinkedHashMap<>());
+		if (spec.heartbeatEnable != null) {
+			doc.put("heartbeatEnable", spec.heartbeatEnable);
+		}
+		if (spec.capabilityIds != null && !spec.capabilityIds.isEmpty()) {
+			List<Map<String, Object>> caps = new ArrayList<>();
+			for (String capId : spec.capabilityIds) {
+				Map<String, Object> cap = new LinkedHashMap<>();
+				cap.put("id", capId);
+				caps.add(cap);
+			}
+			doc.put("capabilities", caps);
+		}
 		return doc;
 	}
 
@@ -643,7 +697,19 @@ public class TaskFixture {
 				dto.setDatabase_name(String.valueOf(database));
 			}
 			if ("mongodb".equals(spec.databaseType) && spec.config != null) {
-				dto.setDatabase_uri("mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
+				Object uriVal = spec.config.get("uri");
+				dto.setDatabase_uri(uriVal != null ? String.valueOf(uriVal)
+						: "mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
+			}
+			if (spec.heartbeatEnable != null) {
+				dto.setHeartbeatEnable(spec.heartbeatEnable);
+			}
+			if (spec.capabilityIds != null && !spec.capabilityIds.isEmpty()) {
+				List<io.tapdata.pdk.apis.entity.Capability> caps = new ArrayList<>();
+				for (String capId : spec.capabilityIds) {
+					caps.add(io.tapdata.pdk.apis.entity.Capability.create(capId));
+				}
+				dto.setCapabilities(caps);
 			}
 			map.put(spec.id, dto);
 		}
@@ -682,6 +748,9 @@ public class TaskFixture {
 	/** 读 connector jar 里 spec json 的 dataTypes（类型映射表达式），供 JDBC 目标建表类型推导使用 */
 	@SuppressWarnings("unchecked")
 	private static String loadConnectorTypeMappingExpression(String databaseType) {
+		if (io.tapdata.engine.it.fakepdk.FakePdkHub.DATABASE_TYPE.equalsIgnoreCase(databaseType)) {
+			return io.tapdata.engine.it.fakepdk.FakePdkHub.SPEC_DATA_TYPES_JSON;
+		}
 		File jar = resolveConnectorJarFile(databaseType);
 		if (jar == null || !jar.isFile()) {
 			return null;
