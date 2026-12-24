@@ -810,8 +810,6 @@ public class FakePdkConnector implements TapConnector {
                                 streamSignal.wait(100L);
                             }
                         }
-                    } else {
-                        Thread.sleep(50L);
                     }
                     continue;
                 }
@@ -853,8 +851,6 @@ public class FakePdkConnector implements TapConnector {
                                 streamSignal.wait(100L);
                             }
                         }
-                    } else {
-                        Thread.sleep(50L);
                     }
                     continue;
                 }

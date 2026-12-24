@@ -146,12 +146,11 @@ class DdlFilterPoliciesFakePdkIT {
         String errTaskId = harness.prepareAndStartCdc(errPair, errTask, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
         errPair.source().emitNewField(errTable, extraField("boom_col"));
         harness.awaitTaskError(errTaskId, 30);
-        String errorText = String.valueOf(harness.tm().getErrorEvents(errTaskId));
-        assertTrue(errorText.contains(TaskProcessorExCode_11.ENCOUNTERED_DDL_EVENT_REPORT_ERROR)
-                        || !harness.tm().getErrorEvents(errTaskId).isEmpty(),
-                "ERROR 策略遇 DDL 应上报 11021，实际 errorEvents=" + errorText);
+        String errorText = String.valueOf(harness.awaitErrorEvents(errTaskId, Duration.ofSeconds(15)));
+        assertTrue(errorText.contains(TaskProcessorExCode_11.ENCOUNTERED_DDL_EVENT_REPORT_ERROR),
+                "ERROR 策略遇 DDL 应精确上报错误码 11021，实际 errorEvents=" + errorText);
 
-        // 实证缺陷 ENG-06.3-DEF-01：HazelcastSourcePdkBaseNode#checkDDLFilterPredicate:684
+        // 实证缺陷 ENG-DEF-62：HazelcastSourcePdkBaseNode#checkDDLFilterPredicate:684
         // 非空 tableId ("unrelated_table") 因 StringUtils.isNotEmpty(tableId) 反转条件直接返回 true，绕过 tableExpression "^order_.*"
         DatabaseNode dbNode = new DatabaseNode();
         dbNode.setMigrateTableSelectType("expression");
@@ -223,6 +222,9 @@ class DdlFilterPoliciesFakePdkIT {
         fatalDdl.setTime(System.currentTimeMillis());
         pair.source().emitEvent(fatalDdl);
         harness.awaitTaskError(taskId, 30);
+        String regexErrorText = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+        assertTrue(regexErrorText.contains(TaskProcessorExCode_11.ENCOUNTERED_DDL_EVENT_REPORT_ERROR),
+                "未命中 ignoreDDLRules 时必须上报精确错误码 11021，实际 errorEvents=" + regexErrorText);
     }
 
     @Test
@@ -336,6 +338,9 @@ class DdlFilterPoliciesFakePdkIT {
         String unkSyncTaskId = harness.prepareAndStartCdc(unkSyncPair, unkSyncTask, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
         unkSyncPair.source().emitUnknownDdl(unkSyncTable, "ALTER TABLE " + unkSyncTable + " ENABLE ROW LEVEL SECURITY");
         harness.awaitTaskError(unkSyncTaskId, 30);
+        String unkErrorText = String.valueOf(harness.awaitErrorEvents(unkSyncTaskId, Duration.ofSeconds(15)));
+        assertTrue(unkErrorText.contains(TaskProcessorExCode_11.UNABLE_TO_SYNCHRONIZE_DDL_EVENT),
+                "SYNCHRONIZATION 遇 TapDDLUnknownEvent 必须上报精确错误码 11022，实际 errorEvents=" + unkErrorText);
 
         EngineFeatureHarness.FakePdkPair unkFilterPair = harness.fakePdkToFakePdk("ddl07_unk_flt");
         String unkFilterTable = unkFilterPair.table();
@@ -397,7 +402,7 @@ class DdlFilterPoliciesFakePdkIT {
         HazelcastSourcePdkBaseNode nonDbNode = newSourceNodeWith(tableNode, false);
         TapCreateTableEvent plainCreate = new TapCreateTableEvent();
         plainCreate.setTable(new TapTable("t1"));
-        plainCreate.setTableId("");
+        plainCreate.setTableId("t1");
         assertTrue(invokeCheckDdlFilterPredicate(nonDbNode, plainCreate), "非 DatabaseNode 应返回 true");
 
         // 3. DatabaseNode 且 tableExpression 为空串或 null -> 返回 true
@@ -406,10 +411,14 @@ class DdlFilterPoliciesFakePdkIT {
         assertTrue(invokeCheckDdlFilterPredicate(newSourceNodeWith(emptyExprDb, false), plainCreate),
                 "空 tableExpression 应返回 true");
 
-        // 4. 仅当 tableId 为空串时（因 L684 isNotEmpty 反转缺陷）才会落到 L688 调用 ReUtil.isMatch
-        HazelcastSourcePdkBaseNode exprNode = newSourceNodeWith(dbWithExpr, false);
-        assertFalse(invokeCheckDdlFilterPredicate(exprNode, plainCreate),
-                "tableId 为空串时进入 L688 ReUtil.isMatch('^no_match_.*', '') 返回 false（反证 L684 isNotEmpty 反转缺陷）");
+        // 4. DatabaseNode 正向匹配 tableExpression（tableId="order_2026" 匹配 ^order_.* -> 返回 true）
+        DatabaseNode orderExprDb = new DatabaseNode();
+        orderExprDb.setTableExpression("^order_.*");
+        TapCreateTableEvent matchedCreate = new TapCreateTableEvent();
+        matchedCreate.setTable(new TapTable("order_2026"));
+        matchedCreate.setTableId("order_2026");
+        assertTrue(invokeCheckDdlFilterPredicate(newSourceNodeWith(orderExprDb, false), matchedCreate),
+                "匹配 tableExpression 的建表事件在修复 ENG-DEF-62 前后均应返回 true");
     }
 
     private static HazelcastSourcePdkBaseNode newSourceNodeWith(com.tapdata.tm.commons.dag.Node<?> node, boolean syncPartition) {

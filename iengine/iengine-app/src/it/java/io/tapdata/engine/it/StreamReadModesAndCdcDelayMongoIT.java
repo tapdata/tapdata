@@ -53,7 +53,7 @@ import static org.mockito.Mockito.when;
 @RequiresConnector("mongodb")
 @Tag(ItTags.ENGINE_L1)
 @Tag(ItTags.CARRIER_MONGO)
-@Tag(ItTags.PR_REQUIRED)
+@Tag(ItTags.PR_ON_CHANGE)
 @DisplayName("ENG-03.3 流读模式、并发类型转换、心跳穿透与 ProcessControl（MongoDB 副本集真库端到端）")
 class StreamReadModesAndCdcDelayMongoIT {
 
@@ -131,7 +131,9 @@ class StreamReadModesAndCdcDelayMongoIT {
                 Document tgt1 = pair.targetMongo().findFirstByField(coll, "_id", initOid);
                 Document tgt2 = pair.targetMongo().findFirstByField(coll, "_id", oid2);
                 assertEquals(List.of("updated", "v2"), tgt1.getList("tags", String.class));
+                assertEquals(initDate, tgt1.getDate("createdAt"), "全量文档 createdAt 时间戳应保真");
                 assertEquals(0, new BigDecimal("99999.0001").compareTo(new BigDecimal(String.valueOf(tgt2.get("price")))));
+                assertEquals(cdcDate, tgt2.getDate("createdAt"), "增量文档 createdAt 时间戳应保真");
                 assertEquals(List.of("cdc", "beta", "gamma"), tgt2.getList("tags", String.class));
                 assertEquals(2, tgt2.get("nested", Document.class).getInteger("level"));
                 assertNull(pair.targetMongo().findFirstByField(coll, "_id", oid3));
@@ -166,8 +168,10 @@ class StreamReadModesAndCdcDelayMongoIT {
             String coll = pair.table();
             pair.sourceSpec().heartbeatEnable(true);
             pair.sourceMongo().database().createCollection(coll);
+            String hbInitId = "hb-init-" + coll;
+            String hbLiveId = "hb-live-" + coll;
             pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                    new Document("id", "hb-init").append("ts", new Date()));
+                    new Document("id", hbInitId).append("ts", new Date()));
 
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     harness.newObjectIdHex(), "it-eng033-10-mongo-hb",
@@ -178,7 +182,7 @@ class StreamReadModesAndCdcDelayMongoIT {
 
                 // 仅向源库 _tapdata_heartbeat_table 写入更新，不写业务表
                 pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                        new Document("id", "hb-live-1").append("ts", new Date()));
+                        new Document("id", hbLiveId).append("ts", new Date()));
                 ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(300),
                         () -> harness.tm().getSyncProgressHistory(taskId).size() > beforeProgress,
                         "仅写源心跳表时目标端 flushSyncProgressMap 应推进 syncProgress 上报");
@@ -186,7 +190,7 @@ class StreamReadModesAndCdcDelayMongoIT {
                 // 再等超过 5 秒节流窗口触发一次心跳以验证 SourceCDCDelayAspect 上报
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(500), () -> {
                     pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).updateOne(
-                            new Document("id", "hb-live-1"),
+                            new Document("id", hbLiveId),
                             new Document("$set", new Document("ts", new Date())));
                     return !observedDelays.isEmpty();
                 }, "心跳表更新越过 5 秒节流窗口后应上报 SourceCDCDelayAspect");
@@ -196,6 +200,8 @@ class StreamReadModesAndCdcDelayMongoIT {
                 assertEquals(0L, pair.targetMongo().count(coll), "未写业务表时目标业务集合应保持 0 文档");
             } finally {
                 harness.stopCleanly(taskId);
+                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME)
+                        .deleteMany(new Document("id", new Document("$in", List.of(hbInitId, hbLiveId))));
             }
         } finally {
             aspectManager.unregisterAspectObserver(SourceCDCDelayAspect.class, delayObserver);
@@ -292,36 +298,46 @@ class StreamReadModesAndCdcDelayMongoIT {
             pair.sourceSpec().heartbeatEnable(true);
             pair.targetSpec().capabilityIds(List.of(ConnectionOptions.FLUSH_OFFSET_CALLBACK));
             pair.sourceMongo().database().createCollection(coll);
+            String pcInitId = "pc-hb-init-" + coll;
+            String pcOkId = "pc-hb-1-" + coll;
+            String pcErrId = "pc-hb-err-" + coll;
             pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                    new Document("id", "pc-hb-init").append("ts", new Date()));
+                    new Document("id", pcInitId).append("ts", new Date()));
+            try {
+                TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                        harness.newObjectIdHex(), "it-eng033-12-pc",
+                        pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
+                String taskId = harness.prepareAndStartCdc(
+                        pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(TaskFixture.TableModelSpec.table(coll, mongoSimpleFields())));
 
-            TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng033-12-pc",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
-            String taskId = harness.prepareAndStartCdc(
-                    pair.sourceSpec(), pair.targetSpec(), task,
-                    List.of(TaskFixture.TableModelSpec.table(coll, mongoSimpleFields())));
+                // 1. 正常心跳触发 ProcessControlFunction 回调，附带 streamOffset / syncStage / sourceTime / nodeIds
+                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
+                        new Document("id", pcOkId).append("ts", new Date()));
+                pair.target().awaitProcessControlEventCount(1, Duration.ofSeconds(45));
 
-            // 1. 正常心跳触发 ProcessControlFunction 回调，附带 streamOffset / syncStage / sourceTime / nodeIds
-            pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                    new Document("id", "pc-hb-1").append("ts", new Date()));
-            pair.target().awaitProcessControlEventCount(1, Duration.ofSeconds(45));
+                Map<String, Object> first = pair.target().processControlEvents().get(0);
+                assertEquals("HeartbeatEvent", first.get("type"));
+                @SuppressWarnings("unchecked")
+                Map<String, Object> info = (Map<String, Object>) first.get("info");
+                assertNotNull(info);
+                assertNotNull(info.get("streamOffset"), "HeartbeatEvent.info 应携带 streamOffset");
+                assertNotNull(info.get("syncStage"), "HeartbeatEvent.info 应携带 syncStage");
+                assertNotNull(info.get("sourceTime"), "HeartbeatEvent.info 应携带 sourceTime");
+                assertNotNull(info.get("nodeIds"), "HeartbeatEvent.info 应携带 nodeIds");
 
-            Map<String, Object> first = pair.target().processControlEvents().get(0);
-            assertEquals("HeartbeatEvent", first.get("type"));
-            @SuppressWarnings("unchecked")
-            Map<String, Object> info = (Map<String, Object>) first.get("info");
-            assertNotNull(info);
-            assertNotNull(info.get("streamOffset"), "HeartbeatEvent.info 应携带 streamOffset");
-            assertNotNull(info.get("syncStage"), "HeartbeatEvent.info 应携带 syncStage");
-            assertNotNull(info.get("sourceTime"), "HeartbeatEvent.info 应携带 sourceTime");
-            assertNotNull(info.get("nodeIds"), "HeartbeatEvent.info 应携带 nodeIds");
-
-            // 2. 注入 ProcessControlFunction 异常，验证交由 errorHandle 上报任务 error，严禁静默吞错
-            pair.target().injectProcessControlErrorOnce(new RuntimeException("it-process-control-failure"));
-            pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                    new Document("id", "pc-hb-err").append("ts", new Date()));
-            harness.awaitTaskError(taskId, 45);
+                // 2. 注入 ProcessControlFunction 异常，验证交由 errorHandle 上报任务 error 并携带原始异常消息
+                pair.target().injectProcessControlErrorOnce(new RuntimeException("it-process-control-failure"));
+                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
+                        new Document("id", pcErrId).append("ts", new Date()));
+                harness.awaitTaskError(taskId, 45);
+                String pcErrors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+                assertTrue(pcErrors.contains("it-process-control-failure"),
+                        "ProcessControlFunction 异常必须传递至 errorEvents，实际=" + pcErrors);
+            } finally {
+                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME)
+                        .deleteMany(new Document("id", new Document("$in", List.of(pcInitId, pcOkId, pcErrId))));
+            }
         } finally {
             harness.tm().clearCustomEndpoints();
         }

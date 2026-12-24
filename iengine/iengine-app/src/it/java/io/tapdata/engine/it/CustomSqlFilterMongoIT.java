@@ -20,7 +20,6 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -31,7 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @RequiresConnector("mongodb")
 @Tag(ItTags.ENGINE_L1)
 @Tag(ItTags.CARRIER_MONGO)
-@Tag(ItTags.PR_REQUIRED)
+@Tag(ItTags.PR_ON_CHANGE)
 @DisplayName("ENG-03.5 增量流条件过滤（MongoDB 副本集真库端到端）")
 class CustomSqlFilterMongoIT {
 
@@ -161,8 +160,7 @@ class CustomSqlFilterMongoIT {
 
         String taskId = harness.prepareAndStartCdc(pair, task, mongoFilterFields());
         try {
-            String initialOffsetSnapshot = latestSyncProgressString(taskId);
-            int beforeCount = harness.tm().getSyncProgressHistory(taskId).size();
+            String initialStreamOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
 
             List<Document> filteredDocs = new java.util.ArrayList<>(50);
             for (int i = 1; i <= 50; i++) {
@@ -171,9 +169,10 @@ class CustomSqlFilterMongoIT {
             pair.sourceMongo().collection(coll).insertMany(filteredDocs);
 
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(300), () -> {
-                List<Map<String, Object>> history = harness.tm().getSyncProgressHistory(taskId);
-                String latest = latestSyncProgressString(taskId);
-                return history.size() > beforeCount && !latest.equals(initialOffsetSnapshot);
+                String latestStreamOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                return latestStreamOffset != null
+                        && !latestStreamOffset.isBlank()
+                        && !latestStreamOffset.equals(initialStreamOffset);
             }, "50 条全过滤文档应经末条 TapdataHeartbeatEvent 推进 syncProgress.streamOffset");
             assertEquals(0L, pair.targetMongo().count(coll), "50 条均不满足过滤条件，目标集合文档数必须保持 0");
 
@@ -233,12 +232,6 @@ class CustomSqlFilterMongoIT {
         } finally {
             harness.stopCleanly(taskId);
         }
-    }
-
-    private static String latestSyncProgressString(String taskId) {
-        Map<String, Object> task = harness.runtime().getTask(taskId);
-        Object sp = task != null ? task.get("syncProgress") : null;
-        return sp == null ? "" : String.valueOf(sp);
     }
 
     private static List<Field> mongoFilterFields() {

@@ -451,7 +451,7 @@ class CustomSqlFilterFakePdkIT {
                 "tapdata/tapdata-baseit#126/ENG-DEF-59",
                 "NumberUtil:15 filterValue==null 在判空前调用 toString() 触发 NPE（注：记录侧 databaseValue==null 已被入口 L159 拦截）",
                 NullPointerException.class,
-                null,
+                e -> e.getStackTrace().length > 0 && e.getStackTrace()[0].getClassName().endsWith("NumberUtil"),
                 () -> assertFalse(aspectTask.compareValue(record, tapTable.getNameFieldMap(), tableNode, codecs)));
     }
 
@@ -498,10 +498,15 @@ class CustomSqlFilterFakePdkIT {
         assertTrue(DateTimeUtil.compare(op("ts", threshold, 5), sameNano));
         assertFalse(DateTimeUtil.compare(op("ts", "not-a-valid-datetime", QueryOperator.GT), laterNano));
 
-        // 3. DateTimeUtil:23 误用 12 小时制 "hh" 导致 "2024-06-01 12:00:00" 解析为午夜 00:00:00
+        // 3. DateTimeUtil:23 误用 12 小时制 "hh" 导致 "2024-06-01 12:00:00" 解析为午夜 00:00:00（经真实 CustomSqlAspectTask 入口复现）
         Instant morning08 = LocalDateTime.of(2024, 6, 1, 8, 0, 0).atZone(ZoneId.systemDefault()).toInstant();
-        DateTime morningDt = new DateTime(morning08);
-        boolean morningAfterNoon = DateTimeUtil.compare(op("ts", "2024-06-01 12:00:00", QueryOperator.GT), morningDt);
+        TableNode dtNode = new TableNode();
+        dtNode.setIsFilter(true);
+        dtNode.setConditions(List.of(op("createdAt", "2024-06-01 12:00:00", QueryOperator.GT)));
+        Map<String, Object> dtRecord = new LinkedHashMap<>();
+        dtRecord.put("id", 1);
+        dtRecord.put("createdAt", new DateTime(morning08));
+        boolean morningAfterNoon = aspectTask.compareValue(dtRecord, strTable.getNameFieldMap(), dtNode, codecs);
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#126/ENG-DEF-60",
                 "DateTimeUtil:23 SimpleDateFormat(\"yyyy-MM-dd hh:mm:ss\") 将 12:00:00 解析为 00:00:00",
@@ -576,13 +581,16 @@ class CustomSqlFilterFakePdkIT {
 
         String taskId = harness.prepareAndStartCdc(pair, task, scoreFields());
         try {
-            int beforeProgressCount = harness.tm().getSyncProgressHistory(taskId).size();
             for (int i = 1; i <= 5; i++) {
                 pair.source().emitInsert(table, scoreRow(i, i, "filtered"));
             }
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
-                    () -> harness.tm().getSyncProgressHistory(taskId).size() > beforeProgressCount,
-                    "全过滤批次应经末条 TapdataHeartbeatEvent 推进 syncProgress 上报");
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
+                String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(encoded);
+                return decoded instanceof Map<?, ?> m
+                        && m.get("seq") instanceof Number n
+                        && n.longValue() >= 5L;
+            }, "全过滤批次应经末条 TapdataHeartbeatEvent 推进 syncProgress.streamOffset 至 seq>=5");
             assertEquals(0L, pair.target().targetRowCount(table), "全部被过滤后目标不应有业务行");
         } finally {
             harness.stopCleanly(taskId);

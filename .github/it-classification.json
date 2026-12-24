@@ -81,7 +81,7 @@
       "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.CustomSqlFilterMongoIT",
       "layer": "engine-l1",
-      "policy": "pr-required",
+      "policy": "pr-on-change",
       "triggers": [
         "iengine/**"
       ],
@@ -111,7 +111,7 @@
       "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.StreamReadModesAndCdcDelayMongoIT",
       "layer": "engine-l1",
-      "policy": "pr-required",
+      "policy": "pr-on-change",
       "triggers": [
         "iengine/**"
       ],

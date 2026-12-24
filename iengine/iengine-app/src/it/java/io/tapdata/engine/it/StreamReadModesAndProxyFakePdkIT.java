@@ -230,9 +230,23 @@ class StreamReadModesAndProxyFakePdkIT {
             harness.stopCleanly(oboTaskId);
         }
 
+        // 2.5 验证 setIncreaseReadSizeCompareDefault 下界保底（低于 DEFAULT_ADJUST_INCREASE_BATCH_SIZE 时抬升）
+        HazelcastSourcePdkDataNode sizeNode = new HazelcastSourcePdkDataNode(mockContextWithTaskDto());
+        sizeNode.setIncreaseReadSize(1);
+        Method floorMethod;
+        try {
+            floorMethod = HazelcastSourcePdkDataNode.class.getDeclaredMethod("setIncreaseReadSizeCompareDefault");
+            floorMethod.setAccessible(true);
+            floorMethod.invoke(sizeNode);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+        assertEquals(HazelcastSourcePdkBaseNode.DEFAULT_ADJUST_INCREASE_BATCH_SIZE, sizeNode.getIncreaseReadSize(),
+                "setIncreaseReadSizeCompareDefault 应将过小 increaseReadSize 抬升至默认下界");
+
         // 3. BatchAcceptor 超时刷批契约核查：低频小包（1 条 < batchSize=100）超时刷出后应仅推送 1 次，不能漏清 events 无限重放
         AtomicInteger flushCalls = new AtomicInteger(0);
-        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(200);
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000);
         ObsLogger mockObs = mock(ObsLogger.class);
         BatchAcceptor acceptor = new BatchAcceptor(
                 () -> 100,
@@ -275,9 +289,10 @@ class StreamReadModesAndProxyFakePdkIT {
                             TaskFixture.TableModelSpec.table(noStreamTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
             String noStreamTaskId = harness.runtime().submitTask(noStreamTask);
             harness.awaitTaskError(noStreamTaskId, 60);
-            String errorsText = String.valueOf(harness.tm().getErrorEvents(noStreamTaskId));
-            assertTrue(errorsText.contains("does not support stream read") || !harness.tm().getErrorEvents(noStreamTaskId).isEmpty(),
-                    "缺少流读函数应明确报错停机，errorEvents=" + errorsText);
+            List<Map<String, Object>> noStreamErrors = harness.awaitErrorEvents(noStreamTaskId, Duration.ofSeconds(15));
+            String errorsText = String.valueOf(noStreamErrors);
+            assertTrue(errorsText.contains("does not support stream read"),
+                    "缺少流读函数应明确上报 does not support stream read，实际 errorEvents=" + errorsText);
         } finally {
             if (prevDisabled == null) {
                 System.clearProperty(FakePdkConnector.DISABLED_CAPS_PROP);
@@ -592,7 +607,7 @@ class StreamReadModesAndProxyFakePdkIT {
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             String taskId = harness.prepareAndStartCdc(pair, task, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
             try {
-                int beforeProgress = harness.tm().getSyncProgressHistory(taskId).size();
+                long beforeSeq = extractFakePdkSeq(taskId);
                 pair.source().emitInsert(table, row(1, "aspect_ok"));
                 pair.target().awaitTargetRowValue(table, 1, "name", "aspect_ok", Duration.ofSeconds(30));
 
@@ -604,8 +619,8 @@ class StreamReadModesAndProxyFakePdkIT {
                 assertTrue(idxStarted >= 0 && idxRead > idxStarted && idxProc > idxRead && idxEnq > idxProc,
                         "StreamReadFuncAspect 阶段顺序异常: " + phases);
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                        () -> harness.tm().getSyncProgressHistory(taskId).size() > beforeProgress,
-                        "写入后 syncProgress.streamOffset 应前移");
+                        () -> extractFakePdkSeq(taskId) > beforeSeq && extractFakePdkSeq(taskId) >= 1L,
+                        "写入后 syncProgress.streamOffset.seq 应真实前移（beforeSeq=" + beforeSeq + "）");
             } finally {
                 harness.stopCleanly(taskId);
             }
@@ -625,6 +640,9 @@ class StreamReadModesAndProxyFakePdkIT {
         badEvent.setTime(null);
         nullTimePair.source().emitRawEvent(badEvent);
         harness.awaitTaskError(nullTimeTaskId, 30);
+        String nullTimeErrorText = String.valueOf(harness.awaitErrorEvents(nullTimeTaskId, Duration.ofSeconds(15)));
+        assertTrue(nullTimeErrorText.contains("TapEvent.time") && nullTimeErrorText.contains("NonNUll"),
+                "TapEvent.time==null 必须上报精确 NonNUll 校验错误，实际 errorEvents=" + nullTimeErrorText);
         assertEquals(0L, nullTimePair.target().targetRowCount(nullTimeTable), "time=null 的事件严禁落库");
     }
 
@@ -701,6 +719,15 @@ class StreamReadModesAndProxyFakePdkIT {
         Method m = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("needCdcDelay");
         m.setAccessible(true);
         return (boolean) m.invoke(node);
+    }
+
+    private static long extractFakePdkSeq(String taskId) {
+        String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+        Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(encoded);
+        if (decoded instanceof Map<?, ?> m && m.get("seq") instanceof Number n) {
+            return n.longValue();
+        }
+        return -1L;
     }
 
     private static DataProcessorContext mockContextWithTaskDto() {
