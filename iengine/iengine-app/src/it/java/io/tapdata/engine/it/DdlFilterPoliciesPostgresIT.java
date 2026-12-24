@@ -1,9 +1,6 @@
 package io.tapdata.engine.it;
 
-import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.DDLConfiguration;
-import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.dbforge.sdk.model.DbType;
@@ -89,7 +86,8 @@ class DdlFilterPoliciesPostgresIT {
                 allowPair.sourceSpec().id, allowPair.targetSpec().id, List.of(allowTable)).build();
         TaskDtoBuilder.configureSourceDdl(allowTask, DDLConfiguration.SYNCHRONIZATION, Collections.emptyList());
 
-        String allowTaskId = prepareAndStartPgCdc(allowPair, allowTask, TaskFixture.defaultTableFields("postgres"));
+        String allowTaskId = harness.prepareAndStartCdc(
+                allowPair, allowTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + allowTable);
         try {
             EngineFeatureHarness.awaitRowCount(allowPair.targetJdbc(), allowTable, 1, Duration.ofSeconds(60));
             EngineRedLineAssertions.assertPhysicalColumnOrder(allowPair.targetJdbc(), allowTable, List.of("id", "name"));
@@ -107,8 +105,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(allowTaskId).isEmpty(),
                     "disabledEvents=[] 正常传播加列不应产生 errorEvents: " + harness.tm().getErrorEvents(allowTaskId));
         } finally {
-            harness.stopCleanly(allowTaskId);
-            cleanupPgDdlPair(allowPair, allowTable);
+            stopCleanlyAndCleanupPgDdl(allowTaskId, allowPair, allowTable);
         }
 
         // 2. 红线 #1 负例对照：SYNCHRONIZATION + disabledEvents=null 静默丢弃 ADD COLUMN
@@ -122,7 +119,8 @@ class DdlFilterPoliciesPostgresIT {
                 nullPair.sourceSpec().id, nullPair.targetSpec().id, List.of(nullTable)).build();
         TaskDtoBuilder.configureSourceDdl(nullTask, DDLConfiguration.SYNCHRONIZATION, null);
 
-        String nullTaskId = prepareAndStartPgCdc(nullPair, nullTask, TaskFixture.defaultTableFields("postgres"));
+        String nullTaskId = harness.prepareAndStartCdc(
+                nullPair, nullTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + nullTable);
         try {
             EngineFeatureHarness.awaitRowCount(nullPair.targetJdbc(), nullTable, 1, Duration.ofSeconds(60));
 
@@ -134,8 +132,7 @@ class DdlFilterPoliciesPostgresIT {
             EngineRedLineAssertions.assertColumnAbsent(nullPair.targetJdbc(), nullTable, "dropped_col");
             EngineRedLineAssertions.assertPhysicalColumnOrder(nullPair.targetJdbc(), nullTable, List.of("id", "name"));
         } finally {
-            harness.stopCleanly(nullTaskId);
-            cleanupPgDdlPair(nullPair, nullTable);
+            stopCleanlyAndCleanupPgDdl(nullTaskId, nullPair, nullTable);
         }
 
         // 3. 单项禁用 new_field_event：仅拦截 ADD COLUMN，放行同阶段 DROP COLUMN
@@ -155,7 +152,7 @@ class DdlFilterPoliciesPostgresIT {
                 singlePair.sourceSpec().id, singlePair.targetSpec().id, List.of(singleTable)).build();
         TaskDtoBuilder.configureSourceDdl(singleTask, DDLConfiguration.SYNCHRONIZATION, List.of("new_field_event"));
 
-        String singleTaskId = prepareAndStartPgCdc(singlePair, singleTask, threeCols);
+        String singleTaskId = harness.prepareAndStartCdc(singlePair, singleTask, threeCols, "pg-src-" + singleTable);
         try {
             EngineFeatureHarness.awaitRowCount(singlePair.targetJdbc(), singleTable, 1, Duration.ofSeconds(60));
             EngineRedLineAssertions.assertPhysicalColumnOrder(singlePair.targetJdbc(), singleTable, List.of("id", "name", "drop_me"));
@@ -172,8 +169,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(singleTaskId).isEmpty(),
                     "单项禁用 new_field_event 不应产生 errorEvents: " + harness.tm().getErrorEvents(singleTaskId));
         } finally {
-            harness.stopCleanly(singleTaskId);
-            cleanupPgDdlPair(singlePair, singleTable);
+            stopCleanlyAndCleanupPgDdl(singleTaskId, singlePair, singleTable);
         }
     }
 
@@ -191,7 +187,8 @@ class DdlFilterPoliciesPostgresIT {
                 filterPair.sourceSpec().id, filterPair.targetSpec().id, List.of(filterTable)).build();
         TaskDtoBuilder.configureSourceDdl(filterTask, DDLConfiguration.FILTER, Collections.emptyList());
 
-        String filterTaskId = prepareAndStartPgCdc(filterPair, filterTask, TaskFixture.defaultTableFields("postgres"));
+        String filterTaskId = harness.prepareAndStartCdc(
+                filterPair, filterTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + filterTable);
         try {
             EngineFeatureHarness.awaitRowCount(filterPair.targetJdbc(), filterTable, 1, Duration.ofSeconds(60));
 
@@ -207,8 +204,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(filterTaskId).isEmpty(),
                     "FILTER 策略忽略 DDL 不应产生 errorEvents: " + harness.tm().getErrorEvents(filterTaskId));
         } finally {
-            harness.stopCleanly(filterTaskId);
-            cleanupPgDdlPair(filterPair, filterTable);
+            stopCleanlyAndCleanupPgDdl(filterTaskId, filterPair, filterTable);
         }
 
         // 2. ERROR 策略：遇 ADD COLUMN 立即转 error 并上报 11021
@@ -222,7 +218,8 @@ class DdlFilterPoliciesPostgresIT {
                 errorPair.sourceSpec().id, errorPair.targetSpec().id, List.of(errorTable)).build();
         TaskDtoBuilder.configureSourceDdl(errorTask, DDLConfiguration.ERROR, Collections.emptyList());
 
-        String errorTaskId = prepareAndStartPgCdc(errorPair, errorTask, TaskFixture.defaultTableFields("postgres"));
+        String errorTaskId = harness.prepareAndStartCdc(
+                errorPair, errorTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + errorTable);
         try {
             EngineFeatureHarness.awaitRowCount(errorPair.targetJdbc(), errorTable, 1, Duration.ofSeconds(60));
 
@@ -236,8 +233,7 @@ class DdlFilterPoliciesPostgresIT {
                     "ERROR 策略 11021 必须源自 DDLFilter.test，实际 errorEvents=" + errorText);
             EngineRedLineAssertions.assertColumnAbsent(errorPair.targetJdbc(), errorTable, "fatal_col");
         } finally {
-            stopIfStillRunning(errorTaskId);
-            cleanupPgDdlPair(errorPair, errorTable);
+            stopIfRunningAndCleanupPgDdl(errorTaskId, errorPair, errorTable);
         }
     }
 
@@ -275,7 +271,7 @@ class DdlFilterPoliciesPostgresIT {
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(table)).build();
         TaskDtoBuilder.configureSourceDdl(task, DDLConfiguration.SYNCHRONIZATION, List.of(disabledEventKey));
 
-        String taskId = prepareAndStartPgCdc(pair, task, fields);
+        String taskId = harness.prepareAndStartCdc(pair, task, fields, "pg-src-" + table);
         try {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 1, Duration.ofSeconds(60));
 
@@ -327,8 +323,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
                     "单项禁用 " + disabledEventKey + " 不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
         } finally {
-            harness.stopCleanly(taskId);
-            cleanupPgDdlPair(pair, table);
+            stopCleanlyAndCleanupPgDdl(taskId, pair, table);
         }
     }
 
@@ -394,8 +389,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
                     "create_index_event 测试不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
         } finally {
-            harness.stopCleanly(taskId);
-            pair.targetJdbc().dropTableIfExists(table);
+            stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table);
         }
     }
 
@@ -433,8 +427,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
                     "clear_table_event 测试不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
         } finally {
-            harness.stopCleanly(taskId);
-            pair.targetJdbc().dropTableIfExists(table);
+            stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table);
         }
     }
 
@@ -442,6 +435,7 @@ class DdlFilterPoliciesPostgresIT {
         FakePdkToPgPair pair = newFakePdkToPgPair("ddl11_crt_off");
         String table = pair.table();
         String newTable = harness.uniqueTable("ddl11_newtbl");
+        harness.onClose(() -> pair.targetJdbc().dropTableIfExists(newTable));
         pair.source().seedBatchRow(table, row(1, "seed"));
 
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
@@ -469,6 +463,8 @@ class DdlFilterPoliciesPostgresIT {
             pair.source().emitCreateTable(extraTapTable).emitInsert(table, row(2, "sentinel_create_tbl"));
             EngineFeatureHarness.awaitRowEquals(
                     pair.targetJdbc(), table, "id", 2, Map.of("name", "sentinel_create_tbl"), Duration.ofSeconds(60));
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
+                    "非动态表禁用 create_table_event 链路不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
 
             boolean leakedNewTable = pair.targetJdbc().tableExists(newTable);
             ItAssertions.expectKnownDefectAssertion(
@@ -478,9 +474,7 @@ class DdlFilterPoliciesPostgresIT {
                     () -> assertFalse(leakedNewTable,
                             "非动态表且禁用 create_table_event 时目标 PG 严禁创建物理表 " + newTable));
         } finally {
-            harness.stopCleanly(taskId);
-            pair.targetJdbc().dropTableIfExists(table);
-            pair.targetJdbc().dropTableIfExists(newTable);
+            stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table, newTable);
         }
     }
 
@@ -497,7 +491,8 @@ class DdlFilterPoliciesPostgresIT {
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(table)).build();
         TaskDtoBuilder.configureSourceDdl(task, DDLConfiguration.ERROR, Collections.emptyList(), "ADD COLUMN .*_tmp");
 
-        String taskId = prepareAndStartPgCdc(pair, task, TaskFixture.defaultTableFields("postgres"));
+        String taskId = harness.prepareAndStartCdc(
+                pair, task, TaskFixture.defaultTableFields("postgres"), "pg-src-" + table);
         try {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 1, Duration.ofSeconds(60));
 
@@ -523,8 +518,7 @@ class DdlFilterPoliciesPostgresIT {
                     "未命中 ignoreDDLRules 的 11021 必须源自 DDLFilter.test，实际 errorEvents=" + errorText);
             EngineRedLineAssertions.assertColumnAbsent(pair.targetJdbc(), table, "biz_col");
         } finally {
-            stopIfStillRunning(taskId);
-            cleanupPgDdlPair(pair, table);
+            stopIfRunningAndCleanupPgDdl(taskId, pair, table);
         }
     }
 
@@ -542,7 +536,8 @@ class DdlFilterPoliciesPostgresIT {
                 syncPair.sourceSpec().id, syncPair.targetSpec().id, List.of(syncTable)).build();
         TaskDtoBuilder.configureSourceDdl(syncTask, DDLConfiguration.SYNCHRONIZATION, Collections.emptyList());
 
-        String syncTaskId = prepareAndStartPgCdc(syncPair, syncTask, TaskFixture.defaultTableFields("postgres"));
+        String syncTaskId = harness.prepareAndStartCdc(
+                syncPair, syncTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + syncTable);
         try {
             EngineFeatureHarness.awaitRowCount(syncPair.targetJdbc(), syncTable, 1, Duration.ofSeconds(60));
 
@@ -558,8 +553,7 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(errorText.contains("gen_col"),
                     "11022 异常消息必须包含原 DDL 列名 gen_col，实际 errorEvents=" + errorText);
         } finally {
-            stopIfStillRunning(syncTaskId);
-            cleanupPgDdlPair(syncPair, syncTable);
+            stopIfRunningAndCleanupPgDdl(syncTaskId, syncPair, syncTable);
         }
 
         // 2. FILTER：同条真实 PG TapDDLUnknownEvent 被过滤忽略，后续哨兵 DML 持续落库
@@ -573,7 +567,8 @@ class DdlFilterPoliciesPostgresIT {
                 filterPair.sourceSpec().id, filterPair.targetSpec().id, List.of(filterTable)).build();
         TaskDtoBuilder.configureSourceDdl(filterTask, DDLConfiguration.FILTER, Collections.emptyList());
 
-        String filterTaskId = prepareAndStartPgCdc(filterPair, filterTask, TaskFixture.defaultTableFields("postgres"));
+        String filterTaskId = harness.prepareAndStartCdc(
+                filterPair, filterTask, TaskFixture.defaultTableFields("postgres"), "pg-src-" + filterTable);
         try {
             EngineFeatureHarness.awaitRowCount(filterPair.targetJdbc(), filterTable, 1, Duration.ofSeconds(60));
 
@@ -589,31 +584,37 @@ class DdlFilterPoliciesPostgresIT {
             assertTrue(harness.tm().getErrorEvents(filterTaskId).isEmpty(),
                     "FILTER 策略过滤 TapDDLUnknownEvent 不应产生 errorEvents: " + harness.tm().getErrorEvents(filterTaskId));
         } finally {
-            harness.stopCleanly(filterTaskId);
-            cleanupPgDdlPair(filterPair, filterTable);
+            stopCleanlyAndCleanupPgDdl(filterTaskId, filterPair, filterTable);
         }
     }
 
-    private static String prepareAndStartPgCdc(
-            EngineFeatureHarness.DbPair pair, TaskDto taskDto, List<Field> fields) {
-        String isolatedSourceId = "pg-src-" + pair.table();
-        Node<?> srcNode = TaskDtoBuilder.findNode(taskDto, TaskDtoBuilder.SOURCE_NODE_ID);
-        srcNode.setId(isolatedSourceId);
-        for (Edge edge : taskDto.getDag().getEdges()) {
-            if (TaskDtoBuilder.SOURCE_NODE_ID.equals(edge.getSource())) {
-                edge.setSource(isolatedSourceId);
+    private static void stopCleanlyAndCleanupPgDdl(
+            String taskId, EngineFeatureHarness.DbPair pair, String table) {
+        try {
+            harness.stopCleanly(taskId);
+        } finally {
+            cleanupPgDdlPair(pair, table);
+        }
+    }
+
+    private static void stopIfRunningAndCleanupPgDdl(
+            String taskId, EngineFeatureHarness.DbPair pair, String table) {
+        try {
+            stopIfStillRunning(taskId);
+        } finally {
+            cleanupPgDdlPair(pair, table);
+        }
+    }
+
+    private static void stopCleanlyAndDropTargetTables(
+            String taskId, DirectDbVerifiers.DirectJdbcVerifier targetJdbc, String... tables) {
+        try {
+            harness.stopCleanly(taskId);
+        } finally {
+            for (String t : tables) {
+                targetJdbc.dropTableIfExists(t);
             }
         }
-        taskDto.setDag(DAG.build(taskDto.getDag().toDag()));
-        TaskFixture.prepareCustom(
-                harness.runtime(),
-                taskDto,
-                List.of(pair.sourceSpec(), pair.targetSpec()),
-                Map.of(isolatedSourceId, List.of(TaskFixture.TableModelSpec.table(pair.table(), fields))));
-        String taskId = harness.runtime().submitTask(taskDto);
-        harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(taskId, "CDC", 120);
-        return taskId;
     }
 
     private static void stopIfStillRunning(String taskId) {

@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.PatternSyntaxException;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -397,28 +398,39 @@ class DdlFilterPoliciesFakePdkIT {
         subCreate.setTableId("");
         assertTrue(invokeCheckDdlFilterPredicate(partitionNode, subCreate), "开启分区同步的子分区建表事件应直接返回 true");
 
-        // 2. 非 DatabaseNode（TableNode） -> 返回 true
+        // 2. 非 DatabaseNode（TableNode）与 3. 非动态表/空 tableExpression：
+        // 经生产演进核实，二者均非动态表模式，本应返回 false（不得绕过 DDL 策略/disabledEvents 放行建删表），
+        // 当前因 ENG-DEF-62（HazelcastSourcePdkBaseNode:594-595,684-687）反转条件与空表达式恒返 true
         TableNode tableNode = new TableNode();
         HazelcastSourcePdkBaseNode nonDbNode = newSourceNodeWith(tableNode, false);
         TapCreateTableEvent plainCreate = new TapCreateTableEvent();
         plainCreate.setTable(new TapTable("t1"));
         plainCreate.setTableId("t1");
-        assertTrue(invokeCheckDdlFilterPredicate(nonDbNode, plainCreate), "非 DatabaseNode 应返回 true");
+        boolean nonDbResult = invokeCheckDdlFilterPredicate(nonDbNode, plainCreate);
 
-        // 3. DatabaseNode 且 tableExpression 为空串或 null -> 返回 true
         DatabaseNode emptyExprDb = new DatabaseNode();
         emptyExprDb.setTableExpression("");
-        assertTrue(invokeCheckDdlFilterPredicate(newSourceNodeWith(emptyExprDb, false), plainCreate),
-                "空 tableExpression 应返回 true");
+        boolean emptyExprResult = invokeCheckDdlFilterPredicate(newSourceNodeWith(emptyExprDb, false), plainCreate);
 
-        // 4. DatabaseNode 正向匹配 tableExpression（tableId="order_2026" 匹配 ^order_.* -> 返回 true）
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#139/ENG-DEF-62",
+                "HazelcastSourcePdkBaseNode:594-595,684-687 非 DatabaseNode 与非动态表/空 tableExpression 误返 true，绕过 DDL 策略提前放行建删表",
+                "checkDDLFilterPredicate",
+                () -> assertAll(
+                        () -> assertFalse(nonDbResult, "非 DatabaseNode（TableNode）非动态表，checkDDLFilterPredicate 应返回 false"),
+                        () -> assertFalse(emptyExprResult, "非动态表/空 tableExpression，checkDDLFilterPredicate 应返回 false")
+                ));
+
+        // 4. DatabaseNode 正向匹配 tableExpression（动态表模式 + tableId="order_2026" 匹配 ^order_.* -> 返回 true）
         DatabaseNode orderExprDb = new DatabaseNode();
+        orderExprDb.setMigrateTableSelectType("expression");
+        orderExprDb.setEnableDynamicTable(true);
         orderExprDb.setTableExpression("^order_.*");
         TapCreateTableEvent matchedCreate = new TapCreateTableEvent();
         matchedCreate.setTable(new TapTable("order_2026"));
         matchedCreate.setTableId("order_2026");
         assertTrue(invokeCheckDdlFilterPredicate(newSourceNodeWith(orderExprDb, false), matchedCreate),
-                "匹配 tableExpression 的建表事件在修复 ENG-DEF-62 前后均应返回 true");
+                "动态表模式且匹配 tableExpression 的建表事件在修复 ENG-DEF-62 前后均应返回 true");
     }
 
     private static HazelcastSourcePdkBaseNode newSourceNodeWith(com.tapdata.tm.commons.dag.Node<?> node, boolean syncPartition) {

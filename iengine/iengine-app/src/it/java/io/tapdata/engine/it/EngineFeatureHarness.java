@@ -2,6 +2,9 @@ package io.tapdata.engine.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.Edge;
+import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.dbforge.sdk.model.DbType;
@@ -379,13 +382,39 @@ public final class EngineFeatureHarness implements AutoCloseable {
                 List.of(TaskFixture.TableModelSpec.table(pair.table(), fields)));
     }
 
+    /** 预置自定义表模型并按指定源节点 ID 隔离 {@code PdkStateMap}（避免同库多任务复用复制槽状态），提交任务并等待进入 {@code CDC}。 */
+    public String prepareAndStartCdc(DbPair pair, TaskDto taskDto, List<Field> fields, String sourceNodeId) {
+        return prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), taskDto,
+                List.of(TaskFixture.TableModelSpec.table(pair.table(), fields)), sourceNodeId);
+    }
+
     public String prepareAndStartCdc(
             TaskFixture.ConnSpec sourceSpec,
             TaskFixture.ConnSpec targetSpec,
             TaskDto taskDto,
             List<TaskFixture.TableModelSpec> tableSpecs) {
+        return prepareAndStartCdc(sourceSpec, targetSpec, taskDto, tableSpecs, TaskDtoBuilder.SOURCE_NODE_ID);
+    }
+
+    public String prepareAndStartCdc(
+            TaskFixture.ConnSpec sourceSpec,
+            TaskFixture.ConnSpec targetSpec,
+            TaskDto taskDto,
+            List<TaskFixture.TableModelSpec> tableSpecs,
+            String sourceNodeId) {
+        String effectiveSourceId = StringUtils.isNotBlank(sourceNodeId) ? sourceNodeId : TaskDtoBuilder.SOURCE_NODE_ID;
+        if (!TaskDtoBuilder.SOURCE_NODE_ID.equals(effectiveSourceId)) {
+            Node<?> srcNode = TaskDtoBuilder.findNode(taskDto, TaskDtoBuilder.SOURCE_NODE_ID);
+            srcNode.setId(effectiveSourceId);
+            for (Edge edge : taskDto.getDag().getEdges()) {
+                if (TaskDtoBuilder.SOURCE_NODE_ID.equals(edge.getSource())) {
+                    edge.setSource(effectiveSourceId);
+                }
+            }
+            taskDto.setDag(DAG.build(taskDto.getDag().toDag()));
+        }
         TaskFixture.prepareCustom(
-                runtime, taskDto, List.of(sourceSpec, targetSpec), Map.of(TaskDtoBuilder.SOURCE_NODE_ID, tableSpecs));
+                runtime, taskDto, List.of(sourceSpec, targetSpec), Map.of(effectiveSourceId, tableSpecs));
         String taskId = runtime.submitTask(taskDto);
         startedTaskIds.add(taskId);
         runtime.awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);

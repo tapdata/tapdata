@@ -1,8 +1,5 @@
 package io.tapdata.engine.it;
 
-import com.tapdata.tm.commons.dag.DAG;
-import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
@@ -73,7 +70,7 @@ class CustomSqlFilterPostgresIT {
                 op("status", "ACTIVE", 5),
                 op("score", 60, QueryOperator.GTE)));
 
-        String taskId = prepareAndStartPgCdc(pair, task, pgScoreFields());
+        String taskId = harness.prepareAndStartCdc(pair, task, pgScoreFields(), "pg-src-" + table);
         try {
             // 1. CDC 阶段先写入 4 条基线行 + 哨兵行 id=90，确保 T/F 初始落库状态清晰
             pair.sourceJdbc().executeUpdate(
@@ -129,8 +126,7 @@ class CustomSqlFilterPostgresIT {
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
                     "PG 四象限过滤不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
         } finally {
-            harness.stopCleanly(taskId);
-            cleanupPgTableAndInactiveSlots(pair, table);
+            stopAndCleanupPg(taskId, pair, table);
         }
     }
 
@@ -148,7 +144,7 @@ class CustomSqlFilterPostgresIT {
                 ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
         TaskDtoBuilder.configureTableFilter(task, true, List.of(op("score", 10, QueryOperator.LT)));
 
-        String taskId = prepareAndStartPgCdc(pair, task, pgScoreFields());
+        String taskId = harness.prepareAndStartCdc(pair, task, pgScoreFields(), "pg-src-" + table);
         try {
             // 1. CDC 阶段插入三点边界 9/10/11 + 正常对照组 id=4(5) + 哨兵 id=90(1)
             pair.sourceJdbc().executeUpdate(
@@ -213,8 +209,7 @@ class CustomSqlFilterPostgresIT {
                                     "目标 PG 严禁残留任何 score >= 10 的行（含 score=10），实际=" + illegalGe10Rows)
                     ));
         } finally {
-            harness.stopCleanly(taskId);
-            cleanupPgTableAndInactiveSlots(pair, table);
+            stopAndCleanupPg(taskId, pair, table);
         }
     }
 
@@ -240,26 +235,12 @@ class CustomSqlFilterPostgresIT {
         return qo;
     }
 
-    private static String prepareAndStartPgCdc(
-            EngineFeatureHarness.DbPair pair, TaskDto taskDto, List<Field> fields) {
-        String isolatedSourceId = "pg-src-" + pair.table();
-        Node<?> srcNode = TaskDtoBuilder.findNode(taskDto, TaskDtoBuilder.SOURCE_NODE_ID);
-        srcNode.setId(isolatedSourceId);
-        for (Edge edge : taskDto.getDag().getEdges()) {
-            if (TaskDtoBuilder.SOURCE_NODE_ID.equals(edge.getSource())) {
-                edge.setSource(isolatedSourceId);
-            }
+    private static void stopAndCleanupPg(String taskId, EngineFeatureHarness.DbPair pair, String table) {
+        try {
+            harness.stopCleanly(taskId);
+        } finally {
+            cleanupPgTableAndInactiveSlots(pair, table);
         }
-        taskDto.setDag(DAG.build(taskDto.getDag().toDag()));
-        TaskFixture.prepareCustom(
-                harness.runtime(),
-                taskDto,
-                List.of(pair.sourceSpec(), pair.targetSpec()),
-                Map.of(isolatedSourceId, List.of(TaskFixture.TableModelSpec.table(pair.table(), fields))));
-        String taskId = harness.runtime().submitTask(taskDto);
-        harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-        harness.runtime().awaitSyncStage(taskId, "CDC", 120);
-        return taskId;
     }
 
     private static void cleanupPgTableAndInactiveSlots(EngineFeatureHarness.DbPair pair, String table) {
