@@ -189,6 +189,18 @@ public final class FakePdkHub {
         private final Map<String, Object> inspectProfile = new ConcurrentHashMap<>();
         /** 自定义查询命令响应桩（key = sql 或 "*"） */
         private final Map<String, Map<String, Object>> customQueryStubs = new ConcurrentHashMap<>();
+        private final List<Object> flushedOffsets = new CopyOnWriteArrayList<>();
+        private final AtomicReference<Throwable> flushOffsetErrorOnce = new AtomicReference<>();
+        private final AtomicReference<Throwable> flushOffsetPersistentError = new AtomicReference<>();
+        private final Map<String, Object> getStreamOffsetResponses = new ConcurrentHashMap<>();
+        private final Map<String, Throwable> getStreamOffsetErrors = new ConcurrentHashMap<>();
+        private final List<String> capturedGetStreamOffsetArgs = new CopyOnWriteArrayList<>();
+        private final AtomicReference<Throwable> timestampToStreamOffsetErrorOnce = new AtomicReference<>();
+        private final AtomicReference<Throwable> timestampToStreamOffsetPersistentError = new AtomicReference<>();
+        private final List<String> capturedTimestampToStreamOffsetArgs = new CopyOnWriteArrayList<>();
+        private final AtomicReference<String> streamOffsetPadding = new AtomicReference<>();
+        private final AtomicBoolean alertOnMissingBefore = new AtomicBoolean(false);
+        private final AtomicBoolean strictUpdateAfterCheck = new AtomicBoolean(false);
 
         Endpoint(String hubKey) {
             this.hubKey = hubKey;
@@ -216,6 +228,18 @@ public final class FakePdkHub {
             rawState.put("capturedInspectCalls", capturedInspectCalls);
             rawState.put("inspectProfile", inspectProfile);
             rawState.put("customQueryStubs", customQueryStubs);
+            rawState.put("flushedOffsets", flushedOffsets);
+            rawState.put("flushOffsetErrorOnce", flushOffsetErrorOnce);
+            rawState.put("flushOffsetPersistentError", flushOffsetPersistentError);
+            rawState.put("getStreamOffsetResponses", getStreamOffsetResponses);
+            rawState.put("getStreamOffsetErrors", getStreamOffsetErrors);
+            rawState.put("capturedGetStreamOffsetArgs", capturedGetStreamOffsetArgs);
+            rawState.put("timestampToStreamOffsetErrorOnce", timestampToStreamOffsetErrorOnce);
+            rawState.put("timestampToStreamOffsetPersistentError", timestampToStreamOffsetPersistentError);
+            rawState.put("capturedTimestampToStreamOffsetArgs", capturedTimestampToStreamOffsetArgs);
+            rawState.put("streamOffsetPadding", streamOffsetPadding);
+            rawState.put("alertOnMissingBefore", alertOnMissingBefore);
+            rawState.put("strictUpdateAfterCheck", strictUpdateAfterCheck);
             inspectProfile.put("defaultSortMode", "BINARY");
             inspectProfile.put("defaultNullSort", "NULLS_FIRST");
             inspectProfile.put("honorCollate", Boolean.TRUE);
@@ -448,6 +472,79 @@ public final class FakePdkHub {
 
         public Endpoint injectWriteErrorOnce(Throwable error) {
             writeError.set(error);
+            return this;
+        }
+
+        public Endpoint injectFlushOffsetErrorOnce(Throwable error) {
+            flushOffsetErrorOnce.set(error);
+            return this;
+        }
+
+        public Endpoint setFlushOffsetError(Throwable error) {
+            flushOffsetPersistentError.set(error);
+            return this;
+        }
+
+        public List<Object> flushedOffsets() {
+            return new ArrayList<>(flushedOffsets);
+        }
+
+        public Endpoint clearFlushedOffsets() {
+            flushedOffsets.clear();
+            return this;
+        }
+
+        public void awaitFlushedOffsetCount(int minCount, Duration timeout) {
+            ItAwait.awaitUntil(timeout, Duration.ofMillis(100),
+                    () -> flushedOffsets.size() >= minCount,
+                    "Fake-PDK 源应收到至少 " + minCount + " 次 flushOffset 回调，实际=" + flushedOffsets.size());
+        }
+
+        public Endpoint stubGetStreamOffset(String key, Map<String, Object> offset) {
+            getStreamOffsetResponses.put(key, new LinkedHashMap<>(offset));
+            return this;
+        }
+
+        public Endpoint stubGetStreamOffsetNull(String key) {
+            getStreamOffsetResponses.put(key, "__NULL__");
+            return this;
+        }
+
+        public Endpoint stubGetStreamOffsetError(String key, Throwable error) {
+            getStreamOffsetErrors.put(key, error);
+            return this;
+        }
+
+        public List<String> capturedGetStreamOffsetArgs() {
+            return new ArrayList<>(capturedGetStreamOffsetArgs);
+        }
+
+        public Endpoint injectTimestampToStreamOffsetErrorOnce(Throwable error) {
+            timestampToStreamOffsetErrorOnce.set(error);
+            return this;
+        }
+
+        public Endpoint setTimestampToStreamOffsetError(Throwable error) {
+            timestampToStreamOffsetPersistentError.set(error);
+            return this;
+        }
+
+        public List<String> capturedTimestampToStreamOffsetArgs() {
+            return new ArrayList<>(capturedTimestampToStreamOffsetArgs);
+        }
+
+        public Endpoint withStreamOffsetPadding(String padding) {
+            streamOffsetPadding.set(padding);
+            return this;
+        }
+
+        public Endpoint alertOnMissingBefore(boolean enabled) {
+            alertOnMissingBefore.set(enabled);
+            return this;
+        }
+
+        public Endpoint strictUpdateAfterCheck(boolean enabled) {
+            strictUpdateAfterCheck.set(enabled);
             return this;
         }
 

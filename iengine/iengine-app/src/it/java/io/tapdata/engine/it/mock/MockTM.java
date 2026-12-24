@@ -434,6 +434,21 @@ public class MockTM {
 		return filtered;
 	}
 
+	/** 查询引擎通过 {@code POST alarm/task-alerts} 上报的数据完整性风险告警（服务 {@code TAP-12467} / {@code ENG-03-11}）。 */
+	public List<Map<String, Object>> getTaskAlerts(String taskId) {
+		List<Map<String, Object>> all = find("TaskAlerts");
+		if (taskId == null) {
+			return all;
+		}
+		List<Map<String, Object>> filtered = new ArrayList<>();
+		for (Map<String, Object> doc : all) {
+			if (taskId.equals(String.valueOf(doc.get("taskId")))) {
+				filtered.add(doc);
+			}
+		}
+		return filtered;
+	}
+
 	/** 查询引擎上报的内嵌增量校验结果（{@code TaskInspectResults}，按 taskId 过滤）。 */
 	public List<Map<String, Object>> getTaskInspectResults(String taskId) {
 		List<Map<String, Object>> all = find("TaskInspectResults");
@@ -1226,16 +1241,38 @@ public class MockTM {
 			}
 			return ok(Collections.emptyList());
 		}
-		// {collection}/batch：批量插入
-		if ("batch".equals(sub)) {
+		// {collection}/batch 与 {collection}/batchJson：批量插入（含 MonitoringLogs/batchJson 的 List<String> JSON 元素）
+		if ("batch".equals(sub) || "batchJson".equals(sub)) {
 			JsonNode bodyNode = parseJson(body);
 			if (bodyNode != null && bodyNode.isArray()) {
 				for (JsonNode item : bodyNode) {
-					insert(collection, objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
-					}));
+					if (item == null) {
+						continue;
+					}
+					JsonNode objNode = item;
+					if (item.isTextual()) {
+						try {
+							objNode = objectMapper.readTree(item.asText());
+						} catch (JsonProcessingException ignored) {
+							continue;
+						}
+					}
+					if (objNode != null && objNode.isObject()) {
+						insert(collection, objectMapper.convertValue(objNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+						}));
+					}
 				}
 			}
 			return ok(Collections.emptyList());
+		}
+		// alarm/task-alerts：引擎 HttpTaskAlertPublisher 上报的数据完整性告警（TAP-12467）
+		if ("alarm".equals(collection) && "task-alerts".equals(sub)) {
+			JsonNode bodyNode = parseJson(body);
+			Map<String, Object> doc = bodyNode != null && bodyNode.isObject()
+					? objectMapper.convertValue(bodyNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {})
+					: new LinkedHashMap<>();
+			insert("TaskAlerts", doc);
+			return ok(doc);
 		}
 		// {collection}/customCount：返回 {count}
 		if ("customCount".equals(sub)) {
