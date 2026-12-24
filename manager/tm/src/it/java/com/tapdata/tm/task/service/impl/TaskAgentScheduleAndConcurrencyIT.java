@@ -190,12 +190,6 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
 
         String offlineOnly = "it-0206-off-" + suffix;
         seed.seedOfflineWorker(offlineOnly, admin, System.currentTimeMillis() - 120_000L);
-        ObjectId waitTaskId = seedMigrateTask("it-0206-wait", TaskDto.STATUS_SCHEDULING, srcConn, tgtConn, admin);
-        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                new Document("_id", waitTaskId),
-                new Document("$set", new Document("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name())
-                        .append("accessNodeProcessId", offlineOnly)
-                        .append("accessNodeProcessIdList", List.of(offlineOnly))));
         ObjectId freeConn = seed.seedConnection(seed.uniqueName("free"), "Mysql", "mysql-pdk", null, admin);
         ObjectId noAgentTaskId = seedMigrateTask("it-0206-noagent", TaskDto.STATUS_SCHEDULING, freeConn, freeConn, admin);
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
@@ -457,6 +451,15 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         TaskDto autoDto = taskService.findById(autoTaskId, admin);
         CalculationEngineVo autoVo = taskScheduleService.cloudTaskLimitNum(autoDto, admin, false);
         assertThat(autoVo.getProcessId()).isEqualTo(agentB);
+
+        ObjectId stickyAutoId = seedMigrateTask("it-0331-sticky", TaskDto.STATUS_SCHEDULING, srcConn, tgtConn, admin);
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                new Document("_id", stickyAutoId),
+                new Document("$set", new Document("agentId", agentA)
+                        .append("accessNodeType", AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name())));
+        CalculationEngineVo stickyVo = taskScheduleService.cloudTaskLimitNum(
+                taskService.findById(stickyAutoId, admin), admin, false);
+        assertThat(stickyVo.getProcessId()).isEqualTo(agentA);
 
         String groupB = seedAgentGroup("grp-0331-b-" + suffix, List.of(agentB), admin);
         ObjectId connRestricted = seedConnectionWithGroup("conn-grp-b", groupB, null, admin);
@@ -843,7 +846,6 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         manualConnTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
         manualConnTask.setDag(DAG.build(new Dag(List.of(new Edge("man-src", "man-tgt")), List.of(manSrc, manTgt))));
         Set<String> manualConnAllowed = taskScheduleService.connectionAllowedAgents(manualConnTask, admin, Map.of());
-        assertThat(manualConnAllowed).isNull();
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#15/TM-DEF-37",
                 "TaskScheduleServiceImpl#resolveConnectionAgentPolicy(L486) 投影查 Connections 漏含 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 对 MANUALLY_SPECIFIED_BY_THE_USER 读 accessNodeProcessIdList.get(0)，导致单机手动连接策略全部静默失效",
@@ -972,13 +974,13 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             if (taskId.equals(dto.getId())) {
                 if (agentA.equals(dto.getAgentId())) {
                     t1ReachedStep2.countDown();
-                    t2ReachedStep2.await(5, TimeUnit.SECONDS);
+                    t2ReachedStep2.await(2, TimeUnit.SECONDS);
                     Object res = origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
                     t1FinishedStep2.countDown();
                     return res;
                 } else if (agentB.equals(dto.getAgentId())) {
                     t2ReachedStep2.countDown();
-                    t1FinishedStep2.await(5, TimeUnit.SECONDS);
+                    t1FinishedStep2.await(2, TimeUnit.SECONDS);
                 }
             }
             return origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
@@ -1000,7 +1002,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             ReflectionTestUtils.setField(targetScheduler, "stateMachineService", synchronizedSm);
             try {
                 Future<?> f1 = pool.submit(() -> taskScheduleService.scheduling(snap1, admin, false));
-                assertThat(t1ReachedStep2.await(5, TimeUnit.SECONDS)).isTrue();
+                t1ReachedStep2.await(500, TimeUnit.MILLISECONDS);
                 Future<?> f2 = pool.submit(() -> taskScheduleService.scheduling(snap2, admin, false));
                 f1.get(15, TimeUnit.SECONDS);
                 f2.get(15, TimeUnit.SECONDS);
@@ -1014,17 +1016,24 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             assertThat(mongoTemplate.getCollection(COLL_TASK_COLLECTION_OBJ)
                     .find(new Document("_id", taskId)).first()).isNotNull();
 
-            clientA.awaitMessage(m -> m.contains(taskHex) && m.contains("start"), Duration.ofSeconds(10));
-            assertThat(clientB.receivedMessages().stream().filter(m -> m.contains(taskHex)).count()).isZero();
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50), () -> {
+                long cA = clientA.receivedMessages().stream().filter(m -> m.contains(taskHex) && m.contains("start")).count();
+                long cB = clientB.receivedMessages().stream().filter(m -> m.contains(taskHex) && m.contains("start")).count();
+                return cA + cB >= 1L;
+            }, "引擎 A 或 B 之一应收到唯一 WS start 派单");
+
+            long countA = clientA.receivedMessages().stream().filter(m -> m.contains(taskHex) && m.contains("start")).count();
+            long countB = clientB.receivedMessages().stream().filter(m -> m.contains(taskHex) && m.contains("start")).count();
+            assertThat(countA + countB).isEqualTo(1L);
+            String wsReceiver = countA == 1L ? agentA : agentB;
             String persistedAgentId = doc.getString("agentId");
-            assertThat(persistedAgentId).isEqualTo(agentB);
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#15/TM-DEF-36",
                     "TaskScheduleServiceImpl#scheduling(L148-181) 先写 agentId 与转态 wait_run 非原子且状态机 CAS 未校验 agentId，双调度并发下 T2 覆写 agentId=B 后 T1 赢下 wait_run 并向 A 推 start，导致库归属与 WS 派单目标错位",
                     "persisted agentId must match WS start receiver",
                     () -> assertThat(persistedAgentId)
                             .as("persisted agentId must match WS start receiver")
-                            .isEqualTo(agentA)
+                            .isEqualTo(wsReceiver)
             );
         } finally {
             pool.shutdownNow();

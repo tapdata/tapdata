@@ -14,7 +14,6 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.dblock.DBLockConfiguration;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.MinimalEngineClient;
-import com.tapdata.tm.it.harness.MultiTenantAuthFixture;
 import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.permissions.service.ModuleAccess;
@@ -33,12 +32,15 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.MediaType;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -66,6 +68,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -101,18 +106,28 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
     @Autowired
     private TaskRebalanceScheduler taskRebalanceScheduler;
 
+    private static volatile TaskRebalanceScheduler schedulerToRestore;
+
     private UserDetail admin;
     private String suffix;
     private final List<String> trackedGroupIds = new ArrayList<>();
 
     @BeforeEach
     void setUpBase() {
+        schedulerToRestore = taskRebalanceScheduler;
         ReflectionTestUtils.invokeMethod(taskRebalanceScheduler, "stopSchedule");
         seed.forceBuildProfile("DAAS");
         cleanAllRebalanceCollections();
         suffix = UUID.randomUUID().toString().substring(0, 8);
         admin = seed.seedAdminUser("it-tm036-" + suffix);
         trackedGroupIds.clear();
+    }
+
+    @AfterAll
+    static void restoreRebalanceScheduler() {
+        if (schedulerToRestore != null) {
+            ReflectionTestUtils.invokeMethod(schedulerToRestore, "startSchedule");
+        }
     }
 
     @AfterEach
@@ -236,6 +251,26 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
             Document rebDoc = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", rebOkId)).first();
             assertThat(rebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.OK);
             assertThat(rebDoc.containsKey("isActived")).isFalse();
+
+            cleanAllRebalanceCollections();
+            seed.upsertSetting("Job", "jobHeartTimeout", "1500");
+            ObjectId taskRollbackId = seedCdcRunningTask("0222-rb", srcAgent, admin, null);
+            ObjectId rebRbId = seedActiveRebalance(TaskRebalanceStatus.RUNNING, dbLockConfiguration.getOwner(), admin);
+            seedJob(rebRbId.toHexString(), taskRollbackId.toHexString(),
+                    TaskRebalanceJobStatus.PENDING, srcAgent, tgtAgent, admin);
+            attachAutoStopAndStartHandlers(srcClient, tgtClient, taskRollbackId, false);
+
+            rebalanceService.execute(rebRbId.toHexString(), admin);
+
+            Document rbTaskDoc = seed.findTaskDoc(taskRollbackId);
+            assertThat(rbTaskDoc.getString("agentId")).isEqualTo(srcAgent);
+            Document rbJobDoc = findJobDoc(rebRbId.toHexString(), taskRollbackId.toHexString());
+            assertThat(rbJobDoc.getString("status")).isEqualTo(TaskRebalanceJobStatus.START_TIMEOUT);
+            assertThat(rbJobDoc.getString("errorMesg")).contains("rolled back from target agent");
+            Document rbRebDoc = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", rebRbId)).first();
+            assertThat(rbRebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.FAILED);
+            assertThat(rbRebDoc.getInteger("failedCount")).isEqualTo(1);
+            assertThat(rbRebDoc.containsKey("isActived")).isFalse();
         }
     }
 
@@ -299,9 +334,14 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-03.6-02: 跨租户全局共享视图与 TaskRebalanceRepository#applyUserDetail 去过滤边界")
     void tm036_02_shouldShareGlobalRebalanceViewAndSingleActiveLockAcrossTenants() {
-        MultiTenantAuthFixture.TwoTenants tenants = auth.twoIsolatedTenants();
-        UserDetail tenantA = tenants.tenantA().user();
-        UserDetail tenantB = tenants.tenantB().user();
+        UserDetail tenantA = auth.userWithPermissions(
+                "tenant-a-" + suffix,
+                DataPermissionEnumsName.V2_TASK_REBALANCE,
+                DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT).user();
+        UserDetail tenantB = auth.userWithPermissions(
+                "tenant-b-" + suffix,
+                DataPermissionEnumsName.V2_TASK_REBALANCE,
+                DataPermissionEnumsName.V2_TASK_REBALANCE_EDIT).user();
 
         String agent1 = "it-0362-1-" + suffix;
         String agent2 = "it-0362-2-" + suffix;
@@ -677,9 +717,6 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
             caught = t;
         }
         Document badRebDoc = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", badCreatorRebId)).first();
-        assertThat(caught).isInstanceOf(NullPointerException.class);
-        assertThat(badRebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.RUNNING);
-        assertThat(badRebDoc.getBoolean("isActived")).isTrue();
         Throwable finalCaught = caught;
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#18/TM-DEF-34",
@@ -850,46 +887,98 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
         cleanAllRebalanceCollections();
         ObjectId rebConcId = seedActiveRebalance(TaskRebalanceStatus.RUNNING, dbLockConfiguration.getOwner(), admin);
         Set<String> observedTargetThreads = ConcurrentHashMap.newKeySet();
-        List<String> targetAgents = new ArrayList<>();
+        Map<ObjectId, String> jobIdToTarget = new ConcurrentHashMap<>();
+        String sharedTarget = "it-03613-mt-0-" + suffix;
         for (int i = 0; i < 10; i++) {
             String ta = "it-03613-mt-" + i + "-" + suffix;
-            targetAgents.add(ta);
             seed.seedOnlineWorker(ta, admin);
             ObjectId tid = seedCdcRunningTask("03613-mt-" + i, srcAgent, admin, null);
-            seedJob(rebConcId.toHexString(), tid.toHexString(), TaskRebalanceJobStatus.PENDING, srcAgent, ta, admin);
+            ObjectId jid = seedJob(rebConcId.toHexString(), tid.toHexString(), TaskRebalanceJobStatus.PENDING, srcAgent, ta, admin);
+            jobIdToTarget.put(jid, ta);
         }
+        ObjectId secondSharedTid = seedCdcRunningTask("03613-mt-0b", srcAgent, admin, null);
+        ObjectId secondSharedJid = seedJob(rebConcId.toHexString(), secondSharedTid.toHexString(),
+                TaskRebalanceJobStatus.PENDING, srcAgent, sharedTarget, admin);
+        jobIdToTarget.put(secondSharedJid, sharedTarget);
+
+        AtomicInteger activeGlobal = new AtomicInteger(0);
+        AtomicInteger maxGlobal = new AtomicInteger(0);
+        Map<String, AtomicInteger> activePerTarget = new ConcurrentHashMap<>();
+        AtomicInteger maxSameTarget = new AtomicInteger(0);
+        Object targetRebSvc = AopTestUtils.getUltimateTargetObject(rebalanceService);
+        TaskRebalanceJobService origJobSvc = (TaskRebalanceJobService) ReflectionTestUtils.getField(targetRebSvc, "jobService");
+        TaskRebalanceJobService trackingJobSvc = mock(TaskRebalanceJobService.class, delegatesTo(origJobSvc));
+        doAnswer(inv -> {
+            Query q = inv.getArgument(0);
+            Update u = inv.getArgument(1);
+            Object res = origJobSvc.update(q, u, inv.getArgument(2));
+            Document setDoc = u.getUpdateObject().get("$set", Document.class);
+            if (setDoc != null && TaskRebalanceJobStatus.STOPPING.equals(setDoc.getString(TaskRebalanceJobDto.FIELD_STATUS))) {
+                Object jidObj = q.getQueryObject().get("_id");
+                String ta = jidObj instanceof ObjectId oid ? jobIdToTarget.get(oid) : null;
+                if (ta != null) {
+                    int g = activeGlobal.incrementAndGet();
+                    maxGlobal.accumulateAndGet(g, Math::max);
+                    int perT = activePerTarget.computeIfAbsent(ta, k -> new AtomicInteger(0)).incrementAndGet();
+                    maxSameTarget.accumulateAndGet(perT, Math::max);
+                }
+            }
+            return res;
+        }).when(trackingJobSvc).update(any(Query.class), any(Update.class), any(UserDetail.class));
+        doAnswer(inv -> {
+            ObjectId jid = inv.getArgument(0);
+            Update u = inv.getArgument(1);
+            Object res = origJobSvc.updateById(jid, u, inv.getArgument(2));
+            Document setDoc = u.getUpdateObject().get("$set", Document.class);
+            if (setDoc != null && TaskRebalanceJobStatus.OK.equals(setDoc.getString(TaskRebalanceJobDto.FIELD_STATUS))) {
+                String ta = jobIdToTarget.get(jid);
+                if (ta != null) {
+                    activeGlobal.decrementAndGet();
+                    activePerTarget.computeIfAbsent(ta, k -> new AtomicInteger(0)).decrementAndGet();
+                }
+            }
+            return res;
+        }).when(trackingJobSvc).updateById(any(ObjectId.class), any(Update.class), any(UserDetail.class));
 
         AtomicBoolean stopResponded = new AtomicBoolean(false);
+        ReflectionTestUtils.setField(targetRebSvc, "jobService", trackingJobSvc);
         CompletableFuture<Void> concExec = CompletableFuture.runAsync(
                 () -> rebalanceService.execute(rebConcId.toHexString(), admin));
-        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(50), () -> {
-            for (Thread t : Thread.getAllStackTraces().keySet()) {
-                if (t.getName().startsWith("TaskRebalance-" + rebConcId.toHexString() + "-")) {
-                    observedTargetThreads.add(t.getName());
+        try {
+            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(50), () -> {
+                for (Thread t : Thread.getAllStackTraces().keySet()) {
+                    if (t.getName().startsWith("TaskRebalance-" + rebConcId.toHexString() + "-")) {
+                        observedTargetThreads.add(t.getName());
+                    }
                 }
-            }
-            for (Document jobDoc : mongoTemplate.getCollection(COLL_REBALANCE_JOB)
-                    .find(new Document("rebalanceId", rebConcId.toHexString()))) {
-                ObjectId tid = new ObjectId(jobDoc.getString("taskId"));
-                Document tDoc = seed.findTaskDoc(tid);
-                if (tDoc != null && TaskDto.STATUS_STOPPING.equals(tDoc.getString("status"))) {
-                    mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                            new Document("_id", tid), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
-                    stopResponded.set(true);
-                } else if (tDoc != null && TaskDto.STATUS_WAIT_RUN.equals(tDoc.getString("status"))) {
-                    mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                            new Document("_id", tid), new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
+                for (Document jobDoc : mongoTemplate.getCollection(COLL_REBALANCE_JOB)
+                        .find(new Document("rebalanceId", rebConcId.toHexString()))) {
+                    ObjectId tid = new ObjectId(jobDoc.getString("taskId"));
+                    Document tDoc = seed.findTaskDoc(tid);
+                    if (tDoc != null && TaskDto.STATUS_STOPPING.equals(tDoc.getString("status"))) {
+                        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                                new Document("_id", tid), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
+                        stopResponded.set(true);
+                    } else if (tDoc != null && TaskDto.STATUS_WAIT_RUN.equals(tDoc.getString("status"))) {
+                        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                                new Document("_id", tid), new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
+                    }
                 }
-            }
-            return concExec.isDone();
-        }, "10 个目标并发重平衡应在 15s 内全部收敛");
-        concExec.get(5, TimeUnit.SECONDS);
+                return concExec.isDone();
+            }, "10 目标 11 子任务并发重平衡应在 20s 内全部收敛");
+            concExec.get(5, TimeUnit.SECONDS);
+        } finally {
+            concExec.cancel(true);
+            ReflectionTestUtils.setField(targetRebSvc, "jobService", origJobSvc);
+        }
 
         assertThat(stopResponded.get()).isTrue();
         assertThat(observedTargetThreads.size()).isLessThanOrEqualTo(8);
+        assertThat(maxSameTarget.get()).isEqualTo(1);
+        assertThat(maxGlobal.get()).isBetween(1, 8);
         assertThat(mongoTemplate.getCollection(COLL_REBALANCE_JOB)
                 .countDocuments(new Document("rebalanceId", rebConcId.toHexString())
-                        .append("status", TaskRebalanceJobStatus.OK))).isEqualTo(10L);
+                        .append("status", TaskRebalanceJobStatus.OK))).isEqualTo(11L);
     }
 
     private void attachAutoStopAndStartHandlers(

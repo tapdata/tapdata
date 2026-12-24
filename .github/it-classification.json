@@ -1381,7 +1381,12 @@
       "layer": "tm-l2",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm/**"
+        "manager/tm/**/task/**",
+        "manager/tm/**/worker/**",
+        "manager/tm/**/agent/**",
+        "manager/tm/**/throttle/**",
+        "manager/tm-api/**/DataSourceEntity.java",
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1396,7 +1401,9 @@
       "layer": "tm-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm/**"
+        "manager/tm/**/schedule/**",
+        "manager/tm/**/task/**",
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1411,7 +1418,15 @@
       "layer": "tm-l2",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm/**"
+        "manager/tm/**/schedule/**",
+        "manager/tm/**/task/**",
+        "manager/tm/**/worker/**",
+        "manager/tm/**/ws/**",
+        "manager/tm/**/messagequeue/**",
+        "manager/tm/**/throttle/**",
+        "manager/tm-common/**/HeartbeatRecoveryProtocol.java",
+        "manager/tm-common/**/HeartbeatWatchdog.java",
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1426,7 +1441,12 @@
       "layer": "tm-l2",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm/**"
+        "manager/tm/**/taskrebalance/**",
+        "manager/tm/**/task/**",
+        "manager/tm/**/agent/**",
+        "manager/tm/**/worker/**",
+        "manager/tm-api/**/BaseRepository.java",
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1441,7 +1461,9 @@
       "layer": "tm-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm/**"
+        "manager/tm/**/skiperrortable/**",
+        "manager/tm/**/task/**",
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",

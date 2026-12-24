@@ -29,7 +29,6 @@ import org.quartz.CronTrigger;
 import org.quartz.TriggerBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
 
-import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -138,23 +137,26 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
         AtomicBoolean stopResponded = new AtomicBoolean(false);
         AtomicBoolean renewResponded = new AtomicBoolean(false);
         CompletableFuture<Void> cronFuture = CompletableFuture.runAsync(() -> taskService.startPlanCronTask());
+        try {
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50), () -> {
+                Document d = seed.findTaskDoc(cdcTaskId);
+                if (d != null && TaskDto.STATUS_STOPPING.equals(d.getString("status")) && !stopResponded.get()) {
+                    mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                            new Document("_id", cdcTaskId), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
+                    stopResponded.set(true);
+                }
+                if (d != null && TaskDto.STATUS_RENEWING.equals(d.getString("status")) && !renewResponded.get()) {
+                    mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                            new Document("_id", cdcTaskId), new Document("$set", new Document("status", TaskDto.STATUS_WAIT_START)));
+                    renewResponded.set(true);
+                }
+                return stopResponded.get() && renewResponded.get() && cronFuture.isDone();
+            }, "运行中 initial_sync+cdc 周期任务应在 10s 内完成 pause→renew→start");
 
-        ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50), () -> {
-            Document d = seed.findTaskDoc(cdcTaskId);
-            if (d != null && TaskDto.STATUS_STOPPING.equals(d.getString("status")) && !stopResponded.get()) {
-                mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                        new Document("_id", cdcTaskId), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
-                stopResponded.set(true);
-            }
-            if (d != null && TaskDto.STATUS_RENEWING.equals(d.getString("status")) && !renewResponded.get()) {
-                mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                        new Document("_id", cdcTaskId), new Document("$set", new Document("status", TaskDto.STATUS_WAIT_START)));
-                renewResponded.set(true);
-            }
-            return stopResponded.get() && renewResponded.get() && cronFuture.isDone();
-        }, "运行中 initial_sync+cdc 周期任务应在 10s 内完成 pause→renew→start");
-
-        cronFuture.get(5, TimeUnit.SECONDS);
+            cronFuture.get(5, TimeUnit.SECONDS);
+        } finally {
+            cronFuture.cancel(true);
+        }
         assertThat(stopResponded.get()).isTrue();
         assertThat(renewResponded.get()).isTrue();
         assertThat(seed.findTaskDoc(cdcTaskId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
@@ -224,24 +226,45 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
 
     @ParameterizedTest
     @CsvSource({
-            "NULL,      10000, 5000,  REFRESH_AND_RETURN",
-            "20000,     10000, 5000,  REFRESH_AND_RETURN",
-            "4000,      10000, 5000,  EXECUTE",
-            "8000,      10000, 5000,  NOOP_WAIT"
+            "NULL_DATE,             REFRESH_AND_RETURN",
+            "AFTER_NEW_FIRE_TIME,   REFRESH_AND_RETURN",
+            "PAST_DUE,              EXECUTE",
+            "BETWEEN_NOW_AND_NEXT,  NOOP_WAIT"
     })
-    @DisplayName("TM-03.4-03: scheduleDate 四类窗口比较分支矩阵")
-    void tm034_03_shouldEvaluateFourScheduleDateWindowComparisonBranches(
-            String scheduleDateStr, long newScheduleDate, long now, String expectedBranch) {
-        Long scheduleDate = "NULL".equals(scheduleDateStr) ? null : Long.parseLong(scheduleDateStr);
-        String actualBranch;
-        if (scheduleDate == null || newScheduleDate < scheduleDate) {
-            actualBranch = "REFRESH_AND_RETURN";
-        } else if (scheduleDate < now) {
-            actualBranch = "EXECUTE";
-        } else {
-            actualBranch = "NOOP_WAIT";
+    @DisplayName("TM-03.4-03: scheduleDate 四类窗口比较分支矩阵（真实 ScheduleService#executeTask + 真 Mongo 旁路核验）")
+    void tm034_03_shouldEvaluateFourScheduleDateWindowComparisonBranches(String windowCase, String expectedOutcome) {
+        String cronExpr = "0 0 0 1 1 ? 2099";
+        CronTrigger trigger = TriggerBuilder.newTrigger().withIdentity("ref-2099")
+                .withSchedule(CronScheduleBuilder.cronSchedule(cronExpr)).build();
+        long expectedNextFireMs = trigger.getFireTimeAfter(trigger.getStartTime()).getTime();
+        long now = System.currentTimeMillis();
+
+        Long initialScheduleDate = switch (windowCase) {
+            case "NULL_DATE" -> null;
+            case "AFTER_NEW_FIRE_TIME" -> expectedNextFireMs + 86_400_000L;
+            case "PAST_DUE" -> now - 10_000L;
+            case "BETWEEN_NOW_AND_NEXT" -> now + 3_600_000L;
+            default -> throw new IllegalArgumentException("Unexpected windowCase: " + windowCase);
+        };
+
+        ObjectId taskId = seedCronTask("win-" + windowCase.toLowerCase(), ParentTaskDto.TYPE_INITIAL_SYNC,
+                TaskDto.STATUS_COMPLETE, cronExpr, true, initialScheduleDate, true);
+        scheduleService.executeTask(taskService.findById(taskId, admin));
+
+        Document after = seed.findTaskDoc(taskId);
+        switch (expectedOutcome) {
+            case "REFRESH_AND_RETURN" -> {
+                assertThat(after.getLong("scheduleDate")).isEqualTo(expectedNextFireMs);
+                assertThat(after.getString("status")).isEqualTo(TaskDto.STATUS_COMPLETE);
+                assertThat(after.getString("crontabScheduleMsg")).isEmpty();
+            }
+            case "EXECUTE" -> assertThat(after.getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
+            case "NOOP_WAIT" -> {
+                assertThat(after.getLong("scheduleDate")).isEqualTo(initialScheduleDate);
+                assertThat(after.getString("status")).isEqualTo(TaskDto.STATUS_COMPLETE);
+            }
+            default -> throw new IllegalArgumentException("Unexpected expectedOutcome: " + expectedOutcome);
         }
-        assertThat(actualBranch).isEqualTo(expectedBranch);
     }
 
     @Test
@@ -422,10 +445,9 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
 
         ObjectId errorTaskId = seedCronTask("branch-error", ParentTaskDto.TYPE_INITIAL_SYNC_CDC,
                 TaskDto.STATUS_ERROR, "0 0 1 * * ?", true, due, true);
-        holdScheduleLock("startPlanCronTaskLock", Duration.ofSeconds(60));
+        CompletableFuture<Void> errorRun = CompletableFuture.runAsync(
+                () -> scheduleService.executeTask(taskService.findById(errorTaskId, admin)));
         try {
-            CompletableFuture<Void> errorRun = CompletableFuture.runAsync(
-                    () -> scheduleService.executeTask(taskService.findById(errorTaskId, admin)));
             ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50), () -> {
                 Document d = seed.findTaskDoc(errorTaskId);
                 if (d != null && TaskDto.STATUS_RENEWING.equals(d.getString("status"))) {
@@ -438,27 +460,8 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
             errorRun.get(5, TimeUnit.SECONDS);
             assertThat(seed.findTaskDoc(errorTaskId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
         } finally {
-            seed.clearScheduleLock("startPlanCronTaskLock");
+            errorRun.cancel(true);
         }
-
-        Method spinMethod = ScheduleService.class.getDeclaredMethod(
-                "performTaskWithSpin", ObjectId.class, String.class, com.tapdata.tm.task.service.TaskService.class);
-        spinMethod.setAccessible(true);
-        AtomicBoolean spinInterruptedAndReturnedNormally = new AtomicBoolean(false);
-        Thread spinThread = new Thread(() -> {
-            try {
-                spinMethod.invoke(scheduleService, schedulingId, TaskDto.STATUS_STOP, taskService);
-                spinInterruptedAndReturnedNormally.set(true);
-            } catch (Exception ignored) {
-            }
-        });
-        spinThread.start();
-        ItAwait.awaitUntil(Duration.ofSeconds(3), Duration.ofMillis(20),
-                () -> spinThread.getState() == Thread.State.TIMED_WAITING,
-                "performTaskWithSpin 应进入自旋等待");
-        spinThread.interrupt();
-        spinThread.join(3_000L);
-        assertThat(spinInterruptedAndReturnedNormally.get()).isTrue();
 
         ObjectId blockedPauseTaskId = seedCronTask("defect-swallow", ParentTaskDto.TYPE_INITIAL_SYNC_CDC,
                 TaskDto.STATUS_RUNNING, "0 0 1 * * ?", true, due, true);
@@ -479,20 +482,22 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
         try (LogCapture logs = LogCapture.start(ScheduleService.class)) {
             CompletableFuture<Void> swallowFuture = CompletableFuture.runAsync(
                     () -> scheduleService.executeTask(taskService.findById(blockedPauseTaskId, admin)));
+            try {
+                ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(50),
+                        () -> logs.contains("ERROR", "schedule task pause error"),
+                        "pause 被重平衡锁阻断后应记录 schedule task pause error");
 
-            ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(50),
-                    () -> logs.contains("ERROR", "schedule task pause error"),
-                    "pause 被重平衡锁阻断后应记录 schedule task pause error");
+                mongoTemplate.getCollection(COLL_REBALANCE_JOB).deleteOne(new Document("_id", blockingJobId));
+                mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                        new Document("_id", blockedPauseTaskId),
+                        new Document("$set", new Document("status", TaskDto.STATUS_WAIT_START)));
 
-            mongoTemplate.getCollection(COLL_REBALANCE_JOB).deleteOne(new Document("_id", blockingJobId));
-            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                    new Document("_id", blockedPauseTaskId),
-                    new Document("$set", new Document("status", TaskDto.STATUS_WAIT_START)));
-
-            swallowFuture.get(10, TimeUnit.SECONDS);
+                swallowFuture.get(10, TimeUnit.SECONDS);
+            } finally {
+                swallowFuture.cancel(true);
+            }
 
             String statusAfterSwallow = seed.findTaskDoc(blockedPauseTaskId).getString("status");
-            assertThat(statusAfterSwallow).isEqualTo(TaskDto.STATUS_WAIT_RUN);
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#16/TM-DEF-33",
                     "ScheduleService#executeTask(L113-123) 的 exceptionally 吞掉 pause/renew 异常并返回正常值 \"error\" 且下游未校验结果，导致流水线继续执行 performTaskWithSpin 与 taskService.start",

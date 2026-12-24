@@ -245,17 +245,20 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 .getResponse()
                 .getContentAsString();
         JsonNode filteredRoot = JSON.readTree(filteredBody);
-        assertThat(filteredRoot.path("code").asText()).isEqualTo("SystemError");
-        Throwable repoErr = assertThrows(RuntimeException.class,
-                () -> repository.pageOfTaskId(taskHex, "special", 0, 10, "sourceTable DESC"));
-        assertThat(repoErr.getMessage()).contains("51108").contains("invalid flag in regex options: g");
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#19/TM-DEF-35",
                 "TaskSkipErrorTableRepository#pageOfTaskId(L129-130) 向 MongoDB $regex 传入非法 options \"ig\"（MongoDB 不支持 g 标志）导致 tableFilter 搜索必抛 51108 SystemError",
                 "tableFilter search must return ok",
-                () -> assertThat(filteredRoot.path("code").asText())
-                        .as("tableFilter search must return ok")
-                        .isEqualTo("ok")
+                () -> {
+                    assertThat(filteredRoot.path("code").asText())
+                            .as("tableFilter search must return ok")
+                            .isEqualTo("ok");
+                    assertThat(filteredRoot.path("data").path("total").asLong()).isEqualTo(2L);
+                    assertThat(filteredRoot.path("data").path("items").get(0).path("sourceTable").asText())
+                            .isEqualTo("Gamma_Special");
+                    assertThat(filteredRoot.path("data").path("items").get(1).path("sourceTable").asText())
+                            .isEqualTo("beta_users");
+                }
         );
     }
 
@@ -367,11 +370,6 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 new Document("taskId", allHex)
                         .append("status", SkipErrorTableStatusEnum.RECOVERING.name()));
 
-        assertThat(multiRecoveringCount).isEqualTo(1L);
-        assertThat(multiData).isFalse();
-        assertThat(allRecoveringCount).isEqualTo(1L);
-        assertThat(allData).isFalse();
-
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#19/TM-DEF-32",
                 "TaskSkipErrorTableRepository#changeTableStatus(L171-172) 误用 updateFirst 仅更新首条且硬编码 return 0 导致多表/全量恢复漏更新且响应 data 恒为 false",
@@ -477,6 +475,7 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
 
         taskService.remove(taskA, admin);
 
+        assertThat(seed.findTaskDoc(taskA).getBoolean("is_deleted")).isTrue();
         assertThat(mongoTemplate.getCollection(COLL_SKIP_ERROR)
                 .countDocuments(new Document("taskId", taskA.toHexString()))).isZero();
         assertThat(mongoTemplate.getCollection(COLL_SKIP_ERROR)
@@ -489,7 +488,8 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
         MultiTenantAuthFixture.TwoTenants tenants = auth.twoIsolatedTenants();
         UserDetail tenantA = tenants.tenantA().user();
         UserDetail tenantB = tenants.tenantB().user();
-        UserDetail viewOnlyUser = auth.regularUser(tenants.tenantA().tenantId()).user();
+        UserDetail viewOnlyUser = auth.userWithPermissions(
+                tenants.tenantA().tenantId(), "v2_data_replication_all_data").user();
 
         ObjectId taskA = seedStoppedMigrateTask(tenantA, "skip-perm-a");
         String taskAHex = taskA.toHexString();
@@ -521,8 +521,8 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                     .find(new Document("taskId", taskAHex)).first().getString("status"))
                     .isEqualTo("SKIPPED");
         } finally {
-            if (!isEnterpriseRuntime() && previousHelper != null) {
-                new DataPermissionHelper(previousHelper);
+            if (!isEnterpriseRuntime()) {
+                ReflectionTestUtils.setField(DataPermissionHelper.class, "iDataPermissionHelper", previousHelper);
             }
         }
     }
