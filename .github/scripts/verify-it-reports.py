@@ -13,8 +13,10 @@ TapData L1/L2 集成测试声明式分类与 Failsafe 报告防假绿门禁脚�
 """
 import argparse
 import json
+import os
 import re
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -284,10 +286,21 @@ def glob_matches(rel_path: str, pattern: str) -> bool:
 
 
 def load_changed_files(changed_files_path: Path | None) -> list[str]:
-    if changed_files_path is None or not changed_files_path.is_file():
+    if changed_files_path is None:
+        return []
+    resolved = changed_files_path.resolve()
+    if resolved.suffix.lower() != '.txt':
+        raise ValueError(f'Changed files path must be a .txt file: {changed_files_path}')
+    allowed_roots = [Path.cwd().resolve(), Path(tempfile.gettempdir()).resolve()]
+    runner_temp = os.environ.get('RUNNER_TEMP')
+    if runner_temp:
+        allowed_roots.append(Path(runner_temp).resolve())
+    if not any(resolved.is_relative_to(base) for base in allowed_roots):
+        raise ValueError(f'Changed files path outside allowed roots: {changed_files_path}')
+    if not resolved.is_file():
         return []
     items: list[str] = []
-    for raw in changed_files_path.read_text(encoding='utf-8', errors='ignore').splitlines():
+    for raw in resolved.read_text(encoding='utf-8', errors='ignore').splitlines():
         line = raw.strip().replace('\\', '/').lstrip('./')
         if line and not line.startswith('#'):
             items.append(line)
