@@ -25,7 +25,6 @@ import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.controller.TaskController;
 import com.tapdata.tm.task.repository.TaskRepository;
 import com.tapdata.tm.task.service.TaskScheduleService;
-import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.TransformSchemaService;
 import com.tapdata.tm.throttle.dto.TaskThrottlePolicyUpdateRequest;
@@ -39,6 +38,7 @@ import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
 import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.worker.service.WorkerService;
+import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -52,7 +52,6 @@ import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.http.MediaType;
-import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.Method;
@@ -77,7 +76,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -180,13 +178,11 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
         taskDto.setStatus(TaskDto.STATUS_RUNNING);
 
-        // Missing stop evidence blocks takeover with STOP_EVIDENCE_REQUIRED
         TaskThrottleExecutionGuardService.AuthorizationDecision blocked =
                 guardService.authorizeStartOrTakeover(taskDto, agentB);
         assertThat(blocked.allowed()).isFalse();
         assertThat(blocked.errorCode()).isEqualTo(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED);
 
-        // Tampered signature rejected
         TaskThrottleStopEvidenceDto tampered = buildSignedStopEvidence(taskId, agentA, 1L, "ev-tamper", kpA);
         tampered.setEvidenceRef("ev-tamper-modified");
         mockMvc.perform(asUser(post("/api/agent-throttle/stop-evidence")
@@ -195,7 +191,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED));
 
-        // Valid Ed25519 stop-evidence enables takeover to epoch=2 on agentB
         TaskThrottleStopEvidenceDto validEv = buildSignedStopEvidence(taskId, agentA, 1L, "ev-valid-1", kpA);
         mockMvc.perform(asUser(post("/api/agent-throttle/stop-evidence")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -209,7 +204,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(run2.allowed()).isTrue();
         assertThat(run2.runEpoch()).isEqualTo(2L);
 
-        // Update Task to running on agentB with epoch=2, then resume-authorize advances to epoch=3
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", taskOid),
                 new Document("$set", new Document("agentId", agentB).append("attrs.throttleRunEpoch", 2L)));
@@ -257,7 +251,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(gated.getStopGateStatus()).isEqualTo(TaskThrottlePolicyEntity.STOP_GATE_WAITING_EVIDENCE);
         verify(spySchedule, never()).scheduling(any(), any(), anyBoolean());
 
-        // Force stop while in WAIT_RUN releases unstarted runEpoch so next start can proceed without stop evidence
         ObjectId waitRunId = seedTaskWithStatus(TaskDto.STATUS_WAIT_START, agentA, null);
         createEnabledPolicy(waitRunId.toHexString(), "migrate");
         assertThat(guardService.authorizeStartOrTakeover(taskService.findById(waitRunId, admin), agentA).runEpoch())
@@ -293,7 +286,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 new Document("_id", taskOid),
                 new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
 
-        // Wrap real TaskRepository to switch Mongo Task.attrs.throttleRunEpoch 1 -> 2 right after the 1st key update commits
         AtomicInteger updateCount = new AtomicInteger(0);
         TaskRepository interceptedRepo = mock(TaskRepository.class);
         when(interceptedRepo.update(any(Query.class), any(Update.class))).thenAnswer(inv -> {
@@ -313,7 +305,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         ReflectionTestUtils.setField(realController, "taskService", realSvcOnInterceptedRepo);
         ReflectionTestUtils.setField(realController, "taskThrottleExecutionGuardService", guardService);
 
-        // Execute through the real TaskController entry with a 2-key syncProgress payload
         var resp = realController.updateSyncProgress(
                 taskId, 1L, agentId, "{\"src1_tgt\":\"v1_new\",\"src2_tgt\":\"v2_new\"}");
         assertThat(resp.getCode()).isEqualTo("ok");
@@ -325,7 +316,7 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         String k2 = persistedProgress.getString("src2_tgt");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#81/TM-15.4-DEF-01",
+                "tapdata/tapdata-baseit#81/TM-DEF-28",
                 "TaskServiceImpl#updateSyncProgress(L6048-6052) 逐键循环执行多次 updateFirst，切代瞬间产生半份撕裂断点",
                 "atomic multi-key syncProgress",
                 () -> assertThat(k1.equals("v1_new") == k2.equals("v2_new"))
@@ -352,19 +343,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 new Document("_id", taskOid),
                 new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
 
-        // Direct TaskServiceImpl checks: stale epoch, missing attrs.throttleRunEpoch, and non-existent taskId never overwrite
-        taskService.updateSyncProgress(taskOid, new Document("edge1", "v_stale"), 1L);
-        assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
-                .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_original");
-
-        ObjectId missingEpochTask = seedRunningTask(agentId, doc -> doc.append("attrs", new Document()
-                .append("syncProgress", new Document("edge1", "v_keep"))));
-        taskService.updateSyncProgress(missingEpochTask, new Document("edge1", "v_overwrite"), 1L);
-        assertThat(seed.findTaskDoc(missingEpochTask).get("attrs", Document.class)
-                .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_keep");
-        taskService.updateSyncProgress(new ObjectId(), new Document("edge1", "v_ghost"), 1L);
-
-        // Control: when policy has already moved past epoch 1 (policy.currentRunEpoch=2), TaskController rejects epoch=1
         mongoTemplate.updateFirst(
                 Query.query(Criteria.where("taskId").is(taskId)),
                 new Update().set("currentRunEpoch", 2L),
@@ -377,8 +355,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_STALE_RUN_EPOCH));
 
-        // TOCTOU window via real POST /api/Task/syncProgress/{taskId}:
-        // policy passes validateCheckpointWrite(epoch=1), but Task.attrs.throttleRunEpoch is already 2 -> matchedCount==0
         mongoTemplate.updateFirst(
                 Query.query(Criteria.where("taskId").is(taskId)),
                 new Update().set("currentRunEpoch", 1L),
@@ -399,13 +375,24 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_original");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#81/TM-15.4-DEF-02",
+                "tapdata/tapdata-baseit#81/TM-DEF-29",
                 "TaskServiceImpl#updateSyncProgress(L6048-6052) 丢弃 UpdateResult.getMatchedCount()==0 导致受保护断点零匹配仍返 code=ok",
                 "zero-matched protected syncProgress must reject with STALE_RUN_EPOCH",
                 () -> assertThat(responseCode)
                         .as("zero-matched protected syncProgress must reject with STALE_RUN_EPOCH, not silent ok")
                         .isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH)
         );
+
+        taskService.updateSyncProgress(taskOid, new Document("edge1", "v_stale"), 1L);
+        assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
+                .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_original");
+
+        ObjectId missingEpochTask = seedRunningTask(agentId, doc -> doc.append("attrs", new Document()
+                .append("syncProgress", new Document("edge1", "v_keep"))));
+        taskService.updateSyncProgress(missingEpochTask, new Document("edge1", "v_overwrite"), 1L);
+        assertThat(seed.findTaskDoc(missingEpochTask).get("attrs", Document.class)
+                .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_keep");
+        taskService.updateSyncProgress(new ObjectId(), new Document("edge1", "v_ghost"), 1L);
     }
 
     @Test
@@ -421,14 +408,12 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         String taskId = taskOid.toHexString();
         createEnabledPolicy(taskId, "migrate");
 
-        // Running task policy creation lazy-activates with lazyActivatedAt=now, targetVersion=1, appliedVersion=0
         TaskThrottlePolicyEntity lazyPolicy = guardService.findPolicyByTaskId(taskId);
         assertThat(lazyPolicy.isProtectedRunActive()).isTrue();
         assertThat(lazyPolicy.getLazyActivatedAt()).isGreaterThan(0L);
         assertThat(lazyPolicy.getLazyActivatedTargetVersion()).isEqualTo(1L);
         assertThat(lazyPolicy.getAppliedVersion()).isZero();
 
-        // 1. Within 15s grace window and unmaterialized -> runEpoch=null returns false in guard and writes checkpoint
         assertThat(guardService.validateCheckpointWrite(taskId, null, agentId)).isFalse();
         mockMvc.perform(asUser(post("/api/Task/syncProgress/{taskId}", taskId)
                         .param("agentId", agentId)
@@ -439,7 +424,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_grace");
 
-        // 2. Beyond 15,000ms grace window -> rejected with STALE_RUN_EPOCH and zero write
         mongoTemplate.updateFirst(
                 Query.query(Criteria.where("taskId").is(taskId)),
                 new Update().set("lazyActivatedAt", System.currentTimeMillis() - TaskThrottleExecutionGuardService.LAZY_ACTIVATE_CHECKPOINT_GRACE_MILLIS - 2_000L),
@@ -453,7 +437,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_grace");
 
-        // 3. Within 15s grace window but materialized (appliedVersion >= lazyActivatedTargetVersion) -> rejected immediately
         mongoTemplate.updateFirst(
                 Query.query(Criteria.where("taskId").is(taskId)),
                 new Update().set("lazyActivatedAt", System.currentTimeMillis()).set("appliedVersion", 1L),
@@ -467,7 +450,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_grace");
 
-        // 4. Direct TaskServiceImpl#updateSyncProgress(oid, doc, null) delegates to legacy 2-arg method (guard lives in TaskController)
         taskService.updateSyncProgress(taskOid, new Document("edge1", "v_direct_null"), null);
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_direct_null");
@@ -481,7 +463,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         String pub1 = AgentThrottleSignature.encodePublicKey(kp1.getPublic());
         long now = System.currentTimeMillis();
 
-        // 1. Web login sessions (USERNAME_LOGIN / SAML_LOGIN) rejected with NotAuthorized
         for (AuthType webAuth : List.of(AuthType.USERNAME_LOGIN, AuthType.SAML_LOGIN)) {
             UserDetail webUser = seed.seedAdminUser("it-web-" + UUID.randomUUID().toString().substring(0, 6));
             webUser.setAuthType(webAuth.getValue());
@@ -498,14 +479,12 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                     .andExpect(jsonPath("$.code").value("NotAuthorized"));
         }
 
-        // 2. Blank agentId rejected with UNSUPPORTED_PATH
         mockMvc.perform(asUser(post("/api/agent-throttle/capabilities")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(JSON.writeValueAsString(AgentThrottleCapabilities.builder().agentId("  ").build())), admin))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_UNSUPPORTED_PATH));
 
-        // 3. throttleSupported=true missing publicKey or tampered signature -> STOP_EVIDENCE_UNAUTHORIZED
         mockMvc.perform(asUser(post("/api/agent-throttle/capabilities")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(JSON.writeValueAsString(AgentThrottleCapabilities.builder()
@@ -521,14 +500,12 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED));
 
-        // 4. Seed active Worker with singletonLock + register kp1 + bind active protected policy to pub1
         seedWorkerWithSession(agentId, "lock-rot-1", 5000L);
         registerAgentWithKey(agentId, kp1, "sess-rot-1", now);
         ObjectId taskOid = seedRunningTask(agentId, null);
         createEnabledPolicy(taskOid.toHexString(), "migrate");
         assertThat(guardService.findPolicyByTaskId(taskOid.toHexString()).getCurrentAgentPublicKey()).isEqualTo(pub1);
 
-        // 5. Same workerSessionLock replacing publicKey without previousKeyRotationSignature -> STOP_EVIDENCE_UNAUTHORIZED
         KeyPair kp2 = AgentThrottleSignature.generateKeyPair();
         String pub2 = AgentThrottleSignature.encodePublicKey(kp2.getPublic());
         AgentThrottleCapabilities hijack = AgentThrottleCapabilities.builder()
@@ -544,7 +521,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED));
 
-        // 6. With valid previousKeyRotationSignature -> updates capability AND refreshes bound active policy publicKey
         hijack.setPreviousKeyRotationSignature(AgentThrottleSignature.sign(
                 kp1.getPrivate(), AgentThrottleSignature.keyRotationPayload(agentId, pub1, pub2)));
         mockMvc.perform(asUser(post("/api/agent-throttle/capabilities")
@@ -565,7 +541,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         ObjectId taskOid = seedRunningTask(agentId, null);
         String taskId = taskOid.toHexString();
 
-        // Field validation matrix -> STOP_EVIDENCE_REQUIRED
         List<TaskThrottleStopEvidenceDto> invalidPayloads = List.of(
                 TaskThrottleStopEvidenceDto.builder().oldAgentId(agentId).oldRunEpoch(1L).evidenceRef("r").writeSettled(true).build(),
                 TaskThrottleStopEvidenceDto.builder().taskId(taskId).oldRunEpoch(1L).evidenceRef("r").writeSettled(true).build(),
@@ -584,7 +559,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 true, admin));
         assertThat(manualNoExit.getErrorCode()).isEqualTo(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED);
 
-        // No protected policy -> service throws STALE_RUN_EPOCH, while POST /api/agent-throttle/stop-evidence swallows and returns success(null)
         TaskThrottleStopEvidenceDto noPolicyEv = buildSignedStopEvidence(taskId, agentId, 1L, "no-pol", kp);
         BizException noPolEx = assertThrows(BizException.class, () -> guardService.submitStopEvidence(noPolicyEv, false, admin));
         assertThat(noPolEx.getErrorCode()).isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH);
@@ -596,7 +570,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(jsonPath("$.code").value("ok"))
                 .andExpect(jsonPath("$.data").doesNotExist());
 
-        // Existing policy with mismatched epoch or agentId -> service throws STALE_RUN_EPOCH, controller returns success(null)
         createEnabledPolicy(taskId, "migrate");
         TaskThrottleStopEvidenceDto staleEpochEv = buildSignedStopEvidence(taskId, agentId, 99L, "stale-ep", kp);
         assertThat(assertThrows(BizException.class, () -> guardService.submitStopEvidence(staleEpochEv, false, admin)).getErrorCode())
@@ -612,7 +585,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(assertThrows(BizException.class, () -> guardService.submitStopEvidence(wrongAgentEv, false, admin)).getErrorCode())
                 .isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH);
 
-        // Policy missing bound publicKey -> agent path throws STOP_EVIDENCE_UNAUTHORIZED
         mongoTemplate.updateFirst(
                 Query.query(Criteria.where("taskId").is(taskId)),
                 new Update().unset("currentAgentPublicKey"),
@@ -633,18 +605,15 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         String taskId = taskOid.toHexString();
         createEnabledPolicy(taskId, "migrate");
 
-        // Wrong key rejected
         TaskThrottleStopEvidenceDto wrongKeyEv = buildSignedStopEvidence(taskId, agentId, 1L, "ev-wrong-key", wrongKp);
         assertThat(assertThrows(BizException.class, () -> guardService.submitStopEvidence(wrongKeyEv, false, admin)).getErrorCode())
                 .isEqualTo(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED);
 
-        // Tampered payload rejected
         TaskThrottleStopEvidenceDto tamperedEv = buildSignedStopEvidence(taskId, agentId, 1L, "ev-tampered", realKp);
         tamperedEv.setProcessExited(!tamperedEv.isProcessExited());
         assertThat(assertThrows(BizException.class, () -> guardService.submitStopEvidence(tamperedEv, false, admin)).getErrorCode())
                 .isEqualTo(ThrottleConstants.ERR_STOP_EVIDENCE_UNAUTHORIZED);
 
-        // Duplicate submission of same 4-tuple is idempotent and writes only ONE audit log entry
         TaskThrottleStopEvidenceDto goodEv = buildSignedStopEvidence(taskId, agentId, 1L, "ev-dup-1", realKp);
         TaskThrottleStopEvidenceEntity first = guardService.submitStopEvidence(goodEv, false, admin);
         TaskThrottleStopEvidenceEntity second = guardService.submitStopEvidence(goodEv, false, admin);
@@ -654,8 +623,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 TaskThrottleChangeLogEntity.class);
         assertThat(logCount).isEqualTo(1L);
 
-        // Seed live status doc and verify manual operator endpoint checks task access, enforces processExited=true,
-        // forces source=operator_manual, and clears TaskThrottleLiveStatus
         mongoTemplate.save(TaskThrottleLiveStatusEntity.builder()
                 .id(taskId)
                 .taskId(taskId)
@@ -782,33 +749,27 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
 
         long now = System.currentTimeMillis();
 
-        // 1. Skew > 300,000ms -> allowed=false, retryable=true
         AgentThrottleResumeAuthorizeRequest skewed = buildSignedResumeRequest(
                 agentId, taskId, 2L, "lock-cur", "sess-cur", now - 310_000L, kp);
         assertResumeResult(skewed, false, true);
 
-        // 2. Wrong signature -> allowed=false, retryable=false
         AgentThrottleResumeAuthorizeRequest badSig = buildSignedResumeRequest(
                 agentId, taskId, 2L, "lock-cur", "sess-cur", now, kp);
         badSig.setSignature("invalid-signature");
         assertResumeResult(badSig, false, false);
 
-        // 3. Stale processSessionId -> allowed=false, retryable=false
         AgentThrottleResumeAuthorizeRequest staleSess = buildSignedResumeRequest(
                 agentId, taskId, 2L, "lock-cur", "sess-old", now, kp);
         assertResumeResult(staleSess, false, false);
 
-        // 4. Mismatched singletonLock -> allowed=false, retryable=false
         AgentThrottleResumeAuthorizeRequest badLock = buildSignedResumeRequest(
                 agentId, taskId, 2L, "lock-wrong", "sess-cur", now, kp);
         assertResumeResult(badLock, false, false);
 
-        // 5. Stale expectedRunEpoch -> allowed=false, retryable=false
         AgentThrottleResumeAuthorizeRequest staleEpoch = buildSignedResumeRequest(
                 agentId, taskId, 1L, "lock-cur", "sess-cur", now, kp);
         assertResumeResult(staleEpoch, false, false);
 
-        // 6. workerSessionLock superseded by newer Worker -> allowed=false, retryable=false
         mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
                 new Document("process_id", agentId),
                 new Document("$set", new Document("singletonLock", "lock-newer")));
@@ -816,7 +777,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 agentId, taskId, 2L, "lock-newer", "sess-cur", now, kp);
         assertResumeResult(supersededWorker, false, false);
 
-        // Restore worker lock, test non-RUNNING task -> allowed=false, retryable=false
         mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
                 new Document("process_id", agentId),
                 new Document("$set", new Document("singletonLock", "lock-cur")));
@@ -827,7 +787,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 agentId, taskId, 2L, "lock-cur", "sess-cur", now, kp);
         assertResumeResult(nonRunning, false, false);
 
-        // Restore task to RUNNING and seed two unconsumed historical stop evidences (epoch 1 & epoch 2)
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", taskOid),
                 new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
@@ -866,7 +825,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         String agentId = uniqueAgent("lazy-rel");
         registerAgent(agentId, "sess-lr", "lock-lr", 1001L);
 
-        // Case A: lazyActivatedAt > 0 && appliedVersion < targetVersion (0 < 1)
         ObjectId taskA = seedTaskWithStatus(TaskDto.STATUS_STOP, agentId, null);
         String taskAId = taskA.toHexString();
         createEnabledPolicy(taskAId, "migrate");
@@ -887,7 +845,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(restartA.allowed()).isTrue();
         assertThat(restartA.runEpoch()).isEqualTo(2L);
 
-        // Case B: targetVersion == 0 && appliedVersion <= 0 -> shouldBlockTimeoutReschedule releases protectedRunActive=false
         ObjectId taskB = seedRunningTask(agentId, null);
         String taskBId = taskB.toHexString();
         createEnabledPolicy(taskBId, "migrate");
@@ -906,7 +863,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(guardService.shouldBlockTimeoutReschedule(dtoB)).isFalse();
         assertThat(guardService.findPolicyByTaskId(taskBId).isProtectedRunActive()).isFalse();
 
-        // Case C: Once appliedVersion >= lazyActivatedTargetVersion (materialized) -> both gates strictly block
         ObjectId taskC = seedTaskWithStatus(TaskDto.STATUS_STOP, agentId, null);
         String taskCId = taskC.toHexString();
         createEnabledPolicy(taskCId, "migrate");
@@ -939,24 +895,19 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
 
         ObjectId taskOid = seedRunningTask(agentId, doc -> doc.append("attrs", new Document("throttleRunEpoch", 5L)));
 
-        // Higher existing epoch (5 > maxEpoch 4) -> 0 match
         Query lowerMaxQ = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(taskOid, agentId, 4L);
         assertThat(mongoTemplate.count(lowerMaxQ, TmTestData.COLL_TASK)).isZero();
 
-        // Switched agentId -> 0 match
         Query wrongAgentQ = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(taskOid, "other-agent", 5L);
         assertThat(mongoTemplate.count(wrongAgentQ, TmTestData.COLL_TASK)).isZero();
 
-        // Exact match on RUNNING + agentId + epoch<=5 -> 1 match
         Query validQ = TaskThrottleExecutionGuardService.buildGuardedRunningTaskThrottleAttrsQuery(taskOid, agentId, 5L);
         assertThat(mongoTemplate.count(validQ, TmTestData.COLL_TASK)).isEqualTo(1L);
 
-        // Status left RUNNING/WAIT_RUN (e.g. stop) -> 0 match
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", taskOid), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
         assertThat(mongoTemplate.count(validQ, TmTestData.COLL_TASK)).isZero();
 
-        // validateCheckpointWrite rejects mismatched agentId even with matching runEpoch
         String taskId = taskOid.toHexString();
         createEnabledPolicy(taskId, "migrate");
         mongoTemplate.updateFirst(
@@ -1013,7 +964,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
             pool.shutdownNow();
         }
 
-        // Verify restampDeltaSeqIfOvertaken on real MongoDB when global sequence overtakes allocatedSeq
         TaskThrottlePolicyEntity policy = guardService.findPolicyByTaskId(taskId);
         long allocatedSeq = policy.getDeltaSeq();
         long overtakenSeq = TaskThrottleExecutionGuardService.nextGlobalDeltaSeq(mongoTemplate);
@@ -1035,7 +985,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         registerAgent(agentId, "sess-sr", "lock-sr", 1001L);
         seed.forceBuildProfile("DAAS");
 
-        // 1. waitRunTask timeout -> OVERTIME succeeds -> releaseUnstartedEpochIfPresent sets protectedRunActive=false
         ObjectId waitRunId = seedTaskWithStatus(TaskDto.STATUS_WAIT_START, agentId, doc -> doc
                 .append("scheduledTime", new Date(System.currentTimeMillis() - 600_000L)));
         createEnabledPolicy(waitRunId.toHexString(), "migrate");
@@ -1052,7 +1001,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(waitRunId).getString("status")).isEqualTo(TaskDto.STATUS_SCHEDULING);
         assertThat(guardService.findPolicyByTaskId(waitRunId.toHexString()).isProtectedRunActive()).isFalse();
 
-        // 2. Cloud restartInCloud: guarded update matchedCount==0 -> releases newly authorized epoch and skips sendStartMsg
         WorkerService onlineWorkerSvc = mock(WorkerService.class);
         when(onlineWorkerSvc.checkUsedAgent(anyString(), any(UserDetail.class))).thenReturn("online");
         TaskScheduleService cloudSchedule = mock(TaskScheduleService.class);
@@ -1065,13 +1013,12 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         ObjectId zeroMatchId = seedTaskWithStatus(TaskDto.STATUS_STOP, agentId, null);
         createEnabledPolicy(zeroMatchId.toHexString(), "migrate");
         TaskDto zeroMatchDto = taskService.findById(zeroMatchId, admin);
-        zeroMatchDto.setStatus(TaskDto.STATUS_RUNNING); // in-memory thinks RUNNING while DB is STOP -> guarded update matchedCount==0
+        zeroMatchDto.setStatus(TaskDto.STATUS_RUNNING);
         boolean handledZero = (boolean) restartInCloud.invoke(cloudRestart, true, zeroMatchDto, admin);
         assertThat(handledZero).isTrue();
         assertThat(guardService.findPolicyByTaskId(zeroMatchId.toHexString()).isProtectedRunActive()).isFalse();
         verify(cloudSchedule, never()).sendStartMsg(zeroMatchId.toHexString(), agentId, admin);
 
-        // 3. Cloud restartInCloud: sendStartMsg throws RuntimeException -> releases newly authorized epoch
         ObjectId sendFailId = seedRunningTask(agentId, null);
         createEnabledPolicy(sendFailId.toHexString(), "migrate");
         mongoTemplate.updateFirst(
@@ -1084,7 +1031,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThrows(Exception.class, () -> restartInCloud.invoke(cloudRestart, true, sendFailDto, admin));
         assertThat(guardService.findPolicyByTaskId(sendFailId.toHexString()).isProtectedRunActive()).isFalse();
 
-        // 4. Unprotected run with leftover attrs.throttle* where guarded unset matchedCount==0 -> skips sendStartMsg
         ObjectId unsetMismatchId = seedRunningTask(agentId, doc -> doc.append("attrs", new Document()
                 .append("throttleRunEpoch", 9L)
                 .append("throttleProtected", true)));
@@ -1112,7 +1058,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         createEnabledPolicy(taskId, "migrate");
         assertThat(guardService.findPolicyByTaskId(taskId).getCurrentRunEpoch()).isEqualTo(1L);
 
-        // 1. Intercept TaskService#update during resume-authorize so Mongo Task becomes STOP right before attrs update runs
         TaskServiceImpl interceptingTaskSvc = mock(TaskServiceImpl.class);
         when(interceptingTaskSvc.checkExistById(taskOid, admin)).thenAnswer(inv -> taskService.checkExistById(taskOid, admin));
         when(interceptingTaskSvc.update(any(Query.class), any(Update.class))).thenAnswer(inv -> {
@@ -1137,7 +1082,6 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(afterRollback.isProtectedRunActive()).isFalse();
         assertThat(afterRollback.getStopGateStatus()).isEqualTo(TaskThrottlePolicyEntity.STOP_GATE_NONE);
 
-        // 2. Re-activate protected run on stale-ping RUNNING task without stop evidence -> engineRestartNeedStartTask skips OVERTIME
         ObjectId staleTaskOid = seedRunningTask(agentId, doc -> doc.append("pingTime", System.currentTimeMillis() - 600_000L));
         createEnabledPolicy(staleTaskOid.toHexString(), "migrate");
         mongoTemplate.updateFirst(
@@ -1149,7 +1093,10 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
 
         TaskScheduleService spySchedule = mock(TaskScheduleService.class);
         TaskRestartSchedule restartSchedule = buildIsolatedRestartSchedule(spySchedule, mock(WorkerService.class));
-        restartSchedule.engineRestartNeedStartTask();
+        try (LogCapture logs = LogCapture.start(TaskRestartSchedule.class)) {
+            restartSchedule.engineRestartNeedStartTask();
+            assertThat(logs.contains("WARN", "throttle_protected_requires_stop_evidence")).isTrue();
+        }
 
         assertThat(seed.findTaskDoc(staleTaskOid).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
         assertThat(guardService.findPolicyByTaskId(staleTaskOid.toHexString()).getStopGateStatus())

@@ -1314,8 +1314,7 @@
       "policy": "pr-required",
       "triggers": [
         "manager/tm/**/statemachine/**",
-        "manager/tm/pom.xml",
-        "test-support/**"
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1331,8 +1330,7 @@
       "policy": "pr-required",
       "triggers": [
         "manager/tm/**/statemachine/**",
-        "manager/tm/pom.xml",
-        "test-support/**"
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1350,8 +1348,7 @@
         "manager/tm/**/task/**",
         "manager/tm/**/statemachine/**",
         "manager/tm/**/throttle/**",
-        "manager/tm/pom.xml",
-        "test-support/**"
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",
@@ -1369,8 +1366,7 @@
         "manager/tm/**/throttle/**",
         "manager/tm/**/schedule/**",
         "manager/tm/**/task/**",
-        "manager/tm/pom.xml",
-        "test-support/**"
+        "manager/tm/pom.xml"
       ],
       "editions": [
         "oss",

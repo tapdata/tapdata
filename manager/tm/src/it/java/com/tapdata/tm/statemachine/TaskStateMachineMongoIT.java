@@ -1,5 +1,7 @@
 package com.tapdata.tm.statemachine;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.audit.AuditFinalizer;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.behavior.BehaviorCode;
@@ -51,17 +53,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @Tag("tm-l1")
 class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     @Autowired
     private StateMachineService stateMachineService;
@@ -309,8 +314,6 @@ class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
             assertThat(seed.findTaskDoc(id).getString("status")).isEqualTo(pair[0]);
         }
 
-        // States without setOperTime timestamp writes produce modifiedCount=0 on identical status $set in real MongoDB:
-        // TaskStateMachineConfig#commonAction(L159) checks modifiedCount==0 instead of matchedCount==0, returning fail.
         List<String[]> noTimestampSelfLoops = List.of(
                 new String[]{TaskDto.STATUS_WAIT_START, "confirm"},
                 new String[]{TaskDto.STATUS_SCHEDULE_FAILED, "confirm"},
@@ -330,12 +333,14 @@ class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
                     .getResponse()
                     .getContentAsString();
             assertThat(seed.findTaskDoc(id).getString("status")).isEqualTo(pair[0]);
-            if (body.contains("\"code\":\"fail\"")) {
+            JsonNode data = JSON.readTree(body).path("data");
+            if ("fail".equals(data.path("code").asText())
+                    && "update status failed".equals(data.path("message").asText())) {
                 failedSelfLoops.add(pair[0] + "+" + pair[1]);
             }
         }
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#13/TM-03.1-DEF-01",
+                "tapdata/tapdata-baseit#13/TM-DEF-30",
                 "TaskStateMachineConfig#commonAction(L159) 对无时间戳自环边按 modifiedCount==0 误判 CAS 失败返回 fail",
                 "self-loop transitions without setOperTime must return StateMachineResult ok",
                 () -> assertThat(failedSelfLoops)
@@ -608,14 +613,14 @@ class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
         verify(spyAudit).onTaskStatus("live_cache", taskId.toHexString(), liveDto.getName(), TaskDto.STATUS_SCHEDULING);
         assertThat(recordedStatuses).containsExactly(TaskDto.STATUS_SCHEDULING);
 
-        // Second call with stale snapshot (status=wait_start while DB is already scheduling) triggers real Mongo CAS failure
+        clearInvocations(spyAudit);
         StateMachineResult failRes = isolated.executeAboutTask(staleDto, DataFlowEvent.START, admin);
         assertThat(failRes.isFail()).isTrue();
         ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(50),
                 () -> logCalls.get() >= 2 && recordedStatuses.size() >= 2,
                 "等待 CAS 失败异步回调完成");
         verify(spyLogs).taskStateMachineLog(eq(staleDto), eq(admin), eq(DataFlowEvent.START), eq(failRes), anyLong());
-        verify(spyAudit, never()).onTaskStatus(eq("task"), eq(taskId.toHexString()), eq(staleDto.getName()), eq(TaskDto.STATUS_WAIT_START));
+        verifyNoInteractions(spyAudit);
         assertThat(recordedStatuses).containsExactly(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_START);
     }
 

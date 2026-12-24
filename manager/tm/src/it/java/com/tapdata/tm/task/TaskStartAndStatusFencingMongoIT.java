@@ -4,7 +4,6 @@ import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
-import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.MergeTableNode;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.MergeTableProperties;
@@ -20,6 +19,7 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.TestLicenseHarness;
 import com.tapdata.tm.it.harness.TmTestData;
+import com.tapdata.tm.task.service.LogCollectorService;
 import com.tapdata.tm.task.service.TaskScheduleService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.taskrebalance.constant.TaskRebalanceJobStatus;
@@ -36,8 +36,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.mongodb.core.query.Criteria;
-import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -118,6 +116,9 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-02-04: 启动前置门控（不允许态/未 transformed/并发双点 CAS/强停释放未启动限速 epoch）")
     void tm02_04_shouldEnforceStartGatesConcurrentCasAndForceStopEpochRelease() throws Exception {
+        seed.forceBuildProfile("DAAS");
+        seed.upsertSetting("Job", "task.start.transformWaitSeconds", "2");
+
         long oldStartDate = System.currentTimeMillis() - 100_000L;
         ObjectId runningId = seedBasicMigrateTask(TaskDto.STATUS_RUNNING, true, doc -> doc
                 .append("lastStartDate", oldStartDate)
@@ -130,6 +131,56 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
                 .isEqualTo("REQUESTED");
 
         String agentId = "it-agent-" + UUID.randomUUID().toString().substring(0, 8);
+        seed.seedOnlineWorker(agentId, admin);
+        ObjectId untransformedId = seedBasicMigrateTask(TaskDto.STATUS_WAIT_START, false, doc -> doc
+                .append("shareCache", true));
+        TaskDto untransformedDto = taskService.findById(untransformedId, admin);
+        BizException untransformedEx = assertThrows(BizException.class,
+                () -> taskService.start(untransformedDto, admin, "00"));
+        assertThat(untransformedEx.getErrorCode()).isEqualTo("Task.StartCheckModelFailed");
+        assertThat(seed.findTaskDoc(untransformedId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_START);
+
+        ObjectId casTaskId = seedBasicMigrateTask(TaskDto.STATUS_WAIT_START, true, null);
+        TaskDto casSnap1 = taskService.findById(casTaskId, admin);
+        TaskDto casSnap2 = taskService.findById(casTaskId, admin);
+        Object targetTaskService = AopTestUtils.getUltimateTargetObject(taskService);
+        TaskScheduleService originalScheduler =
+                (TaskScheduleService) ReflectionTestUtils.getField(targetTaskService, "taskScheduleService");
+        AtomicInteger casScheduleCalls = new AtomicInteger(0);
+        TaskScheduleService countingScheduler = mock(TaskScheduleService.class);
+        doAnswer(inv -> {
+            casScheduleCalls.incrementAndGet();
+            return null;
+        }).when(countingScheduler).scheduling(any(TaskDto.class), any(UserDetail.class), anyBoolean());
+        ReflectionTestUtils.setField(targetTaskService, "taskScheduleService", countingScheduler);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            Future<?> f1 = pool.submit(() -> {
+                try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                taskService.run(casSnap1, admin);
+            });
+            Future<?> f2 = pool.submit(() -> {
+                try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+                taskService.run(casSnap2, admin);
+            });
+            f1.get(10, TimeUnit.SECONDS);
+            f2.get(10, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+            ReflectionTestUtils.setField(targetTaskService, "taskScheduleService", originalScheduler);
+        }
+        assertThat(casScheduleCalls.get()).isEqualTo(1);
+        assertThat(seed.findTaskDoc(casTaskId).getString("status")).isEqualTo(TaskDto.STATUS_SCHEDULING);
+
         registerCompatibleAgent(agentId);
         ObjectId waitRunId = seedBasicMigrateTask(TaskDto.STATUS_WAIT_START, true, doc -> doc
                 .append("agentId", agentId));
@@ -403,6 +454,7 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
         BizException exprEx = assertThrows(BizException.class, () -> taskService.start(exprTask, admin, "00"));
         assertThat(exprEx.getErrorCode()).isEqualTo("Task.TableExpressionInvalid");
         assertThat(exprTask.getLastStartDate()).isEqualTo(presetLastStart);
+        assertThat(seed.findTaskDoc(viewTaskId).getLong("lastStartDate")).isEqualTo(presetLastStart);
     }
 
     @Test
@@ -734,11 +786,30 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(jsonPath("$.data.successIds").isEmpty());
         assertThat(seed.findTaskDoc(stoppingId).getString("status")).isEqualTo(TaskDto.STATUS_STOPPING);
 
-        mockMvc.perform(asUser(post("/api/Task/stopped/{id}", stoppingId.toHexString())
-                        .param("agentId", "agent-s1")
-                        .param("taskRecordId", "rec-s1"), admin))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.successIds[0]").value(stoppingId.toHexString()));
+        Object targetTaskService = AopTestUtils.getUltimateTargetObject(taskService);
+        LogCollectorService originalLogCollector =
+                (LogCollectorService) ReflectionTestUtils.getField(targetTaskService, "logCollectorService");
+        List<ObjectId> endedHeartbeatTaskIds = new ArrayList<>();
+        LogCollectorService spyLogCollector = mock(LogCollectorService.class);
+        doAnswer(inv -> {
+            TaskDto dtoArg = inv.getArgument(1);
+            if (dtoArg != null) {
+                endedHeartbeatTaskIds.add(dtoArg.getId());
+            }
+            return null;
+        }).when(spyLogCollector).endConnHeartbeat(any(UserDetail.class), any(TaskDto.class));
+        ReflectionTestUtils.setField(targetTaskService, "logCollectorService", spyLogCollector);
+        try {
+            mockMvc.perform(asUser(post("/api/Task/stopped/{id}", stoppingId.toHexString())
+                            .param("agentId", "agent-s1")
+                            .param("taskRecordId", "rec-s1"), admin))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.successIds[0]").value(stoppingId.toHexString()));
+        } finally {
+            ReflectionTestUtils.setField(targetTaskService, "logCollectorService", originalLogCollector);
+        }
+
+        assertThat(endedHeartbeatTaskIds).containsExactly(stoppingId);
 
         Document stoppedDoc = seed.findTaskDoc(stoppingId);
         assertThat(stoppedDoc.getString("status")).isEqualTo(TaskDto.STATUS_STOP);
@@ -760,8 +831,7 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
             assertThat(seed.findTaskDoc(delId).getString("status")).isEqualTo(delState);
         }
 
-        // Real Mongo proof for TaskServiceImpl:5917 vs 5952:
-        // checkExistById projects RESTART_FLAG ("restartFlag") without "resetFlag", while L5952 checks taskDto.getResetFlag().
+        seed.forceBuildProfile("DAAS");
         seed.seedOnlineWorker("agent-auto-restart", admin);
         long oldLastStart = System.currentTimeMillis() - 60_000L;
         ObjectId restartId = seedBasicMigrateTask(TaskDto.STATUS_STOPPING, true, doc -> doc
@@ -769,8 +839,7 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
                 .append("agentId", "agent-auto-restart")
                 .append("taskRecordId", "rec-restart")
                 .append("lastStartDate", oldLastStart)
-                .append("restartFlag", true)
-                .append("resetFlag", true));
+                .append("restartFlag", true));
 
         mockMvc.perform(asUser(post("/api/Task/stopped/{id}", restartId.toHexString())
                         .param("agentId", "agent-auto-restart")
@@ -780,12 +849,17 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
 
         Document afterStopped = seed.findTaskDoc(restartId);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#14/TM-03.2-DEF-01",
-                "TaskServiceImpl#stoppedInternal(L5917) 投影 RESTART_FLAG 但 L5952 判断未投影的 getResetFlag() 导致自动拉起死代码",
+                "tapdata/tapdata-baseit#14/TM-DEF-31",
+                "TaskServiceImpl#stoppedInternal(L5952) 将 taskDto.getRestartFlag() 笔误写为废弃字段 getResetFlag() 导致自动拉起死代码",
                 "stopped() auto-restart should rotate lastStartDate and leave status=stop",
-                () -> assertThat(afterStopped.getString("status"))
-                        .as("stopped() auto-restart should rotate lastStartDate and leave status=stop")
-                        .isNotEqualTo(TaskDto.STATUS_STOP)
+                () -> {
+                    assertThat(afterStopped.getString("status"))
+                            .as("stopped() auto-restart should rotate lastStartDate and leave status=stop")
+                            .isNotEqualTo(TaskDto.STATUS_STOP);
+                    assertThat(afterStopped.getLong("lastStartDate"))
+                            .as("stopped() auto-restart should rotate lastStartDate and leave status=stop")
+                            .isGreaterThan(oldLastStart);
+                }
         );
     }
 
