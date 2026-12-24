@@ -209,6 +209,26 @@ jobs:
           rsync --password-file=/tmp/rsync.passwd -avz --ignore-existing --partial-dir=.rsync-partial \
             --exclude='/com/tapdata/***' --exclude='/io/tapdata/***' \
             rsync://root@fileserver.tapdata.net:873/data/enterprise-temp/tapdata/repository/ /root/.m2/repository/
+      - name: Resolve TM IT classes
+        run: |
+          set -euo pipefail
+          cd tapdata
+          CHANGED_FILE="$RUNNER_TEMP/tm-changed-files.txt"
+          : > "$CHANGED_FILE"
+          if [[ "$SONAR_EVENT_NAME" == pull_request ]]; then
+            git diff --name-only "$SONAR_PR_BASE_SHA...HEAD" > "$CHANGED_FILE" || true
+          else
+            git diff-tree --no-commit-id --name-only -r HEAD > "$CHANGED_FILE" || true
+          fi
+          TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module manager/tm \
+            --policies pr-required \
+            --edition oss \
+            --changed-files-file "$CHANGED_FILE" \
+            --include-changed-on-change)"
+          echo "Resolved TM IT classes: ${TM_IT_CLASSES}"
+          printf 'TM_IT_CLASSES=%s\n' "$TM_IT_CLASSES" >> "$GITHUB_ENV"
       - name: Build Tapdata - And Analyze
         env:
           GITHUB_TOKEN: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
@@ -242,7 +262,9 @@ jobs:
           # Install reactor artifacts for the following scan; package/install overhead is intentional.
           # Do not add skipTests: keep the same unit-test coverage as the former clean test lifecycle.
           # Persistent runner caches may contain previous failed downloads; force a resolution retry.
-          mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=false -P idaas || exit "$?"
+          mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas || exit "$?"
+          mvn -B -pl manager/tm verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dtm.skipITs=false -P idaas "-Dit.test=${TM_IT_CLASSES:?TM_IT_CLASSES is required}" || exit "$?"
           mvn -U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             -Dsonar.projectKey=tapdata -Dsonar.host.url=${{ secrets.SONAR_HOST }} \
             -Dsonar.login=${{ secrets.SONAR_USER }} -Dsonar.password=${{ secrets.SONAR_PASS }} \
@@ -266,6 +288,7 @@ jobs:
             --module manager/tm \
             --policies pr-required \
             --edition oss \
+            --expected-classes "$TM_IT_CLASSES" \
             --jacoco-xml manager/tm/target/site/jacoco/jacoco.xml \
             --summary-markdown "$GITHUB_STEP_SUMMARY"
       - name: Install Dependens

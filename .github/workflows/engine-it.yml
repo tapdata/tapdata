@@ -62,6 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       iengine_changed: ${{ steps.analyze.outputs.iengine_changed }}
+      it_classes: ${{ steps.analyze.outputs.it_classes }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -76,8 +77,14 @@ jobs:
 
           OVERRIDE="${{ inputs.iengine_override }}"
           if [[ "${OVERRIDE}" == "true" ]]; then
+            IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+              --classification .github/it-classification.json \
+              --module iengine/iengine-app \
+              --policies pr-required,pr-on-change \
+              --edition oss)"
             echo "iengine_changed=true" >> "$GITHUB_OUTPUT"
-            echo "Override: force run iengine IT"
+            echo "it_classes=${IT_CLASSES}" >> "$GITHUB_OUTPUT"
+            echo "Override: force run iengine IT (${IT_CLASSES})"
             exit 0
           fi
 
@@ -119,10 +126,21 @@ jobs:
           done <<< "${CHANGED_FILES}"
 
           if [[ "${IENGINE_CHANGED}" == "true" ]]; then
+            CHANGED_FILE="$RUNNER_TEMP/iengine-changed-files.txt"
+            printf '%s\n' "${CHANGED_FILES}" > "$CHANGED_FILE"
+            IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+              --classification .github/it-classification.json \
+              --module iengine/iengine-app \
+              --policies pr-required \
+              --edition oss \
+              --changed-files-file "$CHANGED_FILE" \
+              --include-changed-on-change)"
             echo "iengine_changed=true" >> "$GITHUB_OUTPUT"
-            echo "iengine changed, will run engine IT"
+            echo "it_classes=${IT_CLASSES}" >> "$GITHUB_OUTPUT"
+            echo "iengine changed, will run engine IT: ${IT_CLASSES}"
           else
             echo "iengine_changed=false" >> "$GITHUB_OUTPUT"
+            echo "it_classes=" >> "$GITHUB_OUTPUT"
             echo "iengine not changed, skip engine IT"
           fi
 
@@ -290,17 +308,25 @@ jobs:
             -DskipITs=true -DskipTests -Dmaven.javadoc.skip=true -q \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
-      # 走完整 -Pit verify 生命周期执行 iengine-app Failsafe IT，同步触发 JaCoCo 采集与合并报告
+      # 走完整 -Pit verify 生命周期执行精确筛选的 iengine-app Failsafe IT，同步触发 JaCoCo 采集与合并报告
       - name: Run engine integration tests
         shell: bash
+        env:
+          IT_CLASSES: ${{ needs.analyze.outputs.it_classes }}
         run: |
+          set -euo pipefail
+          : "${IT_CLASSES:?it_classes output is required}"
+          echo "Running iengine-app ITs: ${IT_CLASSES}"
           mvn -B -Pit -pl iengine/iengine-app verify \
             -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dit.test=${IT_CLASSES}" \
             -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
-      # 分类完整性、pr-required 零跳过/零漏跑、XFAIL 透视与 JaCoCo 覆盖率汇总
+      # 分类完整性、执行集合逐类零跳过/零漏跑、XFAIL 透视与 JaCoCo 覆盖率汇总
       - name: Verify Engine IT classification & reports
         shell: bash
+        env:
+          IT_CLASSES: ${{ needs.analyze.outputs.it_classes }}
         run: |
           python3 .github/scripts/verify-it-reports.py check-classification --root .
           python3 .github/scripts/verify-it-reports.py verify-reports \
@@ -310,6 +336,7 @@ jobs:
             --module iengine/iengine-app \
             --policies pr-required \
             --edition oss \
+            --expected-classes "$IT_CLASSES" \
             --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \
             --summary-markdown "$GITHUB_STEP_SUMMARY"
 

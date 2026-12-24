@@ -65,29 +65,47 @@ class MavenWorkflowTest < Minitest::Test
 
   def test_scan_uses_same_profile_and_stops_after_build_failure
     job = workflow('mr-ci.yaml').fetch('jobs').fetch('Scan-Tapdata')
-    script = job.fetch('steps').find { |step| step['name'] == 'Build Tapdata - And Analyze' }.fetch('run')
+    steps = job.fetch('steps')
+    resolve = steps.find { |step| step['name'] == 'Resolve TM IT classes' }.fetch('run')
+    assert_includes resolve, 'verify-it-reports.py list-classes'
+    assert_includes resolve, '--include-changed-on-change'
+    assert_includes resolve, 'TM_IT_CLASSES'
+
+    script = steps.find { |step| step['name'] == 'Build Tapdata - And Analyze' }.fetch('run')
     script = script.gsub(/\$\{\{.*?\}\}/m, 'fixture')
-    [0, 17].each do |build_status|
-      out, err, status = Open3.capture3({'SONAR_EVENT_NAME' => 'push', 'SONAR_BRANCH' => 'develop'}, 'bash', '-c', <<~SH)
-        set -eo pipefail
-        update-alternatives() { :; }
-        cd() { :; }
-        mvn() {
-          printf '%s\n' "$*"
-          if [[ "$1" == -U && "$2" == clean ]]; then return #{build_status}; fi
-        }
-        #{script}
-      SH
-      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=false -P idaas'
+    [[0, 0], [17, 0], [0, 23]].each do |build_status, it_status|
+      out, err, status = Open3.capture3(
+        {'SONAR_EVENT_NAME' => 'push', 'SONAR_BRANCH' => 'develop', 'TM_IT_CLASSES' => 'com.tapdata.tm.SampleIT'},
+        'bash', '-c', <<~SH)
+          set -eo pipefail
+          update-alternatives() { :; }
+          cd() { :; }
+          mvn() {
+            printf '%s\n' "$*"
+            if [[ "$1" == -U && "$2" == clean ]]; then return #{build_status}; fi
+            if [[ "$2" == -pl && "$3" == manager/tm && "$4" == verify ]]; then return #{it_status}; fi
+          }
+          #{script}
+        SH
+      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas'
+      it_cmd = '-B -pl manager/tm verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dtm.skipITs=false -P idaas -Dit.test=com.tapdata.tm.SampleIT'
       scanner = '-U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
-      if build_status.zero?
-        assert status.success?, err
-        assert_includes out, scanner
-      else
-        assert_equal 17, status.exitstatus
+      if build_status.nonzero?
+        assert_equal build_status, status.exitstatus
+        refute_includes out, it_cmd
         refute_includes out, scanner
+      elsif it_status.nonzero?
+        assert_equal it_status, status.exitstatus
+        assert_includes out, it_cmd
+        refute_includes out, scanner
+      else
+        assert status.success?, err
+        assert_includes out, it_cmd
+        assert_includes out, scanner
       end
     end
+    verify_step = steps.find { |step| step['name'] == 'Verify TM IT classification & reports' }.fetch('run')
+    assert_includes verify_step, '--expected-classes "$TM_IT_CLASSES"'
     assert_equal 120, job.fetch('timeout-minutes')
   end
 

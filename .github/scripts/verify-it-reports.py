@@ -130,6 +130,7 @@ def load_classification(path: Path) -> dict:
                     'tier': tier,
                     'layer': layer,
                     'policy': str(meta.get('policy', '')).strip(),
+                    'triggers': [str(t).strip() for t in (meta.get('triggers') or []) if str(t).strip()],
                     'editions': ['enterprise'],
                     'requires_mongo': bool(meta.get('requiresExternalDb', False)),
                 })
@@ -254,6 +255,49 @@ def render_summary_markdown(summary: dict, errors: list[str]) -> str:
     return '\n'.join(lines)
 
 
+def glob_matches(rel_path: str, pattern: str) -> bool:
+    norm_path = rel_path.replace('\\', '/').lstrip('./')
+    norm_pat = pattern.replace('\\', '/').lstrip('./')
+    regex_parts: list[str] = ['^']
+    i = 0
+    while i < len(norm_pat):
+        ch = norm_pat[i]
+        if ch == '*':
+            if i + 1 < len(norm_pat) and norm_pat[i + 1] == '*':
+                if i + 2 < len(norm_pat) and norm_pat[i + 2] == '/':
+                    regex_parts.append('(?:.*/)?')
+                    i += 3
+                else:
+                    regex_parts.append('.*')
+                    i += 2
+            else:
+                regex_parts.append('[^/]*')
+                i += 1
+        elif ch == '?':
+            regex_parts.append('[^/]')
+            i += 1
+        else:
+            regex_parts.append(re.escape(ch))
+            i += 1
+    regex_parts.append('$')
+    return re.match(''.join(regex_parts), norm_path) is not None
+
+
+def load_changed_files(changed_files_path: Path | None) -> list[str]:
+    if changed_files_path is None or not changed_files_path.is_file():
+        return []
+    items: list[str] = []
+    for raw in changed_files_path.read_text(encoding='utf-8', errors='ignore').splitlines():
+        line = raw.strip().replace('\\', '/').lstrip('./')
+        if line and not line.startswith('#'):
+            items.append(line)
+    return items
+
+
+def entry_source_rel_path(entry: dict) -> str:
+    return f"{entry['module']}/src/it/java/{entry['class'].replace('.', '/')}.java"
+
+
 def filter_expected_entries(
     classification_path: Path,
     module: str,
@@ -261,13 +305,17 @@ def filter_expected_entries(
     edition: str,
     layers: set[str] | None = None,
     allow_skipped_mongo: bool = False,
+    changed_files: list[str] | None = None,
+    include_changed_on_change: bool = False,
+    exclude_policies: set[str] | None = None,
 ) -> list[dict]:
     data = load_classification(classification_path)
+    changed = [f.replace('\\', '/').lstrip('./') for f in (changed_files or []) if f.strip()]
+    changed_set = set(changed)
+    excluded = exclude_policies or set()
     expected: list[dict] = []
     for entry in data['tests']:
         if entry['module'] != module:
-            continue
-        if entry['policy'] not in policies:
             continue
         if edition not in entry.get('editions', []):
             continue
@@ -275,7 +323,20 @@ def filter_expected_entries(
             continue
         if allow_skipped_mongo and entry.get('requires_mongo', False):
             continue
-        expected.append(entry)
+        pol = entry['policy']
+        if pol in excluded:
+            continue
+        matched = pol in policies
+        if not matched and include_changed_on_change and changed:
+            if entry_source_rel_path(entry) in changed_set:
+                matched = True
+            elif pol == 'pr-on-change':
+                for pat in entry.get('triggers') or []:
+                    if any(glob_matches(f, pat) for f in changed):
+                        matched = True
+                        break
+        if matched:
+            expected.append(entry)
     return expected
 
 
@@ -291,22 +352,47 @@ def verify_reports(
     forbid_xfail: bool = False,
     forbid_defect_refs: set[str] | None = None,
     jacoco_xml_path: Path | None = None,
+    changed_files: list[str] | None = None,
+    include_changed_on_change: bool = False,
+    exclude_policies: set[str] | None = None,
+    expected_classes: set[str] | None = None,
+    allow_empty: bool = False,
 ) -> tuple[dict, list[str]]:
     observed = parse_failsafe_reports(reports_dir)
     source_root = resolve_source_root(classification_path, root)
     forbidden_tokens = {r.strip() for r in (forbid_defect_refs or set()) if r.strip()}
     errors: list[str] = []
 
-    expected = filter_expected_entries(
-        classification_path=classification_path,
-        module=module,
-        policies=policies,
-        edition=edition,
-        layers=layers,
-        allow_skipped_mongo=allow_skipped_mongo,
-    )
+    if expected_classes is not None:
+        all_entries = filter_expected_entries(
+            classification_path=classification_path,
+            module=module,
+            policies=VALID_POLICIES,
+            edition=edition,
+            layers=layers,
+            allow_skipped_mongo=allow_skipped_mongo,
+        )
+        by_class = {e['class']: e for e in all_entries}
+        expected = []
+        for cls in sorted(expected_classes):
+            if cls in by_class:
+                expected.append(by_class[cls])
+            else:
+                errors.append(f'Expected IT class not registered in {classification_path.name} for {module}/{edition}: {cls}')
+    else:
+        expected = filter_expected_entries(
+            classification_path=classification_path,
+            module=module,
+            policies=policies,
+            edition=edition,
+            layers=layers,
+            allow_skipped_mongo=allow_skipped_mongo,
+            changed_files=changed_files,
+            include_changed_on_change=include_changed_on_change,
+            exclude_policies=exclude_policies,
+        )
 
-    if not expected:
+    if not expected and not allow_empty:
         errors.append(
             f'Expected IT cohort is empty for module={module}, policies={sorted(policies)}, edition={edition}'
         )
@@ -410,15 +496,33 @@ def main(argv: list[str] | None = None) -> int:
                           help='Optional path to jacoco.xml to include line/branch/instruction coverage metrics')
     p_verify.add_argument('--summary-markdown', type=Path, default=None,
                           help='Optional path (e.g. $GITHUB_STEP_SUMMARY) to append a concise Markdown summary')
+    p_verify.add_argument('--changed-files-file', type=Path, default=None,
+                          help='Optional file listing changed repo-relative paths (one per line)')
+    p_verify.add_argument('--include-changed-on-change', action='store_true',
+                          help='Include pr-on-change entries matching triggers and any changed *IT.java itself')
+    p_verify.add_argument('--exclude-policies', default='',
+                          help='Comma-separated policies to exclude (e.g. pr-required for a dedicated L2 job)')
+    p_verify.add_argument('--expected-classes', default='',
+                          help='Optional comma-separated explicit class list (must match -Dit.test verbatim)')
+    p_verify.add_argument('--allow-empty', action='store_true',
+                          help='Do not fail when expected cohort is empty (for trigger-only jobs)')
 
     p_list = sub.add_parser('list-classes', help='Print comma-separated IT classes matching module/policies/edition for -Dit.test')
     p_list.add_argument('--classification', type=Path, default=DEFAULT_CLASSIFICATION)
     p_list.add_argument('--module', required=True)
-    p_list.add_argument('--policies', default='pr-required', help='Comma-separated policies')
+    p_list.add_argument('--policies', default='pr-required', help='Comma-separated policies (empty allowed with --include-changed-on-change)')
     p_list.add_argument('--layers', default='', help='Optional comma-separated layers filter')
     p_list.add_argument('--edition', default='oss', choices=sorted(VALID_EDITIONS))
     p_list.add_argument('--allow-skipped-mongo', action='store_true',
                         help='Exclude requires_mongo=true classes')
+    p_list.add_argument('--changed-files-file', type=Path, default=None,
+                        help='Optional file listing changed repo-relative paths (one per line)')
+    p_list.add_argument('--include-changed-on-change', action='store_true',
+                        help='Include pr-on-change entries matching triggers and any changed *IT.java itself')
+    p_list.add_argument('--exclude-policies', default='',
+                        help='Comma-separated policies to exclude')
+    p_list.add_argument('--allow-empty', action='store_true',
+                        help='Print empty string and exit 0 when no IT classes match')
 
     args = parser.parse_args(argv)
     if args.command == 'check-classification':
@@ -436,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == 'list-classes':
         policies = {p.strip() for p in args.policies.split(',') if p.strip()}
         layers = {l.strip() for l in args.layers.split(',') if l.strip()} or None
+        exclude_policies = {p.strip() for p in args.exclude_policies.split(',') if p.strip()} or None
+        changed_files = load_changed_files(args.changed_files_file)
         entries = filter_expected_entries(
             classification_path=args.classification,
             module=args.module,
@@ -443,8 +549,13 @@ def main(argv: list[str] | None = None) -> int:
             edition=args.edition,
             layers=layers,
             allow_skipped_mongo=args.allow_skipped_mongo,
+            changed_files=changed_files,
+            include_changed_on_change=args.include_changed_on_change,
+            exclude_policies=exclude_policies,
         )
         if not entries:
+            if args.allow_empty:
+                return 0
             print(
                 f'ERROR: No IT classes matched module={args.module}, policies={sorted(policies)}, edition={args.edition}',
                 file=sys.stderr,
@@ -455,7 +566,11 @@ def main(argv: list[str] | None = None) -> int:
 
     policies = {p.strip() for p in args.policies.split(',') if p.strip()}
     layers = {l.strip() for l in args.layers.split(',') if l.strip()} or None
+    exclude_policies = {p.strip() for p in args.exclude_policies.split(',') if p.strip()} or None
     forbid_refs = {r.strip() for r in args.forbid_defect_refs.split(',') if r.strip()} or None
+    expected_classes = ({c.strip() for c in args.expected_classes.split(',') if c.strip()}
+                        if args.expected_classes.strip() else None)
+    changed_files = load_changed_files(args.changed_files_file)
     summary, errors = verify_reports(
         classification_path=args.classification,
         reports_dir=args.reports,
@@ -468,6 +583,11 @@ def main(argv: list[str] | None = None) -> int:
         forbid_xfail=args.forbid_xfail,
         forbid_defect_refs=forbid_refs,
         jacoco_xml_path=args.jacoco_xml,
+        changed_files=changed_files,
+        include_changed_on_change=args.include_changed_on_change,
+        exclude_policies=exclude_policies,
+        expected_classes=expected_classes,
+        allow_empty=args.allow_empty,
     )
     if args.summary_markdown is not None:
         args.summary_markdown.parent.mkdir(parents=True, exist_ok=True)
