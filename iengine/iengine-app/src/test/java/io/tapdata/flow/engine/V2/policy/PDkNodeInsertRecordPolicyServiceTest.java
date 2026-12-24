@@ -29,6 +29,11 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,6 +49,7 @@ import static org.mockito.Mockito.when;
 class PDkNodeInsertRecordPolicyServiceTest {
 
 	private ConnectorCapabilities connectorCapabilities;
+	private ConnectorNode connectorNode;
 	private String associateId;
 	private TaskDto taskDto;
 	private TableNode node;
@@ -57,7 +63,7 @@ class PDkNodeInsertRecordPolicyServiceTest {
 		ObsLoggerFactory obsLoggerFactory = mock(ObsLoggerFactory.class);
 		connectorCapabilities = ConnectorCapabilities.create();
 		TapConnectorContext tapConnectorContext = mock(TapConnectorContext.class);
-		ConnectorNode connectorNode = mock(ConnectorNode.class);
+		connectorNode = mock(ConnectorNode.class);
 		ConnectorNodeService connectorNodeService = mock(ConnectorNodeService.class);
 		when(tapConnectorContext.getConnectorCapabilities()).thenReturn(connectorCapabilities);
 		when(connectorNode.getConnectorContext()).thenReturn(tapConnectorContext);
@@ -223,6 +229,7 @@ class PDkNodeInsertRecordPolicyServiceTest {
 		AtomicInteger calls = new AtomicInteger();
 		policyService.writeRecordWithPolicyControl("test", Arrays.asList(events), batch -> {
 			calls.incrementAndGet();
+			assertEquals(Arrays.asList(events), batch);
 			assertEquals(expected.name(), connectorCapabilities.getCapabilityAlternative(ConnectionOptions.DML_INSERT_POLICY));
 			return null;
 		});
@@ -240,10 +247,83 @@ class PDkNodeInsertRecordPolicyServiceTest {
 	}
 
 	@Test
-	void respectsExplicitInsertOnlyForArrays() throws Throwable {
-		node.getDmlPolicy().setInsertPolicy(DmlPolicyEnum.just_insert);
-		policyService = new PDkNodeInsertRecordPolicyService(taskDto, node, associateId);
-		connectorCapabilities.alternative(ConnectionOptions.DML_INSERT_POLICY, DmlPolicyEnum.just_insert.name());
-		assertWritePolicy(DmlPolicyEnum.just_insert, arrayInsert(false));
+	void explicitPoliciesAreNotOverwrittenForArrays() throws Throwable {
+		for (DmlPolicyEnum policy : Arrays.asList(DmlPolicyEnum.just_insert, DmlPolicyEnum.ignore_on_exists)) {
+			node.getDmlPolicy().setInsertPolicy(policy);
+			policyService = new PDkNodeInsertRecordPolicyService(taskDto, node, associateId);
+			ConnectorCapabilities capabilities = Mockito.spy(ConnectorCapabilities.create());
+			when(connectorNode.getConnectorContext().getConnectorCapabilities()).thenReturn(capabilities);
+			connectorCapabilities = capabilities;
+			capabilities.alternative(ConnectionOptions.DML_INSERT_POLICY, policy.name());
+			Mockito.clearInvocations(capabilities);
+			assertWritePolicy(policy, arrayInsert(false));
+			Mockito.verify(capabilities, Mockito.never()).alternative(Mockito.anyString(), Mockito.anyString());
+		}
+	}
+
+	@Test
+	void duplicateOnArrayUpdatePropagatesWithoutRetryOrTransactionRestart() {
+		TransactionOperator transaction = mock(TransactionOperator.class);
+		policyService.setTransactionOperator(transaction);
+		policyService.setStartTransactionMap(Collections.singletonMap(Thread.currentThread().getName(), true));
+		AtomicInteger calls = new AtomicInteger();
+		TapPdkViolateUniqueEx duplicate = new TapPdkViolateUniqueEx("1", "test", "test", "unique", null);
+		assertSame(duplicate, assertThrows(TapPdkViolateUniqueEx.class, () ->
+				policyService.writeRecordWithPolicyControl("test", Collections.singletonList(arrayInsert(false)), batch -> {
+					calls.incrementAndGet();
+					throw duplicate;
+				})));
+		assertEquals(1, calls.get());
+		Mockito.verifyNoInteractions(transaction);
+	}
+
+	@Test
+	void successfulArrayWriteBreaksOrdinaryDuplicateStreak() throws Throwable {
+		TransactionOperator transaction = mock(TransactionOperator.class);
+		policyService.setTransactionOperator(transaction);
+		policyService.setStartTransactionMap(Collections.singletonMap(Thread.currentThread().getName(), true));
+		int threshold = PDkNodeInsertRecordPolicyService.DEFAULT_DUPLICATE_KEY_ERROR_THRESHOLD;
+		TapRecordEvent plain = TapInsertRecordEvent.create().after(new Document("id", 1));
+		for (int i = 0; i <= threshold; i++) {
+			AtomicInteger calls = new AtomicInteger();
+			policyService.writeRecordWithPolicyControl("test", Collections.singletonList(plain), batch -> {
+				if (calls.getAndIncrement() == 0) {
+					throw new TapPdkViolateUniqueEx("1", "test", "test", "unique", null);
+				}
+				assertEquals(DmlPolicyEnum.update_on_exists.name(), connectorCapabilities.getCapabilityAlternative(ConnectionOptions.DML_INSERT_POLICY));
+				return null;
+			});
+			assertEquals(2, calls.get());
+			if (i == threshold - 1) {
+				assertWritePolicy(DmlPolicyEnum.update_on_exists, arrayInsert(false));
+			}
+		}
+		Mockito.verify(transaction, Mockito.times(threshold + 1)).transactionRollback();
+		Mockito.verify(transaction, Mockito.times(threshold + 1)).transactionBegin();
+		assertWritePolicy(DmlPolicyEnum.just_insert, plain);
+	}
+
+	@Test
+	void concurrentPartitionsReadTheirOwnPolicy() throws Exception {
+		ExecutorService workers = Executors.newFixedThreadPool(2);
+		CyclicBarrier bothWriting = new CyclicBarrier(2);
+		try {
+			Future<?> array = workers.submit(() -> checkPartition(arrayInsert(false), DmlPolicyEnum.update_on_exists, bothWriting));
+			Future<?> plain = workers.submit(() -> checkPartition(TapInsertRecordEvent.create().after(new Document("id", 1)),
+					DmlPolicyEnum.just_insert, bothWriting));
+			array.get(15, TimeUnit.SECONDS);
+			plain.get(15, TimeUnit.SECONDS);
+		} finally {
+			workers.shutdownNow();
+		}
+	}
+
+	private void checkPartition(TapRecordEvent event, DmlPolicyEnum expected, CyclicBarrier bothWriting) {
+		assertDoesNotThrow(() -> policyService.writeRecordWithPolicyControl(connectorNode, "test",
+				Collections.singletonList(event), batch -> {
+					bothWriting.await(10, TimeUnit.SECONDS);
+					assertEquals(expected.name(), connectorCapabilities.getCapabilityAlternative(ConnectionOptions.DML_INSERT_POLICY));
+					return null;
+				}));
 	}
 }

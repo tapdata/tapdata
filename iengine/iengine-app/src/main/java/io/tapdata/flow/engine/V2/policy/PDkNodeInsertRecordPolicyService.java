@@ -68,7 +68,7 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 			throw new NodeException("PDK connector node is stopped, associateId: " + associateId);
 		}
 		// A guarded array append skips existing keys without raising a duplicate-key error.
-		// Preserve the requested policy for the whole batch so the connector can update them.
+		// Keep mixed batches ordered: splitting them could reorder parent and child writes.
 		DmlPolicyEnum currentInsertPolicy = tapRecordEvents.stream().anyMatch(PDkNodeInsertRecordPolicyService::isArrayMergeInsert)
 				? settingInsertPolicy : DmlPolicyEnum.just_insert;
 		if (writeRecordTableResult.getContinuousDuplicateKeyErrorOverLimit().get() ||
@@ -83,12 +83,10 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 
 		try {
 			writePolicyRunner.apply(tapRecordEvents);
-			if (DmlPolicyEnum.just_insert.equals(currentInsertPolicy)) {
-				writeRecordTableResult.resetDuplicateKeyErrorCounter();
-			}
+			writeRecordTableResult.resetDuplicateKeyErrorCounter();
 		} catch (Throwable e) {
 			Throwable matchThrowable = CommonUtils.matchThrowable(e, TapPdkViolateUniqueEx.class);
-			if (null != matchThrowable) {
+			if (null != matchThrowable && DmlPolicyEnum.just_insert.equals(currentInsertPolicy)) {
 				if (null != startTransactionMap && Boolean.TRUE.equals(startTransactionMap.get(Thread.currentThread().getName()))) {
 					if (null == transactionOperator) {
 						throw new RuntimeException("Transaction operator is null, cannot rollback transaction, original error: " + e.getMessage(), e);
@@ -117,6 +115,6 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 		}
 		MergeTableProperties property = ((MergeInfo) info).getCurrentProperty();
 		return property != null && property.getMergeType() == MergeTableProperties.MergeType.updateIntoArray
-				&& Boolean.FALSE.equals(property.getIsArray());
+				&& !property.getIsArray();
 	}
 }
