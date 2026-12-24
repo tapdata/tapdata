@@ -3,6 +3,7 @@ package com.tapdata.tm.inspect.service;
 import com.tapdata.tm.cluster.dto.ClusterStateDto;
 import com.tapdata.tm.cluster.dto.SystemInfo;
 import com.tapdata.tm.cluster.service.ClusterStateService;
+import com.tapdata.tm.worker.service.WorkerService;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.inspect.entity.InspectResultEntity;
 import com.tapdata.tm.inspect.param.SaveInspectResultParam;
@@ -35,7 +36,7 @@ class InspectRunnerHistoryIT {
         state.setSystemInfo(system);
         state.setAgentName("actual");
         when(clusters.findOne(any(Query.class))).thenReturn(state);
-        ReflectionTestUtils.setField(results, "inspectAgentResolver", new InspectAgentResolverImpl(clusters));
+        ReflectionTestUtils.setField(results, "inspectAgentResolver", new InspectAgentResolverImpl(clusters, mock(WorkerService.class)));
 
         SaveInspectResultParam report = new SaveInspectResultParam();
         HashMap<String, Object> inspect = new HashMap<>();

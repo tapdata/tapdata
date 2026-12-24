@@ -5,6 +5,8 @@ import com.tapdata.tm.cluster.dto.AccessNodeInfo;
 import com.tapdata.tm.cluster.dto.ClusterStateDto;
 import com.tapdata.tm.cluster.dto.SystemInfo;
 import com.tapdata.tm.cluster.service.ClusterStateService;
+import com.tapdata.tm.worker.entity.Worker;
+import com.tapdata.tm.worker.service.WorkerService;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.inspect.dto.InspectResultDto;
 import org.junit.jupiter.api.Test;
@@ -17,7 +19,8 @@ import static org.mockito.Mockito.*;
 
 class InspectAgentResolverImplTest {
     private final ClusterStateService clusters = mock(ClusterStateService.class);
-    private final InspectAgentResolverImpl resolver = new InspectAgentResolverImpl(clusters);
+    private final WorkerService workers = mock(WorkerService.class);
+    private final InspectAgentResolverImpl resolver = new InspectAgentResolverImpl(clusters, workers);
     private final UserDetail user = mock(UserDetail.class);
 
     @Test
@@ -31,6 +34,36 @@ class InspectAgentResolverImplTest {
         assertThrows(BizException.class, () -> resolver.requireAvailable("A", user));
         when(clusters.findAccessNodeInfo(user, List.of("A"))).thenReturn(List.of());
         assertThrows(BizException.class, () -> resolver.requireAvailable("A", user));
+    }
+
+    @Test
+    void resolvesOnlyRunningGroupMembersOnEachAttempt() {
+        AccessNodeInfo tag = new AccessNodeInfo();
+        tag.setAccessNodeType("MANUALLY_SPECIFIED_BY_THE_USER_AGENT_GROUP");
+        tag.setProcessId("tag");
+        AccessNodeInfo a = new AccessNodeInfo("A", "a", "a", "running");
+        AccessNodeInfo b = new AccessNodeInfo("B", "b", "b", "running");
+        tag.setAccessNodes(List.of(a, b));
+        Worker first = mock(Worker.class);
+        Worker second = mock(Worker.class);
+        when(first.getProcessId()).thenReturn("A");
+        when(second.getProcessId()).thenReturn("B");
+        when(workers.findAvailableAgentByAccessNode(eq(user), anyList())).thenReturn(List.of(first, second));
+        when(clusters.findAccessNodeInfo(user)).thenReturn(List.of(tag, a, b));
+        assertEquals("A", resolver.resolveGroup("tag", null, user));
+        assertEquals("B", resolver.resolveGroup("tag", "B", user));
+        when(workers.findAvailableAgentByAccessNode(user, List.of("A", "B"))).thenReturn(List.of(first));
+        assertEquals("A", resolver.resolveGroup("tag", "B", user));
+        b.setStatus("stopped");
+        assertEquals("A", resolver.resolveGroup("tag", "B", user));
+        tag.setAccessNodes(List.of(b));
+        assertThrows(BizException.class, () -> resolver.resolveGroup("tag", "A", user));
+        b.setStatus("running");
+        assertEquals("B", resolver.resolveGroup("tag", "A", user));
+        tag.setAccessNodes(List.of());
+        assertThrows(BizException.class, () -> resolver.resolveGroup("tag", null, user));
+        when(clusters.findAccessNodeInfo(user)).thenReturn(List.of(a, b));
+        assertThrows(BizException.class, () -> resolver.resolveGroup("tag", "A", user));
     }
 
     @Test
