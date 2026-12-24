@@ -26,6 +26,9 @@ import java.util.List;
 public class InspectDto extends SchedulableDto implements IDataPermissionDto {
 	/** Blank selects automatic scheduling. Never inferred from the previous run. */
 	private String preferredAgentId;
+	/** A group constrains scheduling. Its optional priority never pins a runner outside it. */
+	private String preferredAgentGroupId;
+	private String priorityProcessId;
 	private String name;
 	/**
 	 *

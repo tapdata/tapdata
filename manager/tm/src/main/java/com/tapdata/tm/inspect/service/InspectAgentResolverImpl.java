@@ -4,6 +4,9 @@ import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.cluster.dto.AccessNodeInfo;
 import com.tapdata.tm.cluster.dto.ClusterStateDto;
 import com.tapdata.tm.cluster.service.ClusterStateService;
+import com.tapdata.tm.worker.entity.Worker;
+import com.tapdata.tm.worker.service.WorkerService;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.inspect.dto.InspectResultDto;
 import org.apache.commons.lang3.StringUtils;
@@ -19,7 +22,10 @@ import java.util.stream.Stream;
 public class InspectAgentResolverImpl implements InspectAgentResolver {
     private final ClusterStateService clusters;
 
-    public InspectAgentResolverImpl(@Lazy ClusterStateService clusters) {
+    private final WorkerService workers;
+
+    public InspectAgentResolverImpl(@Lazy ClusterStateService clusters, @Lazy WorkerService workers) {
+        this.workers = workers;
         this.clusters = clusters;
     }
 
@@ -33,6 +39,32 @@ public class InspectAgentResolverImpl implements InspectAgentResolver {
         if (!"running".equals(node.getStatus())) {
             throw new BizException("Inspect.AgentOffline");
         }
+    }
+
+    @Override
+    public String resolveGroup(String groupId, String priorityProcessId, UserDetail user) {
+        // Resolve the current visible membership, never a cached list or the previous runner.
+        AccessNodeInfo group = clusters.findAccessNodeInfo(user).stream()
+                .filter(node -> AccessNodeTypeEnum.isGroupManually(node.getAccessNodeType()))
+                .filter(node -> groupId.equals(node.getProcessId()))
+                .findFirst().orElseThrow(() -> new BizException("Inspect.AgentGroupUnavailable"));
+        List<String> members = group.getAccessNodes() == null ? List.of() : group.getAccessNodes().stream()
+                .filter(node -> "running".equals(node.getStatus()))
+                .map(AccessNodeInfo::getProcessId)
+                .filter(StringUtils::isNotBlank)
+                .toList();
+        // WorkerService treats an empty filter as unrestricted. Fail closed before querying.
+        if (members.isEmpty()) {
+            throw new BizException("Inspect.AgentGroupUnavailable");
+        }
+        List<String> available = workers.findAvailableAgentByAccessNode(user, members).stream()
+                .map(Worker::getProcessId)
+                .filter(members::contains)
+                .toList();
+        if (available.isEmpty()) {
+            throw new BizException("Inspect.AgentGroupUnavailable");
+        }
+        return available.contains(priorityProcessId) ? priorityProcessId : available.get(0);
     }
 
     @Override
