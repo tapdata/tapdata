@@ -242,6 +242,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlColumnEvolution*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
@@ -267,6 +268,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlColumnEvolution*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
@@ -293,6 +295,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
@@ -317,6 +320,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
@@ -344,7 +348,9 @@
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineNonTaskRunnerHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
@@ -370,11 +376,13 @@
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastMigrateFieldRenameProcessorNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastTypeFilterProcessorNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastMigrateUnionProcessorNode.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/error/TaskProcessorExCode_11.java",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlProcessorChainAndSchemaEvolution*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
@@ -417,6 +425,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlForeignKeyAndIndexSync*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
@@ -441,6 +450,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlForeignKeyAndIndexSync*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskFixture.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"

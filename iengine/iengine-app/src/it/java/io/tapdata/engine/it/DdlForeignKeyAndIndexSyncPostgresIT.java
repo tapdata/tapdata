@@ -4,7 +4,6 @@ import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.dag.DDLConfiguration;
-import com.tapdata.tm.commons.dag.UnwindModel;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.TableIndex;
@@ -63,7 +62,6 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -714,8 +712,6 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
         assertEquals(1, capturedUnwindIndices.size());
         assertEquals(Boolean.FALSE, capturedUnwindIndices.get(0).getUnique(),
                 "unwindProcess=true 必须将 createUnique 强制置为 false 建非唯一索引");
-        // 验证 TaskDtoBuilder.addUnwind 具备对应 DTO 构造（防漏用 UnwindModel）
-        assertNotNull(UnwindModel.EMBEDDED);
     }
 
     @Test

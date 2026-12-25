@@ -1,5 +1,7 @@
 package io.tapdata.engine.it;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.entity.TapdataEvent;
 import com.tapdata.entity.task.context.ProcessorBaseContext;
 import com.tapdata.tm.commons.dag.DAG;
@@ -10,6 +12,7 @@ import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.process.FieldAddDelProcessorNode;
 import com.tapdata.tm.commons.dag.process.FieldProcessorNode;
+import com.tapdata.tm.commons.dag.process.FieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.MergeTableNode;
 import com.tapdata.tm.commons.dag.process.MigrateFieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.TableRenameProcessNode;
@@ -66,18 +69,25 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPInputStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -397,41 +407,112 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
         dropHidden.setFieldName("secret_col");
         assertNull(runtimeNode.callTryProcess(wrap(dropHidden)), "隐藏列 DROP 事件不应透传下游");
 
-        // 4. 前置正常对照组（防假 XFAIL）+ 真实 PG 端到端链路锁定本仓缺陷 ENG-DEF-69：
-        //    MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225 将 nameChange.getAfter() 与 sourceFieldName 比较且改写为 before
-        //    正常语义：源端 RENAME COLUMN col_src TO col_src_v2（before="col_src", after="col_src_v2"），
-        //    经 DAG#filedDdlEvent 传播后 fieldsMapping 中 col_src -> col_biz 的 sourceFieldName 必须同步更新为 col_src_v2！
-        DatabaseNode srcNode = new DatabaseNode();
-        srcNode.setId("src-1");
-        MigrateFieldRenameProcessorNode dagMfr = new MigrateFieldRenameProcessorNode();
-        dagMfr.setId("mfr-1");
-        TableFieldInfo dagTfi = new TableFieldInfo();
-        dagTfi.setOriginTableName(table);
-        dagTfi.setPreviousTableName(table);
-        FieldInfo dagFieldInfo = new FieldInfo("col_src", "col_biz", true, "VARCHAR");
-        dagTfi.setFields(new LinkedList<>(List.of(dagFieldInfo)));
-        dagMfr.setFieldsMapping(new LinkedList<>(List.of(dagTfi)));
-        DatabaseNode tgtNode = new DatabaseNode();
-        tgtNode.setId("tgt-1");
-        com.tapdata.tm.commons.task.dto.Dag rawDag = new com.tapdata.tm.commons.task.dto.Dag();
-        rawDag.setNodes(Arrays.asList(srcNode, dagMfr, tgtNode));
-        rawDag.setEdges(Arrays.asList(new Edge("src-1", "mfr-1"), new Edge("mfr-1", "tgt-1")));
-        DAG dag = DAG.build(rawDag);
+        // 4a. 前置正常对照组（防假 XFAIL）：单表 FieldRenameProcessorNode 走同一 DAG#filedDdlEvent 通道时，
+        //     Operation#matchPdkFieldEvent:160-166 正确按 before="col_src" 匹配并更新为 after="col_src_v2"
+        DatabaseNode ctrlSrc = new DatabaseNode();
+        ctrlSrc.setId("ctrl-src");
+        FieldRenameProcessorNode ctrlRenameNode = new FieldRenameProcessorNode();
+        ctrlRenameNode.setId("ctrl-fr");
+        FieldProcessorNode.Operation renameOp = new FieldProcessorNode.Operation();
+        renameOp.setOp("RENAME");
+        renameOp.setField("col_src");
+        renameOp.setOperand("col_biz");
+        ctrlRenameNode.setOperations(new ArrayList<>(List.of(renameOp)));
+        DatabaseNode ctrlTgt = new DatabaseNode();
+        ctrlTgt.setId("ctrl-tgt");
+        com.tapdata.tm.commons.task.dto.Dag ctrlRawDag = new com.tapdata.tm.commons.task.dto.Dag();
+        ctrlRawDag.setNodes(Arrays.asList(ctrlSrc, ctrlRenameNode, ctrlTgt));
+        ctrlRawDag.setEdges(Arrays.asList(new Edge("ctrl-src", "ctrl-fr"), new Edge("ctrl-fr", "ctrl-tgt")));
+        DAG ctrlDag = DAG.build(ctrlRawDag);
 
-        TapAlterFieldNameEvent renameSourceCol = new TapAlterFieldNameEvent();
-        renameSourceCol.setTableId(table);
-        renameSourceCol.setNameChange(new ValueChange<>("col_src", "col_src_v2"));
-        dag.filedDdlEvent("src-1", renameSourceCol);
+        TapAlterFieldNameEvent ctrlRenameEv = new TapAlterFieldNameEvent();
+        ctrlRenameEv.setTableId(table);
+        ctrlRenameEv.setNameChange(new ValueChange<>("col_src", "col_src_v2"));
+        ctrlDag.filedDdlEvent("ctrl-src", ctrlRenameEv);
+        FieldRenameProcessorNode updatedCtrlNode = (FieldRenameProcessorNode) ctrlDag.getNode("ctrl-fr");
+        assertEquals("col_src_v2", updatedCtrlNode.getOperations().get(0).getField(),
+                "对照组：FieldRenameProcessorNode 经 DAG#filedDdlEvent 应正确将源列名从 col_src 更新为 col_src_v2");
 
-        MigrateFieldRenameProcessorNode updatedNode = (MigrateFieldRenameProcessorNode) dag.getNode("mfr-1");
-        String actualSourceFieldName = updatedNode.getFieldsMapping().get(0).getFields().get(0).getSourceFieldName();
+        // 4b. 真 PG → MigrateFieldRenameProcessorNode(fieldsMapping) → 真 PG 端到端链路锁定本仓缺陷 ENG-DEF-69：
+        //     源 PG 执行 ALTER TABLE ... RENAME COLUMN col_src TO col_src_v2 后，经 HazelcastSourcePdkBaseNode#handleSchemaChange
+        //     调用 DAG#filedDdlEvent -> MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225，再由目标节点持久化回传至 MockTM；
+        //     由于 MigrateFieldRenameProcessorNode 写反 before/after，回传 DAG 中 fieldsMapping.sourceFieldName 仍停留在 col_src！
+        EngineFeatureHarness.DbPair pgPair = newPgDdlPair("ddl64_03_mfr");
+        String pgTable = pgPair.table();
+        pgPair.sourceJdbc().execute("CREATE TABLE \"" + pgTable + "\" ("
+                + "id INT PRIMARY KEY, "
+                + "col_src VARCHAR(64), "
+                + "secret_col VARCHAR(64))");
+        pgPair.sourceJdbc().executeUpdate(
+                "INSERT INTO \"" + pgTable + "\" (id, col_src, secret_col) VALUES (?, ?, ?)",
+                1, "v1_seed", "sec1");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#140/ENG-DEF-69",
-                "MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225 写反 before/after（拿 nameChange.getAfter() 匹配 sourceFieldName 并反向写成 before），导致源端 RENAME COLUMN 后 fieldsMapping 未随源列名同步更新",
-                "fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2",
-                () -> assertEquals("col_src_v2", actualSourceFieldName,
-                        "源端 RENAME COLUMN col_src -> col_src_v2 后 fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2，实际=" + actualSourceFieldName));
+        List<Field> pgFields = Arrays.asList(
+                pkIntField("id", 1),
+                varcharField("col_src", 64, 2, true),
+                varcharField("secret_col", 64, 3, true));
+        TableFieldInfo pgTfi = new TableFieldInfo();
+        pgTfi.setOriginTableName(pgTable);
+        pgTfi.setPreviousTableName(pgTable);
+        pgTfi.setFields(new LinkedList<>(List.of(
+                new FieldInfo("col_src", "col_biz", true, "VARCHAR"),
+                new FieldInfo("secret_col", "secret_col", false, "VARCHAR"))));
+
+        TaskDto pgTask = TaskDtoBuilder.migratePipeline(
+                        harness.newObjectIdHex(), "it-eng064-03-" + pgTable,
+                        pgPair.sourceSpec().id, pgPair.targetSpec().id, List.of(pgTable))
+                .addMigrateFieldRename("proc-mfr", null, List.of(pgTfi))
+                .build();
+        TaskDtoBuilder.configureSourceDdl(pgTask, DDLConfiguration.SYNCHRONIZATION, Collections.emptyList());
+
+        List<JsonNode> capturedResults = new CopyOnWriteArrayList<>();
+        harness.tm().registerCustomEndpoint("POST", "Task/transformer/resultWithHistoryV2", (m, r, q, body) -> {
+            capturedResults.add(decodeResultWithHistoryV2(body));
+            return "{\"code\":\"ok\",\"data\":{}}".getBytes(StandardCharsets.UTF_8);
+        });
+        String pgTaskId = harness.prepareAndStartCdc(pgPair, pgTask, pgFields, "pg-src-" + pgTable);
+        try {
+            EngineFeatureHarness.awaitRowEquals(
+                    pgPair.targetJdbc(), pgTable, "id", 1, Map.of("col_biz", "v1_seed"), Duration.ofSeconds(60));
+            assertNotNull(pgPair.targetJdbc().pgColumnMeta(pgTable, "col_biz"),
+                    "初始同步目标 PG 应存在改名列 col_biz");
+            assertNull(pgPair.targetJdbc().pgColumnMeta(pgTable, "secret_col"),
+                    "初始同步目标 PG 不应存在隐藏列 secret_col");
+
+            // 源 PG 真实执行 RENAME COLUMN col_src TO col_src_v2，再插后续 CDC 哨兵行
+            pgPair.sourceJdbc().execute("ALTER TABLE \"" + pgTable + "\" RENAME COLUMN col_src TO col_src_v2");
+            EngineRedLineAssertions.assertDdlColumnApplied(
+                    pgPair.targetJdbc(), pgTable, "col_src_v2", "character varying", Duration.ofSeconds(60));
+            pgPair.sourceJdbc().executeUpdate(
+                    "INSERT INTO \"" + pgTable + "\" (id, col_src_v2, secret_col) VALUES (?, ?, ?)",
+                    2, "v2_after_rename", "sec2");
+            EngineFeatureHarness.awaitRowEquals(
+                    pgPair.targetJdbc(), pgTable, "id", 2, Map.of("col_src_v2", "v2_after_rename"), Duration.ofSeconds(60));
+            assertTrue(harness.tm().getErrorEvents(pgTaskId).isEmpty(),
+                    "真 PG 源端 RENAME COLUMN 经 MigrateFieldRenameProcessorNode 链路不应产生 errorEvents");
+
+            // 等待目标节点经 10s snapshot 周期回传包含最新 DAG 的 Task/transformer/resultWithHistoryV2
+            ItAwait.awaitUntil(
+                    Duration.ofSeconds(30), Duration.ofMillis(250),
+                    () -> findMfrSourceFieldNameInCapturedDag(capturedResults, pgTaskId, "proc-mfr", pgTable, "col_biz") != null,
+                    "等待真任务向 MockTM 回传含 proc-mfr DAG 的 Task/transformer/resultWithHistoryV2");
+            String actualSourceFieldName = findMfrSourceFieldNameInCapturedDag(
+                    capturedResults, pgTaskId, "proc-mfr", pgTable, "col_biz");
+            assertNotNull(actualSourceFieldName, "MockTM 回传 DAG 中应找到 proc-mfr 节点 col_biz 映射");
+
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#140/ENG-DEF-69",
+                    "MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225 写反 before/after（拿 nameChange.getAfter() 匹配 sourceFieldName 并反向写成 before），导致真 PG 源端 RENAME COLUMN 后回传 DAG 中 fieldsMapping 未随源列名同步更新",
+                    "fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2",
+                    () -> assertEquals("col_src_v2", actualSourceFieldName,
+                            "真 PG 源端 RENAME COLUMN col_src -> col_src_v2 后回传 DAG 中 fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2，实际=" + actualSourceFieldName));
+        } finally {
+            try {
+                stopCleanlyAndCleanupPgDdl(pgTaskId, pgPair, pgTable);
+            } finally {
+                harness.tm().clearCustomEndpoints();
+            }
+        }
     }
 
     @Test
@@ -1358,5 +1439,48 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
                 TapEvent ev) {
             updateTapTableWhenDDLEvent(tableName, qualifiedName, dds, map, ev);
         }
+    }
+
+    private static JsonNode decodeResultWithHistoryV2(byte[] body) throws IOException {
+        ObjectMapper mapper = new ObjectMapper();
+        String raw = new String(body, StandardCharsets.UTF_8).trim();
+        String b64 = (raw.startsWith("\"") && raw.endsWith("\"")) ? mapper.readValue(raw, String.class) : raw;
+        byte[] gz = Base64.getDecoder().decode(b64);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gz))) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gis.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        }
+        return mapper.readTree(out.toByteArray());
+    }
+
+    private static String findMfrSourceFieldNameInCapturedDag(
+            List<JsonNode> results, String taskId, String nodeId, String tableName, String targetFieldName) {
+        for (int i = results.size() - 1; i >= 0; i--) {
+            JsonNode root = results.get(i);
+            if (!taskId.equals(root.path("taskId").asText())) {
+                continue;
+            }
+            for (JsonNode node : root.path("dag").path("nodes")) {
+                if (!nodeId.equals(node.path("id").asText())) {
+                    continue;
+                }
+                for (JsonNode tfi : node.path("fieldsMapping")) {
+                    if (!tableName.equals(tfi.path("previousTableName").asText())
+                            && !tableName.equals(tfi.path("originTableName").asText())) {
+                        continue;
+                    }
+                    for (JsonNode f : tfi.path("fields")) {
+                        if (targetFieldName.equals(f.path("targetFieldName").asText())) {
+                            return f.path("sourceFieldName").asText(null);
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

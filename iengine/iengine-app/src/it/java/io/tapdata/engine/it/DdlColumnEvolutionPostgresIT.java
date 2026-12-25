@@ -1,5 +1,7 @@
 package io.tapdata.engine.it;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.tm.commons.dag.DDLConfiguration;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
@@ -37,15 +39,22 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.zip.GZIPInputStream;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -592,19 +601,34 @@ class DdlColumnEvolutionPostgresIT {
         assertEquals("v2_cmt", table.getNameFieldMap().get("remark").getComment(), "对照组：非空注释更新必须生效");
         assertEquals("v2_def", table.getNameFieldMap().get("remark").getDefaultValue(), "对照组：非空默认值更新必须生效");
 
-        // 2. 端到端真 PG 验证：先预置注释和默认值，再发清空注释(after="")与移除默认值(after=null)事件
+        // 2. 端到端真任务验证：在 TaskFixture 模型中预置 name 字段初始 comment="old_comment" 与 defaultValue="old_default"，
+        //    下发清空注释(after="")与移除默认值(after=null)事件后，直接校验真任务经 HazelcastSourcePdkBaseNode#handleSchemaChange
+        //    回写到 MockTM 的 MetadataInstances 更新载荷（而非脱离真任务的本地局部变量）
         FakePdkToPgPair pair = newFakePdkToPgPair("col108_clr");
         String tbl = pair.table();
         pair.source().seedBatchRow(tbl, mapOf("id", 1, "name", "seed"));
+
+        List<Field> initFields = TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE);
+        Field nameField = initFields.stream()
+                .filter(f -> "name".equals(f.getFieldName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("默认模型缺少 name 字段"));
+        nameField.setComment("old_comment");
+        nameField.setDefaultValue("old_default");
 
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
                 harness.newObjectIdHex(), "it-eng061-08-" + tbl,
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(tbl));
         TaskDtoBuilder.configureSourceDdl(task, DDLConfiguration.SYNCHRONIZATION, Collections.emptyList());
 
+        List<JsonNode> capturedResults = new CopyOnWriteArrayList<>();
+        harness.tm().registerCustomEndpoint("POST", "Task/transformer/resultWithHistoryV2", (m, r, q, body) -> {
+            capturedResults.add(decodeResultWithHistoryV2(body));
+            return "{\"code\":\"ok\",\"data\":{}}".getBytes(StandardCharsets.UTF_8);
+        });
         String taskId = harness.prepareAndStartCdc(
                 pair.sourceSpec(), pair.targetSpec(), task,
-                List.of(TaskFixture.TableModelSpec.table(tbl, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE))));
+                List.of(TaskFixture.TableModelSpec.table(tbl, initFields)));
         try {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tbl, 1, Duration.ofSeconds(60));
             // 在目标 PG 上先写入既有注释与默认值
@@ -623,30 +647,46 @@ class DdlColumnEvolutionPostgresIT {
             pair.source().emitEvent(clearEv).emitInsert(tbl, mapOf("id", 2, "name", "after_clear"));
             EngineFeatureHarness.awaitRowEquals(
                     pair.targetJdbc(), tbl, "id", 2, Map.of("name", "after_clear"), Duration.ofSeconds(60));
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
+                    "下发清空注释与移除默认值 DDL 后任务不应产生 errorEvents");
 
-            // 同步执行 DDLSchemaHandler 内存模型清空
-            TapAlterFieldAttributesEvent clearMemEv = new TapAlterFieldAttributesEvent();
-            clearMemEv.setTableId("t_clear_attr");
-            clearMemEv.setFieldName("remark");
-            clearMemEv.setCommentChange(new ValueChange<>("v2_cmt", ""));
-            clearMemEv.setDefaultChange(new ValueChange<>("v2_def", null));
-            handler.updateSchemaByDDLEvent(clearMemEv, table);
+            // 等待真任务目标节点在 snapshot 周期回写 batchMetadataUpdateMap 至 MockTM
+            ItAwait.awaitUntil(
+                    Duration.ofSeconds(30), Duration.ofMillis(250),
+                    () -> findUpdatedMetadataField(capturedResults, taskId, pair.sourceSpec().id, tbl, "name") != null,
+                    "等待真任务经 handleSchemaChange 向 MockTM 回写 MetadataInstances 字段更新");
+            JsonNode updatedNameField = findUpdatedMetadataField(
+                    capturedResults, taskId, pair.sourceSpec().id, tbl, "name");
+            assertNotNull(updatedNameField, "MockTM 回写的源表 MetadataInstances 必须包含 name 字段");
 
-            // 锁定本仓缺陷 ENG-DEF-66（DDLSchemaHandler:155-175 忽略 after="" 与 after=null 致内存 TapField 残留旧值）
-            // 注：目标 PG 物理层 pg_description / column_default 残留系外部 postgres-connector 的 PostgresDDLSqlGenerator#alterColumnAttr 限制，此处仅锁定本仓内存模型缺陷
-            TapField afterMem = table.getNameFieldMap().get("remark");
-            ItAssertions.expectKnownDefectAssertion(
+            String actualComment = updatedNameField.path("comment").isNull() ? null : updatedNameField.path("comment").asText(null);
+            JsonNode defaultNode = updatedNameField.has("default_value")
+                    ? updatedNameField.get("default_value")
+                    : updatedNameField.get("defaultValue");
+            String actualDefaultValue = (defaultNode == null || defaultNode.isNull()) ? null : defaultNode.asText();
+
+            // 锁定本仓缺陷 ENG-DEF-66（DDLSchemaHandler:155-175 忽略 after="" 与 after=null 致真任务回写至 TM 的 MetadataInstances 残留旧值）
+            // 双子项谓词同时钉死“清空注释”与“移除默认值”，防止仅修一半被吞；
+            // 注：目标 PG 物理层 pg_description / column_default 残留系外部 postgres-connector 的 PostgresDDLSqlGenerator#alterColumnAttr 限制
+            ItAssertions.expectKnownDefect(
                     "tapdata/tapdata-baseit#137/ENG-DEF-66",
-                    "DDLSchemaHandler:155-175 changeFieldComment 判 StringUtils.isNotBlank(after)、changeFieldDefaultValue 判 null!=after，清空注释/移除默认值被忽略导致内存 TapField 残留旧值",
-                    "清空注释",
+                    "DDLSchemaHandler:155-175 changeFieldComment 判 StringUtils.isNotBlank(after)、changeFieldDefaultValue 判 null!=after，清空注释/移除默认值被忽略导致真任务回写至 TM 的 MetadataInstances 中字段残留旧值",
+                    AssertionError.class,
+                    err -> err.getMessage() != null
+                            && err.getMessage().contains("清空注释")
+                            && err.getMessage().contains("移除默认值"),
                     () -> assertAll(
-                            () -> assertTrue(afterMem.getComment() == null || afterMem.getComment().isEmpty(),
-                                    "清空注释（after=\"\"）后内存 TapField.comment 不应残留旧值，实际=" + afterMem.getComment()),
-                            () -> assertNull(afterMem.getDefaultValue(),
-                                    "移除默认值（after=null）后内存 TapField.defaultValue 应为 null，实际=" + afterMem.getDefaultValue())
+                            () -> assertTrue(actualComment == null || actualComment.isEmpty(),
+                                    "清空注释（after=\"\"）后回写至 TM MetadataInstances 的 name.comment 不应残留旧值，实际=" + actualComment),
+                            () -> assertNull(actualDefaultValue,
+                                    "移除默认值（after=null）后回写至 TM MetadataInstances 的 name.defaultValue 应为 null，实际=" + actualDefaultValue)
                     ));
         } finally {
-            stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), tbl);
+            try {
+                stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), tbl);
+            } finally {
+                harness.tm().clearCustomEndpoints();
+            }
         }
     }
 
@@ -1070,5 +1110,55 @@ class DdlColumnEvolutionPostgresIT {
         boolean callAlterFieldAttr(TapAlterFieldAttributesEvent ev) {
             return executeAlterFieldAttrFunction(ev);
         }
+    }
+
+    private static JsonNode decodeResultWithHistoryV2(byte[] body) throws IOException {
+        ObjectMapper mapper = new ObjectMapper();
+        String raw = new String(body, StandardCharsets.UTF_8).trim();
+        String b64 = (raw.startsWith("\"") && raw.endsWith("\"")) ? mapper.readValue(raw, String.class) : raw;
+        byte[] gz = Base64.getDecoder().decode(b64);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(gz))) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = gis.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+        }
+        return mapper.readTree(out.toByteArray());
+    }
+
+    private static JsonNode findUpdatedMetadataField(
+            List<JsonNode> results, String taskId, String sourceConnId, String tableName, String fieldName) {
+        for (int i = results.size() - 1; i >= 0; i--) {
+            JsonNode root = results.get(i);
+            if (!taskId.equals(root.path("taskId").asText())) {
+                continue;
+            }
+            JsonNode updateMap = root.path("batchMetadataUpdateMap");
+            if (!updateMap.isObject()) {
+                continue;
+            }
+            for (JsonNode meta : updateMap) {
+                String qn = meta.path("qualified_name").isTextual()
+                        ? meta.path("qualified_name").asText()
+                        : meta.path("qualifiedName").asText("");
+                if (!tableName.equals(meta.path("name").asText())
+                        && !tableName.equals(meta.path("original_name").asText())
+                        && !tableName.equals(meta.path("originalName").asText())) {
+                    continue;
+                }
+                if (sourceConnId != null && !qn.contains(sourceConnId)) {
+                    continue;
+                }
+                for (JsonNode f : meta.path("fields")) {
+                    String fn = f.has("field_name") ? f.path("field_name").asText() : f.path("fieldName").asText();
+                    if (fieldName.equals(fn)) {
+                        return f;
+                    }
+                }
+            }
+        }
+        return null;
     }
 }

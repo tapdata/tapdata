@@ -9,9 +9,11 @@ import com.tapdata.tm.commons.dag.DDLConfiguration;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.schema.Schema;
 import com.tapdata.tm.commons.schema.TableIndex;
 import com.tapdata.tm.commons.schema.TableIndexColumn;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.util.PdkSchemaConvert;
 import io.tapdata.dbforge.sdk.model.DbType;
 import io.tapdata.engine.it.fakepdk.FakePdkHub;
 import io.tapdata.entity.event.TapEvent;
@@ -106,7 +108,7 @@ class DdlTableIndexLifecyclePostgresIT {
 
     @Test
     @DisplayName("ENG-06-06 目标端 TapDropTableEvent 硬编码忽略守卫（红线 #2）+ 表达式唯一索引（COALESCE/ifnull）建表同步")
-    void eng06_06_dropTableHardcodedIgnoreGuardAndExpressionUniqueIndex() throws Exception {
+    void eng06_06_dropTableHardcodedIgnoreGuardAndExpressionUniqueIndex() throws Throwable {
         // 1. TapDropTableEvent 硬编码忽略守卫（红线 #2）：永不物理删目标 PG 表且存量行完好存活
         FakePdkToPgPair pair = newFakePdkToPgPair("ddl62_06_drop");
         String table = pair.table();
@@ -143,33 +145,60 @@ class DdlTableIndexLifecyclePostgresIT {
             stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table, aliveTable);
         }
 
-        // 2. 含表达式唯一索引（PG COALESCE 等价于 MySQL ifnull()）的源表：建表同步 + 增量写入正常完成，目标不因表达式索引崩溃
+        // 2. 含表达式唯一索引（PG COALESCE 等价于 MySQL ifnull()）+ 普通唯一索引对照组的源表：
+        //    走真实 postgres-connector#discoverSchema 模型发现，按真实发现形态驱动建表与索引同步（绝不手工伪造普通索引冒充）
         EngineFeatureHarness.DbPair exprPair = newPgDdlPair("ddl62_06_expr");
         String exprTable = exprPair.table();
         String exprIdxName = "uk_" + exprTable + "_expr";
+        String plainIdxName = "uk_" + exprTable + "_plain";
         exprPair.sourceJdbc().execute("CREATE TABLE \"" + exprTable + "\" ("
                 + "id INT PRIMARY KEY, "
                 + "code VARCHAR(64), "
+                + "email VARCHAR(64), "
                 + "name VARCHAR(64))");
         exprPair.sourceJdbc().execute(
                 "CREATE UNIQUE INDEX \"" + exprIdxName + "\" ON \"" + exprTable + "\" (COALESCE(code, ''))");
+        exprPair.sourceJdbc().execute(
+                "CREATE UNIQUE INDEX \"" + plainIdxName + "\" ON \"" + exprTable + "\" (email)");
         exprPair.sourceJdbc().executeUpdate(
-                "INSERT INTO \"" + exprTable + "\" (id, code, name) VALUES (?, ?, ?)", 1, "C1", "n1");
+                "INSERT INTO \"" + exprTable + "\" (id, code, email, name) VALUES (?, ?, ?, ?)",
+                1, "C1", "a@t.com", "n1");
         exprPair.sourceJdbc().executeUpdate(
-                "INSERT INTO \"" + exprTable + "\" (id, code, name) VALUES (?, ?, ?)", 2, null, "n2_null");
+                "INSERT INTO \"" + exprTable + "\" (id, code, email, name) VALUES (?, ?, ?, ?)",
+                2, null, "b@t.com", "n2_null");
 
-        List<Field> exprFields = Arrays.asList(
-                pkIntField("id", 1),
-                varcharField("code", 64, 2, true),
-                varcharField("name", 64, 3, true));
-        TableIndexColumn exprCol = new TableIndexColumn();
-        exprCol.setColumnName("code");
-        exprCol.setColumnPosition(1);
-        exprCol.setColumnIsAsc(true);
-        TableIndex exprIndex = new TableIndex();
-        exprIndex.setIndexName(exprIdxName);
-        exprIndex.setUnique(true);
-        exprIndex.setColumns(List.of(exprCol));
+        // 通过真实 postgres-connector 执行 discoverSchema 验证连接器实际发现的字段与索引形态
+        List<TapTable> discoveredTables = EngineNonTaskRunnerHarness.on(harness)
+                .discoverSchema(exprPair.sourceSpec(), List.of(exprTable), 10);
+        TapTable discovered = discoveredTables.stream()
+                .filter(t -> exprTable.equalsIgnoreCase(t.getId()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("postgres-connector#discoverSchema 未发现源表 " + exprTable));
+        List<TapIndex> discoveredIndexes = discovered.getIndexList() != null
+                ? discovered.getIndexList() : Collections.emptyList();
+        boolean discoveredPlainUnique = discoveredIndexes.stream()
+                .anyMatch(idx -> plainIdxName.equalsIgnoreCase(idx.getName()) && idx.isUnique());
+        assertTrue(discoveredPlainUnique,
+                "对照组：postgres-connector#discoverSchema 应真实发现普通唯一索引 " + plainIdxName + "，实际=" + discoveredIndexes);
+        // 实测外部 postgres-connector 契约：PostgresJdbcContext#PG_ALL_INDEX 通过 a.attnum = ix.indkey[pos] 关联 pg_attribute，
+        // PG 纯表达式索引在 pg_index.indkey 中对应槽位为 0，故连接器 discoverSchema 会跳过纯表达式索引 uk_*_expr
+        boolean discoveredExprIdx = discoveredIndexes.stream()
+                .anyMatch(idx -> exprIdxName.equalsIgnoreCase(idx.getName()));
+        assertFalse(discoveredExprIdx,
+                "外部 postgres-connector#discoverSchema（PG_ALL_INDEX indkey=0 过滤）按当前契约跳过纯表达式索引 "
+                        + exprIdxName + "；若连接器后续支持表达式索引，请升级此处为目标物理表达式索引校验，实际=" + discoveredIndexes);
+
+        Schema discoveredSchema = PdkSchemaConvert.fromPdkSchema(discovered);
+        List<Field> exprFields = discoveredSchema.getFields();
+        assertNotNull(exprFields, "discoverSchema 转换后的字段列表不应为 null");
+        for (Field f : exprFields) {
+            f.setDeleted(false);
+            if (f.getPureDataType() == null) {
+                f.setPureDataType(f.getDataType());
+            }
+        }
+        List<TableIndex> discoveredTableIndices = discoveredSchema.getIndices() != null
+                ? discoveredSchema.getIndices() : Collections.emptyList();
 
         TaskDto exprTask = TaskDtoBuilder.migratePipeline(
                 harness.newObjectIdHex(), "it-eng06-06-expr-" + exprTable,
@@ -179,20 +208,25 @@ class DdlTableIndexLifecyclePostgresIT {
 
         String exprTaskId = harness.prepareAndStartCdc(
                 exprPair.sourceSpec(), exprPair.targetSpec(), exprTask,
-                List.of(TaskFixture.TableModelSpec.table(exprTable, exprFields, List.of(exprIndex))),
+                List.of(TaskFixture.TableModelSpec.table(exprTable, exprFields, discoveredTableIndices)),
                 "pg-src-" + exprTable);
         try {
             EngineFeatureHarness.awaitRowCount(exprPair.targetJdbc(), exprTable, 2, Duration.ofSeconds(60));
             exprPair.sourceJdbc().executeUpdate(
-                    "INSERT INTO \"" + exprTable + "\" (id, code, name) VALUES (?, ?, ?)", 3, "C3", "n3_cdc");
+                    "INSERT INTO \"" + exprTable + "\" (id, code, email, name) VALUES (?, ?, ?, ?)",
+                    3, "C3", "c@t.com", "n3_cdc");
             EngineFeatureHarness.awaitRowEquals(
-                    exprPair.targetJdbc(), exprTable, "id", 3, Map.of("code", "C3", "name", "n3_cdc"), Duration.ofSeconds(60));
+                    exprPair.targetJdbc(), exprTable, "id", 3,
+                    Map.of("code", "C3", "email", "c@t.com", "name", "n3_cdc"), Duration.ofSeconds(60));
 
             Map<String, String> targetIndexes = exprPair.targetJdbc().pgIndexDefs(exprTable);
-            assertTrue(targetIndexes.keySet().stream().anyMatch(k -> k.equalsIgnoreCase(exprIdxName)),
-                    "目标 PG pg_indexes 应同步建立唯一索引 " + exprIdxName + "，实际=" + targetIndexes);
-            assertTrue(targetIndexes.values().stream().anyMatch(def -> def.toUpperCase(Locale.ROOT).contains("UNIQUE") && def.contains("code")),
-                    "目标 PG 唯一索引定义应含 UNIQUE 与 code 列，实际=" + targetIndexes);
+            assertTrue(targetIndexes.keySet().stream().anyMatch(k -> k.equalsIgnoreCase(plainIdxName)),
+                    "对照组：目标 PG pg_indexes 应同步建立普通唯一索引 " + plainIdxName + "，实际=" + targetIndexes);
+            assertTrue(targetIndexes.values().stream()
+                            .anyMatch(def -> def.toUpperCase(Locale.ROOT).contains("UNIQUE") && def.contains("email")),
+                    "对照组：目标 PG 唯一索引定义应含 UNIQUE 与 email 列，实际=" + targetIndexes);
+            assertFalse(targetIndexes.keySet().stream().anyMatch(k -> k.equalsIgnoreCase(exprIdxName)),
+                    "表达式唯一索引 " + exprIdxName + " 经真实 discoverSchema 跳过后目标端不伪造也不崩溃，实际=" + targetIndexes);
             assertTrue(harness.tm().getErrorEvents(exprTaskId).isEmpty());
         } finally {
             stopCleanlyAndCleanupPgDdl(exprTaskId, exprPair, exprTable);
