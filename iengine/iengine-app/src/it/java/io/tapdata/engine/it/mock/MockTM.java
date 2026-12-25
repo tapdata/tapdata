@@ -1322,6 +1322,17 @@ public class MockTM {
 			insert("TaskAlerts", doc);
 			return ok(doc);
 		}
+		// alarm/addDatasourceMsg：引擎 HazelcastSourcePdkBaseNode 上报的 DDL 告警事件（TASK_DDL_WARNING），严格要求 JSON 对象
+		if ("alarm".equals(collection) && "addDatasourceMsg".equals(sub)) {
+			JsonNode bodyNode = parseStrictJson(body, "alarm/addDatasourceMsg");
+			if (bodyNode == null || !bodyNode.isObject()) {
+				throw new BadRequestException("POST alarm/addDatasourceMsg requires a JSON object payload");
+			}
+			Map<String, Object> doc = objectMapper.convertValue(bodyNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+			});
+			insert("AlarmDatasourceMsg", doc);
+			return ok(doc);
+		}
 		// {collection}/customCount：返回 {count}
 		if ("customCount".equals(sub)) {
 			JsonNode bodyNode = parseJson(body);

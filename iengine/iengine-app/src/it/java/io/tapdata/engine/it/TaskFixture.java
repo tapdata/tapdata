@@ -13,6 +13,8 @@ import com.tapdata.tm.commons.schema.bean.SourceDto;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
+import io.tapdata.entity.schema.TapConstraint;
+import io.tapdata.entity.schema.partition.TapPartition;
 import io.tapdata.testsupport.RealConnectorGate;
 import org.apache.commons.lang3.StringUtils;
 import org.bson.types.ObjectId;
@@ -296,18 +298,35 @@ public class TaskFixture {
 		runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(runtime, spec));
 	}
 
-	/** 灵活自定义表模型描述（支持自定义多列/复合主键/无主键/唯一索引/物理列序/视图 {@code metaType="view"}）。 */
+	/** 灵活自定义表模型描述（支持自定义多列/复合主键/无主键/唯一索引/外键约束/分区元数据/物理列序/视图 {@code metaType="view"}）。 */
 	public static final class TableModelSpec {
 		public final String tableName;
 		public final String metaType;
 		public final List<Field> fields;
 		public final List<TableIndex> indices;
+		public final List<TapConstraint> constraints;
+		public final TapPartition partitionInfo;
+		public final String partitionMasterTableId;
 
 		public TableModelSpec(String tableName, String metaType, List<Field> fields, List<TableIndex> indices) {
+			this(tableName, metaType, fields, indices, Collections.emptyList(), null, null);
+		}
+
+		public TableModelSpec(
+				String tableName,
+				String metaType,
+				List<Field> fields,
+				List<TableIndex> indices,
+				List<TapConstraint> constraints,
+				TapPartition partitionInfo,
+				String partitionMasterTableId) {
 			this.tableName = tableName;
 			this.metaType = StringUtils.isNotBlank(metaType) ? metaType : "table";
 			this.fields = fields != null ? new ArrayList<>(fields) : new ArrayList<>();
 			this.indices = indices != null ? new ArrayList<>(indices) : new ArrayList<>();
+			this.constraints = constraints != null ? new ArrayList<>(constraints) : new ArrayList<>();
+			this.partitionInfo = partitionInfo;
+			this.partitionMasterTableId = partitionMasterTableId;
 		}
 
 		public static TableModelSpec table(String tableName, List<Field> fields) {
@@ -316,6 +335,16 @@ public class TaskFixture {
 
 		public static TableModelSpec table(String tableName, List<Field> fields, List<TableIndex> indices) {
 			return new TableModelSpec(tableName, "table", fields, indices);
+		}
+
+		public static TableModelSpec tableWithConstraints(
+				String tableName, List<Field> fields, List<TableIndex> indices, List<TapConstraint> constraints) {
+			return new TableModelSpec(tableName, "table", fields, indices, constraints, null, null);
+		}
+
+		public static TableModelSpec partitionTable(
+				String tableName, List<Field> fields, TapPartition partitionInfo, String partitionMasterTableId) {
+			return new TableModelSpec(tableName, "table", fields, Collections.emptyList(), Collections.emptyList(), partitionInfo, partitionMasterTableId);
 		}
 
 		public static TableModelSpec view(String viewName, List<Field> fields) {
@@ -364,6 +393,15 @@ public class TaskFixture {
 				tblDto.setHasPrimaryKey(hasPk);
 				if (!modelSpec.indices.isEmpty()) {
 					tblDto.setIndices(modelSpec.indices);
+				}
+				if (!modelSpec.constraints.isEmpty()) {
+					tblDto.setConstraints(modelSpec.constraints);
+				}
+				if (modelSpec.partitionInfo != null) {
+					tblDto.setPartitionInfo(modelSpec.partitionInfo);
+				}
+				if (StringUtils.isNotBlank(modelSpec.partitionMasterTableId)) {
+					tblDto.setPartitionMasterTableId(modelSpec.partitionMasterTableId);
 				}
 				metadataList.add(tblDto);
 			}

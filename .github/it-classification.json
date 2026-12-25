@@ -231,6 +231,229 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlColumnEvolutionFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlColumnEvolution*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlColumnEvolutionPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/error/TaskTargetProcessorExCode_15.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlColumnEvolution*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlTableIndexLifecycleFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-common/src/main/java/io/tapdata/error/TaskProcessorExCode_11.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlTableIndexLifecycleMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlTableIndexLifecyclePostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-common/src/main/java/com/tapdata/entity/dataflow/batch/BatchOffsetUtil.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/error/TaskTargetProcessorExCode_15.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlTableIndexLifecycle*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlProcessorChainAndSchemaEvolutionPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastMigrateFieldRenameProcessorNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastTypeFilterProcessorNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastMigrateUnionProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlProcessorChainAndSchemaEvolution*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlForeignKeyAndIndexSyncFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/index/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/DataParentNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlForeignKeyAndIndexSync*"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlForeignKeyAndIndexSyncMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/index/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/DataParentNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlForeignKeyAndIndexSync*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DdlForeignKeyAndIndexSyncPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/index/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkBaseNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/DataParentNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlForeignKeyAndIndexSync*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.BasicCdcAndPkChangeFakePdkIT",
       "layer": "engine-l1-lite",
       "policy": "pr-on-change",

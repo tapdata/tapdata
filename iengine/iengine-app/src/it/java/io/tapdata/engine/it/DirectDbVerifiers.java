@@ -176,6 +176,71 @@ public final class DirectDbVerifiers {
             return names;
         }
 
+        /** PG 旁路查询单列完整元数据（{@code data_type} / {@code character_maximum_length} / {@code is_nullable} / {@code column_default} / {@code ordinal_position}）。 */
+        public Map<String, Object> pgColumnMeta(String table, String column) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT column_name, data_type, character_maximum_length, is_nullable, column_default, ordinal_position "
+                            + "FROM information_schema.columns "
+                            + "WHERE table_schema = current_schema() AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)",
+                    table, column);
+            return rows.isEmpty() ? null : rows.get(0);
+        }
+
+        /** PG 旁路查询指定列的物理注释（{@code pg_description}）。 */
+        public String pgColumnComment(String table, String column) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT d.description FROM pg_catalog.pg_class c "
+                            + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                            + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+                            + "LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum "
+                            + "WHERE n.nspname = current_schema() AND lower(c.relname) = lower(?) AND lower(a.attname) = lower(?)",
+                    table, column);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            Object desc = rows.get(0).get("description");
+            return desc == null ? null : String.valueOf(desc);
+        }
+
+        /** PG 旁路查询指定表全部索引定义映射（{@code indexname -> indexdef}）。 */
+        public Map<String, String> pgIndexDefs(String table) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND lower(tablename) = lower(?) ORDER BY indexname",
+                    table);
+            Map<String, String> defs = new LinkedHashMap<>();
+            for (Map<String, Object> r : rows) {
+                defs.put(String.valueOf(r.get("indexname")), String.valueOf(r.get("indexdef")));
+            }
+            return defs;
+        }
+
+        /**
+         * PG 旁路按 {@code conkey}/{@code confkey} 有序下标精确查询外键列配对
+         * （{@code constraintName -> ["refTable:fkCol1->refCol1", "refTable:fkCol2->refCol2", ...]}）。
+         */
+        public Map<String, List<String>> pgForeignKeyMappings(String table) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT con.conname, refc.relname AS ref_table, "
+                            + "a_src.attname AS fk_col, a_ref.attname AS ref_col, u.ord "
+                            + "FROM pg_constraint con "
+                            + "JOIN pg_class src ON src.oid = con.conrelid "
+                            + "JOIN pg_namespace n ON n.oid = src.relnamespace "
+                            + "JOIN pg_class refc ON refc.oid = con.confrelid "
+                            + "JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(src_attnum, ref_attnum, ord) ON true "
+                            + "JOIN pg_attribute a_src ON a_src.attrelid = src.oid AND a_src.attnum = u.src_attnum "
+                            + "JOIN pg_attribute a_ref ON a_ref.attrelid = refc.oid AND a_ref.attnum = u.ref_attnum "
+                            + "WHERE con.contype = 'f' AND n.nspname = current_schema() AND lower(src.relname) = lower(?) "
+                            + "ORDER BY con.conname, u.ord",
+                    table);
+            Map<String, List<String>> result = new LinkedHashMap<>();
+            for (Map<String, Object> r : rows) {
+                String name = String.valueOf(r.get("conname"));
+                String pair = r.get("ref_table") + ":" + r.get("fk_col") + "->" + r.get("ref_col");
+                result.computeIfAbsent(name, k -> new ArrayList<>()).add(pair);
+            }
+            return result;
+        }
+
         /** 开启一条独立的可控 JDBC 事务会话（支持 SAVEPOINT 部分回滚与长事务隔离，C-14）。 */
         public HeldJdbcTransaction beginTransaction() throws SQLException {
             return new HeldJdbcTransaction(openConnection());
