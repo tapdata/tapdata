@@ -190,6 +190,7 @@ public final class FakePdkHub {
         /** 自定义查询命令响应桩（key = sql 或 "*"） */
         private final Map<String, Map<String, Object>> customQueryStubs = new ConcurrentHashMap<>();
         private final List<Object> flushedOffsets = new CopyOnWriteArrayList<>();
+        private final AtomicInteger flushOffsetAttempts = new AtomicInteger(0);
         private final AtomicReference<Throwable> flushOffsetErrorOnce = new AtomicReference<>();
         private final AtomicReference<Throwable> flushOffsetPersistentError = new AtomicReference<>();
         private final Map<String, Object> getStreamOffsetResponses = new ConcurrentHashMap<>();
@@ -228,6 +229,7 @@ public final class FakePdkHub {
             rawState.put("inspectProfile", inspectProfile);
             rawState.put("customQueryStubs", customQueryStubs);
             rawState.put("flushedOffsets", flushedOffsets);
+            rawState.put("flushOffsetAttempts", flushOffsetAttempts);
             rawState.put("flushOffsetErrorOnce", flushOffsetErrorOnce);
             rawState.put("flushOffsetPersistentError", flushOffsetPersistentError);
             rawState.put("getStreamOffsetResponses", getStreamOffsetResponses);
@@ -297,6 +299,25 @@ public final class FakePdkHub {
                     .table(tableName)
                     .after(new LinkedHashMap<>(after))
                     .referenceTime(System.currentTimeMillis()));
+            return this;
+        }
+
+        /** 一次性批量追加多条 INSERT 事件后再唤醒 streamRead 线程，确保连接器单批次合并消费（用于验证节流多切片）。 */
+        public Endpoint emitInsertBatch(String tableName, List<Map<String, Object>> rows) {
+            long now = System.currentTimeMillis();
+            List<TapEvent> events = new ArrayList<>(rows.size());
+            for (Map<String, Object> after : rows) {
+                TapInsertRecordEvent ev = TapInsertRecordEvent.create()
+                        .table(tableName)
+                        .after(new LinkedHashMap<>(after))
+                        .referenceTime(now);
+                ev.setTime(now);
+                events.add(ev);
+            }
+            streamLog.addAll(events);
+            synchronized (streamSignal) {
+                streamSignal.notifyAll();
+            }
             return this;
         }
 
@@ -485,6 +506,11 @@ public final class FakePdkHub {
 
         public List<Object> flushedOffsets() {
             return new ArrayList<>(flushedOffsets);
+        }
+
+        /** 返回 {@code FlushOffsetFunction#flushOffset} 被实际调用的总次数（在抛注入故障前先递增，用于故障触发哨兵）。 */
+        public int flushOffsetAttempts() {
+            return flushOffsetAttempts.get();
         }
 
         public Endpoint clearFlushedOffsets() {

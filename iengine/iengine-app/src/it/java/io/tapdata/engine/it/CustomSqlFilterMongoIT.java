@@ -8,6 +8,7 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -160,20 +161,22 @@ class CustomSqlFilterMongoIT {
 
         String taskId = harness.prepareAndStartCdc(pair, task, mongoFilterFields());
         try {
-            String initialStreamOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-
             List<Document> filteredDocs = new java.util.ArrayList<>(50);
             for (int i = 1; i <= 50; i++) {
                 filteredDocs.add(new Document("_id", "drop_" + i).append("amount", i).append("status", "filtered"));
             }
             pair.sourceMongo().collection(coll).insertMany(filteredDocs);
+            BsonTimestamp drop50Ts = pair.sourceMongo().latestOplogTimestampForDoc(coll, "drop_50");
 
+            // 强断言解码后的 Change Stream resumeToken clusterTime 已达到或越过第 50 条被过滤文档 drop_50 的真实 oplog 时间戳
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(300), () -> {
-                String latestStreamOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return latestStreamOffset != null
-                        && !latestStreamOffset.isBlank()
-                        && !latestStreamOffset.equals(initialStreamOffset);
-            }, "50 条全过滤文档应经末条 TapdataHeartbeatEvent 推进 syncProgress.streamOffset");
+                EngineFeatureHarness.MongoStreamPosition pos =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                return pos != null && pos.compareToTimestamp(drop50Ts) >= 0;
+            }, "50 条全过滤文档应经末条 TapdataHeartbeatEvent 推进解码 resumeToken 越过第 50 条事件 ts=" + drop50Ts);
+            EngineFeatureHarness.MongoStreamPosition posAfter50Filtered =
+                    EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+            assertNotNull(posAfter50Filtered);
             assertEquals(0L, pair.targetMongo().count(coll), "50 条均不满足过滤条件，目标集合文档数必须保持 0");
 
             // 停机并无重置续跑重启，写入 1 条命中文档
@@ -186,6 +189,11 @@ class CustomSqlFilterMongoIT {
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> pair.targetMongo().findFirstByField(coll, "_id", "hit_after_restart") != null,
                     "重启后写入的命中文档应精确落库目标集合");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                EngineFeatureHarness.MongoStreamPosition posAfterRestart =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                return posAfterRestart != null && posAfterRestart.compareTo(posAfter50Filtered) > 0;
+            }, "重启后写入命中文档，解码 resumeToken 应从全过滤位点继续单调前移");
             assertEquals(1L, pair.targetMongo().count(coll), "停启续跑不应重放任何历史未命中文档");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "停启续跑应零 errorEvents");
         } finally {

@@ -53,6 +53,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -400,11 +401,11 @@ class CustomSqlFilterFakePdkIT {
                     "tapdata/tapdata-baseit#126/ENG-DEF-57",
                     "NumberUtil:34 等值误判致 <10 跨界 UPDATE（10→11 错转 D、11→10 错转 I、9→10 错保 U）",
                     "跨界",
-                    () -> {
-                        assertNull(ev2, "10→11 跨界 UPDATE 应为 F→F 丢弃，不应错转 DELETE: " + ev2);
-                        assertNull(row3, "11→10 跨界 UPDATE 应为 F→F 丢弃，不应错转 INSERT 写脏行: " + row3);
-                        assertNull(row1, "9→10 跨界 UPDATE 应为 T→F 转 DELETE 删目标行，不应留脏值 10: " + row1);
-                    });
+                    () -> assertAll(
+                            () -> assertNull(ev2, "[10→11] 跨界 UPDATE 应为 F→F 丢弃，不应错转 DELETE: " + ev2),
+                            () -> assertNull(row3, "[11→10] 跨界 UPDATE 应为 F→F 丢弃，不应错转 INSERT 写脏行: " + row3),
+                            () -> assertNull(row1, "[9→10] 跨界 UPDATE 应为 T→F 转 DELETE 删目标行，不应留脏值 10: " + row1)
+                    ));
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -456,8 +457,8 @@ class CustomSqlFilterFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-03.5-08 StringUtil 字典序与 LT 同源缺陷、DateTimeUtil 纳秒精度/非法格式容错与 hh 12 小时制解析缺陷")
-    void eng03_5_08_shouldVerifyStringUtilAndDateTimeUtilBoundaries() {
+    @DisplayName("ENG-03.5-08a StringUtil 字典序与 LT 严格小于等值放行缺陷回归（独立锁 ENG-DEF-58）")
+    void eng03_5_08_shouldVerifyStringUtilAndExposeLtEqualityBug() {
         // 1. StringUtil 常规操作符与双 null 比较
         assertTrue(StringUtil.compare(op("code", "b", QueryOperator.GT), "c"));
         assertFalse(StringUtil.compare(op("code", "b", QueryOperator.GT), "b"));
@@ -482,8 +483,12 @@ class CustomSqlFilterFakePdkIT {
                 "StringUtil:37 compareResult < 1 导致严格小于 < 'b' 放行等值 'b'",
                 "status='b'",
                 () -> assertFalse(eqStringResult, "条件 status < 'b' 严禁放行等值 status='b'"));
+    }
 
-        // 2. DateTimeUtil 同秒不同纳秒（100 vs 200）五操作符精确区分与非法日期容错
+    @Test
+    @DisplayName("ENG-03.5-08b DateTimeUtil 纳秒精度、非法格式容错与 hh 12 小时制解析缺陷回归（独立锁 ENG-DEF-60）")
+    void eng03_5_08b_shouldVerifyDateTimeUtilAndExpose12HourFormatBug() {
+        // 1. DateTimeUtil 同秒不同纳秒（100 vs 200）五操作符精确区分与非法日期容错
         DateTime threshold = dateTime(1_700_000_000L, 200);
         DateTime earlierNano = dateTime(1_700_000_000L, 100);
         DateTime sameNano = dateTime(1_700_000_000L, 200);
@@ -498,7 +503,10 @@ class CustomSqlFilterFakePdkIT {
         assertTrue(DateTimeUtil.compare(op("ts", threshold, 5), sameNano));
         assertFalse(DateTimeUtil.compare(op("ts", "not-a-valid-datetime", QueryOperator.GT), laterNano));
 
-        // 3. DateTimeUtil:23 误用 12 小时制 "hh" 导致 "2024-06-01 12:00:00" 解析为午夜 00:00:00（经真实 CustomSqlAspectTask 入口复现）
+        // 2. DateTimeUtil:23 误用 12 小时制 "hh" 导致 "2024-06-01 12:00:00" 解析为午夜 00:00:00（经真实 CustomSqlAspectTask 入口复现）
+        CustomSqlAspectTask aspectTask = new CustomSqlAspectTask();
+        TapCodecsFilterManager codecs = TapCodecsFilterManager.create(TapCodecsRegistry.create());
+        TapTable dtTable = buildScoreTapTable("t_dt");
         Instant morning08 = LocalDateTime.of(2024, 6, 1, 8, 0, 0).atZone(ZoneId.systemDefault()).toInstant();
         TableNode dtNode = new TableNode();
         dtNode.setIsFilter(true);
@@ -506,7 +514,7 @@ class CustomSqlFilterFakePdkIT {
         Map<String, Object> dtRecord = new LinkedHashMap<>();
         dtRecord.put("id", 1);
         dtRecord.put("createdAt", new DateTime(morning08));
-        boolean morningAfterNoon = aspectTask.compareValue(dtRecord, strTable.getNameFieldMap(), dtNode, codecs);
+        boolean morningAfterNoon = aspectTask.compareValue(dtRecord, dtTable.getNameFieldMap(), dtNode, codecs);
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#126/ENG-DEF-60",
                 "DateTimeUtil:23 SimpleDateFormat(\"yyyy-MM-dd hh:mm:ss\") 将 12:00:00 解析为 00:00:00",
@@ -585,11 +593,8 @@ class CustomSqlFilterFakePdkIT {
                 pair.source().emitInsert(table, scoreRow(i, i, "filtered"));
             }
             ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
-                String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(encoded);
-                return decoded instanceof Map<?, ?> m
-                        && m.get("seq") instanceof Number n
-                        && n.longValue() >= 5L;
+                Long seq = EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId);
+                return seq != null && seq >= 5L;
             }, "全过滤批次应经末条 TapdataHeartbeatEvent 推进 syncProgress.streamOffset 至 seq>=5");
             assertEquals(0L, pair.target().targetRowCount(table), "全部被过滤后目标不应有业务行");
         } finally {

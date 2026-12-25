@@ -26,6 +26,7 @@ import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
 import io.tapdata.testsupport.util.ItAssertions;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -38,9 +39,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -52,7 +54,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>覆盖 {@code ENG-03-13}、{@code ENG-03.6-03}、{@code ENG-03.6-04}、{@code ENG-03.6-05} 共 4 条 PostgreSQL 用例。
  */
 @RequiresDbForge
-@RequiresConnector("postgres")
+@RequiresConnector({"postgres", "mongodb"})
 @Tag(ItTags.ENGINE_L1)
 @Tag(ItTags.CARRIER_POSTGRES)
 @Tag(ItTags.PR_ON_CHANGE)
@@ -141,7 +143,24 @@ class FanoutAndSnapshotOrderPostgresIT {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgt1, 1L, Duration.ofSeconds(60));
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgt2, 1L, Duration.ofSeconds(60));
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgt3, 1L, Duration.ofSeconds(60));
-            String beforeOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+
+            // 写入基线增量行并分别采集全部 3 条目标边的真实 PG WAL LSN
+            List<String> targetNodeIds = List.of("tgt-b1", "tgt-b2", "tgt-b3");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" (id, name, amount) VALUES (?, ?, ?)", 10, "base_lsn", 10);
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgt1, "id", 10, Map.of("name", "JS_base_lsn", "amount", 100), Duration.ofSeconds(60));
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgt2, "id", 10, Map.of("display_name", "base_lsn", "amount", 10), Duration.ofSeconds(60));
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgt3, "id", 10, Map.of("name", "base_lsn", "amount", 10), Duration.ofSeconds(60));
+            Map<String, Long> lsnBeforeByTarget = new ConcurrentHashMap<>();
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
+                for (String tgtNodeId : targetNodeIds) {
+                    Long lsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, tgtNodeId);
+                    if (lsn == null || lsn <= 0L) {
+                        return false;
+                    }
+                    lsnBeforeByTarget.put(tgtNodeId, lsn);
+                }
+                return lsnBeforeByTarget.size() == 3;
+            }, "1→3 扇出全部 3 条目标边应上报可解码的基线 PG WAL LSN");
 
             // 多轮 I/U/D 并发流向 3 个加工分支
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" (id, name, amount) VALUES (?, ?, ?)", 2, "c2", 20);
@@ -164,14 +183,21 @@ class FanoutAndSnapshotOrderPostgresIT {
             assertNull(pair.targetJdbc().queryRowByPk(tgt1, "id", 3));
             assertNull(pair.targetJdbc().queryRowByPk(tgt2, "id", 3));
             assertNull(pair.targetJdbc().queryRowByPk(tgt3, "id", 3));
-            assertEquals(3L, pair.targetJdbc().count(tgt1));
-            assertEquals(3L, pair.targetJdbc().count(tgt2));
-            assertEquals(3L, pair.targetJdbc().count(tgt3));
+            assertEquals(4L, pair.targetJdbc().count(tgt1));
+            assertEquals(4L, pair.targetJdbc().count(tgt2));
+            assertEquals(4L, pair.targetJdbc().count(tgt3));
 
+            // 红线 #9：逐条校验 1→3 全部 3 条目标边解码后的 PG WAL LSN 均严格单调递增，任一分支停滞即失败
             ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
-                String afterOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return afterOffset != null && !Objects.equals(beforeOffset, afterOffset);
-            }, "红线 #9：PG 扇出多轮 CDC 消费后 streamOffset 必须持续前移");
+                for (String tgtNodeId : targetNodeIds) {
+                    Long afterLsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, tgtNodeId);
+                    Long beforeLsn = lsnBeforeByTarget.get(tgtNodeId);
+                    if (afterLsn == null || beforeLsn == null || Long.compareUnsigned(afterLsn, beforeLsn) <= 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }, "红线 #9：PG 1→3 扇出全部 3 条目标边的 WAL LSN 必须均严格单调前移，lsnBefore=" + lsnBeforeByTarget);
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, srcTable, tgt1, tgt2, tgt3);
@@ -179,29 +205,26 @@ class FanoutAndSnapshotOrderPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-03.6-04 主从合并 MAIN_TABLE_FIRST_MERGE_MODE 三级依赖全量顺序控制（L1 双源→L2→L3）")
+    @DisplayName("ENG-03.6-04 主从合并 MAIN_TABLE_FIRST_MERGE_MODE 三级依赖全量顺序控制与共享主键三层字段完整保留（PG 4 源→MongoDB 宽表）")
     void eng03_6_04_pgThreeLevelMergeMainTableFirstOrderControl() throws Exception {
-        EngineFeatureHarness.DbPair pair = newPgPair("fan04_3lvl");
+        EngineFeatureHarness.DbPair pair = newPgToMongoPair("fan04_3lvl");
         String prefix = pair.table();
         String mainATable = prefix + "_l1a";
         String mainBTable = prefix + "_l1b";
         String subTable = prefix + "_l2";
         String grandTable = prefix + "_l3";
-        String tgtTable = prefix + "_merged";
+        String tgtColl = prefix + "_merged";
 
         pair.sourceJdbc().execute("CREATE TABLE \"" + mainATable + "\" (id INT PRIMARY KEY, main_name VARCHAR(64))");
         pair.sourceJdbc().execute("CREATE TABLE \"" + mainBTable + "\" (id INT PRIMARY KEY, main_name VARCHAR(64))");
         pair.sourceJdbc().execute("CREATE TABLE \"" + subTable + "\" (id INT PRIMARY KEY, sub_val VARCHAR(64))");
         pair.sourceJdbc().execute("CREATE TABLE \"" + grandTable + "\" (id INT PRIMARY KEY, grand_val VARCHAR(64))");
-        // 预建目标宽表：共享主表 id 为主键，各层业务列均允许为 NULL（兼顾 MAIN_TABLE_FIRST / SUB_TABLE_FIRST 任意落盘顺序）
-        pair.targetJdbc().execute("CREATE TABLE \"" + tgtTable + "\" ("
-                + "id INT PRIMARY KEY, main_name VARCHAR(64) NULL, sub_val VARCHAR(64) NULL, grand_val VARCHAR(64) NULL)");
 
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + mainATable + "\" (id, main_name) VALUES (?, ?)", 1, "order_a1");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + mainATable + "\" (id, main_name) VALUES (?, ?)", 3, "order_a3");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + mainBTable + "\" (id, main_name) VALUES (?, ?)", 2, "order_b2");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + subTable + "\" (id, sub_val) VALUES (?, ?)", 1, "item_1_l2");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + subTable + "\" (id, sub_val) VALUES (?, ?)", 10, "item_10");
+        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + subTable + "\" (id, sub_val) VALUES (?, ?)", 3, "item_3_l2");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + grandTable + "\" (id, grand_val) VALUES (?, ?)", 1, "tag_100");
 
         String nL1A = "pg-l1a-" + prefix;
@@ -213,7 +236,7 @@ class FanoutAndSnapshotOrderPostgresIT {
         TableNode mainBNode = tableNode(nL1B, mainBTable, pair.sourceSpec().id, mainBTable);
         TableNode subNode = tableNode(nL2, subTable, pair.sourceSpec().id, subTable);
         TableNode grandNode = tableNode(nL3, grandTable, pair.sourceSpec().id, grandTable);
-        TableNode tgtNode = tableNode(TaskDtoBuilder.TARGET_NODE_ID, tgtTable, pair.targetSpec().id, tgtTable);
+        TableNode tgtNode = tableNode(TaskDtoBuilder.TARGET_NODE_ID, tgtColl, pair.targetSpec().id, tgtColl);
 
         MergeTableProperties grandProp = new MergeTableProperties();
         grandProp.setId(nL3);
@@ -257,15 +280,22 @@ class FanoutAndSnapshotOrderPostgresIT {
 
         List<String> snapshotBeginOrder = new CopyOnWriteArrayList<>();
         List<String> snapshotEndOrder = new CopyOnWriteArrayList<>();
+        List<String> snapshotTimeline = new CopyOnWriteArrayList<>();
+        Map<String, Long> beginNanos = new ConcurrentHashMap<>();
+        Map<String, Long> endNanos = new ConcurrentHashMap<>();
         AspectManager aspectManager = InstanceFactory.instance(AspectManager.class);
         AspectObserver<SnapshotReadTableBeginAspect> beginObs = aspect -> {
             if (aspect.getTableName() != null && aspect.getTableName().startsWith(prefix)) {
+                beginNanos.putIfAbsent(aspect.getTableName(), System.nanoTime());
                 snapshotBeginOrder.add(aspect.getTableName());
+                snapshotTimeline.add("BEGIN:" + aspect.getTableName());
             }
         };
         AspectObserver<SnapshotReadTableEndAspect> endObs = aspect -> {
             if (aspect.getTableName() != null && aspect.getTableName().startsWith(prefix)) {
+                endNanos.putIfAbsent(aspect.getTableName(), System.nanoTime());
                 snapshotEndOrder.add(aspect.getTableName());
+                snapshotTimeline.add("END:" + aspect.getTableName());
             }
         };
         aspectManager.registerAspectObserver(SnapshotReadTableBeginAspect.class, 10, beginObs);
@@ -295,36 +325,49 @@ class FanoutAndSnapshotOrderPostgresIT {
             assertEquals(1, layers.get(1).getNodeControllers().size(), "第 2 层应为 L2 子表节点");
             assertEquals(1, layers.get(2).getNodeControllers().size(), "第 3 层应为 L3 孙表节点");
 
-            // 2. 核验真实全量开始顺序严格遵循 L1(a,b) 先于 L2，L2 先于 L3
-            assertTrue(snapshotBeginOrder.containsAll(List.of(mainATable, mainBTable, subTable, grandTable)),
-                    "4 张源表均应完成全量读取，实际开始序列=" + snapshotBeginOrder);
-            int idxL1A = snapshotBeginOrder.indexOf(mainATable);
-            int idxL1B = snapshotBeginOrder.indexOf(mainBTable);
-            int idxL2 = snapshotBeginOrder.indexOf(subTable);
-            int idxL3 = snapshotBeginOrder.indexOf(grandTable);
-            assertTrue(idxL1A < idxL2 && idxL1B < idxL2,
-                    "L2 必须等待 L1 双源节点全部完成后才被唤醒，实际开始序列=" + snapshotBeginOrder);
-            assertTrue(idxL2 < idxL3,
-                    "L3 必须等待 L2 完成后才被唤醒，实际开始序列=" + snapshotBeginOrder + " 结束序列=" + snapshotEndOrder);
+            // 2. 核验真实全量完成->启动因果序：L1 两表全部完成后才允许 L2 开始，L2 完成后才允许 L3 开始
+            List<String> allFourTables = List.of(mainATable, mainBTable, subTable, grandTable);
+            assertTrue(snapshotBeginOrder.containsAll(allFourTables),
+                    "4 张源表均应触发全量开始切面，实际开始序列=" + snapshotBeginOrder);
+            assertTrue(snapshotEndOrder.containsAll(allFourTables),
+                    "4 张源表均应触发全量结束切面，实际结束序列=" + snapshotEndOrder);
+            long maxL1End = Math.max(endNanos.get(mainATable), endNanos.get(mainBTable));
+            long l2Begin = beginNanos.get(subTable);
+            long l2End = endNanos.get(subTable);
+            long l3Begin = beginNanos.get(grandTable);
+            assertTrue(maxL1End <= l2Begin,
+                    "L1 两表全部完成时间必须早于 L2 开始时间，timeline=" + snapshotTimeline);
+            assertTrue(l2End <= l3Begin,
+                    "L2 完成时间必须早于 L3 开始时间，timeline=" + snapshotTimeline);
+            assertTrue(snapshotTimeline.indexOf("END:" + mainATable) < snapshotTimeline.indexOf("BEGIN:" + subTable)
+                            && snapshotTimeline.indexOf("END:" + mainBTable) < snapshotTimeline.indexOf("BEGIN:" + subTable),
+                    "时间线中 END:L1A 与 END:L1B 必须严格位于 BEGIN:L2 之前，timeline=" + snapshotTimeline);
+            assertTrue(snapshotTimeline.indexOf("END:" + subTable) < snapshotTimeline.indexOf("BEGIN:" + grandTable),
+                    "时间线中 END:L2 必须严格位于 BEGIN:L3 之前，timeline=" + snapshotTimeline);
 
-            // 3. 核验目标 PG 四源均完整落库且同键 id=1 严格按 L1A -> L2 -> L3 顺序最终收敛为 L3 写入（不被上层反覆盖）
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgtTable, 4L, Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 1,
-                    Map.of("grand_val", "tag_100"), Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 2,
-                    Map.of("main_name", "order_b2"), Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 3,
-                    Map.of("main_name", "order_a3"), Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 10,
-                    Map.of("sub_val", "item_10"), Duration.ofSeconds(60));
+            // 3. 核验目标 MongoDB 宽表三层完整合并：共享主键 id=1 同时完整保留 main_name / sub_val / grand_val 不被覆盖丢失
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), tgtColl, 3L, Duration.ofSeconds(60));
+            ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250), () -> {
+                Document doc1 = pair.targetMongo().findFirstByField(tgtColl, "id", 1);
+                Document doc2 = pair.targetMongo().findFirstByField(tgtColl, "id", 2);
+                Document doc3 = pair.targetMongo().findFirstByField(tgtColl, "id", 3);
+                return doc1 != null
+                        && "order_a1".equals(doc1.getString("main_name"))
+                        && "item_1_l2".equals(doc1.getString("sub_val"))
+                        && "tag_100".equals(doc1.getString("grand_val"))
+                        && doc2 != null && "order_b2".equals(doc2.getString("main_name"))
+                        && doc3 != null
+                        && "order_a3".equals(doc3.getString("main_name"))
+                        && "item_3_l2".equals(doc3.getString("sub_val"));
+            }, "共享主键 id=1 必须完整保留 main_name=order_a1、sub_val=item_1_l2 与 grand_val=tag_100 三层合并字段");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);
             aspectManager.unregisterAspectObserver(SnapshotReadTableEndAspect.class, endObs);
             if (taskId != null) {
-                stopAndCleanupPg(taskId, pair, mainATable, mainBTable, subTable, grandTable, tgtTable);
+                stopAndCleanupPgToMongo(taskId, pair, tgtColl, mainATable, mainBTable, subTable, grandTable);
             } else {
-                cleanupPgOnly(pair, mainATable, mainBTable, subTable, grandTable, tgtTable);
+                cleanupPgToMongoOnly(null, pair, tgtColl, mainATable, mainBTable, subTable, grandTable);
             }
         }
     }
@@ -333,12 +376,12 @@ class FanoutAndSnapshotOrderPostgresIT {
     @DisplayName("ENG-03.6-05 SUB_TABLE_FIRST_MERGE_MODE 首次 flush 丢 mergeTableNode 重启报 21009/21001 回归（锁 ENG-DEF-64）")
     void eng03_6_05_pgSubTableFirstMergeModeFirstFlushDropsMergeNodeDefect() throws Exception {
         // 1. 正常对照组：MAIN_TABLE_FIRST_MERGE_MODE 首次运行 + 停机无重置重启成功进入 CDC
-        EngineFeatureHarness.DbPair ctrlPair = newPgPair("fan05_ctrl");
+        EngineFeatureHarness.DbPair ctrlPair = newPgToMongoPair("fan05_ctrl");
         String ctrlPrefix = ctrlPair.table();
         String ctrlMain = ctrlPrefix + "_main";
         String ctrlSub = ctrlPrefix + "_sub";
         String ctrlTgt = ctrlPrefix + "_merged";
-        seedTwoLevelMergeTables(ctrlPair, ctrlMain, ctrlSub, ctrlTgt);
+        seedTwoLevelMergeSourceTables(ctrlPair, ctrlMain, ctrlSub);
 
         String ctrlMainNodeId = "pg-ctrl-main-" + ctrlPrefix;
         String ctrlSubNodeId = "pg-ctrl-sub-" + ctrlPrefix;
@@ -358,12 +401,16 @@ class FanoutAndSnapshotOrderPostgresIT {
             ctrlTaskId = harness.runtime().submitTask(ctrlTask);
             harness.runtime().awaitTaskStatus(ctrlTaskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(ctrlTaskId, "CDC", 120);
-            // MAIN_TABLE_FIRST：主表先落盘、子表后落盘，同键 id=1 终态收敛为后写的 sub_val=sub_item_1，且主表专属行 id=2 完整存在
-            EngineFeatureHarness.awaitRowCount(ctrlPair.targetJdbc(), ctrlTgt, 2L, Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(ctrlPair.targetJdbc(), ctrlTgt, "id", 1,
-                    Map.of("sub_val", "sub_item_1"), Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowEquals(ctrlPair.targetJdbc(), ctrlTgt, "id", 2,
-                    Map.of("main_name", "order_2"), Duration.ofSeconds(60));
+            // MAIN_TABLE_FIRST：主表先落盘、子表后合并，同键 id=1 完整保留 main_name=order_1 + sub_val=sub_item_1，且 id=2 完整存在
+            EngineFeatureHarness.awaitMongoCount(ctrlPair.targetMongo(), ctrlTgt, 2L, Duration.ofSeconds(60));
+            ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250), () -> {
+                Document d1 = ctrlPair.targetMongo().findFirstByField(ctrlTgt, "id", 1);
+                Document d2 = ctrlPair.targetMongo().findFirstByField(ctrlTgt, "id", 2);
+                return d1 != null
+                        && "order_1".equals(d1.getString("main_name"))
+                        && "sub_item_1".equals(d1.getString("sub_val"))
+                        && d2 != null && "order_2".equals(d2.getString("main_name"));
+            }, "对照组 MAIN_TABLE_FIRST 同键 id=1 应完整合并 main_name 与 sub_val");
 
             harness.stopCleanly(ctrlTaskId);
             harness.runtime().resubmitExistingTask(ctrlTaskId);
@@ -371,25 +418,25 @@ class FanoutAndSnapshotOrderPostgresIT {
             assertTrue(harness.tm().getErrorEvents(ctrlTaskId).isEmpty(), "对照组 MAIN_TABLE_FIRST 无重置重启应完全正常");
         } finally {
             if (ctrlTaskId != null) {
-                stopAndCleanupPg(ctrlTaskId, ctrlPair, ctrlMain, ctrlSub, ctrlTgt);
+                stopAndCleanupPgToMongo(ctrlTaskId, ctrlPair, ctrlTgt, ctrlMain, ctrlSub);
             } else {
-                cleanupPgOnly(ctrlPair, ctrlMain, ctrlSub, ctrlTgt);
+                cleanupPgToMongoOnly(null, ctrlPair, ctrlTgt, ctrlMain, ctrlSub);
             }
         }
 
         // 2. SUB_TABLE_FIRST_MERGE_MODE：首次启动验证子表先跑、主表后跑，并实证 SnapshotOrderController#create:61-63 丢 mergeTableNode 导致重启报 21009/21001
-        EngineFeatureHarness.DbPair subFirstPair = newPgPair("fan05_sub");
+        EngineFeatureHarness.DbPair subFirstPair = newPgToMongoPair("fan05_sub");
         String subPrefix = subFirstPair.table();
         String mainTable = subPrefix + "_main";
         String subTable = subPrefix + "_sub";
-        String tgtTable = subPrefix + "_merged";
-        seedTwoLevelMergeTables(subFirstPair, mainTable, subTable, tgtTable);
+        String tgtColl = subPrefix + "_merged";
+        seedTwoLevelMergeSourceTables(subFirstPair, mainTable, subTable);
 
         String mainNodeId = "pg-subf-main-" + subPrefix;
         String subNodeId = "pg-subf-sub-" + subPrefix;
         TaskDto subFirstTask = buildTwoLevelPgMergeTask(
                 harness.newObjectIdHex(), "it-eng036-05-sub-first",
-                subFirstPair, mainNodeId, mainTable, subNodeId, subTable, tgtTable,
+                subFirstPair, mainNodeId, mainTable, subNodeId, subTable, tgtColl,
                 MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE);
 
         List<String> beginOrder = new CopyOnWriteArrayList<>();
@@ -414,42 +461,21 @@ class FanoutAndSnapshotOrderPostgresIT {
             harness.runtime().awaitTaskStatus(subTaskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(subTaskId, "CDC", 120);
 
-            // 首次启动：子表层先跑，主表层后跑（并通过同键 id=1 终态为后写主表的 main_name=order_1 形成数据库物理级双重印证）
+            // 首次启动：子表层先跑，主表层后跑，且同键 id=1 在目标完整保留 main_name=order_1 + sub_val=sub_item_1
             assertTrue(beginOrder.containsAll(List.of(subTable, mainTable)), "两张源表均应执行全量，实际=" + beginOrder);
             assertTrue(beginOrder.indexOf(subTable) < beginOrder.indexOf(mainTable),
                     "SUB_TABLE_FIRST_MERGE_MODE 首次启动必须子表先跑、主表后跑，实际=" + beginOrder);
-            EngineFeatureHarness.awaitRowEquals(subFirstPair.targetJdbc(), tgtTable, "id", 1,
-                    Map.of("main_name", "order_1"), Duration.ofSeconds(60));
+            ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250), () -> {
+                Document d1 = subFirstPair.targetMongo().findFirstByField(tgtColl, "id", 1);
+                return d1 != null
+                        && "order_1".equals(d1.getString("main_name"))
+                        && "sub_item_1".equals(d1.getString("sub_val"));
+            }, "SUB_TABLE_FIRST 首次启动同键 id=1 必须完整保留 main_name=order_1 与 sub_val=sub_item_1");
 
-            // 采集首次启动后的控制器 mergeTableNode 引用（修复 ENG-DEF-64 后应非空，避免在外层写反断言阻断 XPASS）
-            SnapshotOrderController firstCtrl = SnapshotOrderService.getInstance().getController(subTaskId);
-            assertNotNull(firstCtrl);
-            MergeTableNode firstMergeNode = firstCtrl.getMergeTableNode();
-
-            // 停止任务不重置直接重启：未修复时因首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE 触发 21009/21001，修复后应真正重启进入 CDC
-            long cdcStartLogsBeforeRestart = harness.tm().getMonitoringLogs(subTaskId).stream()
-                    .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
-                    .count();
-            harness.stopCleanly(subTaskId);
-            harness.runtime().resubmitExistingTask(subTaskId);
-
+            // 停止任务不重置直接执行首次重启：以纯业务端到端契约锁 ENG-DEF-64（不绑定内部 mergeTableNode 字段实现）
             String finalSubTaskId = subTaskId;
-            ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300), () -> {
-                String st = harness.runtime().getTaskStatus(finalSubTaskId);
-                if (TaskDto.STATUS_ERROR.equals(st) || "runError".equals(st)) {
-                    return true;
-                }
-                if (TaskDto.STATUS_RUNNING.equals(st)) {
-                    long cdcStartLogsNow = harness.tm().getMonitoringLogs(finalSubTaskId).stream()
-                            .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
-                            .count();
-                    return cdcStartLogsNow > cdcStartLogsBeforeRestart;
-                }
-                return false;
-            }, "等待 SUB_TABLE_FIRST_MERGE_MODE 重启进入 error/runError 或真正重启进入 CDC");
-
-            String restartStatus = harness.runtime().getTaskStatus(subTaskId);
-            if (!TaskDto.STATUS_RUNNING.equals(restartStatus)) {
+            String firstRestartStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
+            if (!TaskDto.STATUS_RUNNING.equals(firstRestartStatus)) {
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
                         () -> harness.tm().getMonitoringLogs(finalSubTaskId).stream().anyMatch(log -> {
                             String s = String.valueOf(log);
@@ -457,34 +483,74 @@ class FanoutAndSnapshotOrderPostgresIT {
                                     || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
                                     || s.contains("initSnapshotOrder");
                         }),
-                        "无重置重启失败时 MonitoringLogs 应记录 21009/21001/initSnapshotOrder 异常，status=" + restartStatus);
+                        "无重置重启失败时 MonitoringLogs 应记录 21009/21001/initSnapshotOrder 异常，status=" + firstRestartStatus);
             }
 
+            // 若首次无重置重启成功进入 running（修复 DEF-64 后），继续验证二次无重置重启仍成功且顺序不被二次 reverse 反转
+            String secondRestartStatus = firstRestartStatus;
+            boolean secondRestartKeepsSubTableFirst = false;
+            if (TaskDto.STATUS_RUNNING.equals(firstRestartStatus)) {
+                secondRestartStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
+                if (TaskDto.STATUS_RUNNING.equals(secondRestartStatus)) {
+                    SnapshotOrderController secondCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
+                    if (secondCtrl != null && !secondCtrl.getSnapshotOrderList().isEmpty()) {
+                        secondRestartKeepsSubTableFirst = secondCtrl.getSnapshotOrderList().get(0).getNodeControllers()
+                                .stream()
+                                .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
+                    }
+                }
+            }
+
+            String observedSecondStatus = secondRestartStatus;
+            boolean observedSubFirstOrder = secondRestartKeepsSubTableFirst;
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#127/ENG-DEF-64",
-                    "SnapshotOrderController#create:61-63 丢弃 setMergeTableNode 导致 SUB_TABLE_FIRST_MERGE_MODE 首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，无重置重启必报 21009/21001",
+                    "SnapshotOrderController#create:61-63 丢弃 mergeTableNode 致 SUB_TABLE_FIRST_MERGE_MODE 首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，无重置重启报 21009/21001 且恢复后存在二次反转风险",
                     "ENG-DEF-64 SUB_TABLE_FIRST",
-                    () -> {
-                        assertNotNull(firstMergeNode, "ENG-DEF-64 SUB_TABLE_FIRST: SnapshotOrderController#create 必须保留 mergeTableNode 引用");
-                        assertEquals(TaskDto.STATUS_RUNNING, restartStatus,
-                                "ENG-DEF-64 SUB_TABLE_FIRST: SUB_TABLE_FIRST_MERGE_MODE 无重置重启应保持 running，实际=" + restartStatus);
-                    });
+                    () -> assertAll(
+                            () -> assertEquals(TaskDto.STATUS_RUNNING, firstRestartStatus,
+                                    "ENG-DEF-64 SUB_TABLE_FIRST: 首次无重置重启必须成功进入 running，实际=" + firstRestartStatus),
+                            () -> assertEquals(TaskDto.STATUS_RUNNING, observedSecondStatus,
+                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启必须仍成功进入 running，实际=" + observedSecondStatus),
+                            () -> assertTrue(observedSubFirstOrder,
+                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生顺序反转")
+                    ));
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);
             try {
                 harness.stopIfRunning(subTaskId);
             } finally {
-                cleanupPgOnly(subFirstPair, mainTable, subTable, tgtTable);
+                cleanupPgToMongoOnly(subTaskId, subFirstPair, tgtColl, mainTable, subTable);
             }
         }
     }
 
-    private static void seedTwoLevelMergeTables(
-            EngineFeatureHarness.DbPair pair, String mainTable, String subTable, String tgtTable) throws Exception {
+    private String restartSubFirstAndAwaitOutcome(String taskId) {
+        long cdcStartLogsBeforeRestart = harness.tm().getMonitoringLogs(taskId).stream()
+                .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                .count();
+        harness.stopCleanly(taskId);
+        harness.runtime().resubmitExistingTask(taskId);
+        ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300), () -> {
+            String st = harness.runtime().getTaskStatus(taskId);
+            if (TaskDto.STATUS_ERROR.equals(st) || "runError".equals(st)) {
+                return true;
+            }
+            if (TaskDto.STATUS_RUNNING.equals(st)) {
+                long cdcStartLogsNow = harness.tm().getMonitoringLogs(taskId).stream()
+                        .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                        .count();
+                return cdcStartLogsNow > cdcStartLogsBeforeRestart;
+            }
+            return false;
+        }, "等待 SUB_TABLE_FIRST_MERGE_MODE 无重置重启进入 error/runError 或真正进入 CDC");
+        return harness.runtime().getTaskStatus(taskId);
+    }
+
+    private static void seedTwoLevelMergeSourceTables(
+            EngineFeatureHarness.DbPair pair, String mainTable, String subTable) throws Exception {
         pair.sourceJdbc().execute("CREATE TABLE \"" + mainTable + "\" (id INT PRIMARY KEY, main_name VARCHAR(64))");
         pair.sourceJdbc().execute("CREATE TABLE \"" + subTable + "\" (id INT PRIMARY KEY, sub_val VARCHAR(64))");
-        pair.targetJdbc().execute("CREATE TABLE \"" + tgtTable + "\" ("
-                + "id INT PRIMARY KEY, main_name VARCHAR(64) NULL, sub_val VARCHAR(64) NULL)");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + mainTable + "\" (id, main_name) VALUES (?, ?)", 1, "order_1");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + mainTable + "\" (id, main_name) VALUES (?, ?)", 2, "order_2");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + subTable + "\" (id, sub_val) VALUES (?, ?)", 1, "sub_item_1");
@@ -504,7 +570,7 @@ class FanoutAndSnapshotOrderPostgresIT {
         subProp.setTableName(subTable);
         subProp.setConnectionId(pair.sourceSpec().id);
         subProp.setParentId(mainNodeId);
-        subProp.setMergeType(MergeTableProperties.MergeType.updateOrInsert);
+        subProp.setMergeType(MergeTableProperties.MergeType.updateWrite);
         subProp.setJoinKeys(List.of(Map.of("source", "id", "target", "id")));
 
         MergeTableProperties mainProp = new MergeTableProperties();
@@ -596,22 +662,47 @@ class FanoutAndSnapshotOrderPostgresIT {
         return pair;
     }
 
+    private static EngineFeatureHarness.DbPair newPgToMongoPair(String prefix) {
+        EngineFeatureHarness.DbPair pair = harness.postgresToMongo(prefix);
+        pair.sourceSpec().config.put("logPluginName", "pgoutput");
+        pair.sourceSpec().config.put("fileLog", false);
+        return pair;
+    }
+
+    private static void stopAndCleanupPgToMongo(
+            String taskId, EngineFeatureHarness.DbPair pair, String targetCollection, String... sourceTables) {
+        try {
+            harness.stopCleanly(taskId);
+        } finally {
+            cleanupPgToMongoOnly(taskId, pair, targetCollection, sourceTables);
+        }
+    }
+
+    private static void cleanupPgToMongoOnly(
+            String taskId, EngineFeatureHarness.DbPair pair, String targetCollection, String... sourceTables) {
+        for (String t : sourceTables) {
+            pair.sourceJdbc().dropTableIfExists(t);
+        }
+        if (pair.targetMongo() != null && targetCollection != null) {
+            pair.targetMongo().dropCollection(targetCollection);
+        }
+        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
+    }
+
     private static void stopAndCleanupPg(String taskId, EngineFeatureHarness.DbPair pair, String... tables) {
         try {
             harness.stopCleanly(taskId);
         } finally {
-            cleanupPgOnly(pair, tables);
+            cleanupPgOnly(taskId, pair, tables);
         }
     }
 
-    private static void cleanupPgOnly(EngineFeatureHarness.DbPair pair, String... tables) {
+    private static void cleanupPgOnly(String taskId, EngineFeatureHarness.DbPair pair, String... tables) {
         for (String t : tables) {
             pair.sourceJdbc().dropTableIfExists(t);
             pair.targetJdbc().dropTableIfExists(t);
         }
-        pair.sourceJdbc().executeQuietly(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                        + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
     }
 
     private static List<Field> threeColPgFields() {

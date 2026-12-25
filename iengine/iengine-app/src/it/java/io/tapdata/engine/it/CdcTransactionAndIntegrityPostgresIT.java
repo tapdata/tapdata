@@ -12,10 +12,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -159,8 +161,11 @@ class CdcTransactionAndIntegrityPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-03.4-03 PG 单事务跨多表（INSERT/UPDATE/DELETE）原子可见性隔离")
+    @DisplayName("ENG-03.4-03 PG 单事务跨三表（I/U/D）提交前零脏读隔离与提交后单只读快照一致收敛")
     void eng03_4_03_singleTxMultiTableAtomicVisibilityIsolation() throws Exception {
+        // 契约边界说明：Tapdata 目标端按表批写入（非跨表分布式 2PC）；本用例严格验证两项边界：
+        // 1) 源端单事务提交前，三表（A 插入 / B 更新 / C 删除）在目标均严格零可见（零脏读）；
+        // 2) 源端 commit() 收敛后，在目标端单条 REPEATABLE READ 只读快照事务内三表状态完整一致生效。
         EngineFeatureHarness.DbPair pair = newPgPair("tx03_atomic");
         String tblA = pair.table() + "_a";
         String tblB = pair.table() + "_b";
@@ -216,6 +221,28 @@ class CdcTransactionAndIntegrityPostgresIT {
                     return false;
                 }
             }, "commit() 后目标 C 表 DELETE 应生效");
+
+            // 在单一 REPEATABLE READ 只读快照中同时核查 A/B/C 三表收敛终态
+            try (Connection roConn = pair.targetJdbc().openConnection()) {
+                roConn.setAutoCommit(false);
+                roConn.setReadOnly(true);
+                roConn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                try (Statement st = roConn.createStatement()) {
+                    try (ResultSet rsA = st.executeQuery("SELECT name FROM \"" + tblA + "\" WHERE id = 10")) {
+                        assertTrue(rsA.next(), "单只读快照中 A 表应可见 id=10");
+                        assertEquals("a_inserted", rsA.getString(1));
+                    }
+                    try (ResultSet rsB = st.executeQuery("SELECT name FROM \"" + tblB + "\" WHERE id = 1")) {
+                        assertTrue(rsB.next(), "单只读快照中 B 表应可见 id=1");
+                        assertEquals("b_updated", rsB.getString(1));
+                    }
+                    try (ResultSet rsC = st.executeQuery("SELECT COUNT(*) FROM \"" + tblC + "\" WHERE id = 1")) {
+                        assertTrue(rsC.next());
+                        assertEquals(0L, rsC.getLong(1), "单只读快照中 C 表 id=1 必须已删除");
+                    }
+                }
+                roConn.commit();
+            }
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, tblA, tblB, tblC, tblBarrier);
@@ -270,6 +297,7 @@ class CdcTransactionAndIntegrityPostgresIT {
         createSimpleTable(pair.sourceJdbc(), uncommittedTable);
         createSimpleTable(pair.sourceJdbc(), healthyTable);
 
+        String sourceNodeId = "pg-src-" + healthyTable;
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
                 harness.newObjectIdHex(), "it-eng034-05-long-uncommitted",
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(uncommittedTable, healthyTable));
@@ -278,9 +306,17 @@ class CdcTransactionAndIntegrityPostgresIT {
                 List.of(
                         TaskFixture.TableModelSpec.table(uncommittedTable, simplePgFields()),
                         TaskFixture.TableModelSpec.table(healthyTable, simplePgFields())),
-                "pg-src-" + healthyTable);
+                sourceNodeId);
         try {
-            String prevOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+            // 先写第 0 轮基线提交取得可解码的真实 PG WAL LSN_0 (> 0)
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + healthyTable + "\" (id, name) VALUES (?, ?)", 0, "baseline_0");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), healthyTable, "id", 0,
+                    Map.of("name", "baseline_0"), Duration.ofSeconds(60));
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
+                Long lsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                return lsn != null && lsn > 0L;
+            }, "基线提交后应持久化可解码的 PG WAL LSN");
+            long prevLsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
 
             // try-with-resources 挂起未提交长事务，退出时自动 close() 回滚
             try (HeldJdbcTransaction held = pair.sourceJdbc().beginTransaction()) {
@@ -292,26 +328,26 @@ class CdcTransactionAndIntegrityPostgresIT {
                     pair.sourceJdbc().executeUpdate("INSERT INTO \"" + healthyTable + "\" (id, name) VALUES (?, ?)", round, "round_" + round);
                     EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), healthyTable, "id", round,
                             Map.of("name", "round_" + round), Duration.ofSeconds(60));
-                    String expectedPrev = prevOffset;
+                    long baselineLsn = prevLsn;
                     ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
-                        String cur = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                        return cur != null && !Objects.equals(expectedPrev, cur);
-                    }, "第 " + round + " 轮健康提交后 streamOffset 必须单调前移");
-                    prevOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                        Long cur = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                        return cur != null && Long.compareUnsigned(cur, baselineLsn) > 0;
+                    }, "第 " + round + " 轮健康提交后解码 PG WAL LSN 必须严格单调递增，prevLsn=" + baselineLsn);
+                    prevLsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
                 }
             } // close() 自动回滚未提交长事务
 
-            String offsetAfterClose = prevOffset;
+            long lsnAfterClose = prevLsn;
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + healthyTable + "\" (id, name) VALUES (?, ?)", 4, "post_close_sentinel");
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), healthyTable, "id", 4,
                     Map.of("name", "post_close_sentinel"), Duration.ofSeconds(60));
             ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
-                String cur = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return cur != null && !Objects.equals(offsetAfterClose, cur);
-            }, "长事务自动回滚后位点应继续前移不回退");
+                Long cur = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                return cur != null && Long.compareUnsigned(cur, lsnAfterClose) > 0;
+            }, "长事务自动回滚后解码 PG WAL LSN 应继续严格递增不回退，prevLsn=" + lsnAfterClose);
 
             assertEquals(0L, pair.targetJdbc().count(uncommittedTable), "close() 自动回滚后未提交表必须严格 0 泄漏");
-            assertEquals(4L, pair.targetJdbc().count(healthyTable));
+            assertEquals(5L, pair.targetJdbc().count(healthyTable));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, uncommittedTable, healthyTable);
@@ -406,8 +442,9 @@ class CdcTransactionAndIntegrityPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-03.4-08 HeldJdbcTransaction 事务状态机与 Savepoint 误用快速失败守卫")
+    @DisplayName("ENG-03.4-08 [底座契约守卫] HeldJdbcTransaction 事务状态机与 Savepoint 误用快速失败守卫（非 Engine CDC 行为）")
     void eng03_4_08_heldJdbcTransactionStateMachineAndSavepointGuard() throws Exception {
+        // 明确职责边界：本用例为 tapdata-baseit 测试底座 HeldJdbcTransaction 自身状态机与防误用契约守卫，不计作 Engine CDC 行为覆盖
         EngineFeatureHarness.DbPair pair = newPgPair("tx08_guard");
         String table = pair.table();
         createSimpleTable(pair.sourceJdbc(), table);
@@ -464,9 +501,7 @@ class CdcTransactionAndIntegrityPostgresIT {
                 pair.sourceJdbc().dropTableIfExists(t);
                 pair.targetJdbc().dropTableIfExists(t);
             }
-            pair.sourceJdbc().executeQuietly(
-                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                            + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+            EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
         }
     }
 

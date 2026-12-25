@@ -1,7 +1,5 @@
 package io.tapdata.engine.it;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.constant.JSONUtil;
 import com.tapdata.entity.dataflow.SyncProgress;
 import com.tapdata.entity.task.context.DataProcessorContext;
@@ -41,7 +39,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -57,7 +54,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -76,7 +72,6 @@ import static org.mockito.Mockito.when;
 @DisplayName("ENG-03.2 停机续跑、长空闲重启、v3.3 P0 saveToSnapshot 回归与共享挖掘位点转换（MongoDB 真库端到端）")
 class CdcOffsetAndSnapshotMongoIT {
 
-    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
     private static EngineFeatureHarness harness;
 
     @BeforeAll
@@ -159,12 +154,19 @@ class CdcOffsetAndSnapshotMongoIT {
         String taskId = harness.prepareAndStartCdc(pair, task, mongoSimpleFields());
         try {
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
-            String offsetBeforeIdle = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+            // 先写入 1 条基线增量事件以获取解码后的 Change Stream resumeToken 基线位置
+            pair.sourceMongo().collection(coll).insertOne(new Document("_id", "idle-base").append("name", "before_idle"));
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 2L, Duration.ofSeconds(45));
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId) != null,
+                    "空闲窗口前应采集到可解码的 MongoDB Change Stream resumeToken 位点");
+            EngineFeatureHarness.MongoStreamPosition posBeforeIdle =
+                    EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
 
-            // 经历多周期零写入空闲窗口（>= 3s）
-            long idleUntilNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
-            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(250),
-                    () -> System.nanoTime() >= idleUntilNanos, "等待 CDC 空闲窗口结束");
+            // 经历覆过真实 10 秒定期 saveToSnapshot 快照周期的零写入空闲窗口（>= 12s）
+            long idleUntilNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(12L);
+            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(250),
+                    () -> System.nanoTime() >= idleUntilNanos, "等待跨越完整 10 秒快照周期的 CDC 空闲窗口结束");
             assertEquals(TaskDto.STATUS_RUNNING, harness.runtime().getTaskStatus(taskId));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
 
@@ -178,9 +180,10 @@ class CdcOffsetAndSnapshotMongoIT {
                     "长空闲停机重启后新写入应即时送达目标且不报无效 offset");
 
             ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
-                String offsetAfterRestart = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return offsetAfterRestart != null && !Objects.equals(offsetBeforeIdle, offsetAfterRestart);
-            }, "重启消费新变更后 streamOffset 应继续前移");
+                EngineFeatureHarness.MongoStreamPosition posAfter =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                return posAfter != null && posAfter.compareTo(posBeforeIdle) > 0;
+            }, "重启消费新变更后解码的 MongoDB resumeToken 位点应严格单调前移，before=" + posBeforeIdle);
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             harness.stopCleanly(taskId);
@@ -212,43 +215,48 @@ class CdcOffsetAndSnapshotMongoIT {
                     () -> hasFlushedSeq(pair.source().flushedOffsets(), 2L),
                     "正常对照组源 flushOffset 应确认 seq=2");
 
-            // 注入单源 flushOffset 持久化故障，投递 seq=3
+            // 注入单源 flushOffset 持久化故障，投递 seq=3，并等待真实进入至少 1 次失败的 flushOffset 保存周期（覆盖生产 10s 定时保存）
+            int attemptsBeforeFault = pair.source().flushOffsetAttempts();
             pair.source().setFlushOffsetError(new RuntimeException("it-single-flush-offset-failure"));
             pair.source().emitInsert(table, intRow(3, "under_flush_err"));
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), table, 3L, Duration.ofSeconds(45));
 
-            // 经历多个 checkpoint 窗口，TM 仍停留在旧值 seq=2，且源未确认 seq=3
-            long observeUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
-            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(250),
-                    () -> System.nanoTime() >= observeUntil, "观测 flushOffset 失败窗口");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250),
+                    () -> pair.source().flushOffsetAttempts() > attemptsBeforeFault,
+                    "单源故障期内必须真实触发至少 1 次失败的 flushOffset 周期（attemptsBefore=" + attemptsBeforeFault + "）");
             assertEquals(2L, currentTmDecodedSeq(taskId), "单源 flushOffset 失败应跳过 TM 持久化，TM 位点须停留在旧值 seq=2");
             assertFalse(hasFlushedSeq(pair.source().flushedOffsets(), 3L), "源端不应确认失败的 seq=3");
 
-            // 带故障停机使 doClose() 同样跳过持久化，再清除故障重启验证从旧位点 seq=2 重放 seq=3 并最终一致
+            // 带故障停机使 doClose() 同样跳过持久化；重启前从目标清除 id=3 以严格区分“重启后真重放”与“重启前已落库”
             harness.stopCleanly(taskId);
             assertEquals(2L, currentTmDecodedSeq(taskId), "停机后 TM 快照仍应停留在旧值 seq=2");
+            pair.targetMongo().collection(table).deleteOne(new Document("id", 3));
+            assertNull(pair.targetMongo().findFirstByField(table, "id", 3), "重启前已清理目标 id=3，准备验证真重放");
 
             pair.source().setFlushOffsetError(null);
             harness.runtime().resubmitExistingTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
             awaitTmDecodedSeq(taskId, 3L, Duration.ofSeconds(45));
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200),
-                    () -> hasFlushedSeq(pair.source().flushedOffsets(), 3L),
-                    "恢复后重启应重放 seq=3 并完成源确认与 TM 持久化");
-            assertEquals(3L, pair.targetMongo().count(table), "重放 seq=3 去重后目标终态应保持 3 文档一致");
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> pair.targetMongo().findFirstByField(table, "id", 3) != null
+                            && hasFlushedSeq(pair.source().flushedOffsets(), 3L),
+                    "恢复后重启必须从旧位点 seq=2 真正重放 seq=3 写回目标并完成源确认与 TM 持久化");
+            assertEquals(3L, pair.targetMongo().count(table), "真重放 seq=3 后目标终态应恢复为 3 文档一致");
             assertEquals("under_flush_err", pair.targetMongo().findFirstByField(table, "id", 3).getString("name"));
         } finally {
             pair.source().setFlushOffsetError(null);
             harness.stopCleanly(taskId);
         }
 
-        // 2. 直接验证 saveToSnapshot() 返回值契约：单源 flushOffset 抛异常跳过 insertOne 却错误返回 true（Strict XFAIL 锁 ENG-DEF-63）
+        // 2. 直接验证 saveToSnapshot() 返回值契约：单源 flushOffset 抛异常时不得返回 true（不耦合内部持久化次数，锁 ENG-DEF-63）
         ClientMongoOperator mockOperator = mock(ClientMongoOperator.class);
         ObsLogger mockLogger = mock(ObsLogger.class);
         HazelcastTargetPdkDataNode targetNode = buildTargetNodeForSnapshotTest(mockOperator, mockLogger);
 
+        AtomicInteger singleFlushAttempts = new AtomicInteger(0);
         ConnectorNode failingSrc = mockSourceConnectorNode(offset -> {
+            singleFlushAttempts.incrementAndGet();
             throw new RuntimeException("it-single-flush-boom");
         });
         Map<String, ConnectorNode> srcMap = new ConcurrentHashMap<>();
@@ -257,7 +265,7 @@ class CdcOffsetAndSnapshotMongoIT {
         putProgress(targetNode, "src-1,tgt-1", 3L);
 
         boolean saved = targetNode.saveToSnapshot();
-        verify(mockOperator, never()).insertOne(any(), anyString());
+        assertEquals(1, singleFlushAttempts.get(), "必须真实调用到失败的 flushOffset");
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#123/ENG-DEF-63",
@@ -309,27 +317,40 @@ class CdcOffsetAndSnapshotMongoIT {
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableB, 1L, Duration.ofSeconds(45));
             awaitPairTmDecodedSeq(taskId, srcBNodeId, tgtNodeId, 1L, Duration.ofSeconds(30));
 
-            // 故障注入：仅源 B flushOffset 失败，源 A 保持健康；错峰投递 a2、b2 使两源各自进入 syncProgressMap
+            // 故障注入：仅源 B flushOffset 失败，源 A 保持健康；投递 a2、b2 并等待真实触达源 B 失败的 flushOffset 周期
+            int srcBAttemptsBefore = srcB.flushOffsetAttempts();
             srcB.setFlushOffsetError(new RuntimeException("it-src-b-flush-boom"));
             pairA.source().emitInsert(tableA, intRow(2, "a2"));
-            EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableA, 2L, Duration.ofSeconds(45));
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200),
-                    () -> hasFlushedSeq(pairA.source().flushedOffsets(), 2L),
-                    "源 A flushOffset 应已成功推进确认至 seq=2");
-
             srcB.emitInsert(tableB, intRow(2, "b2"));
+            EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableA, 2L, Duration.ofSeconds(45));
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableB, 2L, Duration.ofSeconds(45));
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250),
+                    () -> hasFlushedSeq(pairA.source().flushedOffsets(), 2L)
+                            && srcB.flushOffsetAttempts() > srcBAttemptsBefore,
+                    "故障批次应同时观测到源 A flushOffset 成功确认 seq=2 且源 B 真实触发失败的 flushOffset 尝试");
             assertFalse(hasFlushedSeq(srcB.flushedOffsets(), 2L), "源 B flushOffset 失败不应确认 seq=2");
             assertEquals(1L, currentPairTmDecodedSeq(taskId, srcBNodeId, tgtNodeId),
                     "源 B flushOffset 失败时 TM 中源 B 位点不得超前于旧值 seq=1");
+            // 同批次中因整体跳过 TM 持久化，校验源 A 的 TM 位点亦被连带停留在旧值 seq=1（形成源 A 已确认 seq=2 vs TM 仍为 seq=1 的分叉实证）
+            assertEquals(1L, currentPairTmDecodedSeq(taskId, srcANodeId, tgtNodeId),
+                    "双源同批次中源 B flushOffset 失败连带跳过 TM 持久化，源 A 的 TM 位点应停留在旧值 seq=1");
 
-            // 停机后清除源 B 故障并重启，核对两源各自从持久化位点恢复且零丢数
+            // 停机后、清除源 B 故障重启前删除目标 a2/b2，严格证实重启后两源均从各自 TM 旧位点(seq=1)真实重放而非残留旧数据
             harness.stopCleanly(taskId);
+            pairA.targetMongo().collection(tableA).deleteOne(new Document("id", 2));
+            pairA.targetMongo().collection(tableB).deleteOne(new Document("id", 2));
+            assertNull(pairA.targetMongo().findFirstByField(tableA, "id", 2), "重启前已清理目标 tableA id=2");
+            assertNull(pairA.targetMongo().findFirstByField(tableB, "id", 2), "重启前已清理目标 tableB id=2");
+
             srcB.setFlushOffsetError(null);
             harness.runtime().resubmitExistingTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
-            // 重启后发 seq=3 错峰验证两源位点均恢复持续推进，且停机前 a2/b2 均完整无丢数
+            // 验证重启后两源先真重放补齐 a2/b2，再发 seq=3 验证两源位点均恢复持续推进至 seq=3
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
+                    () -> pairA.targetMongo().findFirstByField(tableA, "id", 2) != null
+                            && pairA.targetMongo().findFirstByField(tableB, "id", 2) != null,
+                    "重启后两源必须从旧 TM 位点真重放写回已删除的 a2 与 b2");
             pairA.source().emitInsert(tableA, intRow(3, "a3"));
             EngineFeatureHarness.awaitMongoCount(pairA.targetMongo(), tableA, 3L, Duration.ofSeconds(45));
             awaitPairTmDecodedSeq(taskId, srcANodeId, tgtNodeId, 3L, Duration.ofSeconds(45));
@@ -795,15 +816,7 @@ class CdcOffsetAndSnapshotMongoIT {
     }
 
     private static Long currentTmDecodedSeq(String taskId) {
-        String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-        if (encoded == null) {
-            return null;
-        }
-        Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(encoded);
-        if (decoded instanceof Map<?, ?> m && m.get("seq") instanceof Number n) {
-            return n.longValue();
-        }
-        return null;
+        return EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId);
     }
 
     private static void awaitPairTmDecodedSeq(
@@ -815,29 +828,7 @@ class CdcOffsetAndSnapshotMongoIT {
     }
 
     private static Long currentPairTmDecodedSeq(String taskId, String srcNodeId, String tgtNodeId) {
-        Map<String, Object> task = harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskId);
-        if (task == null || !(task.get("syncProgress") instanceof Map<?, ?> progressMap)) {
-            return null;
-        }
-        for (Map.Entry<?, ?> entry : progressMap.entrySet()) {
-            String key = String.valueOf(entry.getKey());
-            if (!key.contains(srcNodeId) || !key.contains(tgtNodeId) || entry.getValue() == null) {
-                continue;
-            }
-            try {
-                JsonNode node = JSON_MAPPER.readTree(String.valueOf(entry.getValue()));
-                JsonNode offsetNode = node.get("streamOffset");
-                if (offsetNode != null && !offsetNode.isNull()) {
-                    Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(offsetNode.asText());
-                    if (decoded instanceof Map<?, ?> m && m.get("seq") instanceof Number n) {
-                        return n.longValue();
-                    }
-                }
-            } catch (Exception ignored) {
-                // ignore parse issue
-            }
-        }
-        return null;
+        return EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId, srcNodeId, tgtNodeId);
     }
 
     private static boolean hasFlushedSeq(List<Object> flushedOffsets, long expectedSeq) {

@@ -68,7 +68,15 @@
       "layer": "engine-l1-lite",
       "policy": "pr-required",
       "triggers": [
-        "iengine/**"
+        "iengine/modules/custom-sql-filter-module/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CustomSqlFilter*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -83,7 +91,14 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/modules/custom-sql-filter-module/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CustomSqlFilter*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -98,7 +113,14 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/modules/custom-sql-filter-module/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CustomSqlFilter*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -113,7 +135,16 @@
       "layer": "engine-l1-lite",
       "policy": "pr-required",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/batch/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/dynamic/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/cdcdelay/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/StreamReadModes*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -128,7 +159,17 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/batch/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/dynamic/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/cdcdelay/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/StreamReadModes*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -143,7 +184,16 @@
       "layer": "engine-l1-lite",
       "policy": "pr-required",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlFilterPolicies*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -158,7 +208,16 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DdlFilterPolicies*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -173,7 +232,15 @@
       "layer": "engine-l1-lite",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/throttle/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/schedule/TapdataTaskScheduler.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/BasicCdcAndPkChange*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -188,7 +255,15 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/batch/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/BasicCdcAndPkChange*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -203,7 +278,14 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/BasicCdcAndPkChange*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -218,7 +300,15 @@
       "layer": "engine-l1-lite",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/util/PdkUtil.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CdcOffsetAndSnapshot*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -233,7 +323,16 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/sharecdc/**",
+        "iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/util/PdkUtil.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CdcOffsetAndSnapshot*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -248,7 +347,17 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/sharecdc/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/throttle/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/schedule/TapdataTaskScheduler.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CdcOffsetAndSnapshot*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -263,7 +372,15 @@
       "layer": "engine-l1-lite",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/concurrent/**",
+        "iengine/modules/observable-module/src/main/java/io/tapdata/observable/alert/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CdcTransactionAndIntegrity*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -278,7 +395,14 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CdcTransactionAndIntegrity*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -293,7 +417,16 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/controller/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "iengine/iengine-common/src/main/java/com/tapdata/entity/TapdataEvent.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/FanoutAndSnapshotOrder*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",
@@ -308,7 +441,16 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
-        "iengine/**"
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/controller/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "iengine/iengine-common/src/main/java/com/tapdata/entity/TapdataEvent.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/FanoutAndSnapshotOrder*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
         "oss",

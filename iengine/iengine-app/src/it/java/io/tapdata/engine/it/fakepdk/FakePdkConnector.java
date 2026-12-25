@@ -947,6 +947,10 @@ public class FakePdkConnector implements TapConnector {
     @SuppressWarnings("unchecked")
     private void flushOffset(TapConnectorContext ctx, Object offset) {
         Map<String, Object> state = stateOf(ctx);
+        Object attemptsObj = state.get("flushOffsetAttempts");
+        if (attemptsObj instanceof AtomicInteger ai) {
+            ai.incrementAndGet();
+        }
         maybeThrowOnceRuntime(state, "flushOffsetErrorOnce");
         maybeThrowPersistentRuntime(state, "flushOffsetPersistentError");
         List<Object> flushed = (List<Object>) state.get("flushedOffsets");

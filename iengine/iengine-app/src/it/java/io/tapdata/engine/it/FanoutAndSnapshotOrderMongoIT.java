@@ -17,6 +17,7 @@ import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.engine.it.fakepdk.FakePdkHub;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
+import io.tapdata.entity.schema.value.TapArrayValue;
 import io.tapdata.entity.schema.value.TapMapValue;
 import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.node.hazelcast.HazelcastBaseNode;
@@ -52,12 +53,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -125,7 +126,7 @@ class FanoutAndSnapshotOrderMongoIT {
         clonedAfter.put("branch_only", "b1");
         assertFalse(after.containsKey("branch_only"), "修改克隆体顶层字段不得污染原事件 after");
 
-        // 核验 info 为外层 HashMap 浅拷贝且 transformToTapValueResult 为引用复用边界
+        // 核验 info 外层 Map 独立（不强迫绑定浅拷贝共享引用，以便深拷贝范围扩大的合理修法不会在包装外失败）
         @SuppressWarnings("unchecked")
         Map<String, Object> originInfoMap = (Map<String, Object>) ReflectionTestUtils.getField(origin, "info");
         @SuppressWarnings("unchecked")
@@ -133,18 +134,25 @@ class FanoutAndSnapshotOrderMongoIT {
         assertNotSame(originInfoMap, clonedInfoMap, "info 外层 Map 独立");
         clonedInfoMap.put("k", "v2");
         assertEquals("v1", origin.getInfo("k"));
-        assertSame(sharedNestedList, cloned.getInfo("mutableList"), "info 内层值为浅拷贝引用");
-        assertSame(transformRes, cloned.getTransformToTapValueResult(), "transformToTapValueResult 复用原引用");
 
-        // 采集 toTapValue 后的 TapMapValue 克隆引用（正向隔离期望统一收入 expectKnownDefectAssertion，确保修复 ENG-DEF-65 后干净 XPASS）
+        // 验证 toTapValue 后的 TapMapValue 与 TapArrayValue 原地修改隔离（以内容不被污染为业务契约，收入 XFAIL assertAll）
+        Map<String, Object> origProfileMap = new LinkedHashMap<>();
+        origProfileMap.put("city", "sh");
+        List<Object> origTagsList = new ArrayList<>(List.of("gamma"));
         Map<String, Object> tapValAfter = new LinkedHashMap<>();
         tapValAfter.put("_id", "u2");
-        tapValAfter.put("profile", new TapMapValue(new LinkedHashMap<>(Map.of("city", "sh"))));
+        tapValAfter.put("profile", new TapMapValue(origProfileMap));
+        tapValAfter.put("tags", new TapArrayValue(origTagsList));
         TapdataEvent tapValOrigin = new TapdataEvent();
         tapValOrigin.setTapEvent(TapInsertRecordEvent.create().table("t").after(tapValAfter).referenceTime(System.currentTimeMillis()));
         TapdataEvent tapValCloned = (TapdataEvent) tapValOrigin.clone();
-        Object origProfileVal = tapValAfter.get("profile");
-        Object clonedProfileVal = ((TapInsertRecordEvent) tapValCloned.getTapEvent()).getAfter().get("profile");
+        Map<String, Object> tapValClonedAfter = ((TapInsertRecordEvent) tapValCloned.getTapEvent()).getAfter();
+        TapMapValue clonedMapVal = (TapMapValue) tapValClonedAfter.get("profile");
+        TapArrayValue clonedArrVal = (TapArrayValue) tapValClonedAfter.get("tags");
+        clonedMapVal.getValue().put("city", "bj_mutated");
+        clonedArrVal.getValue().add("mutated");
+        Object origCityAfterCloneMutate = origProfileMap.get("city");
+        List<Object> origTagsAfterCloneMutate = new ArrayList<>(origTagsList);
 
         // 2. 端到端真 MongoDB 单源（含嵌套文档与数组字段）扇出至 3 个下游目标分支（同目标库 3 独立集合，兼容本地 rs0 与 DBForge）
         EngineFeatureHarness.DbPair basePair = harness.mongoToMongoWithGate("fan01_m1");
@@ -190,10 +198,12 @@ class FanoutAndSnapshotOrderMongoIT {
             EngineFeatureHarness.awaitMongoCount(basePair.targetMongo(), tgtColl2, 2L, Duration.ofSeconds(45));
             EngineFeatureHarness.awaitMongoCount(basePair.targetMongo(), tgtColl3, 2L, Duration.ofSeconds(45));
 
-            // 分支 1：原地增删顶层字段 + 改写嵌套 profile.city
+            // 分支 1：原地增删顶层字段 + 改写嵌套 profile.city 与嵌套数组 tags.push('mutated')
             Document b1 = basePair.targetMongo().findFirstByField(tgtColl1, "_id", "doc-2");
             assertEquals("b1_added", b1.getString("branch1_flag"));
             assertEquals("bj_mutated", ((Document) b1.get("profile")).getString("city"));
+            assertTrue(b1.getList("tags", String.class).contains("mutated"),
+                    "分支 1 原地修改 tags.push('mutated') 应落库分支 1，实际=" + b1.get("tags"));
             assertNull(b1.get("drop_me"), "分支 1 删除 drop_me 应生效");
             assertNull(b1.get("branch2_flag"), "分支 2 字段不得污染分支 1");
 
@@ -204,23 +214,28 @@ class FanoutAndSnapshotOrderMongoIT {
             assertNull(b2.get("branch1_flag"));
 
             Document b3 = basePair.targetMongo().findFirstByField(tgtColl3, "_id", "doc-2");
-            assertEquals(List.of("gamma"), b3.getList("tags", String.class));
             assertEquals("orig_2", b3.getString("drop_me"), "分支 1 顶层 delete drop_me 不得污染分支 3");
             assertNull(b3.get("branch1_flag"));
             assertNull(b3.get("branch2_flag"));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
 
-            // 嵌套 TapMapValue 跨分支隔离正向期望（锁定 ENG-DEF-65；两项断言共用前缀，任一未修即精确锁定，全修后干净触发 XPASS）
+            // 嵌套 TapMapValue + TapArrayValue 跨分支业务内容隔离正向期望（锁定 ENG-DEF-65；assertAll 互不遮蔽，全部修复后干净 XPASS）
             String b3City = ((Document) b3.get("profile")).getString("city");
+            List<String> b3Tags = b3.getList("tags", String.class);
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#127/ENG-DEF-65",
-                    "TapdataEvent#clone -> TapUtilsImpl#clone:46-75 对经 toTapValue 包装的 TapMapValue/TapArrayValue 落入 else 返回原引用，1→N 扇出任一分支 JS 原地改写嵌套文档直接污染直通分支真实数据",
+                    "TapdataEvent#clone -> TapUtilsImpl#clone:46-75 对经 toTapValue 包装的 TapMapValue/TapArrayValue 落入 else 返回原引用，1→N 扇出任一分支 JS 原地改写嵌套对象或数组直接污染直通分支真实数据",
                     "ENG-DEF-65 嵌套克隆隔离",
-                    () -> {
-                        assertEquals("sh", b3City, "ENG-DEF-65 嵌套克隆隔离：分支 3 嵌套文档必须与源端完全一致");
-                        assertNotSame(origProfileVal, clonedProfileVal,
-                                "ENG-DEF-65 嵌套克隆隔离：TapdataEvent#clone 必须深拷贝 TapMapValue，不得返回同一引用");
-                    });
+                    () -> assertAll(
+                            () -> assertEquals("sh", b3City,
+                                    "ENG-DEF-65 嵌套克隆隔离[E2E-TapMapValue]: 直通分支 3 嵌套文档 profile.city 必须仍为 sh"),
+                            () -> assertEquals(List.of("gamma"), b3Tags,
+                                    "ENG-DEF-65 嵌套克隆隔离[E2E-TapArrayValue]: 直通分支 3 嵌套数组 tags 不得混入分支 1 的 mutated"),
+                            () -> assertEquals("sh", origCityAfterCloneMutate,
+                                    "ENG-DEF-65 嵌套克隆隔离[Clone-TapMapValue]: 修改克隆体 TapMapValue 内部 Map 不得污染原对象"),
+                            () -> assertEquals(List.of("gamma"), origTagsAfterCloneMutate,
+                                    "ENG-DEF-65 嵌套克隆隔离[Clone-TapArrayValue]: 修改克隆体 TapArrayValue 内部 List 不得污染原对象")
+                    ));
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -532,7 +547,10 @@ class FanoutAndSnapshotOrderMongoIT {
         StandardJsProcessorNode js1 = new StandardJsProcessorNode();
         js1.setId("js-branch-1");
         js1.setName("js-branch-1");
-        js1.setScript("function process(record) { record.branch1_flag = 'b1_added'; if (record.profile) { record.profile.city = 'bj_mutated'; } delete record.drop_me; return record; }");
+        js1.setScript("function process(record) { record.branch1_flag = 'b1_added'; "
+                + "if (record.profile) { record.profile.city = 'bj_mutated'; } "
+                + "if (record.tags && record.tags.push) { record.tags.push('mutated'); } "
+                + "delete record.drop_me; return record; }");
 
         StandardJsProcessorNode js2 = new StandardJsProcessorNode();
         js2.setId("js-branch-2");

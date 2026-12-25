@@ -18,6 +18,7 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 import org.bson.types.Decimal128;
 import org.bson.types.ObjectId;
@@ -95,8 +96,29 @@ class StreamReadModesAndCdcDelayMongoIT {
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
             String taskId = harness.prepareAndStartCdc(pair, task, mongoComplexFields());
             try {
+                // 并发转换运行时哨兵：验证 HazelcastSourcePdkBaseNode#initToTapValueConcurrent:429 真实拉起并发消费线程
+                String expectedNodeMarker = "[" + TaskDtoBuilder.SOURCE_NODE_ID + "]";
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                        () -> Thread.getAllStackTraces().keySet().stream()
+                                .anyMatch(t -> t.isAlive()
+                                        && t.getName().contains("ToTapValue-Runner-")
+                                        && t.getName().contains(expectedNodeMarker)),
+                        "MongoDB 开启 SOURCE_TO_TAP_VALUE_CONCURRENT=true 后必须真实运行 ToTapValue-Runner 并发转换线程");
+
                 EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
-                int beforeProgress = harness.tm().getSyncProgressHistory(taskId).size();
+
+                // 先发一条基线增量更新取得可解码的 Change Stream resumeToken 基线位置
+                pair.sourceMongo().collection(coll).updateOne(
+                        new Document("_id", initOid),
+                        new Document("$set", new Document("nested.level", 5)));
+                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200), () -> {
+                    Document d = pair.targetMongo().findFirstByField(coll, "_id", initOid);
+                    return d != null && d.get("nested", Document.class) != null
+                            && Integer.valueOf(5).equals(d.get("nested", Document.class).getInteger("level"))
+                            && EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId) != null;
+                }, "基线增量更新后应采集到可解码的 MongoDB resumeToken 基线位点");
+                EngineFeatureHarness.MongoStreamPosition posBefore =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
 
                 ObjectId oid2 = new ObjectId();
                 ObjectId oid3 = new ObjectId();
@@ -138,9 +160,11 @@ class StreamReadModesAndCdcDelayMongoIT {
                 assertEquals(2, tgt2.get("nested", Document.class).getInteger("level"));
                 assertNull(pair.targetMongo().findFirstByField(coll, "_id", oid3));
 
-                ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200),
-                        () -> harness.tm().getSyncProgressHistory(taskId).size() > beforeProgress,
-                        "syncProgress.streamOffset 应持续前移");
+                ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                    EngineFeatureHarness.MongoStreamPosition posAfter =
+                            EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                    return posAfter != null && posAfter.compareTo(posBefore) > 0;
+                }, "解码后的 MongoDB resumeToken 必须严格单调前移，before=" + posBefore);
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
             } finally {
                 harness.stopCleanly(taskId);
@@ -178,22 +202,31 @@ class StreamReadModesAndCdcDelayMongoIT {
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
             String taskId = harness.prepareAndStartCdc(pair, task, mongoSimpleFields());
             try {
-                int beforeProgress = harness.tm().getSyncProgressHistory(taskId).size();
+                // 仅向源库 _tapdata_heartbeat_table 写入新心跳，验证解码后的 Change Stream resumeToken 真实越过心跳写入 ts
+                Document liveHbDoc = new Document("id", hbLiveId).append("ts", new Date());
+                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(liveHbDoc);
+                BsonTimestamp hb1Ts = pair.sourceMongo().latestOplogTimestampForDoc(
+                        ConnHeartbeatUtils.TABLE_NAME, liveHbDoc.get("_id"));
+                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(300), () -> {
+                    EngineFeatureHarness.MongoStreamPosition pos =
+                            EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                    return pos != null && pos.compareToTimestamp(hb1Ts) >= 0;
+                }, "仅写源心跳表时目标端应推进解码 resumeToken 越过心跳 ts=" + hb1Ts);
+                EngineFeatureHarness.MongoStreamPosition posAfterHb1 =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
 
-                // 仅向源库 _tapdata_heartbeat_table 写入更新，不写业务表
-                pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).insertOne(
-                        new Document("id", hbLiveId).append("ts", new Date()));
-                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(300),
-                        () -> harness.tm().getSyncProgressHistory(taskId).size() > beforeProgress,
-                        "仅写源心跳表时目标端 flushSyncProgressMap 应推进 syncProgress 上报");
-
-                // 再等超过 5 秒节流窗口触发一次心跳以验证 SourceCDCDelayAspect 上报
+                // 再等超过 5 秒节流窗口更新心跳，同时验证 SourceCDCDelayAspect 上报与 resumeToken 严格单调前移
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(500), () -> {
                     pair.sourceMongo().collection(ConnHeartbeatUtils.TABLE_NAME).updateOne(
                             new Document("id", hbLiveId),
                             new Document("$set", new Document("ts", new Date())));
                     return !observedDelays.isEmpty();
                 }, "心跳表更新越过 5 秒节流窗口后应上报 SourceCDCDelayAspect");
+                ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
+                    EngineFeatureHarness.MongoStreamPosition posAfterHb2 =
+                            EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                    return posAfterHb2 != null && posAfterHb2.compareTo(posAfterHb1) > 0;
+                }, "续写心跳后解码 resumeToken 必须严格单调递增，before=" + posAfterHb1);
 
                 assertFalse(pair.targetMongo().collectionExists(ConnHeartbeatUtils.TABLE_NAME),
                         "目标 MongoDB 绝不应创建或写入 _tapdata_heartbeat_table 脏集合");

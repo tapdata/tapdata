@@ -199,14 +199,14 @@ class CustomSqlFilterPostgresIT {
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#126/ENG-DEF-57",
                     "NumberUtil:34 compareResult < 1 导致 PG score < 10 放行等值 10 且 10→11/11→10/9→10 跨界 UPDATE 错转 I/D",
-                    "score=10",
+                    "[DEF-57-",
                     () -> assertAll(
-                            () -> assertNull(eq10AfterInsert, "条件 score < 10 严禁在插入时放行等值 score=10，实际=" + eq10AfterInsert),
-                            () -> assertNull(finalRow2, "10→11 跨界 UPDATE 应为 F→F 丢弃，目标不应存在 id=2: " + finalRow2),
-                            () -> assertNull(finalRow3, "11→10 跨界 UPDATE 应为 F→F 丢弃，严禁错转 INSERT 写脏行 score=10: " + finalRow3),
-                            () -> assertNull(finalRow1, "9→10 跨界 UPDATE 应为 T→F 转 DELETE 物理删除，严禁留脏值 score=10: " + finalRow1),
+                            () -> assertNull(eq10AfterInsert, "[DEF-57-INS-EQ10] 条件 score < 10 严禁在插入时放行等值 10，实际=" + eq10AfterInsert),
+                            () -> assertNull(finalRow2, "[DEF-57-UPD-10TO11] 10→11 跨界 UPDATE 应为 F→F 丢弃，目标不应存在 id=2: " + finalRow2),
+                            () -> assertNull(finalRow3, "[DEF-57-UPD-11TO10] 11→10 跨界 UPDATE 应为 F→F 丢弃，严禁错转 INSERT 写脏行: " + finalRow3),
+                            () -> assertNull(finalRow1, "[DEF-57-UPD-9TO10] 9→10 跨界 UPDATE 应为 T→F 转 DELETE 物理删除，严禁留脏值: " + finalRow1),
                             () -> assertTrue(illegalGe10Rows.isEmpty(),
-                                    "目标 PG 严禁残留任何 score >= 10 的行（含 score=10），实际=" + illegalGe10Rows)
+                                    "[DEF-57-RESIDUAL-GE10] 目标 PG 严禁残留任何 score >= 10 的行，实际=" + illegalGe10Rows)
                     ));
         } finally {
             stopAndCleanupPg(taskId, pair, table);
@@ -239,15 +239,13 @@ class CustomSqlFilterPostgresIT {
         try {
             harness.stopCleanly(taskId);
         } finally {
-            cleanupPgTableAndInactiveSlots(pair, table);
+            cleanupPgTableAndInactiveSlots(taskId, pair, table);
         }
     }
 
-    private static void cleanupPgTableAndInactiveSlots(EngineFeatureHarness.DbPair pair, String table) {
+    private static void cleanupPgTableAndInactiveSlots(String taskId, EngineFeatureHarness.DbPair pair, String table) {
         pair.sourceJdbc().dropTableIfExists(table);
         pair.targetJdbc().dropTableIfExists(table);
-        pair.sourceJdbc().executeQuietly(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                        + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
     }
 }

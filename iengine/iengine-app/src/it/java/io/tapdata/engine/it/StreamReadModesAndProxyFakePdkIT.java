@@ -518,6 +518,16 @@ class StreamReadModesAndProxyFakePdkIT {
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             String taskId = harness.prepareAndStartCdc(pair, task, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE));
             try {
+                // 并发转换处理器运行哨兵：HazelcastSourcePdkBaseNode#initToTapValueConcurrent:429 仅在开启并发转换时创建 ToTapValue-Runner-* 线程
+                String expectedRunnerPrefix = "ToTapValue-Runner-";
+                String expectedNodeMarker = "[" + TaskDtoBuilder.SOURCE_NODE_ID + "]";
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                        () -> Thread.getAllStackTraces().keySet().stream()
+                                .anyMatch(t -> t.isAlive()
+                                        && t.getName().contains(expectedRunnerPrefix)
+                                        && t.getName().contains(expectedNodeMarker)),
+                        "开启 SOURCE_TO_TAP_VALUE_CONCURRENT=true 后必须真实创建并运行 ToTapValue-Runner 并发转换线程");
+
                 for (int i = 1; i <= 25; i++) {
                     pair.source().emitInsert(table, row(i, "init_" + i));
                 }

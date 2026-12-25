@@ -722,6 +722,16 @@ public class MockTM {
 					resource.startsWith("pdk/jar") ? "application/octet-stream" : "application/json");
 			exchange.setStatusCode(200);
 			exchange.getResponseSender().send(ByteBuffer.wrap(response));
+		} catch (BadRequestException e) {
+			System.err.println("[MockTM] 400 Bad Request " + exchange.getRequestMethod() + " " + exchange.getRequestPath()
+					+ ": " + e.getMessage());
+			byte[] response = error(400, e.getMessage());
+			try {
+				exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+				exchange.setStatusCode(400);
+				exchange.getResponseSender().send(ByteBuffer.wrap(response));
+			} catch (Exception ignore) {
+			}
 		} catch (Exception e) {
 			byte[] response = error(500, "MockTM internal error: " + e.getMessage());
 			try {
@@ -1252,36 +1262,63 @@ public class MockTM {
 			}
 			return ok(Collections.emptyList());
 		}
-		// {collection}/batch 与 {collection}/batchJson：批量插入（含 MonitoringLogs/batchJson 的 List<String> JSON 元素）
-		if ("batch".equals(sub) || "batchJson".equals(sub)) {
-			JsonNode bodyNode = parseJson(body);
-			if (bodyNode != null && bodyNode.isArray()) {
-				for (JsonNode item : bodyNode) {
-					if (item == null) {
-						continue;
-					}
-					JsonNode objNode = item;
-					if (item.isTextual()) {
-						try {
-							objNode = objectMapper.readTree(item.asText());
-						} catch (JsonProcessingException ignored) {
-							continue;
-						}
-					}
-					if (objNode != null && objNode.isObject()) {
-						insert(collection, objectMapper.convertValue(objNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
-						}));
-					}
+		// {collection}/batch：严格要求 JSON 对象数组（非法 JSON 或非对象元素返回 HTTP 400）
+		if ("batch".equals(sub)) {
+			JsonNode bodyNode = parseStrictJson(body, collection + "/batch");
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST " + collection + "/batch requires JSON array payload");
+			}
+			List<Map<String, Object>> parsedDocs = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isObject()) {
+					throw new BadRequestException("POST " + collection + "/batch item[" + i + "] must be a JSON object");
 				}
+				parsedDocs.add(objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			for (Map<String, Object> doc : parsedDocs) {
+				insert(collection, doc);
 			}
 			return ok(Collections.emptyList());
 		}
-		// alarm/task-alerts：引擎 HttpTaskAlertPublisher 上报的数据完整性告警（TAP-12467）
+		// {collection}/batchJson：对齐 MonitoringLogsController#batchJson(@RequestBody List<String>)，要求每个字符串均为合法 JSON 对象
+		if ("batchJson".equals(sub)) {
+			JsonNode bodyNode = parseStrictJson(body, collection + "/batchJson");
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST " + collection + "/batchJson requires JSON array of JSON-object strings");
+			}
+			List<Map<String, Object>> parsedDocs = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isTextual()) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] must be a JSON string");
+				}
+				JsonNode objNode;
+				try {
+					objNode = objectMapper.readTree(item.asText());
+				} catch (JsonProcessingException e) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] contains invalid JSON: " + e.getOriginalMessage());
+				}
+				if (objNode == null || !objNode.isObject()) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] must deserialize to a JSON object");
+				}
+				parsedDocs.add(objectMapper.convertValue(objNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			for (Map<String, Object> doc : parsedDocs) {
+				insert(collection, doc);
+			}
+			return ok(Collections.emptyList());
+		}
+		// alarm/task-alerts：引擎 HttpTaskAlertPublisher 上报的数据完整性告警（TAP-12467），严格要求非空 JSON 对象
 		if ("alarm".equals(collection) && "task-alerts".equals(sub)) {
-			JsonNode bodyNode = parseJson(body);
-			Map<String, Object> doc = bodyNode != null && bodyNode.isObject()
-					? objectMapper.convertValue(bodyNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {})
-					: new LinkedHashMap<>();
+			JsonNode bodyNode = parseStrictJson(body, "alarm/task-alerts");
+			if (bodyNode == null || !bodyNode.isObject()) {
+				throw new BadRequestException("POST alarm/task-alerts requires a JSON object payload");
+			}
+			Map<String, Object> doc = objectMapper.convertValue(bodyNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+			});
 			insert("TaskAlerts", doc);
 			return ok(doc);
 		}
@@ -1295,20 +1332,23 @@ public class MockTM {
 			long count = find(collection).stream().filter(doc -> matches(whereMap, doc)).count();
 			return ok(Collections.singletonMap("count", count));
 		}
-		// Task/errorEvents/{taskId}：记录引擎上报的错误事件列表到对应 Task 文档
+		// Task/errorEvents/{taskId}：对齐 TaskController#updateErrorEvents(@RequestBody List<ErrorEvent>)，严格要求 JSON 对象数组
 		if ("Task".equals(collection) && sub != null && sub.startsWith("errorEvents/")) {
 			String taskId = sub.substring("errorEvents/".length());
-			JsonNode bodyNode = parseJson(body);
-			if (bodyNode != null) {
-				Object errVal = bodyNode.has("$set") && bodyNode.get("$set").has("errorEvents")
-						? convertJsonNode(bodyNode.get("$set").get("errorEvents"))
-						: (bodyNode.has("errorEvents") ? convertJsonNode(bodyNode.get("errorEvents")) : convertJsonNode(bodyNode));
-				if (errVal instanceof List<?> errList) {
-					updateField("Task", taskId, "errorEvents", errList);
-				} else if (errVal instanceof Map<?, ?> errMap) {
-					updateField("Task", taskId, "errorEvents", Collections.singletonList(errMap));
-				}
+			JsonNode bodyNode = parseStrictJson(body, "Task/errorEvents/" + taskId);
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST Task/errorEvents/" + taskId + " requires a JSON array of ErrorEvent objects");
 			}
+			List<Map<String, Object>> errList = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isObject()) {
+					throw new BadRequestException("POST Task/errorEvents/" + taskId + " item[" + i + "] must be a JSON object");
+				}
+				errList.add(objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			updateField("Task", taskId, "errorEvents", errList);
 			return ok(Collections.emptyList());
 		}
 		// {collection}/logSetting/{level}/{taskId}：按 id 更新
@@ -2127,6 +2167,24 @@ public class MockTM {
 			}
 		}
 		return map;
+	}
+
+	private JsonNode parseStrictJson(byte[] body, String endpoint) {
+		if (body == null || body.length == 0) {
+			throw new BadRequestException("Empty JSON body for " + endpoint);
+		}
+		String json = new String(body, StandardCharsets.UTF_8);
+		try {
+			return objectMapper.readTree(json);
+		} catch (JsonProcessingException e) {
+			throw new BadRequestException("Invalid JSON for " + endpoint + ": " + e.getOriginalMessage());
+		}
+	}
+
+	private static final class BadRequestException extends RuntimeException {
+		BadRequestException(String message) {
+			super(message);
+		}
 	}
 
 	private JsonNode parseJson(byte[] body) throws IOException {

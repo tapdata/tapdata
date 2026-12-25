@@ -4,6 +4,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import io.tapdata.testsupport.ItAwait;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 
 import java.sql.Connection;
@@ -13,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -196,6 +199,55 @@ public final class DirectDbVerifiers {
         }
 
         /**
+         * 精确回收单条 PostgreSQL 逻辑复制槽：短等待该槽由 active 释放后按精确 {@code slot_name = ?} 删除，
+         * 绝不误伤并发/其他任务的槽；若仍活跃或删除异常打印明确 WARN 日志而非静默吞错。
+         */
+        public void dropPgReplicationSlotExact(String slotName) {
+            if (!postgres || slotName == null || slotName.isBlank()) {
+                return;
+            }
+            try {
+                boolean released = false;
+                try {
+                    ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(200), () -> {
+                        try {
+                            List<Map<String, Object>> rows = queryRows(
+                                    "SELECT active FROM pg_replication_slots WHERE slot_name = ?", slotName);
+                            if (rows.isEmpty()) {
+                                return true;
+                            }
+                            Object active = rows.get(0).get("active");
+                            return Boolean.FALSE.equals(active);
+                        } catch (SQLException e) {
+                            return false;
+                        }
+                    }, "等待 PG 复制槽 " + slotName + " 释放");
+                    released = true;
+                } catch (AssertionError timeout) {
+                    System.err.println("[WARN] PG replication slot still active after 10s, skip drop: slot=" + slotName);
+                }
+                if (released) {
+                    queryRows("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+                            + "WHERE slot_name = ? AND active = false", slotName);
+                }
+            } catch (SQLException e) {
+                System.err.println("[WARN] Failed to drop PG replication slot '" + slotName + "': " + e.getMessage());
+            }
+        }
+
+        /** 清理指定名称的 PostgreSQL 事件触发器，失败打印明确 WARN 日志而非静默吞错。 */
+        public void dropPgEventTriggerWithWarn(String triggerName) {
+            if (!postgres || triggerName == null || triggerName.isBlank()) {
+                return;
+            }
+            try {
+                execute("DROP EVENT TRIGGER IF EXISTS " + quoteIdentifier(triggerName));
+            } catch (SQLException e) {
+                System.err.println("[WARN] Failed to drop PG event trigger '" + triggerName + "': " + e.getMessage());
+            }
+        }
+
+        /**
          * C-14 分区表辅助：创建 PostgreSQL RANGE 分区父表（{@code ENG-06-09~11}）。
          */
         public void createPgRangePartitionTable(
@@ -368,6 +420,35 @@ public final class DirectDbVerifiers {
 
         public void dropCollection(String collection) {
             database.getCollection(collection).drop();
+        }
+
+        /**
+         * 读取当前 MongoDB 副本集最新操作时间戳（优先从 {@code local.oplog.rs} 定位指定集合文档的精确写入 {@code ts}，
+         * 回退读取 {@code ping} 响应中的 {@code operationTime}/{@code $clusterTime.clusterTime}）。
+         */
+        public BsonTimestamp latestOplogTimestampForDoc(String collection, Object idValue) {
+            try {
+                String ns = database.getName() + "." + collection;
+                Document oplog = client.getDatabase("local")
+                        .getCollection("oplog.rs")
+                        .find(new Document("ns", ns).append("o._id", idValue))
+                        .sort(new Document("$natural", -1))
+                        .first();
+                if (oplog != null && oplog.get("ts") instanceof BsonTimestamp ts) {
+                    return ts;
+                }
+            } catch (Exception ignored) {
+                // fallback to server operationTime below
+            }
+            Document ping = database.runCommand(new Document("ping", 1));
+            if (ping.get("operationTime") instanceof BsonTimestamp opTs) {
+                return opTs;
+            }
+            Object clusterTime = ping.get("$clusterTime");
+            if (clusterTime instanceof Document ctDoc && ctDoc.get("clusterTime") instanceof BsonTimestamp ctTs) {
+                return ctTs;
+            }
+            throw new IllegalStateException("Unable to obtain MongoDB oplog/operation timestamp for " + collection + "/" + idValue);
         }
 
         @Override

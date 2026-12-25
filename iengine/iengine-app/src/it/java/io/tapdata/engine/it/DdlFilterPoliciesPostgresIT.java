@@ -338,8 +338,9 @@ class DdlFilterPoliciesPostgresIT {
         runClearTableControlAndDisable(false);
         runClearTableControlAndDisable(true);
 
-        // 3. create_table_event（非动态表）单项禁用实证
-        runCreateTableNonDynamicDisable();
+        // 3. create_table_event（非动态表）双向实证：放行对照（disabledEvents=[] 真实建表）vs 单项禁用（锁 ENG-DEF-62）
+        runCreateTableNonDynamicControlAndDisable(false);
+        runCreateTableNonDynamicControlAndDisable(true);
     }
 
     private void runCreateIndexControlAndDisable(boolean disableIndex) throws Exception {
@@ -431,18 +432,19 @@ class DdlFilterPoliciesPostgresIT {
         }
     }
 
-    private void runCreateTableNonDynamicDisable() throws Exception {
-        FakePdkToPgPair pair = newFakePdkToPgPair("ddl11_crt_off");
+    private void runCreateTableNonDynamicControlAndDisable(boolean disableCreateTable) throws Exception {
+        FakePdkToPgPair pair = newFakePdkToPgPair(disableCreateTable ? "ddl11_crt_off" : "ddl11_crt_on");
         String table = pair.table();
-        String newTable = harness.uniqueTable("ddl11_newtbl");
+        String newTable = harness.uniqueTable(disableCreateTable ? "ddl11_newtbl_off" : "ddl11_newtbl_on");
         harness.onClose(() -> pair.targetJdbc().dropTableIfExists(newTable));
         pair.source().seedBatchRow(table, row(1, "seed"));
 
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
                 harness.newObjectIdHex(), "it-eng063-11-crt-" + table,
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
-        // 明确非动态表模式 + 单项禁用 create_table_event
-        TaskDtoBuilder.configureSourceDdl(task, DDLConfiguration.SYNCHRONIZATION, List.of("create_table_event"));
+        // 明确非动态表模式：放行对照 disabledEvents=[] vs 单项禁用 create_table_event
+        TaskDtoBuilder.configureSourceDdl(task, DDLConfiguration.SYNCHRONIZATION,
+                disableCreateTable ? List.of("create_table_event") : Collections.emptyList());
 
         String taskId = harness.prepareAndStartCdc(
                 pair.sourceSpec(), pair.targetSpec(), task,
@@ -464,15 +466,25 @@ class DdlFilterPoliciesPostgresIT {
             EngineFeatureHarness.awaitRowEquals(
                     pair.targetJdbc(), table, "id", 2, Map.of("name", "sentinel_create_tbl"), Duration.ofSeconds(60));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
-                    "非动态表禁用 create_table_event 链路不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
+                    "create_table_event 测试链路不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
 
-            boolean leakedNewTable = pair.targetJdbc().tableExists(newTable);
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#139/ENG-DEF-62",
-                    "HazelcastSourcePdkBaseNode:684-687 checkDDLFilterPredicate 非动态表恒返 true 致 DDLFilter:76-79 绕过 disabledEvents=[create_table_event] 在目标 PG 物理建表",
-                    "create_table_event",
-                    () -> assertFalse(leakedNewTable,
-                            "非动态表且禁用 create_table_event 时目标 PG 严禁创建物理表 " + newTable));
+            if (!disableCreateTable) {
+                ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
+                    try {
+                        return pair.targetJdbc().tableExists(newTable);
+                    } catch (SQLException e) {
+                        return false;
+                    }
+                }, "放行对照（disabledEvents=[]）下目标 PG 必须真实创建物理表 " + newTable);
+            } else {
+                boolean leakedNewTable = pair.targetJdbc().tableExists(newTable);
+                ItAssertions.expectKnownDefectAssertion(
+                        "tapdata/tapdata-baseit#139/ENG-DEF-62",
+                        "HazelcastSourcePdkBaseNode:684-687 checkDDLFilterPredicate 非动态表恒返 true 致 DDLFilter:76-79 绕过 disabledEvents=[create_table_event] 在目标 PG 物理建表",
+                        "create_table_event",
+                        () -> assertFalse(leakedNewTable,
+                                "非动态表且禁用 create_table_event 时目标 PG 严禁创建物理表 " + newTable));
+            }
         } finally {
             stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table, newTable);
         }
@@ -593,7 +605,7 @@ class DdlFilterPoliciesPostgresIT {
         try {
             harness.stopCleanly(taskId);
         } finally {
-            cleanupPgDdlPair(pair, table);
+            cleanupPgDdlPair(taskId, pair, table);
         }
     }
 
@@ -602,7 +614,7 @@ class DdlFilterPoliciesPostgresIT {
         try {
             stopIfStillRunning(taskId);
         } finally {
-            cleanupPgDdlPair(pair, table);
+            cleanupPgDdlPair(taskId, pair, table);
         }
     }
 
@@ -632,7 +644,7 @@ class DdlFilterPoliciesPostgresIT {
     private static EngineFeatureHarness.DbPair newPgDdlPair(String tablePrefix) {
         EngineFeatureHarness.DbPair pair = harness.postgresToPostgres(tablePrefix);
         // 清理上轮可能残留的触发器后再由本任务建表与 CDC 启动幂等重建，避免建表本身写入脏审计行
-        pair.sourceJdbc().executeQuietly("DROP EVENT TRIGGER IF EXISTS \"_tapdata_intercept_ddl\"");
+        pair.sourceJdbc().dropPgEventTriggerWithWarn("_tapdata_intercept_ddl");
         pair.sourceSpec().config.put("logPluginName", "pgoutput");
         pair.sourceSpec().config.put("ddlTriggerEnable", true);
         pair.sourceSpec().config.put("ddlTriggerSchema", "public");
@@ -658,13 +670,11 @@ class DdlFilterPoliciesPostgresIT {
         return new FakePdkToPgPair(table, srcSpec, tgtSpec, srcEp, tgtJdbc);
     }
 
-    private static void cleanupPgDdlPair(EngineFeatureHarness.DbPair pair, String table) {
-        pair.sourceJdbc().executeQuietly("DROP EVENT TRIGGER IF EXISTS \"_tapdata_intercept_ddl\"");
+    private static void cleanupPgDdlPair(String taskId, EngineFeatureHarness.DbPair pair, String table) {
+        pair.sourceJdbc().dropPgEventTriggerWithWarn("_tapdata_intercept_ddl");
         pair.sourceJdbc().dropTableIfExists(table);
         pair.targetJdbc().dropTableIfExists(table);
-        pair.sourceJdbc().executeQuietly(
-                "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                        + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
     }
 
     private static void awaitColumnAbsent(

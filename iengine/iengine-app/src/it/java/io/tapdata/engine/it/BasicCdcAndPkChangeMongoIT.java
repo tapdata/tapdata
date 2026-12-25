@@ -35,7 +35,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -87,13 +86,17 @@ class BasicCdcAndPkChangeMongoIT {
         String taskId = harness.prepareAndStartCdc(pair, task, mongoDocFields());
         try {
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
-            String initialOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
 
-            // 1. CDC INSERT
+            // 1. CDC INSERT（同时采集首个可解码的 Change Stream resumeToken 基线位置）
             pair.sourceMongo().collection(coll).insertOne(new Document("_id", "cdc-2").append("name", "inserted").append("qty", 10));
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> pair.targetMongo().findFirstByField(coll, "_id", "cdc-2") != null,
                     "CDC INSERT 文档 cdc-2 应实时到达目标 MongoDB");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId) != null,
+                    "CDC INSERT 后应持久化可解码的 MongoDB resumeToken 位点");
+            EngineFeatureHarness.MongoStreamPosition posAfterInsert =
+                    EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
 
             // 2. CDC UPDATE
             pair.sourceMongo().collection(coll).updateOne(
@@ -118,10 +121,11 @@ class BasicCdcAndPkChangeMongoIT {
             assertEquals("seed", pair.targetMongo().findFirstByField(coll, "_id", "init-1").getString("name"));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
 
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
-                String latest = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return latest != null && !Objects.equals(initialOffset, latest);
-            }, "红线 #9：CDC 消费后 syncProgress.streamOffset 必须真实前移");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                EngineFeatureHarness.MongoStreamPosition latest =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                return latest != null && latest.compareTo(posAfterInsert) > 0;
+            }, "红线 #9：CDC 消费后解码的 MongoDB resumeToken 位点必须严格单调前移，base=" + posAfterInsert);
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -140,7 +144,18 @@ class BasicCdcAndPkChangeMongoIT {
         String taskId = harness.prepareAndStartCdc(pair, task, mongoDocFields());
         try {
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
-            String beforeOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+
+            // 先写 1 条更新取得基线 Change Stream resumeToken
+            pair.sourceMongo().collection(coll).updateOne(
+                    new Document("_id", "hot-1"),
+                    new Document("$set", new Document("name", "v0_base").append("qty", 0)));
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200), () -> {
+                Document d = pair.targetMongo().findFirstByField(coll, "_id", "hot-1");
+                return d != null && "v0_base".equals(d.getString("name"))
+                        && EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId) != null;
+            }, "高频测试基线更新后应采集到可解码的 MongoDB resumeToken");
+            EngineFeatureHarness.MongoStreamPosition posBefore =
+                    EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
 
             for (int i = 1; i <= 15; i++) {
                 pair.sourceMongo().collection(coll).updateOne(
@@ -167,10 +182,11 @@ class BasicCdcAndPkChangeMongoIT {
             assertNull(pair.targetMongo().findFirstByField(coll, "_id", "hot-del"), "高频更新后删除的键在目标不得残留");
             assertEquals(2L, pair.targetMongo().count(coll));
 
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
-                String afterOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return afterOffset != null && !Objects.equals(beforeOffset, afterOffset);
-            }, "高频同键同步后 streamOffset 应持续前移");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                EngineFeatureHarness.MongoStreamPosition posAfter =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), taskId);
+                return posAfter != null && posAfter.compareTo(posBefore) > 0;
+            }, "高频同键同步后解码的 MongoDB resumeToken 必须严格单调前移，before=" + posBefore);
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -196,7 +212,8 @@ class BasicCdcAndPkChangeMongoIT {
                 oboPair.sourceSpec(), oboPair.targetSpec(), oboTask,
                 List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE))));
         try {
-            String initialOffset = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+            Long initialSeq = EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId);
+            long baseSeq = initialSeq != null ? initialSeq : 0L;
 
             // 投递满批 50 条有序 I -> U -> D 序列（触发 BatchAcceptor 满批清表分支，规避已知 ENG-DEF-61 超时重刷；终态保留 30 行、更新 10 行、删除 5 行）
             for (int i = 1; i <= 35; i++) {
@@ -229,13 +246,9 @@ class BasicCdcAndPkChangeMongoIT {
             assertEquals(0, oboPair.source().streamReadInvocations());
 
             ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
-                String latest = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                if (latest == null || Objects.equals(initialOffset, latest)) {
-                    return false;
-                }
-                Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(latest);
-                return decoded instanceof Map<?, ?> m && Long.valueOf(50L).equals(m.get("seq"));
-            }, "streamOffsetObj 应随 BatchAcceptor 满批提交推进至 seq=50");
+                Long seq = EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId);
+                return seq != null && seq > baseSeq && seq == 50L;
+            }, "streamOffsetObj 应随 BatchAcceptor 满批提交单调推进至 seq=50");
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -256,10 +269,16 @@ class BasicCdcAndPkChangeMongoIT {
         String fbTaskId = harness.prepareAndStartCdc(mongoFallbackPair, fbTask, mongoDocFields());
         try {
             EngineFeatureHarness.awaitMongoCount(mongoFallbackPair.targetMongo(), fbColl, 1L, Duration.ofSeconds(45));
-            String fbOffsetBefore = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), fbTaskId);
 
             mongoFallbackPair.sourceMongo().collection(fbColl)
                     .insertOne(new Document("_id", "fb-k1").append("name", "v1").append("qty", 10));
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
+                    () -> mongoFallbackPair.targetMongo().findFirstByField(fbColl, "_id", "fb-k1") != null
+                            && EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), fbTaskId) != null,
+                    "回退流读首条 CDC 写入后应采集到可解码的 MongoDB resumeToken");
+            EngineFeatureHarness.MongoStreamPosition fbPosBefore =
+                    EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), fbTaskId);
+
             mongoFallbackPair.sourceMongo().collection(fbColl)
                     .updateOne(new Document("_id", "fb-k1"), new Document("$set", new Document("name", "v2").append("qty", 20)));
             mongoFallbackPair.sourceMongo().collection(fbColl)
@@ -276,10 +295,11 @@ class BasicCdcAndPkChangeMongoIT {
                         && mongoFallbackPair.targetMongo().findFirstByField(fbColl, "_id", "fb-k2") != null;
             }, "真 MongoDB 开启 autoIncrementalBatchSize=true 安全回退 StreamReadConsumer 后增量 I/U/D 应精确收敛");
 
-            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
-                String after = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), fbTaskId);
-                return after != null && !Objects.equals(fbOffsetBefore, after);
-            }, "MongoDB 回退普通流读消费后 streamOffset 应持续前移");
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                EngineFeatureHarness.MongoStreamPosition fbPosAfter =
+                        EngineFeatureHarness.extractMongoStreamPosition(harness.tm(), fbTaskId);
+                return fbPosAfter != null && fbPosAfter.compareTo(fbPosBefore) > 0;
+            }, "MongoDB 回退普通流读消费后解码的 resumeToken 应严格单调前移，before=" + fbPosBefore);
             assertTrue(harness.tm().getErrorEvents(fbTaskId).isEmpty());
         } finally {
             harness.stopCleanly(fbTaskId);
@@ -330,7 +350,18 @@ class BasicCdcAndPkChangeMongoIT {
             assertNotNull(doc2BeforeDel);
             assertEquals("k2", ((Document) doc2BeforeDel.get("x")).getString("y"), "目标文档应以真实嵌套子文档 x.y 落盘");
 
-            // 发送携带嵌套 x.y 的 DELETE 事件（同时带 x.y 键供 MongodbWriter.getPkFilter 构造 {"x.y": "k1"} 精准匹配目标嵌套文档）+ 哨兵 INSERT
+            // 构造 doc_id 与嵌套业务键 x.y 指向不同目标文档的交错哨兵，严格证实删除按嵌套业务键 x.y 定位而不误用原键 doc_id 或扁平键：
+            // - 目标文档 A: doc_id="target-only-k1", x={y:"k1"} （仅业务嵌套键 x.y="k1" 命中）
+            // - 目标干扰文档 B: doc_id="doc-1", x={y:"k_decoy"} （仅原物理主键 doc_id="doc-1" 相同，严禁误删！）
+            // - 目标干扰文档 C: doc_id="doc-flat-decoy", x={y:"k_nested_other"} （确保非嵌套目标不受误伤）
+            pair.targetMongo().collection(table).updateOne(
+                    new Document("doc_id", "doc-1"),
+                    new Document("$set", new Document("doc_id", "target-only-k1")));
+            pair.targetMongo().collection(table).insertOne(
+                    new Document("doc_id", "doc-1").append("x", new Document("y", "k_decoy")).append("val", 999));
+            assertEquals(3L, pair.targetMongo().count(table), "构造交错哨兵后目标应有 3 条文档");
+
+            // 仅传嵌套文档 {doc_id:"doc-1", x:{y:"k1"}} + 扁平条件键映射；交错哨兵确保若误按 doc_id 删除将错删干扰文档 B 并放过 target-only-k1
             Map<String, Object> deleteBefore = nestedRow("doc-1", "k1", 100);
             deleteBefore.put("x.y", "k1");
             pair.source().emitDelete(table, deleteBefore);
@@ -338,10 +369,14 @@ class BasicCdcAndPkChangeMongoIT {
 
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> pair.targetMongo().findFirstByField(table, "doc_id", "doc-3") != null
-                            && pair.targetMongo().findFirstByField(table, "doc_id", "doc-1") == null,
-                    "包含合法嵌套字段 x.y 的 DELETE 不应被停用的过滤器静默丢弃，应精准删除 doc-1");
+                            && pair.targetMongo().findFirstByField(table, "doc_id", "target-only-k1") == null,
+                    "updateConditionFields=[x.y] 应按嵌套业务键精准删除目标文档 target-only-k1(x.y=k1)");
 
-            assertEquals(2L, pair.targetMongo().count(table));
+            Document decoyDoc1 = pair.targetMongo().findFirstByField(table, "doc_id", "doc-1");
+            assertNotNull(decoyDoc1, "原物理键干扰文档 doc_id=doc-1(x.y=k_decoy) 严禁被误删");
+            assertEquals("k_decoy", ((Document) decoyDoc1.get("x")).getString("y"));
+            assertEquals(999, decoyDoc1.getInteger("val"));
+            assertEquals(3L, pair.targetMongo().count(table), "目标应精确保留干扰文档 doc-1、doc-2 与哨兵 doc-3 共 3 条");
             Document remainDoc2 = pair.targetMongo().findFirstByField(table, "doc_id", "doc-2");
             assertNotNull(remainDoc2);
             assertEquals("k2", ((Document) remainDoc2.get("x")).getString("y"));

@@ -55,6 +55,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -360,6 +361,18 @@ class BasicCdcAndPkChangePostgresIT {
         try {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 2L, Duration.ofSeconds(60));
 
+            // 构造物理主键 id 与业务键 biz_code 交错映射的哨兵行 + 干扰行：
+            // 源 (id=1, biz_code='BIZ-A') <-> 目标预置 (id=999, biz_code='BIZ-A') + 干扰行 (id=1, biz_code='OTHER-1', val='decoy_1')
+            // 源 (id=2, biz_code='BIZ-B') <-> 目标预置 (id=888, biz_code='BIZ-B') + 干扰行 (id=2, biz_code='OTHER-2', val='decoy_2')
+            // 若写入端误用原物理主键 id 定位，将错改/错删 OTHER-1/OTHER-2 而放过 id=999/888
+            pair.targetJdbc().executeUpdate("UPDATE \"" + table + "\" SET id = ? WHERE biz_code = ?", 999, "BIZ-A");
+            pair.targetJdbc().executeUpdate("UPDATE \"" + table + "\" SET id = ? WHERE biz_code = ?", 888, "BIZ-B");
+            pair.targetJdbc().executeUpdate(
+                    "INSERT INTO \"" + table + "\" (id, biz_code, val) VALUES (?, ?, ?)", 1, "OTHER-1", "decoy_1");
+            pair.targetJdbc().executeUpdate(
+                    "INSERT INTO \"" + table + "\" (id, biz_code, val) VALUES (?, ?, ?)", 2, "OTHER-2", "decoy_2");
+            assertEquals(4L, pair.targetJdbc().count(table), "构造交错哨兵与干扰行后目标应有 4 行");
+
             pair.sourceJdbc().executeUpdate("UPDATE \"" + table + "\" SET val = ? WHERE id = ?", "v1_updated", 1);
             pair.sourceJdbc().executeUpdate("DELETE FROM \"" + table + "\" WHERE id = ?", 2);
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, biz_code, val) VALUES (?, ?, ?)", 3, "BIZ-C", "v3");
@@ -369,8 +382,16 @@ class BasicCdcAndPkChangePostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "biz_code", "BIZ-A",
                     Map.of("val", "v1_updated"), Duration.ofSeconds(60));
 
-            assertNull(pair.targetJdbc().queryRowByPk(table, "biz_code", "BIZ-B"), "BIZ-B 应被精准删除");
-            assertEquals(2L, pair.targetJdbc().count(table), "BIZ-A 与 BIZ-C 邻行必须完好无损");
+            assertNull(pair.targetJdbc().queryRowByPk(table, "biz_code", "BIZ-B"),
+                    "业务键 BIZ-B（原目标 id=888）必须被精准删除");
+            Map<String, Object> decoy1 = pair.targetJdbc().queryRowByPk(table, "biz_code", "OTHER-1");
+            assertNotNull(decoy1, "物理主键干扰行 OTHER-1(id=1) 必须完好存活");
+            assertEquals("decoy_1", decoy1.get("val"),
+                    "按 biz_code 更新时严禁误改同物理主键 id=1 的干扰行 OTHER-1");
+            Map<String, Object> decoy2 = pair.targetJdbc().queryRowByPk(table, "biz_code", "OTHER-2");
+            assertNotNull(decoy2, "按 biz_code 删除时严禁误删同物理主键 id=2 的干扰行 OTHER-2");
+            assertEquals("decoy_2", decoy2.get("val"));
+            assertEquals(4L, pair.targetJdbc().count(table), "目标应精确保留 BIZ-A、BIZ-C、OTHER-1、OTHER-2 共 4 行");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, table);
@@ -404,17 +425,23 @@ class BasicCdcAndPkChangePostgresIT {
             stopAndCleanupPg(taskId, pair, table);
         }
 
-        // 2. 精准验证 doNormalCDC:1087-1101 restartAwareAnyError 竞态三分支：
+        // 2. 精准验证 doNormalCDC:1087-1101 restartAwareAnyError 竞态三分支（精确断言传播异常类型与消息）：
         // (a) isSourceRunnerRestarting()==true 时非 Error 异常平稳返回；
-        // (b) 正常运行时非 Error 异常向上抛出；
-        // (c) Error（如 AssertionError）即便 restarting 也必须向上抛出
-        runRestartAwareProbe(true, true, new RuntimeException("pg-replication-closed-on-restart"), false);
-        runRestartAwareProbe(true, false, new RuntimeException("pg-unexpected-stream-error"), true);
-        runRestartAwareProbe(true, true, new AssertionError("fatal-jvm-error"), true);
+        // (b) 正常运行时非 Error 异常向上抛出并保留原始 RuntimeException；
+        // (c) Error（如 AssertionError）即便 restarting 也必须精确向上抛出 AssertionError
+        runRestartAwareProbe(true, true, new RuntimeException("pg-replication-closed-on-restart"), null, null);
+        runRestartAwareProbe(true, false, new RuntimeException("pg-unexpected-stream-error"),
+                RuntimeException.class, "pg-unexpected-stream-error");
+        runRestartAwareProbe(true, true, new AssertionError("fatal-jvm-error"),
+                AssertionError.class, "fatal-jvm-error");
     }
 
     private static void runRestartAwareProbe(
-            boolean running, boolean restarting, Throwable thrownByStreamRead, boolean expectThrow) {
+            boolean running,
+            boolean restarting,
+            Throwable thrownByStreamRead,
+            Class<? extends Throwable> expectedThrowType,
+            String expectedMessageSubstring) {
         DataProcessorContext ctx = mock(DataProcessorContext.class);
         TaskDto taskDto = new TaskDto();
         taskDto.setId(new ObjectId());
@@ -451,11 +478,26 @@ class BasicCdcAndPkChangePostgresIT {
                 PDKMethodInvoker.create().retryTimes(0).maxRetryTimeMinute(0L).retryPeriodSeconds(0L));
         ReflectionTestUtils.setField(node, "sourceRunnerRestarting", new AtomicBoolean(restarting));
 
-        if (expectThrow) {
-            assertThrows(Throwable.class, node::invokeDoNormalCDC);
+        if (expectedThrowType != null) {
+            RuntimeException outer = assertThrows(RuntimeException.class, node::invokeDoNormalCDC);
+            Throwable root = findRootCause(outer);
+            assertTrue(expectedThrowType.isInstance(root),
+                    "根因异常类型必须为 " + expectedThrowType.getName() + "，实际=" + root);
+            assertSame(thrownByStreamRead, root,
+                    "传播的根因异常实例必须严格等于源端抛出的异常对象");
+            assertEquals(expectedMessageSubstring, root.getMessage(),
+                    "传播的根因异常消息必须精确一致");
         } else {
             node.invokeDoNormalCDC();
         }
+    }
+
+    private static Throwable findRootCause(Throwable t) {
+        Throwable cur = t;
+        while (cur.getCause() != null && cur.getCause() != cur) {
+            cur = cur.getCause();
+        }
+        return cur;
     }
 
     private static final class TestableTargetNode extends HazelcastTargetPdkDataNode {
@@ -538,9 +580,7 @@ class BasicCdcAndPkChangePostgresIT {
                 pair.sourceJdbc().dropTableIfExists(t);
                 pair.targetJdbc().dropTableIfExists(t);
             }
-            pair.sourceJdbc().executeQuietly(
-                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                            + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+            EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
         }
     }
 

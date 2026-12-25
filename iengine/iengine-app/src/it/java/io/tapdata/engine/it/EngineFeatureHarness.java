@@ -2,6 +2,7 @@ package io.tapdata.engine.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tapdata.constant.StringCompression;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
@@ -20,15 +21,24 @@ import io.tapdata.testsupport.MongoTestGate;
 import io.tapdata.testsupport.RealConnectorGate;
 import org.apache.commons.codec.binary.Base64;
 import org.apache.commons.lang3.StringUtils;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
+import org.bson.BsonTimestamp;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 组合式引擎专项 IT 底座（对标 tapstate {@code try-with-resources} 积木风格，替代继承 16 例 {@link EngineIT}）。
@@ -48,6 +58,10 @@ import java.util.UUID;
 public final class EngineFeatureHarness implements AutoCloseable {
 
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+    private static final String COMPRESS_V2_PREFIX = "_v2_tap_zip_";
+    private static final Pattern PG_LSN_PATTERN = Pattern.compile("\"lsn\"\\s*:\\s*(\\d+)");
+    private static final Pattern MONGO_RESUME_TOKEN_HEX_PATTERN = Pattern.compile("82[0-9A-Fa-f]{18,}");
+    private static final Pattern PG_SLOT_NAME_LOG_PATTERN = Pattern.compile("slotName:([A-Za-z0-9_]+)");
 
     private EngineRuntime runtime;
     private final DirectDbVerifiers.DirectMongoVerifier externalStorageMongo;
@@ -411,6 +425,13 @@ public final class EngineFeatureHarness implements AutoCloseable {
                     edge.setSource(effectiveSourceId);
                 }
             }
+            if (taskDto.getSyncPoints() != null) {
+                for (TaskDto.SyncPoint sp : taskDto.getSyncPoints()) {
+                    if (sp != null && TaskDtoBuilder.SOURCE_NODE_ID.equals(sp.getNodeId())) {
+                        sp.setNodeId(effectiveSourceId);
+                    }
+                }
+            }
             taskDto.setDag(DAG.build(taskDto.getDag().toDag()));
         }
         TaskFixture.prepareCustom(
@@ -478,7 +499,7 @@ public final class EngineFeatureHarness implements AutoCloseable {
         return runtime.tm().getErrorEvents(taskId);
     }
 
-    /** 解析任务最新 {@code syncProgress} 中的原始 {@code streamOffset} 编码字符串（无则返回 {@code null}）。 */
+    /** 解析单边任务最新 {@code syncProgress} 中的原始 {@code streamOffset} 编码字符串（无则返回 {@code null}，多边须显式指定节点对）。 */
     public static String extractLatestStreamOffset(MockTM mockTM, String taskId) {
         Map<String, Object> task = mockTM.findById(EngineRuntime.TASK_COLLECTION, taskId);
         if (task == null) {
@@ -488,35 +509,244 @@ public final class EngineFeatureHarness implements AutoCloseable {
         if (!(rawProgress instanceof Map<?, ?> progressMap)) {
             return null;
         }
-        for (Object val : progressMap.values()) {
-            if (val == null) {
-                continue;
-            }
-            try {
-                JsonNode node = JSON_MAPPER.readTree(String.valueOf(val));
-                JsonNode offsetNode = node.get("streamOffset");
-                if (offsetNode != null && !offsetNode.isNull() && StringUtils.isNotBlank(offsetNode.asText())) {
-                    return offsetNode.asText();
-                }
-            } catch (Exception ignored) {
-                // ignore malformed progress entries
+        if (progressMap.size() > 1) {
+            throw new IllegalStateException("Task " + taskId + " has " + progressMap.size()
+                    + " syncProgress node pairs " + progressMap.keySet()
+                    + "; call extractStreamOffset(mockTM, taskId, sourceNodeId, targetNodeId) explicitly");
+        }
+        for (Map.Entry<?, ?> entry : progressMap.entrySet()) {
+            return parseStreamOffsetFromProgressValue(taskId, String.valueOf(entry.getKey()), entry.getValue());
+        }
+        return null;
+    }
+
+    /** 按精确 {@code (sourceNodeId, targetNodeId)} 节点对提取最新 {@code syncProgress} 中的原始 {@code streamOffset} 编码字符串。 */
+    public static String extractStreamOffset(MockTM mockTM, String taskId, String sourceNodeId, String targetNodeId) {
+        Map<String, Object> task = mockTM.findById(EngineRuntime.TASK_COLLECTION, taskId);
+        if (task == null) {
+            return null;
+        }
+        Object rawProgress = task.get("syncProgress");
+        if (!(rawProgress instanceof Map<?, ?> progressMap)) {
+            return null;
+        }
+        for (Map.Entry<?, ?> entry : progressMap.entrySet()) {
+            String key = String.valueOf(entry.getKey());
+            if (matchesNodePairKey(key, sourceNodeId, targetNodeId)) {
+                return parseStreamOffsetFromProgressValue(taskId, key, entry.getValue());
             }
         }
         return null;
     }
 
-    /** 解码纯 JDK 类型的编码态 {@code streamOffset}（如 Fake-PDK 的 {@code Map("seq", N)}）。 */
-    public static Object decodeJdkStreamOffset(String encodedOffset) {
+    private static boolean matchesNodePairKey(String key, String sourceNodeId, String targetNodeId) {
+        if (key == null || sourceNodeId == null || targetNodeId == null) {
+            return false;
+        }
+        try {
+            JsonNode arr = JSON_MAPPER.readTree(key);
+            if (arr != null && arr.isArray() && arr.size() == 2) {
+                return sourceNodeId.equals(arr.get(0).asText()) && targetNodeId.equals(arr.get(1).asText());
+            }
+        } catch (Exception ignored) {
+            // fallback to comma-separated format if key is not JSON array
+        }
+        return (sourceNodeId + "," + targetNodeId).equals(key);
+    }
+
+    private static String parseStreamOffsetFromProgressValue(String taskId, String pairKey, Object rawValue) {
+        if (rawValue == null) {
+            return null;
+        }
+        try {
+            JsonNode node = JSON_MAPPER.readTree(String.valueOf(rawValue));
+            JsonNode offsetNode = node.get("streamOffset");
+            if (offsetNode != null && !offsetNode.isNull() && StringUtils.isNotBlank(offsetNode.asText())) {
+                return offsetNode.asText();
+            }
+            return null;
+        } catch (Exception e) {
+            throw new IllegalStateException("Malformed syncProgress JSON for task " + taskId
+                    + ", pairKey=" + pairKey + ", raw=" + rawValue, e);
+        }
+    }
+
+    /** 将编码态（含可选 {@code _v2_tap_zip_} 压缩与 {@code _tap_encode_} 前缀）的 {@code streamOffset} 还原为原始序列化字节。 */
+    public static byte[] decodeStreamOffsetBytes(String encodedOffset) {
         if (StringUtils.isBlank(encodedOffset)) {
             return null;
         }
-        String raw = encodedOffset.startsWith(PdkUtil.ENCODE_PREFIX)
-                ? StringUtils.removeStart(encodedOffset, PdkUtil.ENCODE_PREFIX)
-                : encodedOffset;
-        byte[] bytes = Base64.decodeBase64(raw.replace("\r\n", ""));
+        String raw = encodedOffset;
+        if (raw.startsWith(COMPRESS_V2_PREFIX)) {
+            try {
+                raw = StringCompression.uncompressV2(raw.substring(COMPRESS_V2_PREFIX.length()));
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to uncompressV2 streamOffset", e);
+            }
+        }
+        if (raw.startsWith(PdkUtil.ENCODE_PREFIX)) {
+            raw = StringUtils.removeStart(raw, PdkUtil.ENCODE_PREFIX);
+        }
+        return Base64.decodeBase64(raw.replace("\r\n", ""));
+    }
+
+    /** 解码纯 JDK 类型的编码态 {@code streamOffset}（自动支持 {@code _v2_tap_zip_} 压缩，如 Fake-PDK 的 {@code Map("seq", N)}）。 */
+    public static Object decodeJdkStreamOffset(String encodedOffset) {
+        byte[] bytes = decodeStreamOffsetBytes(encodedOffset);
+        if (bytes == null) {
+            return null;
+        }
         return InstanceFactory.instance(ObjectSerializable.class)
                 .toObject(bytes, new ObjectSerializable.ToObjectOptions()
                         .classLoader(EngineFeatureHarness.class.getClassLoader()), true);
+    }
+
+    /** 按精确节点对解码 Fake-PDK {@code streamOffset} 中的单调递增 {@code seq}（无则返回 {@code null}）。 */
+    public static Long extractFakePdkStreamSeq(MockTM mockTM, String taskId, String sourceNodeId, String targetNodeId) {
+        String encoded = extractStreamOffset(mockTM, taskId, sourceNodeId, targetNodeId);
+        return extractFakePdkStreamSeq(encoded);
+    }
+
+    /** 解码单边 Fake-PDK {@code streamOffset} 中的单调递增 {@code seq}（无则返回 {@code null}）。 */
+    public static Long extractFakePdkStreamSeq(MockTM mockTM, String taskId) {
+        return extractFakePdkStreamSeq(extractLatestStreamOffset(mockTM, taskId));
+    }
+
+    public static Long extractFakePdkStreamSeq(String encodedOffset) {
+        if (StringUtils.isBlank(encodedOffset)) {
+            return null;
+        }
+        Object decoded = decodeJdkStreamOffset(encodedOffset);
+        if (decoded instanceof Map<?, ?> m && m.get("seq") instanceof Number n) {
+            return n.longValue();
+        }
+        return null;
+    }
+
+    /** 按精确节点对解码 PostgreSQL {@code streamOffset} 中真实的单调 WAL {@code lsn} 数值（初始空位点返回 {@code null}）。 */
+    public static Long extractPgStreamLsn(MockTM mockTM, String taskId, String sourceNodeId, String targetNodeId) {
+        return extractPgStreamLsn(extractStreamOffset(mockTM, taskId, sourceNodeId, targetNodeId));
+    }
+
+    /** 解码单边 PostgreSQL {@code streamOffset} 中真实的单调 WAL {@code lsn} 数值（初始空位点返回 {@code null}）。 */
+    public static Long extractPgStreamLsn(MockTM mockTM, String taskId) {
+        return extractPgStreamLsn(extractLatestStreamOffset(mockTM, taskId));
+    }
+
+    public static Long extractPgStreamLsn(String encodedOffset) {
+        byte[] bytes = decodeStreamOffsetBytes(encodedOffset);
+        if (bytes == null) {
+            return null;
+        }
+        String text = new String(bytes, StandardCharsets.ISO_8859_1);
+        Matcher m = PG_LSN_PATTERN.matcher(text);
+        if (m.find()) {
+            return Long.parseUnsignedLong(m.group(1));
+        }
+        return null;
+    }
+
+    /**
+     * 解码后的 MongoDB Change Stream 位点（从 KeyString v1 {@code _data} 十六进制提取 64 位单调 {@code (clusterTimeSeconds, inc)}）。
+     */
+    public record MongoStreamPosition(long clusterTimeSeconds, long clusterTimeInc, String resumeTokenHex)
+            implements Comparable<MongoStreamPosition> {
+
+        @Override
+        public int compareTo(MongoStreamPosition other) {
+            int cmp = Long.compareUnsigned(this.clusterTimeSeconds, other.clusterTimeSeconds);
+            if (cmp != 0) {
+                return cmp;
+            }
+            return Long.compareUnsigned(this.clusterTimeInc, other.clusterTimeInc);
+        }
+
+        public int compareToTimestamp(BsonTimestamp ts) {
+            int cmp = Long.compareUnsigned(this.clusterTimeSeconds, Integer.toUnsignedLong(ts.getTime()));
+            if (cmp != 0) {
+                return cmp;
+            }
+            return Long.compareUnsigned(this.clusterTimeInc, Integer.toUnsignedLong(ts.getInc()));
+        }
+    }
+
+    /** 按精确节点对解码 MongoDB {@code streamOffset} 中真实的 Change Stream {@code resumeToken} 单调位置。 */
+    public static MongoStreamPosition extractMongoStreamPosition(
+            MockTM mockTM, String taskId, String sourceNodeId, String targetNodeId) {
+        return extractMongoStreamPosition(extractStreamOffset(mockTM, taskId, sourceNodeId, targetNodeId));
+    }
+
+    /** 解码单边 MongoDB {@code streamOffset} 中真实的 Change Stream {@code resumeToken} 单调位置。 */
+    public static MongoStreamPosition extractMongoStreamPosition(MockTM mockTM, String taskId) {
+        return extractMongoStreamPosition(extractLatestStreamOffset(mockTM, taskId));
+    }
+
+    public static MongoStreamPosition extractMongoStreamPosition(String encodedOffset) {
+        byte[] bytes = decodeStreamOffsetBytes(encodedOffset);
+        if (bytes == null) {
+            return null;
+        }
+        String tokenHex = null;
+        try {
+            Object decoded = InstanceFactory.instance(ObjectSerializable.class)
+                    .toObject(bytes, new ObjectSerializable.ToObjectOptions()
+                            .classLoader(EngineFeatureHarness.class.getClassLoader()), true);
+            if (decoded instanceof BsonDocument doc && doc.get("_data") instanceof BsonString bs) {
+                tokenHex = bs.getValue();
+            } else if (decoded instanceof Map<?, ?> map && map.get("_data") != null) {
+                tokenHex = String.valueOf(map.get("_data"));
+            }
+        } catch (Exception ignored) {
+            // Connector-specific offset class (e.g. MongodbStreamOffset) may live in connector classloader
+        }
+        if (tokenHex == null) {
+            String text = new String(bytes, StandardCharsets.ISO_8859_1);
+            Matcher m = MONGO_RESUME_TOKEN_HEX_PATTERN.matcher(text);
+            if (m.find()) {
+                tokenHex = m.group(0);
+            }
+        }
+        if (tokenHex == null) {
+            return null;
+        }
+        String upper = tokenHex.toUpperCase(Locale.ROOT);
+        if (!upper.startsWith("82") || upper.length() < 18) {
+            throw new IllegalStateException("Unexpected MongoDB resumeToken _data hex format: " + tokenHex);
+        }
+        long seconds = Long.parseUnsignedLong(upper.substring(2, 10), 16);
+        long inc = Long.parseUnsignedLong(upper.substring(10, 18), 16);
+        return new MongoStreamPosition(seconds, inc, upper);
+    }
+
+    /**
+     * 精确回收指定 PG 任务创建或复用的逻辑复制槽：从本任务 {@code MonitoringLogs} 提取 {@code slotName}（可叠加显式传入槽名），
+     * 逐个调用 {@link DirectDbVerifiers.DirectJdbcVerifier#dropPgReplicationSlotExact(String)}，严禁使用过宽全局 {@code LIKE}。
+     */
+    public static void cleanupPgReplicationSlotsForTask(
+            DirectDbVerifiers.DirectJdbcVerifier sourceJdbc, MockTM mockTM, String taskId, String... extraSlotNames) {
+        if (sourceJdbc == null) {
+            return;
+        }
+        Set<String> slotNames = new LinkedHashSet<>();
+        if (extraSlotNames != null) {
+            for (String s : extraSlotNames) {
+                if (StringUtils.isNotBlank(s)) {
+                    slotNames.add(s.trim());
+                }
+            }
+        }
+        if (mockTM != null && StringUtils.isNotBlank(taskId)) {
+            for (Map<String, Object> log : mockTM.getMonitoringLogs(taskId)) {
+                String text = String.valueOf(log);
+                Matcher m = PG_SLOT_NAME_LOG_PATTERN.matcher(text);
+                while (m.find()) {
+                    slotNames.add(m.group(1));
+                }
+            }
+        }
+        for (String slotName : slotNames) {
+            sourceJdbc.dropPgReplicationSlotExact(slotName);
+        }
     }
 
     /** 轮询等待 JDBC 目标表行数达到预期值。 */

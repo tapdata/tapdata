@@ -25,6 +25,7 @@ import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataN
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
 import io.tapdata.flow.engine.V2.sharecdc.exception.ShareCdcReaderExCode_13;
 import io.tapdata.flow.engine.V2.throttle.TaskRunKey;
+import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime;
 import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry;
 import io.tapdata.observable.logging.ObsLogger;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
@@ -52,7 +53,6 @@ import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -126,14 +126,21 @@ class CdcOffsetAndSnapshotPostgresIT {
             assertNull(pair.targetJdbc().queryRowByPk(table, "id", 1), "纯增量不得重拉启动前历史行 id=1");
             assertEquals(1L, pair.targetJdbc().count(table));
 
-            // 审计全生命周期 milestone 快照序列，禁止出现 SNAPSHOT=RUNNING（红线 #10）
-            for (Map<String, Object> snap : harness.tm().getMilestoneSnapshots(taskId)) {
+            // 审计全生命周期 milestone 快照序列：先验证里程碑历史非空且进入 CDC，再严禁出现 SNAPSHOT=RUNNING（红线 #10）
+            List<Map<String, Object>> milestones = harness.tm().getMilestoneSnapshots(taskId);
+            assertFalse(milestones.isEmpty(), "红线 #10：纯增量任务里程碑快照历史不得为空");
+            boolean sawCdcMilestone = false;
+            for (Map<String, Object> snap : milestones) {
                 Object snapshotStage = snap.get("SNAPSHOT");
                 if (snapshotStage instanceof Map<?, ?> m) {
                     assertFalse("RUNNING".equals(String.valueOf(m.get("status"))),
                             "红线 #10：纯增量任务严禁闪现 SNAPSHOT=RUNNING，实际=" + snap);
                 }
+                if (snap.get("CDC") instanceof Map<?, ?>) {
+                    sawCdcMilestone = true;
+                }
             }
+            assertTrue(sawCdcMilestone, "纯增量任务里程碑快照中应包含真实 CDC 阶段记录，实际=" + milestones);
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, table);
@@ -202,34 +209,46 @@ class CdcOffsetAndSnapshotPostgresIT {
         assertEquals("advanced-offset", progress.getStreamOffsetObj());
         assertTrue(flushFlag.get(), "携带非空 sourceTime 的 CDC 事件应正常推进位点并置 flushOffset=true");
 
-        // 2. 端到端真 PG CDC 多轮写入验证 MockTM 上报的 streamOffset 真实单调变化前移（红线 #9）
+        // 2. 端到端真 PG CDC 多轮写入验证 MockTM 上报的真实解码 PG WAL LSN 严格单调递增（红线 #9）
         EngineFeatureHarness.DbPair pair = newPgPair("off10_mono");
         String table = pair.table();
         pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
         pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 1, "init");
 
+        String sourceNodeId = "pg-src-" + table;
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
                 harness.newObjectIdHex(), "it-eng032-10-pg-monotonic",
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
-        String taskId = harness.prepareAndStartCdc(pair, task, simplePgFields(), "pg-src-" + table);
+        String taskId = harness.prepareAndStartCdc(pair, task, simplePgFields(), sourceNodeId);
         try {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 1L, Duration.ofSeconds(60));
-            String offset0 = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+
+            // 第 0 轮基线增量写入并解码得到真实 PG WAL LSN_0 (> 0)
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 9, "baseline_0");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 9, Map.of("name", "baseline_0"), Duration.ofSeconds(60));
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
+                Long lsn = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                return lsn != null && lsn > 0L;
+            }, "基线 PG CDC 写入后应上报可解码的有效 WAL LSN");
+            long lsn0 = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
 
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 10, "round_1");
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 10, Map.of("name", "round_1"), Duration.ofSeconds(60));
             ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
-                String cur = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return cur != null && !Objects.equals(offset0, cur);
-            }, "第 1 轮 PG CDC 写入后 streamOffset 应前移");
-            String offset1 = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                Long cur = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                return cur != null && Long.compareUnsigned(cur, lsn0) > 0;
+            }, "第 1 轮 PG CDC 写入后解码 WAL LSN 必须严格大于 lsn0=" + lsn0);
+            long lsn1 = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
 
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 11, "round_2");
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 11, Map.of("name", "round_2"), Duration.ofSeconds(60));
             ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(250), () -> {
-                String cur = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
-                return cur != null && !Objects.equals(offset1, cur);
-            }, "第 2 轮 PG CDC 写入后 streamOffset 应继续前移");
+                Long cur = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+                return cur != null && Long.compareUnsigned(cur, lsn1) > 0;
+            }, "第 2 轮 PG CDC 写入后解码 WAL LSN 必须严格大于 lsn1=" + lsn1);
+            long lsn2 = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, sourceNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+            assertTrue(Long.compareUnsigned(lsn1, lsn0) > 0 && Long.compareUnsigned(lsn2, lsn1) > 0,
+                    "PG WAL LSN 必须严格单调递增: lsn0=" + lsn0 + ", lsn1=" + lsn1 + ", lsn2=" + lsn2);
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             stopAndCleanupPg(taskId, pair, table);
@@ -284,18 +303,23 @@ class CdcOffsetAndSnapshotPostgresIT {
 
             // 优雅停机 -> 无重置重启经 uncompressStreamOffsetIfNeed 无损解压并携带真实 PostgresOffset 续跑
             long slotReuseLogsBeforeRestart = countMonitoringLogs(taskId, "Using an existing logical replication slot");
+            String slotName = extractPgSlotNameFromLogs(taskId);
+            assertNotNull(slotName, "停机前 MonitoringLogs 应记录本任务创建的 PG 复制槽名");
             harness.stopCleanly(taskId);
 
             harness.runtime().resubmitExistingTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
-            // 1. 强断言引擎 INFO 日志证实读取并无损解压了压缩断点（Use existing stream offset 含真实 sourceOffset/lsn）并复用原逻辑复制槽
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
+            // 1. 强断言引擎 INFO 日志证实读取并无损解压了压缩断点（Use existing stream offset 含真实 sourceOffset/lsn）、
+            // 复用原逻辑复制槽，且等待源 PG 系统视图 pg_replication_slots 中该复制槽 active=true（流式订阅真正就绪）后再写增量行
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(250),
                     () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
                         String s = String.valueOf(log);
                         return s.contains("Use existing stream offset") && s.contains("sourceOffset") && s.contains("lsn");
-                    }) && countMonitoringLogs(taskId, "Using an existing logical replication slot") > slotReuseLogsBeforeRestart,
-                    "无重置重启必须无损解压 _v2_tap_zip_ 并还原包含 sourceOffset/lsn 的 PostgresOffset 且复用原复制槽");
+                    })
+                            && countMonitoringLogs(taskId, "Using an existing logical replication slot") > slotReuseLogsBeforeRestart
+                            && isPgReplicationSlotActive(pair.sourceJdbc(), slotName),
+                    "无重置重启必须无损解压 _v2_tap_zip_ 并还原包含 sourceOffset/lsn 的 PostgresOffset、复用原复制槽 " + slotName + " 且进入 active=true 消费态");
 
             // 2. 写入重启后增量行并验证续跑精确落库且不重拉历史
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 3, "after_uncompress_restart");
@@ -398,9 +422,7 @@ class CdcOffsetAndSnapshotPostgresIT {
                 } finally {
                     enforcePair.sourceJdbc().dropTableIfExists(enfTable);
                     enforcePair.targetJdbc().dropTableIfExists(enfTable);
-                    enforcePair.sourceJdbc().executeQuietly(
-                            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                                    + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+                    EngineFeatureHarness.cleanupPgReplicationSlotsForTask(enforcePair.sourceJdbc(), harness.tm(), enfTaskId);
                 }
             }
         } finally {
@@ -484,7 +506,8 @@ class CdcOffsetAndSnapshotPostgresIT {
             registry.closeRuntime(unitTaskId, true, "it-unit-cleanup");
         }
 
-        // 2. 端到端节流多切片落真 PG 目标：Fake-PDK 源挂真实节流策略 -> 真 PG 目标，全量+多切片 CDC 零丢数
+        // 2. 端到端节流多切片落真 PG 目标：通过 task.attrs + MockTM.ThrottleMock 由启动流程真实建立生效限速 runtime 并触发多切片
+        harness.tm().enableThrottleMock();
         FakePdkToPgPair pgPair = newFakePdkToPgPair("off15_slice_pg");
         String table = pgPair.table();
         String e2eTaskIdHex = harness.newObjectIdHex();
@@ -497,21 +520,48 @@ class CdcOffsetAndSnapshotPostgresIT {
                 .tenantId("it-tenant")
                 .taskKind(TaskDto.SYNC_TYPE_SYNC)
                 .taskId(e2eTaskIdHex)
-                .desiredVersion(1L)
+                .desiredVersion(5L)
                 .phases(limits)
                 .build();
-        registry.openRuntime(
-                new TaskRunKey("it-tenant", TaskDto.SYNC_TYPE_SYNC, e2eTaskIdHex, 1L), e2ePolicy, true);
+        Map<String, Object> e2eAttrs = new LinkedHashMap<>();
+        e2eAttrs.put("throttlePolicy", e2ePolicy);
+        e2eAttrs.put("throttleRunEpoch", 9L);
+        e2eAttrs.put("throttleProtected", true);
+        e2eTask.setAttrs(e2eAttrs);
+
         String taskId = null;
         try {
             taskId = harness.prepareAndStartCdc(
                     pgPair.sourceSpec(), pgPair.targetSpec(), e2eTask,
                     List.of(TaskFixture.TableModelSpec.table(table, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE))));
+
+            TaskThrottleRuntime activeRt = registry.getActive(taskId);
+            assertNotNull(activeRt, "端到端启动后必须存在由 task.attrs 建立的 active throttle runtime");
+            assertEquals(9L, activeRt.getRunKey().getRunEpoch(),
+                    "activeRuntime epoch 应等于 task.attrs.throttleRunEpoch=9，未被启动流程覆盖为 0");
+            assertTrue(activeRt.isProtectedRun(), "activeRuntime 应保持 protectedRun=true");
+            assertNotNull(activeRt.getLatestPolicyDto(), "activeRuntime 必须加载生效 throttlePolicy");
+            assertEquals(5L, activeRt.getLatestPolicyDto().getDesiredVersion());
+            assertTrue(activeRt.getController().isPhaseEnabled(ThrottlePhase.CDC),
+                    "CDC 阶段主动限速策略必须生效");
+
+            long batchSeqBefore = activeRt.currentBatchSeq();
+            List<Map<String, Object>> singleBatch = new ArrayList<>(6);
             for (int i = 1; i <= 6; i++) {
-                pgPair.source().emitInsert(table, row(i, "sliced_" + i));
+                singleBatch.add(row(i, "sliced_" + i));
             }
+            // 单批次投递 6 条事件，在 eventsPerSec=20 (normalBurst=2) 策略下被真实切分为 >= 3 个独立切片
+            pgPair.source().emitInsertBatch(table, singleBatch);
+
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), table, 6L, Duration.ofSeconds(60));
+            long slicesDispatched = activeRt.currentBatchSeq() - batchSeqBefore;
+            assertTrue(slicesDispatched >= 3L,
+                    "单批 6 条在 eventsPerSec=20 策略下应真实切分为 >= 3 个限速切片，实际 slicesDispatched=" + slicesDispatched);
             assertEquals("sliced_6", pgPair.targetJdbc().queryRowByPk(table, "id", 6).get("name"));
+            String finalTaskId = taskId;
+            ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200),
+                    () -> Long.valueOf(6L).equals(EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), finalTaskId)),
+                    "多切片全部落真 PG 后 TM streamOffset seq 应精确推进至 6");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
         } finally {
             try {
@@ -520,6 +570,7 @@ class CdcOffsetAndSnapshotPostgresIT {
                 }
             } finally {
                 registry.closeRuntime(e2eTaskIdHex, true, "it-e2e-cleanup");
+                harness.tm().clearCustomEndpoints();
                 pgPair.targetJdbc().dropTableIfExists(table);
             }
         }
@@ -624,6 +675,27 @@ class CdcOffsetAndSnapshotPostgresIT {
         return harness.tm().getMonitoringLogs(taskId).stream()
                 .filter(log -> String.valueOf(log).contains(substring))
                 .count();
+    }
+
+    private String extractPgSlotNameFromLogs(String taskId) {
+        java.util.regex.Pattern pattern = java.util.regex.Pattern.compile("slotName:([A-Za-z0-9_]+)");
+        for (Map<String, Object> log : harness.tm().getMonitoringLogs(taskId)) {
+            java.util.regex.Matcher m = pattern.matcher(String.valueOf(log));
+            if (m.find()) {
+                return m.group(1);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isPgReplicationSlotActive(DirectDbVerifiers.DirectJdbcVerifier sourceJdbc, String slotName) {
+        try {
+            List<Map<String, Object>> rows = sourceJdbc.queryRows(
+                    "SELECT active FROM pg_replication_slots WHERE slot_name = ?", slotName);
+            return !rows.isEmpty() && Boolean.TRUE.equals(rows.get(0).get("active"));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static TestableThrottledSourceNode buildThrottledSourceProbe(
@@ -768,9 +840,7 @@ class CdcOffsetAndSnapshotPostgresIT {
                 pair.sourceJdbc().dropTableIfExists(t);
                 pair.targetJdbc().dropTableIfExists(t);
             }
-            pair.sourceJdbc().executeQuietly(
-                    "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
-                            + "WHERE active = false AND slot_name LIKE 'tapdata_cdc_%'");
+            EngineFeatureHarness.cleanupPgReplicationSlotsForTask(pair.sourceJdbc(), harness.tm(), taskId);
         }
     }
 
