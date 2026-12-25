@@ -1382,6 +1382,93 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskCapabilityViewCdcAndHeapMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/taskrebalance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm/src/main/java/com/tapdata/tm/agent/**",
+        "manager/tm-oss/src/main/java/com/tapdata/tm/task/service/LogCollectorServiceImpl.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/entity/DataSourceDefinitionEntity.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/entity/TaskEntity.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataInstancesFilterUtil.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/ConnHeartbeatUtils.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/utils/MergeTablePropertiesUtil.java",
+        "manager/tm/src/it/java/com/tapdata/tm/task/TaskCapabilityViewCdcAndHeapMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskTestRunPreviewRefreshAndConsoleMongoIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/previewData/**",
+        "manager/tm/src/main/java/com/tapdata/tm/proxy/**",
+        "manager/tm/src/main/java/com/tapdata/tm/monitoringlogs/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/modules/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/permissions/**",
+        "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm/src/main/resources/dagCheck*.properties",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/MessageUtil.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/WebUtils.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/TaskTestRunPreviewRefreshAndConsoleMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskConnHeartbeatLifecycleMongoIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/statemachine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
+        "manager/tm/src/main/java/com/tapdata/tm/monitoringlogs/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm-oss/src/main/java/com/tapdata/tm/task/service/LogCollectorServiceImpl.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/entity/TaskEntity.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/ConnHeartbeatUtils.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/TaskConnHeartbeatLifecycleMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
