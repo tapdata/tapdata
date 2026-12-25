@@ -171,7 +171,8 @@ jobs:
             -Dit.test=io.tapdata.engine.it.guard.EngineItHygieneGuardIT \
             -Dmaven.javadoc.skip=true
 
-      - name: Download benchmark connectors (PG + Mongo) from public Nexus
+      - name: Resolve benchmark connectors metadata
+        id: conn_meta
         shell: bash
         env:
           NEXUS_PUBLIC_URL: ${{ vars.NEXUS_CONNECTORS_PUBLIC_URL || 'https://nexus.tapdata.net/repository/maven-public' }}
@@ -179,81 +180,109 @@ jobs:
           INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
         run: |
           set -euo pipefail
-          CONN_DIR="${RUNNER_TEMP}/it-bundle/connectors"
-          rm -rf "$CONN_DIR"
-          mkdir -p "$CONN_DIR"
-
           BOM_VERSION="${INPUT_BOM_VERSION}"
           if [[ -z "$BOM_VERSION" ]]; then
             META_URL="${NEXUS_PUBLIC_URL%/}/io/tapdata/connectors-bom/maven-metadata.xml"
-            BOM_VERSION="$(curl -sk --max-time 15 "$META_URL" | sed -n 's/.*<release>\([^<]*\)<\/release>.*/\1/p' | head -n 1 || true)"
+            BOM_VERSION="$(curl -sk --retry 5 --retry-all-errors --connect-timeout 15 --max-time 30 "$META_URL" | sed -n 's/.*<release>\([^<]*\)<\/release>.*/\1/p' | head -n 1 || true)"
             if [[ -z "$BOM_VERSION" ]]; then
-              BOM_VERSION="2.0.11.20261024.4"
+              BOM_VERSION="2.0.11.20261024.5"
               echo "::warning::未能从 ${META_URL} 解析最新 release，回退至默认 connectors-bom=${BOM_VERSION}"
             fi
           fi
-          echo "Using io.tapdata:connectors-bom:${BOM_VERSION} (modules=${INPUT_MODULES})"
+          MOD_HASH="$(printf '%s' "$INPUT_MODULES" | sha256sum | awk '{print substr($1,1,12)}')"
+          CACHE_KEY="it-connectors-v1-${RUNNER_OS}-${BOM_VERSION}-${MOD_HASH}"
+          echo "bom_version=${BOM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Connectors BOM=${BOM_VERSION} cache_key=${CACHE_KEY}"
 
-          TMP_DIR="$(mktemp -d)"
-          TMP_POM="${TMP_DIR}/pom.xml"
-          trap 'rm -rf "$TMP_DIR"' EXIT
-          IFS=',' read -r -a ARTIFACTS <<< "$INPUT_MODULES"
-          {
-            cat <<EOF
-          <project xmlns="http://maven.apache.org/POM/4.0.0">
-            <modelVersion>4.0.0</modelVersion>
-            <groupId>io.tapdata.it</groupId>
-            <artifactId>engine-it-connector-downloader</artifactId>
-            <version>1.0.0</version>
-            <repositories>
-              <repository>
-                <id>tapdata-nexus-public</id>
-                <url>${NEXUS_PUBLIC_URL%/}/</url>
-                <releases><enabled>true</enabled></releases>
-                <snapshots><enabled>true</enabled></snapshots>
-              </repository>
-            </repositories>
-            <dependencyManagement>
-              <dependencies>
-                <dependency>
-                  <groupId>io.tapdata</groupId>
-                  <artifactId>connectors-bom</artifactId>
-                  <version>${BOM_VERSION}</version>
-                  <type>pom</type>
-                  <scope>import</scope>
-                </dependency>
-              </dependencies>
-            </dependencyManagement>
-            <dependencies>
-          EOF
-            for aid in "${ARTIFACTS[@]}"; do
-              aid="$(echo "$aid" | xargs)"
-              [[ -n "$aid" ]] || continue
-              cat <<EOF
-              <dependency>
-                <groupId>io.tapdata</groupId>
-                <artifactId>${aid}</artifactId>
-              </dependency>
-          EOF
+      - name: Restore benchmark connectors cache
+        id: conn-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/it-bundle/connectors
+          key: ${{ steps.conn_meta.outputs.cache_key }}
+
+      - name: Download benchmark connectors (PG + Mongo) with resume on cache miss
+        if: steps.conn-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          NEXUS_PUBLIC_URL: ${{ vars.NEXUS_CONNECTORS_PUBLIC_URL || 'https://nexus.tapdata.net/repository/maven-public' }}
+          BOM_VERSION: ${{ steps.conn_meta.outputs.bom_version }}
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
+        run: |
+          set -euo pipefail
+          CONN_DIR="${RUNNER_TEMP}/it-bundle/connectors"
+          mkdir -p "$CONN_DIR"
+          BOM_POM="${RUNNER_TEMP}/connectors-bom-${BOM_VERSION}.pom"
+          BOM_URL="${NEXUS_PUBLIC_URL%/}/io/tapdata/connectors-bom/${BOM_VERSION}/connectors-bom-${BOM_VERSION}.pom"
+          curl -fSLk --retry 6 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 60 -o "$BOM_POM" "$BOM_URL"
+
+          VERSIONS="$(python3 - "$BOM_POM" "$INPUT_MODULES" <<'PYEOF'
+          import sys, xml.etree.ElementTree as ET
+          pom_path, modules_csv = sys.argv[1], sys.argv[2]
+          root = ET.parse(pom_path).getroot()
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          versions = {}
+          for dep in root.findall('.//m:dependencyManagement/m:dependencies/m:dependency', ns):
+              gid = (dep.findtext('m:groupId', '', ns) or '').strip()
+              aid = (dep.findtext('m:artifactId', '', ns) or '').strip()
+              ver = (dep.findtext('m:version', '', ns) or '').strip()
+              if gid == 'io.tapdata' and aid and ver:
+                  versions[aid] = ver
+          for raw in modules_csv.split(','):
+              aid = raw.strip()
+              if not aid:
+                  continue
+              if aid not in versions:
+                  raise SystemExit(f'Artifact {aid} not found in connectors-bom')
+              print(f'{aid}:{versions[aid]}')
+          PYEOF
+          )"
+
+          while IFS=':' read -r aid ver; do
+            [[ -n "$aid" && -n "$ver" ]] || continue
+            jar_path="${CONN_DIR}/${aid}-${ver}.jar"
+            jar_url="${NEXUS_PUBLIC_URL%/}/io/tapdata/${aid}/${ver}/${aid}-${ver}.jar"
+            echo "Downloading ${aid}:${ver} with HTTP resume from ${jar_url}"
+            for attempt in 1 2 3 4 5; do
+              if curl -fSLk -C - --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 --max-time 300 -o "$jar_path" "$jar_url"; then
+                if jar tf "$jar_path" >/dev/null 2>&1; then
+                  break
+                fi
+                echo "::warning::${jar_path} archive check failed on attempt ${attempt}, retrying clean download"
+                rm -f "$jar_path"
+              else
+                echo "::warning::Download interrupted for ${aid}:${ver} (attempt ${attempt}/5), resuming..."
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                echo "::error::Failed to download ${aid}:${ver} after 5 resume attempts"
+                exit 1
+              fi
             done
-            cat <<EOF
-            </dependencies>
-          </project>
-          EOF
-          } > "$TMP_POM"
+          done <<< "$VERSIONS"
+          rm -f "$BOM_POM"
 
-          mvn -B -ntp -f "$TMP_POM" dependency:copy-dependencies \
-            -DincludeGroupIds=io.tapdata \
-            -DexcludeTransitive=true \
-            -DoutputDirectory="$CONN_DIR" \
-            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
+      - name: Save benchmark connectors cache
+        if: steps.conn-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/it-bundle/connectors
+          key: ${{ steps.conn_meta.outputs.cache_key }}
 
+      - name: Verify benchmark connectors integrity
+        shell: bash
+        env:
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
+        run: |
+          set -euo pipefail
+          CONN_DIR="${RUNNER_TEMP}/it-bundle/connectors"
+          IFS=',' read -r -a ARTIFACTS <<< "$INPUT_MODULES"
           for aid in "${ARTIFACTS[@]}"; do
             aid="$(echo "$aid" | xargs)"
             [[ -n "$aid" ]] || continue
             jar_file="$(find "$CONN_DIR" -maxdepth 1 -type f -name "${aid}-*.jar" | head -n 1 || true)"
             if [[ -z "$jar_file" || ! -s "$jar_file" ]]; then
-              echo "::error::未成功拉取连接器 ${aid}（dir=${CONN_DIR}）"
+              echo "::error::未成功准备连接器 ${aid}（dir=${CONN_DIR}）"
               exit 1
             fi
             size_bytes="$(wc -c < "$jar_file" | tr -d ' ')"
@@ -267,7 +296,6 @@ jobs:
             fi
             echo "[OK] $(basename "$jar_file") (${size_bytes} bytes)"
           done
-
       - name: Package dynamic Tapdata SNAPSHOT bundle & strip from static cache
         shell: bash
         run: |
