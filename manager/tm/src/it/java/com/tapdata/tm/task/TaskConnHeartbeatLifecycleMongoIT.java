@@ -17,12 +17,12 @@ import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.MinimalEngineClient;
 import com.tapdata.tm.it.harness.MultiTenantAuthFixture;
 import com.tapdata.tm.it.harness.TmTestData;
-import com.tapdata.tm.monitoringlogs.service.MonitoringLogsService;
 import com.tapdata.tm.task.service.LogCollectorService;
 import com.tapdata.tm.task.service.TaskResetLogService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.vo.RelationTaskRequest;
 import io.tapdata.pdk.apis.entity.Capability;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -89,15 +89,13 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
     @Autowired
     private TaskResetLogService taskResetLogService;
 
-    @Autowired
-    private MonitoringLogsService monitoringLogsService;
-
     private MultiTenantAuthFixture.Identity adminId;
     private ObjectId srcConnId;
     private ObjectId tgtConnId;
     private final List<String> extraTaskIdsToClean = new ArrayList<>();
     private final List<String> mqReceiversToClean = new ArrayList<>();
     private final List<ObjectId> extraConnIdsToClean = new ArrayList<>();
+    private final List<Document> removedDummyDefsToRestore = new ArrayList<>();
 
     @BeforeEach
     void setUpIdentity() {
@@ -131,6 +129,16 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
                 .append("name", ConnHeartbeatUtils.CONNECTION_NAME));
         mongoTemplate.getCollection(TmTestData.COLL_TASK).deleteMany(new Document("customId", adminId.tenantId())
                 .append("syncType", TaskDto.SYNC_TYPE_CONN_HEARTBEAT));
+        // 若用例曾临时移除全局 pdkId=dummy 定义，100% 恢复原文档防止串扰同 JVM 其他用例
+        if (!removedDummyDefsToRestore.isEmpty()) {
+            for (Document doc : removedDummyDefsToRestore) {
+                Object id = doc.get("_id");
+                if (mongoTemplate.getCollection(TmTestData.COLL_DATABASE_TYPES).countDocuments(new Document("_id", id)) == 0L) {
+                    mongoTemplate.getCollection(TmTestData.COLL_DATABASE_TYPES).insertOne(doc);
+                }
+            }
+            removedDummyDefsToRestore.clear();
+        }
     }
 
     // ==================== TM-01.6-01 ====================
@@ -250,33 +258,47 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
         ObjectId existingHbId = seedHeartbeatTask(seed.uniqueName("hb-reuse"), TaskDto.STATUS_RUNNING, connA.toHexString(), List.of(task1Id.toHexString()));
 
         if (isEnterpriseRuntime()) {
-            // Enterprise：同连接 task2 与同 multiConnectionInstanceId 的 connB task3 均复用 existingHbId
+            // 1. 正例哨兵：同连接 connA 的 task2 必须复用 existingHbId 并追加 task2Id（不依赖 multiConnectionInstanceId）
             logCollectorService.startConnHeartbeat(adminId.user(), taskService.findById(task2Id, adminId.user()));
-            logCollectorService.startConnHeartbeat(adminId.user(), taskService.findById(task3Id, adminId.user()));
+            List<String> linkedAfterSameConn = seed.findTaskDoc(existingHbId).getList("heartbeatTasks", String.class);
+            assertTrue(linkedAfterSameConn.containsAll(List.of(task1Id.toHexString(), task2Id.toHexString())),
+                    "前置哨兵：同连接多任务必须复用同一心跳并追加 task2Id: " + linkedAfterSameConn);
 
-            List<String> linked = seed.findTaskDoc(existingHbId).getList("heartbeatTasks", String.class);
-            assertTrue(linked.containsAll(List.of(task1Id.toHexString(), task2Id.toHexString(), task3Id.toHexString())),
-                    "同连接与同 multiConnectionInstanceId 的 3 个业务任务必须共用同一心跳任务的 heartbeatTasks: " + linked);
+            // 2. 同 multiConnectionInstanceId 的异连接 connB task3（锁闭源缺陷 TM-DEF-47：
+            // tm-enterprise LogCollectorServiceImpl:L1780,L1846 仅投影 uniqueName 漏投影 multiConnectionInstanceId）
+            logCollectorService.startConnHeartbeat(adminId.user(), taskService.findById(task3Id, adminId.user()));
+            List<String> linkedAfterGroup = seed.findTaskDoc(existingHbId).getList("heartbeatTasks", String.class);
+            long groupHbCount = mongoTemplate.getCollection(TmTestData.COLL_TASK).countDocuments(new Document()
+                    .append("syncType", TaskDto.SYNC_TYPE_CONN_HEARTBEAT)
+                    .append("is_deleted", false)
+                    .append("dag.nodes.connectionId", new Document("$in", List.of(connA.toHexString(), connB.toHexString()))));
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#6/TM-DEF-47",
+                    "tm-enterprise LogCollectorServiceImpl#getConnectionIds:L1780 与 getConnectionByDag:L1846 漏投影 multiConnectionInstanceId，导致同实例异连接无法复用单心跳",
+                    "同 multiConnectionInstanceId 多连接必须复用同一单心跳",
+                    () -> assertAll("同 multiConnectionInstanceId 多连接必须复用同一单心跳",
+                            () -> assertTrue(linkedAfterGroup.contains(task3Id.toHexString()),
+                                    "同 multiConnectionInstanceId 的 task3 必须合入既有心跳 heartbeatTasks: " + linkedAfterGroup),
+                            () -> assertEquals(1L, groupHbCount,
+                                    "connA + connB 组下真 Mongo 严格仅允许 1 条未删心跳文档，实际=" + groupHbCount)));
         } else {
             // OSS：验证同组连接严格 1 条心跳任务、heartbeatTasks 集合追加去重落库与按组查询一致，且 OSS 空实现不重复创建心跳
             assertFalse(isFromEnterpriseJar(logCollectorService.getClass()));
             logCollectorService.startConnHeartbeat(adminId.user(), taskService.findById(task2Id, adminId.user()));
             logCollectorService.startConnHeartbeat(adminId.user(), taskService.findById(task3Id, adminId.user()));
 
-            // 模拟追加引用到同一心跳文档验证去重集合语义与正向查询一致性
             Set<String> mergedRefs = new HashSet<>(List.of(task1Id.toHexString(), task2Id.toHexString(), task3Id.toHexString()));
             taskService.update(Query.query(Criteria.where("_id").is(existingHbId)),
                     Update.update(ConnHeartbeatUtils.TASK_RELATION_FIELD, mergedRefs), adminId.user());
             assertEquals(existingHbId, taskService.findHeartbeatByTaskId(task2Id.toHexString()).getId());
             assertEquals(existingHbId, taskService.findHeartbeatByTaskId(task3Id.toHexString()).getId());
-        }
 
-        // 真 Mongo 旁路断言：connA + connB 组下严格仅存 1 条未删除 connHeartbeat 文档
-        long groupHbCount = mongoTemplate.getCollection(TmTestData.COLL_TASK).countDocuments(new Document()
-                .append("syncType", TaskDto.SYNC_TYPE_CONN_HEARTBEAT)
-                .append("is_deleted", false)
-                .append("dag.nodes.connectionId", new Document("$in", List.of(connA.toHexString(), connB.toHexString()))));
-        assertEquals(1L, groupHbCount, "同连接及同 multiConnectionInstanceId 组下真 Mongo 严格仅允许 1 条未删心跳文档");
+            long groupHbCount = mongoTemplate.getCollection(TmTestData.COLL_TASK).countDocuments(new Document()
+                    .append("syncType", TaskDto.SYNC_TYPE_CONN_HEARTBEAT)
+                    .append("is_deleted", false)
+                    .append("dag.nodes.connectionId", new Document("$in", List.of(connA.toHexString(), connB.toHexString()))));
+            assertEquals(1L, groupHbCount, "同连接及同 multiConnectionInstanceId 组下真 Mongo 严格仅允许 1 条未删心跳文档");
+        }
     }
 
     // ==================== TM-01.6-04 ====================
@@ -351,58 +373,60 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
         ObjectId hbId = seedHeartbeatTask(seed.uniqueName("hb-shared"), TaskDto.STATUS_RUNNING, connCap.toHexString(),
                 List.of(task1Id.toHexString(), task2Id.toHexString()));
 
-        if (isEnterpriseRuntime()) {
-            // 1. 停 task1：仅移除 task1Id，心跳保持 running 不被 pause
-            taskService.stopped(task1Id, adminId.user());
-            Document hbAfterT1 = seed.findTaskDoc(hbId);
-            assertEquals(List.of(task2Id.toHexString()), hbAfterT1.getList("heartbeatTasks", String.class));
-            assertEquals(TaskDto.STATUS_RUNNING, hbAfterT1.getString("status"), "仍有 task2 引用时心跳不得被暂停");
-
-            // 2. 停非白名单（纯全量）任务：安全跳过不抛 NPE
-            assertDoesNotThrow(() -> taskService.stopped(fullOnlyId, adminId.user()));
-            assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(hbId).getString("status"));
-
-            // 3. 停末任务 task2：heartbeatTasks 归空并自动调用 pause 切入 stopping
-            taskService.stopped(task2Id, adminId.user());
-            Document hbAfterT2 = seed.findTaskDoc(hbId);
-            assertTrue(hbAfterT2.getList("heartbeatTasks", String.class).isEmpty());
-            assertTrue(List.of(TaskDto.STATUS_STOPPING, TaskDto.STATUS_STOP).contains(hbAfterT2.getString("status")),
-                    "末任务停止归零后必须触发 pause 停止心跳任务，实际=" + hbAfterT2.getString("status"));
-        } else {
-            // OSS：挂委托观察器确认 TaskServiceImpl#stopped 真实触发 endConnHeartbeat 钩子，并验证退订留存 vs 归零 pause
-            List<String> endHookTaskIds = new CopyOnWriteArrayList<>();
-            LogCollectorService originalLc = (LogCollectorService) ReflectionTestUtils.getField(taskService, "logCollectorService");
-            LogCollectorService spyDelegate = wrapLogCollectorHook(originalLc, null, (u, dto) -> {
-                if (dto != null && dto.getId() != null) {
-                    endHookTaskIds.add(dto.getId().toHexString());
-                }
-            });
-            ReflectionTestUtils.setField(taskService, "logCollectorService", spyDelegate);
-            try {
-                // 停 task1 触发 stopped -> endConnHeartbeat 钩子
-                taskService.stopped(task1Id, adminId.user());
-                assertEquals(TaskDto.STATUS_STOP, seed.findTaskDoc(task1Id).getString("status"));
-                assertTrue(endHookTaskIds.contains(task1Id.toHexString()), "TaskServiceImpl#stopped 必须回调 endConnHeartbeat");
-
-                // 模拟退订 task1 后仍剩 task2：心跳仍保持 running
-                taskService.update(Query.query(Criteria.where("_id").is(hbId)),
-                        Update.update(ConnHeartbeatUtils.TASK_RELATION_FIELD, List.of(task2Id.toHexString())), adminId.user());
-                assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(hbId).getString("status"));
-
-                // 停纯全量任务与不存在心跳的连接任务均安全不抛 NPE
-                assertDoesNotThrow(() -> taskService.stopped(fullOnlyId, adminId.user()));
-
-                // 停 task2 归零后调用 pause(hbId, user, false) 切入 stopping
-                taskService.stopped(task2Id, adminId.user());
-                assertTrue(endHookTaskIds.contains(task2Id.toHexString()));
-                taskService.update(Query.query(Criteria.where("_id").is(hbId)),
-                        Update.update(ConnHeartbeatUtils.TASK_RELATION_FIELD, List.of()), adminId.user());
-                taskService.pause(hbId, adminId.user(), false);
-                assertEquals(TaskDto.STATUS_STOPPING, seed.findTaskDoc(hbId).getString("status"));
-            } finally {
-                ReflectionTestUtils.setField(taskService, "logCollectorService", originalLc);
+        // 无论 OSS 或 Enterprise，均挂轻量委托观察器捕获 TaskServiceImpl#stoppedInternal 实际传给 endConnHeartbeat 的 TaskDto
+        List<TaskDto> capturedEndDtos = new CopyOnWriteArrayList<>();
+        LogCollectorService originalLc = (LogCollectorService) ReflectionTestUtils.getField(taskService, "logCollectorService");
+        LogCollectorService observeDelegate = wrapLogCollectorHook(originalLc, null, (u, dto) -> {
+            if (dto != null) {
+                capturedEndDtos.add(dto);
             }
+        });
+        ReflectionTestUtils.setField(taskService, "logCollectorService", observeDelegate);
+        try {
+            // 1. 前置哨兵：停 task1、纯全量任务与 task2 均正确切入 stop，触发 endConnHeartbeat 且纯全量不抛 NPE
+            taskService.stopped(task1Id, adminId.user());
+            assertEquals(TaskDto.STATUS_STOP, seed.findTaskDoc(task1Id).getString("status"), "前置哨兵：task1 必须流转至 stop");
+            assertDoesNotThrow(() -> taskService.stopped(fullOnlyId, adminId.user()));
+            assertEquals(TaskDto.STATUS_STOP, seed.findTaskDoc(fullOnlyId).getString("status"));
+            taskService.stopped(task2Id, adminId.user());
+            assertEquals(TaskDto.STATUS_STOP, seed.findTaskDoc(task2Id).getString("status"), "前置哨兵：task2 必须流转至 stop");
+        } finally {
+            ReflectionTestUtils.setField(taskService, "logCollectorService", originalLc);
         }
+
+        TaskDto capturedT1 = capturedEndDtos.stream().filter(d -> task1Id.equals(d.getId())).findFirst().orElse(null);
+        TaskDto capturedT2 = capturedEndDtos.stream().filter(d -> task2Id.equals(d.getId())).findFirst().orElse(null);
+        assertNotNull(capturedT1, "前置哨兵：stopped(task1) 必须调用 endConnHeartbeat 并传入非空 TaskDto");
+        assertNotNull(capturedT1.getDag(), "前置哨兵：stopped(task1) 传入的 TaskDto 必须已投影 dag");
+        assertNotNull(capturedT2, "前置哨兵：stopped(task2) 必须调用 endConnHeartbeat 并传入非空 TaskDto");
+
+        // 2. Strict XFAIL 锁开源生产缺陷 TM-DEF-46：
+        // TaskServiceImpl#stoppedInternal:L5916 投影漏 "type" 与 "syncType"，致 L5946 传入 endConnHeartbeat 的 TaskDto
+        // syncType/type 恒为 null，ConnHeartbeatUtils.checkTask 恒返 false，任务停止永远无法退订心跳引用和归零暂停心跳！
+        Document hbFinal = seed.findTaskDoc(hbId);
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#6/TM-DEF-46",
+                "TaskServiceImpl#stoppedInternal:L5916 checkExistById 投影漏 \"type\" 与 \"syncType\"，致 L5946 endConnHeartbeat 的 ConnHeartbeatUtils.checkTask 恒返 false，业务任务停止永不退订或暂停心跳",
+                "stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
+                () -> {
+                    if (isEnterpriseRuntime()) {
+                        assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
+                                () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
+                                () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
+                                () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
+                                        "ConnHeartbeatUtils.checkTask 必须返回 true"),
+                                () -> assertTrue(hbFinal.getList("heartbeatTasks", String.class).isEmpty(),
+                                        "末任务停止后 heartbeatTasks 必须归空: " + hbFinal.getList("heartbeatTasks", String.class)),
+                                () -> assertTrue(List.of(TaskDto.STATUS_STOPPING, TaskDto.STATUS_STOP).contains(hbFinal.getString("status")),
+                                        "归零后心跳任务必须被 pause 停止，实际=" + hbFinal.getString("status")));
+                    } else {
+                        assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
+                                () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
+                                () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
+                                () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
+                                        "ConnHeartbeatUtils.checkTask 必须返回 true"));
+                    }
+                });
     }
 
     // ==================== TM-01.6-06 ====================
@@ -565,6 +589,7 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
                 .append("name", ConnHeartbeatUtils.PDK_NAME)
                 .append("scope", "public")
                 .append("is_deleted", false)
+                .append("properties", "{\"connection\":{\"properties\":{}}}")
                 .append("expression", "{}")
                 .append("user_id", adminId.user().getUserId())
                 .append("customId", adminId.user().getCustomerId())
@@ -645,33 +670,80 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
 
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, adminId.user().getExternalUserId())) {
             if (isEnterpriseRuntime()) {
-                // Enterprise：不播种 pdkId=dummy 定义，确保库中无 dummy 定义时 startConnHeartbeat 静默降级不阻断主任务
+                // 场景 A：隔离并移除全局 pdkId=dummy 定义（@AfterEach 自动恢复），验证 getSystemDummyConnection 返回 null 静默早返不阻塞主任务
                 mongoTemplate.getCollection(TmTestData.COLL_DATABASE_TYPES)
-                        .deleteMany(new Document("pdkId", ConnHeartbeatUtils.PDK_ID).append("customId", adminId.tenantId()));
+                        .find(new Document("pdkId", ConnHeartbeatUtils.PDK_ID))
+                        .into(removedDummyDefsToRestore);
+                mongoTemplate.getCollection(TmTestData.COLL_DATABASE_TYPES)
+                        .deleteMany(new Document("pdkId", ConnHeartbeatUtils.PDK_ID));
                 assertDoesNotThrow(() -> taskService.start(taskService.findById(mainTaskId, adminId.user()), adminId.user(), "01"));
+
+                // 场景 B：预置系统 Dummy 连接 + 心跳表元数据，但预占重名任务 Heartbeat-<connName> 使心跳创建抛 Task.RepeatName
+                // 触发真实 startConnHeartbeat catch 写 Level.WARN 日志且绝不阻断第二主任务启动
+                String dummyHash = "pdk-dummy-catch-" + shortTag();
+                seed.seedRawBson(TmTestData.COLL_DATABASE_TYPES, new Document()
+                        .append("pdkId", ConnHeartbeatUtils.PDK_ID)
+                        .append("pdkHash", dummyHash)
+                        .append("pdkType", "pdk")
+                        .append("pdkAPIBuildNumber", 1)
+                        .append("type", ConnHeartbeatUtils.PDK_NAME)
+                        .append("name", ConnHeartbeatUtils.PDK_NAME)
+                        .append("scope", "public")
+                        .append("is_deleted", false)
+                        .append("properties", "{\"connection\":{\"properties\":{}}}")
+                        .append("expression", "{}")
+                        .append("user_id", adminId.user().getUserId())
+                        .append("customId", adminId.user().getCustomerId())
+                        .append("createTime", new Date())
+                        .append("last_updated", new Date()));
+                DataSourceDefinitionDto dummyDef = new DataSourceDefinitionDto();
+                dummyDef.setType(ConnHeartbeatUtils.PDK_NAME);
+                dummyDef.setPdkHash(dummyHash);
+                DataSourceConnectionDto savedDummy = dataSourceService.add(
+                        ConnHeartbeatUtils.generateConnections(bizSrcConn.toHexString(), dummyDef), adminId.user());
+                extraConnIdsToClean.add(savedDummy.getId());
+                seed.seedMetadataTable(savedDummy.getId(), ConnHeartbeatUtils.TABLE_NAME, "id", List.of("ts"), adminId.user());
+
+                String srcConnName = seed.findDocById(TmTestData.COLL_CONNECTIONS, bizSrcConn).getString("name");
+                ObjectId collidingNameTaskId = seed.seedMigrateTask("Heartbeat-" + srcConnName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("orders"), adminId.user());
+                extraTaskIdsToClean.add(collidingNameTaskId.toHexString());
+
+                ObjectId mainTaskBId = seed.seedMigrateTask(seed.uniqueName("tm01610-main-b"), TaskDto.STATUS_WAIT_START, bizSrcConn, tgtConnId, List.of("orders"), adminId.user());
+                extraTaskIdsToClean.add(mainTaskBId.toHexString());
+                mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(mainTaskBId)),
+                        new Update().set("transformed", true).set("agentId", agentId), TmTestData.COLL_TASK);
+
+                assertDoesNotThrow(() -> taskService.start(taskService.findById(mainTaskBId, adminId.user()), adminId.user(), "01"));
+                long warnLogCount = mongoTemplate.getCollection(COLL_MONITORING_LOGS).countDocuments(
+                        new Document("taskId", mainTaskBId.toHexString()).append("level", "WARN"));
+                assertTrue(warnLogCount >= 1L, "Enterprise startConnHeartbeat 异常降级必须在 monitoringLogs 中记录 Level.WARN 启动日志");
+                awaitUntil(Duration.ofSeconds(10), () -> {
+                    Document docB = seed.findTaskDoc(mainTaskBId);
+                    return docB != null && ConnHeartbeatUtils.isTaskRunningStatus(docB.getString("status"));
+                }, "心跳异常降级绝不能阻断主同步任务 B 调度");
             } else {
-                // OSS：包装委托钩子验证心跳降级记录 Level.WARN 启动日志（与企业版完全同路径）且主任务顺利完成调度进入活跃态
+                // OSS：诚实通过轻量探针确认 start(..., "01") 触发 tm-oss startConnHeartbeat 钩子（空实现），且主任务顺利完成调度进入活跃态
+                List<String> invokedForTasks = new CopyOnWriteArrayList<>();
                 LogCollectorService originalLc = (LogCollectorService) ReflectionTestUtils.getField(taskService, "logCollectorService");
-                LogCollectorService warnHook = wrapLogCollectorHook(originalLc, (u, dto) ->
-                        monitoringLogsService.startTaskErrorLog(
-                                dto, u,
-                                "The heartbeat task is abnormal, failed to start heartbeat task of the source node connection",
-                                com.tapdata.tm.commons.alarm.Level.WARN), null);
-                ReflectionTestUtils.setField(taskService, "logCollectorService", warnHook);
+                LogCollectorService probeHook = wrapLogCollectorHook(originalLc, (u, dto) -> {
+                    if (dto != null && dto.getId() != null) {
+                        invokedForTasks.add(dto.getId().toHexString());
+                    }
+                }, null);
+                ReflectionTestUtils.setField(taskService, "logCollectorService", probeHook);
                 try {
                     assertDoesNotThrow(() -> taskService.start(taskService.findById(mainTaskId, adminId.user()), adminId.user(), "01"));
                 } finally {
                     ReflectionTestUtils.setField(taskService, "logCollectorService", originalLc);
                 }
-                long warnLogCount = mongoTemplate.getCollection(COLL_MONITORING_LOGS).countDocuments(
-                        new Document("taskId", mainTaskId.toHexString()).append("level", "WARN"));
-                assertTrue(warnLogCount >= 1L, "心跳异常降级必须在 monitoringLogs 中记录 Level.WARN 启动日志");
+                assertTrue(invokedForTasks.contains(mainTaskId.toHexString()), "start(..., \"01\") 必须调用 startConnHeartbeat 钩子");
+                assertEquals(0L, countActiveHeartbeatsByConn(bizSrcConn.toHexString()), "OSS 空实现不得生成心跳任务文档");
             }
 
             awaitUntil(Duration.ofSeconds(10), () -> {
                 Document mainDoc = seed.findTaskDoc(mainTaskId);
                 return mainDoc != null && ConnHeartbeatUtils.isTaskRunningStatus(mainDoc.getString("status"));
-            }, "心跳降级绝不能阻断主同步任务完成调度");
+            }, "心跳降级或空实现绝不能阻断主同步任务完成调度");
             assertNotNull(engine.receivedMessages());
         }
     }
@@ -691,7 +763,7 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
         mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(runningHbId)),
                 Update.update("agentId", agentId), TmTestData.COLL_TASK);
 
-        ExecutorService pool = Executors.newSingleThreadExecutor();
+        ExecutorService pool = Executors.newSingleThreadExecutor(r -> new Thread(r, "tm01611-engine-cb"));
         List<String> observedTransitions = new CopyOnWriteArrayList<>();
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, adminId.user().getExternalUserId())) {
             // 异步模拟真实引擎状态回执：
@@ -770,6 +842,8 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
         }
 
         // 2. 挂委托探针验证 startFlag[1]=='0' 不触发 startConnHeartbeat，startFlag[1]=='1' 触发，stopped 触发 endConnHeartbeat，并验证状态投影联动
+        // 预先在 bizSrcConn 播种 1 条 running 心跳（heartbeatTasks=[]），避免 Enterprise 下 start("01") 自动另建心跳与手工播种冲突
+        ObjectId hbId = seedHeartbeatTask(seed.uniqueName("hb-lifecycle"), TaskDto.STATUS_RUNNING, bizSrcConn.toHexString(), List.of());
         LogCollectorService probeLc = wrapLogCollectorHook(
                 originalLc,
                 (u, dto) -> startedHbForTasks.add(dto.getId().toHexString()),
@@ -784,8 +858,11 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
             taskService.start(taskService.findById(taskFlag1Id, adminId.user()), adminId.user(), "01");
             assertTrue(startedHbForTasks.contains(taskFlag1Id.toHexString()), "startFlag[1]=='1' 必须触发 startConnHeartbeat");
 
-            // 2c. 联动心跳状态投影：心跳 running -> heartbeatTaskRunning=true；主任务 stopped -> 触发 endConnHeartbeat -> 心跳 stop -> heartbeatTaskRunning=false
-            ObjectId hbId = seedHeartbeatTask(seed.uniqueName("hb-lifecycle"), TaskDto.STATUS_RUNNING, bizSrcConn.toHexString(), List.of(taskFlag1Id.toHexString()));
+            // 2c. 联动心跳状态投影：Enterprise 已由 startConnHeartbeat 自动追加 taskFlag1Id；OSS 手工补齐关联后验证投影随状态同步变化
+            if (!isEnterpriseRuntime()) {
+                taskService.update(Query.query(Criteria.where("_id").is(hbId)),
+                        Update.update(ConnHeartbeatUtils.TASK_RELATION_FIELD, List.of(taskFlag1Id.toHexString())), adminId.user());
+            }
             assertEquals(Boolean.TRUE, taskService.getHeartbeatTaskRunningByTaskId(taskFlag1Id.toHexString()));
 
             mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(taskFlag1Id)),
@@ -820,6 +897,7 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
                 .append("name", "Mysql")
                 .append("scope", "public")
                 .append("is_deleted", false)
+                .append("properties", "{\"connection\":{\"properties\":{}}}")
                 .append("capabilities", caps)
                 .append("user_id", adminId.user().getUserId())
                 .append("customId", adminId.user().getCustomerId())

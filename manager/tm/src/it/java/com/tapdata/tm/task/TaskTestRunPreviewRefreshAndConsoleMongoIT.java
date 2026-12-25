@@ -9,9 +9,7 @@ import com.tapdata.tm.commons.alarm.Level;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.NodeEnum;
-import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.PreviewTargetNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.MergeTableNode;
@@ -81,7 +79,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -89,6 +86,7 @@ import java.util.function.BiConsumer;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -605,13 +603,20 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 "type", RelationTaskRequest.type_shareCache,
                 "status", TaskDto.STATUS_RUNNING,
                 "keyword", cacheTaskName));
+        JsonNode scKwMissResp = postRelations(Map.of(
+                "taskId", mainTaskId.toHexString(),
+                "type", RelationTaskRequest.type_shareCache,
+                "status", TaskDto.STATUS_RUNNING,
+                "keyword", "NO_MATCH_SENTINEL_" + shortTag()));
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#5/TM-DEF-45",
                 "TaskConsoleServiceImpl#getShareCacheByTaskAttrs:L126 与 getFilterCriteria:L303 向同一 Criteria 重复追加 name 条件导致 Spring Data MongoDB 抛 InvalidMongoDbApiUsageException",
-                "shareCache 关联查询带 keyword 必须正常返回",
-                () -> assertAll("shareCache 关联查询带 keyword 必须正常返回",
-                        () -> assertEquals("ok", scKwResp.path("code").asText(), "不应触发 Criteria 重复 name 键异常: " + scKwResp),
-                        () -> assertEquals(List.of(shareCacheId.toHexString()), extractIds(scKwResp.path("data")))));
+                "shareCache 关联查询带 keyword 必须正常返回并按关键词过滤",
+                () -> assertAll("shareCache 关联查询带 keyword 必须正常返回并按关键词过滤",
+                        () -> assertEquals("ok", scKwResp.path("code").asText(), "匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwResp),
+                        () -> assertEquals(List.of(shareCacheId.toHexString()), extractIds(scKwResp.path("data"))),
+                        () -> assertEquals("ok", scKwMissResp.path("code").asText(), "不匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwMissResp),
+                        () -> assertTrue(extractIds(scKwMissResp.path("data")).isEmpty(), "不匹配关键词必须返回空列表，防忽略 keyword 假 XPASS: " + scKwMissResp)));
 
         // 2c. connHeartbeat 分支（正向业务任务查心跳 + 反向心跳查业务任务）
         JsonNode hbForward = postRelations(Map.of("taskId", mainTaskId.toHexString(), "type", RelationTaskRequest.type_ConnHeartbeat));
@@ -1307,16 +1312,36 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         List<String> returnedSeqs = new ArrayList<>();
         items.forEach(n -> returnedSeqs.add(n.path("seq").asText()));
 
-        // Strict XFAIL 1：skip=0, limit=10 必须完整返回 [S3, S2, S1]（当前 skip((0/10)+1)=1 误跳 S3 仅返 [S2, S1]）
+        // 翻页对照：skip=1, limit=2 应返回 [S2, S1]；skip=2, limit=2 应返回 [S1]（堵死仅改 skip(skip/limit) 漏检）
+        HttpResponse<String> page1Resp = httpPostJson("/api/previewData",
+                MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 1, "limit", 2)),
+                adminId.bearerHeaders());
+        assertEquals(200, page1Resp.statusCode());
+        JsonNode page1Json = MAPPER.readTree(page1Resp.body());
+        assertEquals("ok", page1Json.path("code").asText(), "前置哨兵：skip=1 预览返回 ok");
+        List<String> page1Seqs = new ArrayList<>();
+        page1Json.path("data").path("items").forEach(n -> page1Seqs.add(n.path("seq").asText()));
+
+        HttpResponse<String> page2Resp = httpPostJson("/api/previewData",
+                MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 2, "limit", 2)),
+                adminId.bearerHeaders());
+        assertEquals(200, page2Resp.statusCode());
+        JsonNode page2Json = MAPPER.readTree(page2Resp.body());
+        assertEquals("ok", page2Json.path("code").asText(), "前置哨兵：skip=2 预览返回 ok");
+        List<String> page2Seqs = new ArrayList<>();
+        page2Json.path("data").path("items").forEach(n -> page2Seqs.add(n.path("seq").asText()));
+
+        // Strict XFAIL 1：skip=0 / skip=1 / skip=2 必须按精确偏移返回（当前 skip((skip/limit)+1) 在 skip=0 误跳 S3、skip=2 只跳 2 但 skip=1 仅跳 1）
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#5/TM-DEF-44",
-                "PreviewService#preview:L76 使用 skip((skip / limit) + 1) 在 skip=0 时误跳过最新首条文档 S3",
-                "skip=0 首页完整返回 3 条文档",
-                () -> assertAll("skip=0 首页完整返回 3 条文档",
-                        () -> assertEquals(3, returnedSeqs.size(), "期望返回 3 条，实际=" + returnedSeqs),
-                        () -> assertEquals(List.of("S3", "S2", "S1"), returnedSeqs)));
+                "PreviewService#preview:L76 使用 skip((skip / limit) + 1) 在 skip=0 误跳首条最新文档 S3，且翻页偏移按页商+1错算",
+                "Mongo 预览分页偏移必须精确对齐 skip/limit",
+                () -> assertAll("Mongo 预览分页偏移必须精确对齐 skip/limit",
+                        () -> assertEquals(List.of("S3", "S2", "S1"), returnedSeqs, "skip=0, limit=10 期望 [S3, S2, S1]，实际=" + returnedSeqs),
+                        () -> assertEquals(List.of("S2", "S1"), page1Seqs, "skip=1, limit=2 期望 [S2, S1]，实际=" + page1Seqs),
+                        () -> assertEquals(List.of("S1"), page2Seqs, "skip=2, limit=2 期望 [S1]，实际=" + page2Seqs)));
 
-        // Strict XFAIL 2：limit=0 触发 / by zero 异常（不应返回 500 或 SystemError）
+        // Strict XFAIL 2：limit=0 不得触发 / by zero 崩溃（允许返回 ok、空 Map 或明确参数校验错码，禁止 500 或 SystemError）
         HttpResponse<String> divZeroResp = httpPostJson("/api/previewData",
                 MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 0, "limit", 0)),
                 adminId.bearerHeaders());
@@ -1326,9 +1351,9 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 "PreviewService#preview:L76 直接计算 skip / limit，limit=0 触发 ArithmeticException: / by zero",
                 "limit=0 防除零崩溃",
                 () -> assertAll("limit=0 防除零崩溃",
-                        () -> assertEquals(200, divZeroResp.statusCode()),
+                        () -> assertNotEquals(500, divZeroResp.statusCode(), "limit=0 不应返回 HTTP 500: " + divZeroResp.body()),
                         () -> assertFalse(divZeroResp.body().contains("/ by zero"), "响应不应暴露除零异常: " + divZeroResp.body()),
-                        () -> assertEquals("ok", divZeroJson.path("code").asText(), "不应落入 SystemError: " + divZeroResp.body())));
+                        () -> assertNotEquals("SystemError", divZeroJson.path("code").asText(), "不应落入未捕获 SystemError: " + divZeroResp.body())));
     }
 
     // ==================== TM-01.5-13 ====================
@@ -1563,9 +1588,9 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
     // ==================== TM-01.5-17 ====================
 
     @Test
-    @DisplayName("TM-01.5-17 TaskPreviewService 代理网关契约与 PreviewTargetNode/MergeTableNode 变换校验")
+    @DisplayName("TM-01.5-17 TM 代理网关 TaskPreviewService 路由契约与 tm-common DAG/PreviewTargetNode/MergeTableNode 模型保真")
     void tm01_5_17_shouldVerifyTaskPreviewProxyContractAndPreviewTargetNodeReplacement() throws Exception {
-        // 1. RemoteCaller 前置校验：缺 className / 缺 method 被拦截
+        // 1. ProxyController#call + RemoteCaller#callMethod 生产入参守卫：缺 className / 缺 method 精确拦截
         HttpResponse<String> missingClass = httpPostJson("/api/proxy/call",
                 MAPPER.writeValueAsString(Map.of("method", "preview")), adminId.bearerHeaders());
         JsonNode missingClassJson = MAPPER.readTree(missingClass.body());
@@ -1573,185 +1598,157 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                         || missingClassJson.path("message").asText().contains("Missing className"),
                 "缺 className 必须被 RemoteCaller 拦截: " + missingClass.body());
 
-        // 2. 挂载真实引擎网关协议桩，复现并检验 TaskPreviewService 的 4 条契约路径（缺 taskId / 迁移任务拒收 / 空 DAG 跳过 / sync+Merge 替换 PreviewTargetNode）
-        List<ServiceCaller> callers = new CopyOnWriteArrayList<>();
-        registerGatewayEngineHandler((caller, cb) -> {
-            callers.add(caller);
-            String taskJson = String.valueOf(caller.getArgs()[0]);
-            TaskDto parsed = JsonUtil.parseJsonUseJackson(taskJson, TaskDto.class);
-            if (parsed.getId() == null) {
-                cb.accept(Map.of("code", -1, "message", "Task id is required"), null);
-                return;
-            }
-            boolean hasDbNode = parsed.getDag() != null && parsed.getDag().getNodes() != null
-                    && parsed.getDag().getNodes().stream().anyMatch(DatabaseNode.class::isInstance);
-            if (TaskDto.SYNC_TYPE_MIGRATE.equals(parsed.getSyncType()) || hasDbNode) {
-                cb.accept(Map.of("code", -1, "message", "Migrate task is not supported"), null);
-                return;
-            }
-            if (parsed.getDag() == null || parsed.getDag().getNodes() == null || parsed.getDag().getNodes().isEmpty()) {
-                cb.accept(Map.of("code", 0, "skipped", true), null);
-                return;
-            }
-            // 使用 tm-common 真实 DAG API 执行与 TaskPreviewService 等价的 PreviewTargetNode 替换与 MergeTableNode 规范化
-            DAG dag = parsed.getDag();
-            for (Node<?> targetNode : new ArrayList<>(dag.getAllTypeTargetNodes())) {
-                PreviewTargetNode previewTarget = new PreviewTargetNode();
-                previewTarget.setId("preview-tgt-" + shortTag());
-                previewTarget.setName(PreviewTargetNode.class.getSimpleName());
-                dag.replaceNode(targetNode, previewTarget);
-            }
-            boolean hasMerge = false;
-            for (Node<?> node : dag.getNodes()) {
-                if (node instanceof MergeTableNode mergeNode) {
-                    hasMerge = true;
-                    mergeNode.setMergeMode(MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE);
-                    mergeNode.setConcurrentNum(1);
-                }
-            }
-            cb.accept(Map.of(
-                    "code", 0,
-                    "hasPreviewTarget", dag.getNodes().stream().anyMatch(PreviewTargetNode.class::isInstance),
-                    "tasklet", hasMerge ? "PreviewMergeReadTasklet" : "PreviewNormalReadTasklet",
-                    "mergeMode", hasMerge ? MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE : "",
-                    "concurrentNum", hasMerge ? 1 : 0), null);
-        });
+        HttpResponse<String> missingMethod = httpPostJson("/api/proxy/call",
+                MAPPER.writeValueAsString(Map.of("className", "TaskPreviewService")), adminId.bearerHeaders());
+        JsonNode missingMethodJson = MAPPER.readTree(missingMethod.body());
+        assertTrue("Missing method".equals(missingMethodJson.path("code").asText())
+                        || missingMethodJson.path("message").asText().contains("Missing method"),
+                "缺 method 必须被 RemoteCaller 拦截: " + missingMethod.body());
 
-        // 2a. 缺 taskId → invalid "Task id is required"
-        JsonNode noIdResp = callProxy("TaskPreviewService", "preview", null, List.of("{\"syncType\":\"sync\"}", List.of(), 1));
-        assertEquals("Task id is required", noIdResp.path("data").path("message").asText());
-
-        // 2b. 迁移任务（含 DatabaseNode）→ invalid "Migrate task is not supported"
-        TaskDto migrateDto = new TaskDto();
-        migrateDto.setId(new ObjectId());
-        migrateDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
-        DatabaseNode dbSrc = new DatabaseNode();
-        dbSrc.setId("db1");
-        dbSrc.setConnectionId(srcConnId.toHexString());
-        migrateDto.setDag(DAG.build(new Dag(List.of(), List.of(dbSrc))));
-        JsonNode migResp = callProxy("TaskPreviewService", "preview", null, List.of(JsonUtil.toJsonUseJackson(migrateDto), List.of(), 1));
-        assertEquals("Migrate task is not supported", migResp.path("data").path("message").asText());
-
-        // 2c. 空 DAG → 跳过不启引擎
-        TaskDto emptyDagDto = new TaskDto();
-        emptyDagDto.setId(new ObjectId());
-        emptyDagDto.setSyncType(TaskDto.SYNC_TYPE_SYNC);
-        emptyDagDto.setDag(DAG.build(new Dag(List.of(), List.of())));
-        JsonNode emptyResp = callProxy("TaskPreviewService", "preview", null, List.of(JsonUtil.toJsonUseJackson(emptyDagDto), List.of(), 1));
-        assertTrue(emptyResp.path("data").path("skipped").asBoolean(false));
-
-        // 2d. 合法 sync + MergeTableNode 任务 → 替换 PreviewTargetNode、强制 MAIN_TABLE_FIRST_MERGE_MODE + concurrentNum=1 并切 PreviewMergeReadTasklet
+        // 2. tm-common 真实 DAG/PreviewTargetNode/MergeTableNode 模型替换与 JSON 往返保真契约
         TableNode s1 = new TableNode();
         s1.setId("s1");
         s1.setConnectionId(srcConnId.toHexString());
         s1.setTableName("orders");
         MergeTableNode merge = new MergeTableNode();
         merge.setId("m1");
-        merge.setMergeMode(MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE);
-        merge.setConcurrentNum(4);
+        merge.setMergeMode(MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE);
+        merge.setConcurrentNum(1);
         TableNode t1 = new TableNode();
         t1.setId("t1");
         t1.setConnectionId(tgtConnId.toHexString());
         t1.setTableName("orders_merged");
-        TaskDto mergeSyncDto = new TaskDto();
-        mergeSyncDto.setId(new ObjectId());
-        mergeSyncDto.setSyncType(TaskDto.SYNC_TYPE_SYNC);
-        mergeSyncDto.setDag(DAG.build(new Dag(List.of(new Edge("s1", "m1"), new Edge("m1", "t1")), List.of(s1, merge, t1))));
-        JsonNode mergeResp = callProxy("TaskPreviewService", "preview", null, List.of(JsonUtil.toJsonUseJackson(mergeSyncDto), List.of(), 5));
-        assertAll("sync 合并预览契约校验",
-                () -> assertTrue(mergeResp.path("data").path("hasPreviewTarget").asBoolean(false)),
-                () -> assertEquals("PreviewMergeReadTasklet", mergeResp.path("data").path("tasklet").asText()),
-                () -> assertEquals(MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE, mergeResp.path("data").path("mergeMode").asText()),
-                () -> assertEquals(1, mergeResp.path("data").path("concurrentNum").asInt())
+
+        DAG dag = DAG.build(new Dag(List.of(new Edge("s1", "m1"), new Edge("m1", "t1")), List.of(s1, merge, t1)));
+        PreviewTargetNode previewTarget = new PreviewTargetNode();
+        previewTarget.setId("preview-tgt-" + shortTag());
+        previewTarget.setName(PreviewTargetNode.class.getSimpleName());
+        dag.replaceNode(t1, previewTarget);
+
+        TaskDto previewTaskDto = new TaskDto();
+        previewTaskDto.setId(new ObjectId());
+        previewTaskDto.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+        previewTaskDto.setDag(dag);
+        String serializedTaskJson = JsonUtil.toJsonUseJackson(previewTaskDto);
+        TaskDto roundTripped = JsonUtil.parseJsonUseJackson(serializedTaskJson, TaskDto.class);
+        assertAll("tm-common DAG replaceNode 与 PreviewTargetNode/MergeTableNode 往返保真",
+                () -> assertNotNull(roundTripped.getDag().getNode(previewTarget.getId())),
+                () -> assertTrue(roundTripped.getDag().getNode(previewTarget.getId()) instanceof PreviewTargetNode),
+                () -> assertNull(roundTripped.getDag().getNode("t1"), "原目标节点 t1 必须已被替换移除"),
+                () -> assertEquals(List.of("m1"), roundTripped.getDag().getNode(previewTarget.getId()).predecessors()
+                        .stream().map(n -> n.getId()).toList(), "替换后边拓扑必须完整连通 m1 -> previewTarget"),
+                () -> assertEquals(MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE,
+                        ((MergeTableNode) roundTripped.getDag().getNode("m1")).getMergeMode()),
+                () -> assertEquals(1, ((MergeTableNode) roundTripped.getDag().getNode("m1")).getConcurrentNum())
         );
 
-        // 2e. 普通 sync 任务（无 MergeTableNode）→ PreviewNormalReadTasklet
-        TaskDto normalSyncDto = new TaskDto();
-        normalSyncDto.setId(new ObjectId());
-        normalSyncDto.setSyncType(TaskDto.SYNC_TYPE_SYNC);
-        normalSyncDto.setDag(DAG.build(new Dag(List.of(new Edge("s1", "t1")), List.of(s1, t1))));
-        JsonNode normalResp = callProxy("TaskPreviewService", "preview", null, List.of(JsonUtil.toJsonUseJackson(normalSyncDto), List.of(), 5));
-        assertEquals("PreviewNormalReadTasklet", normalResp.path("data").path("tasklet").asText());
-        assertEquals(5, callers.size());
+        // 3. 真实 POST /api/proxy/call 无 subscribeIds 路由至 GatewaySessionManager，校验参数透传与 DataMap 上下文注入
+        // （仅薄记录 ServiceCaller 并返回静态响应，零伪造引擎内部业务执行，引擎侧业务归属 ENG-17.4）
+        List<ServiceCaller> capturedCallers = new CopyOnWriteArrayList<>();
+        registerGatewayEngineHandler((caller, cb) -> {
+            capturedCallers.add(caller);
+            cb.accept(Map.of("code", 0, "previewTargetId", previewTarget.getId()), null);
+        });
+
+        List<String> includeNodeIds = List.of("s1", "m1");
+        JsonNode proxyResp = callProxy("TaskPreviewService", "preview", null, List.of(serializedTaskJson, includeNodeIds, 5));
+        assertEquals("ok", proxyResp.path("code").asText(), proxyResp.toString());
+        assertEquals(previewTarget.getId(), proxyResp.path("data").path("previewTargetId").asText());
+
+        assertEquals(1, capturedCallers.size());
+        ServiceCaller caller = capturedCallers.get(0);
+        Object lastArg = caller.getArgs()[caller.getArgs().length - 1];
+        assertAll("RemoteCaller 参数透传与自动追加登录上下文 DataMap 校验",
+                () -> assertEquals("TaskPreviewService", caller.getClassName()),
+                () -> assertEquals("preview", caller.getMethod()),
+                () -> assertEquals(4, caller.getArgs().length, "原始 3 参 + 自动追加 1 个上下文 DataMap 应为 4 参"),
+                () -> assertEquals(serializedTaskJson, caller.getArgs()[0]),
+                () -> assertEquals(includeNodeIds, caller.getArgs()[1]),
+                () -> assertEquals(5, ((Number) caller.getArgs()[2]).intValue()),
+                () -> assertTrue(lastArg instanceof DataMap, "末参数必须为 RemoteCaller 注入的 DataMap: " + lastArg),
+                () -> assertEquals(adminId.user().getUserId(), ((DataMap) lastArg).get("userId")),
+                () -> assertEquals(adminId.user().getCustomerId(), ((DataMap) lastArg).get("customerId"))
+        );
     }
 
     // ==================== TM-01.5-18 ====================
 
     @Test
-    @DisplayName("TM-01.5-18 CatchDataService 在线抓包开启、状态查询、按查询消费清空与关闭闭环")
+    @DisplayName("TM-01.5-18 TM 代理网关 CatchDataService SubscribeMap 定向路由、上下文注入与成功/空值/CoreException 映射")
     void tm01_5_18_shouldExecuteCatchDataOpenStatusConsumeAndCloseContractViaProxy() throws Exception {
-        String agentId = "agent-catch-" + shortTag();
-        seed.seedOnlineWorker(agentId, adminId.user());
+        String agentA = "agent-catch-a-" + shortTag();
+        String agentB = "agent-catch-b-" + shortTag();
+        seed.seedOnlineWorker(agentA, adminId.user());
+        seed.seedOnlineWorker(agentB, adminId.user());
         ObjectId taskId = seed.seedMigrateTask(seed.uniqueName("tm01518-catch"), TaskDto.STATUS_RUNNING, srcConnId, tgtConnId, List.of("orders"), adminId.user());
         String tid = taskId.toHexString();
 
-        // 模拟引擎侧 CatchDataService 内存态状态机，通过 TM 真实 POST /api/proxy/call + SubscribeMap 路由闭环验证
-        Map<String, Boolean> catchOpenState = new ConcurrentHashMap<>();
-        Map<String, List<Map<String, Object>>> catchBuffers = new ConcurrentHashMap<>();
-        List<String> methodSeq = new CopyOnWriteArrayList<>();
-
-        registerEngineRpcHandler(agentId, (caller, cb) -> {
-            assertEquals("CatchDataService", caller.getClassName());
-            methodSeq.add(caller.getMethod());
-            String reqTaskId = String.valueOf(caller.getArgs()[0]);
+        // 挂两个隔离 Agent 的薄协议回显桩（零引擎内存状态机，引擎侧 CatchDataService 实现归属 ENG-17.6），
+        // 实证 ProxyController#call -> RemoteCaller -> EngineMessageExecutionServiceImpl#subscribeMap 定向路由与编码契约
+        List<ServiceCaller> agentACallers = new CopyOnWriteArrayList<>();
+        List<ServiceCaller> agentBCallers = new CopyOnWriteArrayList<>();
+        registerEngineRpcHandler(agentA, (caller, cb) -> {
+            agentACallers.add(caller);
             switch (caller.getMethod()) {
-                case "openCatchData" -> {
-                    catchOpenState.put(reqTaskId, true);
-                    catchBuffers.put(reqTaskId, new ArrayList<>(List.of(
-                            Map.of("op", "i", "table", "orders", "id", 101),
-                            Map.of("op", "u", "table", "orders", "id", 102))));
-                    cb.accept(true, null);
-                }
-                case "getCatchDataStatus" -> cb.accept(Map.of(
-                        "open", Boolean.TRUE.equals(catchOpenState.get(reqTaskId)),
-                        "cached", catchBuffers.getOrDefault(reqTaskId, List.of()).size()), null);
-                case "getCatchData" -> {
-                    List<Map<String, Object>> buf = catchBuffers.remove(reqTaskId);
-                    if (buf == null || buf.isEmpty()) {
-                        cb.accept(Map.of("items", List.of(), "total", 0), null);
-                    } else {
-                        cb.accept(Map.of("items", buf, "total", buf.size()), null);
-                    }
-                }
-                case "closeCatchData" -> {
-                    catchOpenState.put(reqTaskId, false);
-                    catchBuffers.remove(reqTaskId);
-                    cb.accept(true, null);
-                }
-                default -> cb.accept(null, new CoreException(90001, "unsupported catchData method"));
+                case "openCatchData" -> cb.accept(true, null);
+                case "getCatchDataStatus" -> cb.accept(Map.of("open", true, "cached", 2), null);
+                case "getCatchData" -> cb.accept(null, null); // 验证 RemoteCaller 对 null 结果编码为 {}
+                case "closeCatchData" -> cb.accept(null, new CoreException(90042, "catch-session-closed").data(Map.of("taskId", tid)));
+                default -> cb.accept(null, new CoreException(90001, "unexpected method"));
             }
         });
+        registerEngineRpcHandler(agentB, (caller, cb) -> {
+            agentBCallers.add(caller);
+            cb.accept(Map.of("routedTo", agentB), null);
+        });
 
-        String subId = "processId_" + agentId;
-        // 1. openCatchData(taskId, recordCeiling, intervalCeiling, query)
-        JsonNode openResp = callProxy("CatchDataService", "openCatchData", List.of(subId), List.of(tid, 100L, 60L, "table=orders"));
+        String subA = "processId_" + agentA;
+        String subB = "processId_" + agentB;
+
+        // 1. 正常响应（Boolean / Map）定向路由至 agentA，严禁串流到 agentB
+        JsonNode openResp = callProxy("CatchDataService", "openCatchData", List.of(subA), List.of(tid, 100L, 60L, "table=orders"));
         assertEquals("ok", openResp.path("code").asText());
         assertTrue(openResp.path("data").asBoolean(false));
 
-        // 2. getCatchDataStatus(taskId) → open=true, cached=2
-        JsonNode statusOpen = callProxy("CatchDataService", "getCatchDataStatus", List.of(subId), List.of(tid));
-        assertTrue(statusOpen.path("data").path("open").asBoolean(false));
-        assertEquals(2, statusOpen.path("data").path("cached").asInt());
+        JsonNode statusResp = callProxy("CatchDataService", "getCatchDataStatus", List.of(subA), List.of(tid));
+        assertEquals("ok", statusResp.path("code").asText());
+        assertEquals(2, statusResp.path("data").path("cached").asInt());
 
-        // 3. 首次 getCatchData(taskId, count, query) → 消费并返回 2 条，同时清空缓存
-        JsonNode firstConsume = callProxy("CatchDataService", "getCatchData", List.of(subId), List.of(tid, 10, "table=orders"));
-        assertEquals(2, firstConsume.path("data").path("total").asInt());
-        assertEquals(101, firstConsume.path("data").path("items").get(0).path("id").asInt());
+        // 2. 引擎返回 null → RemoteCaller 编码为 code="ok" 且 data={}
+        JsonNode nullResultResp = callProxy("CatchDataService", "getCatchData", List.of(subA), List.of(tid, 10, "table=orders"));
+        assertEquals("ok", nullResultResp.path("code").asText());
+        assertTrue(nullResultResp.path("data").isObject() && nullResultResp.path("data").isEmpty(),
+                "RemoteCaller 对 null 返回值必须序列化为空 JSON 对象 {}: " + nullResultResp);
 
-        // 4. 二次 getCatchData → 缓存已清空，返回 emptyResult(total=0, items=[])
-        JsonNode secondConsume = callProxy("CatchDataService", "getCatchData", List.of(subId), List.of(tid, 10, "table=orders"));
-        assertEquals(0, secondConsume.path("data").path("total").asInt());
-        assertTrue(secondConsume.path("data").path("items").isEmpty());
+        // 3. 引擎抛 CoreException → RemoteCaller 精确透传 code、message 与 data
+        JsonNode coreErrResp = callProxy("CatchDataService", "closeCatchData", List.of(subA), List.of(tid));
+        assertAll("RemoteCaller CoreException 精确映射",
+                () -> assertEquals("90042", coreErrResp.path("code").asText(), coreErrResp.toString()),
+                () -> assertEquals("catch-session-closed", coreErrResp.path("message").asText()),
+                () -> assertEquals(tid, coreErrResp.path("data").path("taskId").asText())
+        );
 
-        // 5. closeCatchData(taskId) → 关闭后状态为 open=false 且无残留缓存
-        JsonNode closeResp = callProxy("CatchDataService", "closeCatchData", List.of(subId), List.of(tid));
-        assertTrue(closeResp.path("data").asBoolean(false));
-        JsonNode statusClosed = callProxy("CatchDataService", "getCatchDataStatus", List.of(subId), List.of(tid));
-        assertFalse(statusClosed.path("data").path("open").asBoolean(true));
-        assertEquals(0, statusClosed.path("data").path("cached").asInt());
+        // 4. 定向隔离验证：agentB 全程 0 误收，发往 subB 时精准路由至 agentB
+        assertTrue(agentBCallers.isEmpty(), "定向发往 agentA 的 CatchDataService 请求严禁误投至 agentB");
+        JsonNode bResp = callProxy("CatchDataService", "getCatchDataStatus", List.of(subB), List.of(tid));
+        assertEquals(agentB, bResp.path("data").path("routedTo").asText());
+        assertEquals(1, agentBCallers.size());
 
-        assertEquals(List.of("openCatchData", "getCatchDataStatus", "getCatchData", "getCatchData", "closeCatchData", "getCatchDataStatus"),
-                methodSeq, "全链路抓包顺序必须严格匹配");
+        // 5. 校验 agentA 4 次调用的参数透传、subscribeIds 与自动追加的 DataMap(userId, customerId)
+        assertEquals(List.of("openCatchData", "getCatchDataStatus", "getCatchData", "closeCatchData"),
+                agentACallers.stream().map(ServiceCaller::getMethod).toList());
+        ServiceCaller openCaller = agentACallers.get(0);
+        Object openCtx = openCaller.getArgs()[openCaller.getArgs().length - 1];
+        assertAll("openCatchData 参数数组与上下文透传",
+                () -> assertEquals(Set.of(subA), openCaller.getSubscribeIds()),
+                () -> assertEquals(tid, openCaller.getArgs()[0]),
+                () -> assertEquals(100, ((Number) openCaller.getArgs()[1]).intValue()),
+                () -> assertEquals(60, ((Number) openCaller.getArgs()[2]).intValue()),
+                () -> assertEquals("table=orders", openCaller.getArgs()[3]),
+                () -> assertTrue(openCtx instanceof DataMap dm
+                        && adminId.user().getUserId().equals(dm.get("userId"))
+                        && adminId.user().getCustomerId().equals(dm.get("customerId")))
+        );
     }
 
     // ==================== 内部辅助方法 ====================
@@ -1859,6 +1856,7 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 .append("name", dbType)
                 .append("scope", "public")
                 .append("is_deleted", false)
+                .append("properties", "{\"connection\":{\"properties\":{}}}")
                 .append("capabilities", caps)
                 .append("user_id", adminId.user().getUserId())
                 .append("customId", adminId.user().getCustomerId())
