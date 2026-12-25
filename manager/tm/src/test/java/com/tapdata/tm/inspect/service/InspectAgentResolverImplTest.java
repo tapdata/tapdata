@@ -40,6 +40,21 @@ class InspectAgentResolverImplTest {
     }
 
     @Test
+    void groupMembershipDoesNotRequireAnOnlineWorker() {
+        when(groups.getProcessNodeListByGroupId(List.of("tag"), user)).thenReturn(List.of("offline"));
+        assertEquals(List.of("offline"), resolver.groupMembers("tag", user));
+        for (String code : List.of("group.not.fund", "group.agent.not.available")) {
+            when(groups.getProcessNodeListByGroupId(List.of(code), user)).thenThrow(new BizException(code, new Object[0]));
+            assertTrue(resolver.groupMembers(code, user).isEmpty());
+            assertThrows(BizException.class, () -> resolver.resolveGroup(code, null, user));
+        }
+        BizException failure = new BizException("SystemError", new Object[0]);
+        when(groups.getProcessNodeListByGroupId(List.of("broken"), user)).thenThrow(failure);
+        assertSame(failure, assertThrows(BizException.class, () -> resolver.groupMembers("broken", user)));
+        verifyNoInteractions(clusters, workers);
+    }
+
+    @Test
     void resolvesOnlyRunningGroupMembersOnEachAttempt() {
         AccessNodeInfo a = new AccessNodeInfo("A", "a", "a", "running");
         AccessNodeInfo b = new AccessNodeInfo("B", "b", "b", "running");
