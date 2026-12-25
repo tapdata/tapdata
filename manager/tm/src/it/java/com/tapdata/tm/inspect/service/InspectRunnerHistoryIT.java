@@ -1,5 +1,6 @@
 package com.tapdata.tm.inspect.service;
 
+import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.cluster.dto.ClusterStateDto;
 import com.tapdata.tm.cluster.dto.SystemInfo;
 import com.tapdata.tm.cluster.service.ClusterStateService;
@@ -36,7 +37,7 @@ class InspectRunnerHistoryIT {
         state.setSystemInfo(system);
         state.setAgentName("actual");
         when(clusters.findOne(any(Query.class))).thenReturn(state);
-        ReflectionTestUtils.setField(results, "inspectAgentResolver", new InspectAgentResolverImpl(clusters, mock(WorkerService.class)));
+        ReflectionTestUtils.setField(results, "inspectAgentResolver", new InspectAgentResolverImpl(clusters, mock(WorkerService.class), mock(AgentGroupService.class)));
 
         SaveInspectResultParam report = new SaveInspectResultParam();
         HashMap<String, Object> inspect = new HashMap<>();
