@@ -164,7 +164,7 @@ jobs:
           # 2. 暖齐 manager/tm 与 iengine/iengine-app 在 -Pit verify 阶段所需的全部插件与测试依赖（执行 0 个测试）
           mvn "${MVN_NET_FLAGS[@]}" -Pit -P idaas -pl manager/tm,iengine/iengine-app verify \
             -Dtest=NONE -Dit.test=WarmupNonExistentIT \
-            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false \
             -Dmaven.javadoc.skip=true
 
       - name: Download benchmark connectors (PG + Mongo) from public Nexus
