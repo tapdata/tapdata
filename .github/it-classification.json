@@ -1306,6 +1306,21 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.inspect.service.InspectRunnerHistoryIT",
+      "layer": "tm-enterprise-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false,
+      "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
     }
   ]
 }
