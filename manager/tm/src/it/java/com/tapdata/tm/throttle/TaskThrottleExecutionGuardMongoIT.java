@@ -1,5 +1,6 @@
 package com.tapdata.tm.throttle;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.result.UpdateResult;
@@ -319,13 +320,23 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         try {
             realController.updateSyncProgress(
                     taskId, 1L, agentId, "{\"src1_tgt\":\"v1_new\",\"src2_tgt\":\"v2_new\"}");
-        } catch (BizException ignored) {
-            // 若先修复 TM-DEF-29 使第 2 键零匹配抛 BizException，仍继续核验库中两键原子性不变量
+        } catch (BizException ex) {
+            // 仅放行因先修 TM-DEF-29 导致的预期 STALE_RUN_EPOCH 冲突，其余业务异常一律重抛
+            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
+                throw ex;
+            }
         }
 
-        Document persistedProgress = seed.findTaskDoc(taskOid)
-                .get("attrs", Document.class)
-                .get("syncProgress", Document.class);
+        Document afterTaskDoc = seed.findTaskDoc(taskOid);
+        Document afterAttrs = afterTaskDoc.get("attrs", Document.class);
+        assertThat(updateCount.get())
+                .as("must enter real TaskRepository.update path at least once (avoid false XPASS from early reject)")
+                .isGreaterThanOrEqualTo(1);
+        assertThat(afterAttrs.getLong("throttleRunEpoch"))
+                .as("epoch must have actually switched to 2 during multi-key syncProgress write")
+                .isEqualTo(2L);
+
+        Document persistedProgress = afterAttrs.get("syncProgress", Document.class);
         String k1 = persistedProgress.getString("src1_tgt");
         String k2 = persistedProgress.getString("src2_tgt");
         boolean allOld = "v1_old".equals(k1) && "v2_old".equals(k2);
@@ -385,19 +396,49 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
                 .andReturn()
                 .getResponse()
                 .getContentAsString();
-        String responseCode = JSON.readTree(responseBody).path("code").asText();
+        JsonNode responseRoot = JSON.readTree(responseBody);
+        assertThat(responseRoot.isObject()).as("response must be valid JSON object").isTrue();
+        assertThat(responseRoot.hasNonNull("code")).as("response JSON must contain non-null code").isTrue();
+        String responseCode = responseRoot.path("code").asText();
+        assertThat(responseCode).as("response code must not be blank").isNotBlank();
 
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_original");
 
-        ItAssertions.expectKnownDefectAssertion(
+        // 恢复缺失 attrs.throttleRunEpoch 字段与不存在 taskId 两组负例的断点零覆写核验（兼容修复 DEF-29 后抛预期业务异常）
+        ObjectId missingEpochTask = seedRunningTask(agentId, doc -> doc.append("attrs", new Document()
+                .append("syncProgress", new Document("edge1", "v_keep"))));
+        try {
+            taskService.updateSyncProgress(missingEpochTask, new Document("edge1", "v_overwrite"), 1L);
+        } catch (BizException ex) {
+            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
+                throw ex;
+            }
+        }
+        assertThat(seed.findTaskDoc(missingEpochTask).get("attrs", Document.class)
+                .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_keep");
+
+        ObjectId ghostTaskId = new ObjectId();
+        try {
+            taskService.updateSyncProgress(ghostTaskId, new Document("edge1", "v_ghost"), 1L);
+        } catch (BizException ex) {
+            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
+                throw ex;
+            }
+        }
+        assertThat(seed.findTaskDoc(ghostTaskId)).isNull();
+
+        ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#81/TM-DEF-29",
                 "TaskServiceImpl#updateSyncProgress(L6048-6052) 丢弃 UpdateResult.getMatchedCount()==0 导致受保护断点零匹配仍返 code=ok",
-                "zero-matched protected syncProgress must return non-ok business error code",
+                AssertionError.class,
+                err -> "ok".equals(responseCode)
+                        && err.getMessage() != null
+                        && err.getMessage().contains("explicit business error code"),
                 () -> assertThat(responseCode)
-                        .as("zero-matched protected syncProgress must return non-ok business error code, not silent ok")
-                        .isNotBlank()
+                        .as("zero-matched protected syncProgress must return explicit business error code (not ok or SystemError)")
                         .isNotEqualTo("ok")
+                        .isNotEqualTo("SystemError")
         );
     }
 

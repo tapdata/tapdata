@@ -718,18 +718,21 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
         seedJob(midRebId.toHexString(), midTask1.toHexString(), TaskRebalanceJobStatus.PENDING, midSrcAgent, midTgtAgent, admin);
         seedJob(midRebId.toHexString(), midTask2.toHexString(), TaskRebalanceJobStatus.PENDING, midSrcAgent, midTgtAgent, admin);
         String newOwner = "new-tm-owner-" + suffix;
-        AtomicBoolean ownerSwitchedMidFlight = new AtomicBoolean(false);
+        AtomicReference<ObjectId> firstStoppedTask = new AtomicReference<>();
 
         try (MinimalEngineClient srcClient = MinimalEngineClient.connect(localPort, midSrcAgent, admin.getExternalUserId())) {
+            // 对 midTask1 与 midTask2 均注册停止回调：无论 Mongo 先返回哪一个，都对实际先收到 stop 的任务执行切主
             srcClient.registerAutoResponder(
-                    msg -> msg.contains(midTask1.toHexString()) && msg.contains("stop"),
+                    msg -> msg.contains("stop")
+                            && (msg.contains(midTask1.toHexString()) || msg.contains(midTask2.toHexString())),
                     raw -> {
-                        if (ownerSwitchedMidFlight.compareAndSet(false, true)) {
+                        ObjectId matched = raw.contains(midTask1.toHexString()) ? midTask1 : midTask2;
+                        if (firstStoppedTask.compareAndSet(null, matched)) {
                             mongoTemplate.getCollection(COLL_REBALANCE).updateOne(
                                     new Document("_id", midRebId),
                                     new Document("$set", new Document(TaskRebalanceDto.FIELD_EXECUTE_OWNER, newOwner)));
                             mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                                    new Document("_id", midTask1),
+                                    new Document("_id", matched),
                                     new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
                         }
                         return null;
@@ -738,12 +741,15 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
             rebalanceService.execute(midRebId.toHexString(), admin);
         }
 
-        assertThat(ownerSwitchedMidFlight.get()).isTrue();
-        assertThat(seed.findTaskDoc(midTask1).getString("agentId")).isEqualTo(midSrcAgent);
-        assertThat(findJobDoc(midRebId.toHexString(), midTask2.toHexString()).getString("status"))
+        ObjectId stoppedFirst = firstStoppedTask.get();
+        assertThat(stoppedFirst).as("one of the two rebalance jobs must receive stop and trigger owner switch").isNotNull();
+        ObjectId untouchedSecond = midTask1.equals(stoppedFirst) ? midTask2 : midTask1;
+
+        assertThat(seed.findTaskDoc(stoppedFirst).getString("agentId")).isEqualTo(midSrcAgent);
+        assertThat(findJobDoc(midRebId.toHexString(), untouchedSecond.toHexString()).getString("status"))
                 .isEqualTo(TaskRebalanceJobStatus.PENDING);
-        assertThat(seed.findTaskDoc(midTask2).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
-        assertThat(seed.findTaskDoc(midTask2).getString("agentId")).isEqualTo(midSrcAgent);
+        assertThat(seed.findTaskDoc(untouchedSecond).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
+        assertThat(seed.findTaskDoc(untouchedSecond).getString("agentId")).isEqualTo(midSrcAgent);
 
         Document midRebAfter = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", midRebId)).first();
         assertThat(midRebAfter).isNotNull();
@@ -797,8 +803,10 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
                 "tapdata/tapdata-baseit#18/TM-DEF-34",
                 "TaskRebalanceService#failScheduledRebalance(L458) 向 updateById(..., null) 传 null UserDetail 在 BaseRepository#updateFirst(L478) 触发 NPE，导致坏创建者 RUNNING 父单无法转 FAILED 且单活锁 isActived 未释放",
                 NullPointerException.class,
-                npe -> Arrays.stream(npe.getStackTrace())
-                        .anyMatch(el -> el.getClassName().contains("BaseRepository")),
+                npe -> Arrays.stream(npe.getStackTrace()).anyMatch(el ->
+                                el.getClassName().endsWith("BaseRepository") && "updateFirst".equals(el.getMethodName()))
+                        && Arrays.stream(npe.getStackTrace()).anyMatch(el ->
+                                el.getClassName().endsWith("TaskRebalanceService") && "failScheduledRebalance".equals(el.getMethodName())),
                 () -> {
                     rebalanceService.scheduleOnce();
                     Document badRebDoc = mongoTemplate.getCollection(COLL_REBALANCE)

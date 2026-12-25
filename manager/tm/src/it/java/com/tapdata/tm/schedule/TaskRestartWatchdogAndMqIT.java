@@ -42,6 +42,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.lang.reflect.Proxy;
 import java.security.KeyPair;
 import java.time.Clock;
 import java.time.Duration;
@@ -54,8 +55,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -545,7 +548,9 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
         ObjectId cloudTaskId = seedSimpleTask("0358-cloud", TaskDto.STATUS_SCHEDULING, cloudAgent, 0L);
         try (MinimalEngineClient ignored = MinimalEngineClient.connect(localPort, cloudAgent, admin.getExternalUserId())) {
             taskRestartSchedule.onEngineOnlineAsync(cloudAgent);
-            assertThat(seed.findTaskDoc(cloudTaskId).getString("status")).isEqualTo(TaskDto.STATUS_SCHEDULING);
+            ItAssertions.assertRemainsTrue(Duration.ofMillis(400), Duration.ofMillis(50),
+                    () -> TaskDto.STATUS_SCHEDULING.equals(seed.findTaskDoc(cloudTaskId).getString("status")),
+                    "云版 onEngineOnlineAsync 应短路不触发异步重派");
         }
 
         seed.forceBuildProfile("DAAS");
@@ -584,6 +589,60 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
                     .isGreaterThanOrEqualTo(1_500L);
             assertThat(seed.findTaskDoc(retryTaskId).getString("agentId")).isEqualTo(delayedAgent);
             engine.awaitMessage(m -> m.contains(retryTaskId.toHexString()) && m.contains("start"), Duration.ofSeconds(10));
+        }
+
+        // 验证 ENGINE_ONLINE_MAX_ATTEMPTS=6 有界上限：持续无在线 Worker 时仅执行 6 次尝试即终止，耗尽后不再派发
+        String cappedAgent = "it-0358-cap-" + suffix;
+        ObjectId cappedWorkerOid = seed.seedOfflineWorker(cappedAgent, admin, System.currentTimeMillis() - 120_000L);
+        ObjectId cappedTaskId = seedSimpleTask("0358-capped", TaskDto.STATUS_SCHEDULING, cappedAgent, 0L);
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                new Document("_id", cappedTaskId),
+                new Document("$set", new Document("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name())
+                        .append("accessNodeProcessId", cappedAgent)
+                        .append("accessNodeProcessIdList", List.of(cappedAgent))));
+
+        Object targetRestart = AopTestUtils.getUltimateTargetObject(taskRestartSchedule);
+        ScheduledExecutorService origExecutor =
+                (ScheduledExecutorService) ReflectionTestUtils.getField(targetRestart, "engineOnlineExecutor");
+        ScheduledExecutorService fastDelegate = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "it-engine-online-bounded");
+            t.setDaemon(true);
+            return t;
+        });
+        AtomicInteger scheduledAttempts = new AtomicInteger(0);
+        ScheduledExecutorService countingExecutor = (ScheduledExecutorService) Proxy.newProxyInstance(
+                ScheduledExecutorService.class.getClassLoader(),
+                new Class<?>[]{ScheduledExecutorService.class},
+                (proxy, method, args) -> {
+                    if ("schedule".equals(method.getName()) && args != null && args.length == 3
+                            && args[0] instanceof Runnable runnable && args[1] instanceof Long delay) {
+                        scheduledAttempts.incrementAndGet();
+                        long compressedDelay = delay > 0L ? 20L : 0L;
+                        return fastDelegate.schedule(runnable, compressedDelay, TimeUnit.MILLISECONDS);
+                    }
+                    return method.invoke(fastDelegate, args);
+                });
+        ReflectionTestUtils.setField(targetRestart, "engineOnlineExecutor", countingExecutor);
+        try {
+            taskRestartSchedule.onEngineOnlineAsync(cappedAgent);
+            awaitUntil(Duration.ofSeconds(5), () -> scheduledAttempts.get() >= 6,
+                    "持续无在线 Worker 时应执行满 ENGINE_ONLINE_MAX_ATTEMPTS=6 次重试");
+            ItAssertions.assertRemainsTrue(Duration.ofMillis(300), Duration.ofMillis(50),
+                    () -> scheduledAttempts.get() == 6
+                            && TaskDto.STATUS_SCHEDULING.equals(seed.findTaskDoc(cappedTaskId).getString("status")),
+                    "达到 6 次有界上限后不得继续重试，任务应保持 scheduling");
+
+            // 重试耗尽后再让 Worker 上线，不应再被已终止的 onEngineOnlineAsync 派发
+            mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                    new Document("_id", cappedWorkerOid),
+                    new Document("$set", new Document("ping_time", System.currentTimeMillis())));
+            ItAssertions.assertRemainsTrue(Duration.ofMillis(300), Duration.ofMillis(50),
+                    () -> scheduledAttempts.get() == 6
+                            && TaskDto.STATUS_SCHEDULING.equals(seed.findTaskDoc(cappedTaskId).getString("status")),
+                    "有界重试耗尽后即使 Worker 恢复在线也不应再自动重派");
+        } finally {
+            ReflectionTestUtils.setField(targetRestart, "engineOnlineExecutor", origExecutor);
+            fastDelegate.shutdownNow();
         }
     }
 

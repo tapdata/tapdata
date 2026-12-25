@@ -1,5 +1,6 @@
 package com.tapdata.tm.task.service.impl;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.agent.dto.GroupDto;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.base.dto.MutiResponseMessage;
@@ -110,6 +111,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
     private static final String COLL_THROTTLE_EVIDENCE = "TaskThrottleStopEvidence";
     private static final String COLL_MONITORING_LOGS = "monitoringLogs";
     private static final Pattern TASK_ID_JSON = Pattern.compile("\"taskId\"\\s*:\\s*\"([0-9a-fA-F]{24})\"");
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     @Autowired
     private TaskScheduleServiceImpl taskScheduleService;
@@ -416,6 +418,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         String failingTaskHex = taskIds.get(1).toHexString();
         ExecutorService engineWorkers = Executors.newFixedThreadPool(4);
         List<String> handledTasks = new CopyOnWriteArrayList<>();
+        List<Future<?>> callbackFutures = new CopyOnWriteArrayList<>();
         CountDownLatch allCallbacksDone = new CountDownLatch(4);
 
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
@@ -425,21 +428,29 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
                     raw -> {
                         String tid = extractTaskId(raw);
                         if (tid != null && handledTasks.add(tid)) {
-                            engineWorkers.submit(() -> {
+                            callbackFutures.add(engineWorkers.submit(() -> {
                                 try {
                                     HttpResponse<String> runningResp = httpPostJson(
                                             "/api/Task/running/" + tid + "?agentId=" + agentId, "{}", agentBearerHeaders(token));
                                     assertThat(runningResp.statusCode()).isEqualTo(200);
+                                    assertThat(JSON.readTree(runningResp.body()).path("code").asText())
+                                            .as("running callback business code for task %s", tid)
+                                            .isEqualTo("ok");
                                     if (failingTaskHex.equals(tid)) {
                                         HttpResponse<String> errResp = httpPostJson(
                                                 "/api/Task/runError/" + tid + "?agentId=" + agentId + "&errMsg=batch-init-fail",
                                                 "{}", agentBearerHeaders(token));
                                         assertThat(errResp.statusCode()).isEqualTo(200);
+                                        assertThat(JSON.readTree(errResp.body()).path("code").asText())
+                                                .as("runError callback business code for task %s", tid)
+                                                .isEqualTo("ok");
                                     }
+                                } catch (Exception e) {
+                                    throw new RuntimeException(e);
                                 } finally {
                                     allCallbacksDone.countDown();
                                 }
-                            });
+                            }));
                         }
                         return null;
                     });
@@ -450,6 +461,10 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             assertThat(resp).allSatisfy(item -> assertThat(item.getCode()).isEqualTo("ok"));
             assertThat(allCallbacksDone.await(15, TimeUnit.SECONDS)).isTrue();
             assertThat(handledTasks).hasSize(4);
+            assertThat(callbackFutures).hasSize(4);
+            for (Future<?> f : callbackFutures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
 
             assertThat(seed.findTaskDoc(taskIds.get(1)).getString("status")).isEqualTo(TaskDto.STATUS_ERROR);
             assertThat(seed.findTaskDoc(taskIds.get(0)).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
@@ -1048,25 +1063,31 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         Object targetScheduler = AopTestUtils.getUltimateTargetObject(taskScheduleService);
         StateMachineService origSm = (StateMachineService) ReflectionTestUtils.getField(targetScheduler, "stateMachineService");
         CountDownLatch t1ReachedStep2 = new CountDownLatch(1);
-        CountDownLatch t2ReachedStep2 = new CountDownLatch(1);
-        CountDownLatch t1FinishedStep2 = new CountDownLatch(1);
+        CountDownLatch t2ReachedStep2OrExited = new CountDownLatch(1);
+        CountDownLatch t1FinishedStep2OrExited = new CountDownLatch(1);
+        AtomicBoolean t1EnteredStep2 = new AtomicBoolean(false);
+        AtomicBoolean t2EnteredStep2 = new AtomicBoolean(false);
         AtomicBoolean t2WaitSucceeded = new AtomicBoolean(false);
         AtomicBoolean t1FinishWaitSucceeded = new AtomicBoolean(false);
-        Set<String> criticalSectionThreads = ConcurrentHashMap.newKeySet();
+        Set<String> schedulingThreads = ConcurrentHashMap.newKeySet();
+        Set<String> step2Threads = ConcurrentHashMap.newKeySet();
         StateMachineService synchronizedSm = mock(StateMachineService.class, delegatesTo(origSm));
         doAnswer(inv -> {
             TaskDto dto = inv.getArgument(0);
             if (taskId.equals(dto.getId())) {
-                criticalSectionThreads.add(Thread.currentThread().getName());
+                step2Threads.add(Thread.currentThread().getName());
                 if (agentA.equals(dto.getAgentId())) {
+                    t1EnteredStep2.set(true);
                     t1ReachedStep2.countDown();
-                    t2WaitSucceeded.set(t2ReachedStep2.await(5, TimeUnit.SECONDS));
+                    // 若未来修法在第一步 CAS 就淘汰 T2，f2 的 finally 会立即释放 t2ReachedStep2OrExited，不误报超时
+                    t2WaitSucceeded.set(t2ReachedStep2OrExited.await(5, TimeUnit.SECONDS));
                     Object res = origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
-                    t1FinishedStep2.countDown();
+                    t1FinishedStep2OrExited.countDown();
                     return res;
                 } else if (agentB.equals(dto.getAgentId())) {
-                    t2ReachedStep2.countDown();
-                    t1FinishWaitSucceeded.set(t1FinishedStep2.await(5, TimeUnit.SECONDS));
+                    t2EnteredStep2.set(true);
+                    t2ReachedStep2OrExited.countDown();
+                    t1FinishWaitSucceeded.set(t1FinishedStep2OrExited.await(5, TimeUnit.SECONDS));
                 }
             }
             return origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
@@ -1091,22 +1112,41 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
 
             ReflectionTestUtils.setField(targetScheduler, "stateMachineService", synchronizedSm);
             try {
-                Future<?> f1 = pool.submit(() -> taskScheduleService.scheduling(snap1, admin, false));
+                Future<?> f1 = pool.submit(() -> {
+                    schedulingThreads.add(Thread.currentThread().getName());
+                    try {
+                        taskScheduleService.scheduling(snap1, admin, false);
+                    } finally {
+                        t1ReachedStep2.countDown();
+                        t1FinishedStep2OrExited.countDown();
+                    }
+                });
                 assertThat(t1ReachedStep2.await(5, TimeUnit.SECONDS))
-                        .as("Thread 1 must reach Step 2 stateMachineService.executeAboutTask within 5s")
+                        .as("Thread 1 must either reach Step 2 or complete scheduling within 5s")
                         .isTrue();
-                Future<?> f2 = pool.submit(() -> taskScheduleService.scheduling(snap2, admin, false));
+                Future<?> f2 = pool.submit(() -> {
+                    schedulingThreads.add(Thread.currentThread().getName());
+                    try {
+                        taskScheduleService.scheduling(snap2, admin, false);
+                    } finally {
+                        t2ReachedStep2OrExited.countDown();
+                    }
+                });
                 f1.get(15, TimeUnit.SECONDS);
                 f2.get(15, TimeUnit.SECONDS);
             } finally {
                 ReflectionTestUtils.setField(targetScheduler, "stateMachineService", origSm);
             }
 
-            assertThat(t2WaitSucceeded.get()).as("Thread 1 await for Thread 2 must succeed without timeout").isTrue();
-            assertThat(t1FinishWaitSucceeded.get()).as("Thread 2 await for Thread 1 finish must succeed without timeout").isTrue();
-            assertThat(criticalSectionThreads)
+            assertThat(schedulingThreads)
                     .hasSize(2)
                     .noneMatch(name -> name.contains("engine-online-redispatch"));
+            assertThat(step2Threads).noneMatch(name -> name.contains("engine-online-redispatch"));
+            if (t1EnteredStep2.get() && t2EnteredStep2.get()) {
+                assertThat(t2WaitSucceeded.get()).as("Thread 1 await for Thread 2 must succeed without timeout").isTrue();
+                assertThat(t1FinishWaitSucceeded.get()).as("Thread 2 await for Thread 1 finish must succeed without timeout").isTrue();
+                assertThat(step2Threads).hasSize(2);
+            }
 
             Document doc = seed.findTaskDoc(taskId);
             assertThat(doc.getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
@@ -1145,7 +1185,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         seed.seedOnlineWorker(incapableAgent, admin);
         ObjectId conn = seed.seedConnection(seed.uniqueName("c"), "Mysql", "mysql-pdk", null, admin);
 
-        ObjectId blockedTaskId = seedMigrateTask("it-03312-blk", TaskDto.STATUS_SCHEDULING, conn, conn, admin);
+        ObjectId blockedTaskId = seedMigrateTask("it-03312-blk", TaskDto.STATUS_EDIT, conn, conn, admin);
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", blockedTaskId),
                 new Document("$set", new Document("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name())
@@ -1154,6 +1194,12 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         enableThrottlePolicy(blockedTaskId.toHexString());
 
         try (MinimalEngineClient incapableClient = MinimalEngineClient.connect(localPort, incapableAgent, admin.getExternalUserId())) {
+            // 先排空建连触发的 engine-online-redispatch，再切 scheduling 发起单次确定性阻断校验
+            awaitEngineOnlineRedispatchIdle(incapableAgent);
+            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                    new Document("_id", blockedTaskId),
+                    new Document("$set", new Document("status", TaskDto.STATUS_SCHEDULING)));
+
             taskScheduleService.scheduling(taskService.findById(blockedTaskId, admin), admin, false);
             assertThat(seed.findTaskDoc(blockedTaskId).getString("status")).isEqualTo(TaskDto.STATUS_SCHEDULING);
             assertThat(incapableClient.receivedMessages().stream()
@@ -1226,6 +1272,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         CountDownLatch allCallbacksDone = new CountDownLatch(totalTasks);
         ExecutorService executor = Executors.newFixedThreadPool(totalTasks);
         List<String> claimed = new CopyOnWriteArrayList<>();
+        List<Future<?>> callbackFutures = new CopyOnWriteArrayList<>();
 
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
             awaitEngineOnlineRedispatchIdle(agentId);
@@ -1234,21 +1281,29 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
                     raw -> {
                         String tid = extractTaskId(raw);
                         if (tid != null && claimed.add(tid)) {
-                            executor.submit(() -> {
+                            callbackFutures.add(executor.submit(() -> {
                                 try {
                                     HttpResponse<String> runningResp = httpPostJson(
                                             "/api/Task/running/" + tid + "?agentId=" + agentId, "{}", agentBearerHeaders(token));
                                     assertThat(runningResp.statusCode()).isEqualTo(200);
+                                    assertThat(JSON.readTree(runningResp.body()).path("code").asText())
+                                            .as("running callback business code for task %s", tid)
+                                            .isEqualTo("ok");
                                     if (failTaskHex.equals(tid)) {
                                         HttpResponse<String> errResp = httpPostJson(
                                                 "/api/Task/runError/" + tid + "?agentId=" + agentId + "&errMsg=init-fail",
                                                 "{}", agentBearerHeaders(token));
                                         assertThat(errResp.statusCode()).isEqualTo(200);
+                                        assertThat(JSON.readTree(errResp.body()).path("code").asText())
+                                                .as("runError callback business code for task %s", tid)
+                                                .isEqualTo("ok");
                                     }
+                                } catch (Exception e) {
+                                    throw new RuntimeException(e);
                                 } finally {
                                     allCallbacksDone.countDown();
                                 }
-                            });
+                            }));
                         }
                         return null;
                     });
@@ -1258,6 +1313,10 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             }
             assertThat(allCallbacksDone.await(20, TimeUnit.SECONDS)).isTrue();
             assertThat(claimed).hasSize(totalTasks);
+            assertThat(callbackFutures).hasSize(totalTasks);
+            for (Future<?> f : callbackFutures) {
+                f.get(15, TimeUnit.SECONDS);
+            }
 
             for (ObjectId tid : taskIds) {
                 String expected = failTaskHex.equals(tid.toHexString()) ? TaskDto.STATUS_ERROR : TaskDto.STATUS_RUNNING;

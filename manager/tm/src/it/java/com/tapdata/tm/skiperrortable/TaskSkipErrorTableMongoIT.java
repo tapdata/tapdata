@@ -247,12 +247,17 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 .getResponse()
                 .getContentAsString();
         JsonNode filteredRoot = JSON.readTree(filteredBody);
-        ItAssertions.expectKnownDefectAssertion(
+        String filteredCode = filteredRoot.path("code").asText();
+        ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#19/TM-DEF-35",
                 "TaskSkipErrorTableRepository#pageOfTaskId(L129-130) 向 MongoDB $regex 传入非法 options \"ig\"（MongoDB 不支持 g 标志）导致 tableFilter 搜索必抛 51108 SystemError",
-                "tableFilter search must return ok",
+                AssertionError.class,
+                err -> "SystemError".equals(filteredCode)
+                        && (filteredBody.contains("51108") || filteredBody.contains("invalid flag in regex options"))
+                        && err.getMessage() != null
+                        && err.getMessage().contains("tableFilter search must return ok"),
                 () -> {
-                    assertThat(filteredRoot.path("code").asText())
+                    assertThat(filteredCode)
                             .as("tableFilter search must return ok")
                             .isEqualTo("ok");
                     assertThat(filteredRoot.path("data").path("total").asLong()).isEqualTo(2L);
@@ -376,11 +381,26 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 new Document("taskId", allHex)
                         .append("status", SkipErrorTableStatusEnum.RECOVERING.name()));
 
+        // 包装外先强断言未选中表保持 SKIPPED 且多表/全量均至少更新首条（防止退化为 0/0 完全不更新时仍被 XFAIL 吞掉）
+        assertThat(unselectedT3Status)
+                .as("unselected table t3 must remain SKIPPED")
+                .isEqualTo(SkipErrorTableStatusEnum.SKIPPED.name());
+        assertThat(multiRecoveringCount)
+                .as("multi-table recovering must update at least 1 row (must not regress to 0)")
+                .isGreaterThanOrEqualTo(1L);
+        assertThat(allRecoveringCount)
+                .as("all-table recovering must update at least 1 row (must not regress to 0)")
+                .isGreaterThanOrEqualTo(1L);
+
         ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#19/TM-DEF-32",
                 "TaskSkipErrorTableRepository#changeTableStatus(L171-172) 误用 updateFirst 仅更新首条且硬编码 return 0 导致多表/全量恢复漏更新且响应 data 恒为 false",
                 AssertionError.class,
                 err -> err instanceof MultipleFailuresError mfe
+                        && multiRecoveringCount == 1L
+                        && allRecoveringCount == 1L
+                        && !multiData
+                        && !allData
                         && mfe.getFailures().size() == 4
                         && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table recovering count"))
                         && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table response data"))
@@ -398,10 +418,7 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                                 .isEqualTo(3L),
                         () -> assertThat(allData)
                                 .as("all-table response data")
-                                .isTrue(),
-                        () -> assertThat(unselectedT3Status)
-                                .as("unselected table t3 must remain SKIPPED")
-                                .isEqualTo(SkipErrorTableStatusEnum.SKIPPED.name())
+                                .isTrue()
                 )
         );
     }
