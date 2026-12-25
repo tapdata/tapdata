@@ -66,16 +66,14 @@ class MavenWorkflowTest < Minitest::Test
   def test_scan_uses_same_profile_and_stops_after_build_failure
     job = workflow('mr-ci.yaml').fetch('jobs').fetch('Scan-Tapdata')
     steps = job.fetch('steps')
-    resolve = steps.find { |step| step['name'] == 'Resolve TM IT classes' }.fetch('run')
-    assert_includes resolve, 'verify-it-reports.py list-classes'
-    assert_includes resolve, '--include-changed-on-change'
-    assert_includes resolve, 'TM_IT_CLASSES'
+    refute steps.any? { |step| step['name'] == 'Resolve TM IT classes' },
+           'TM IT runs on GitHub-hosted ubuntu-latest runners via engine-it.yml, not inside Scan-Tapdata'
 
     script = steps.find { |step| step['name'] == 'Build Tapdata - And Analyze' }.fetch('run')
     script = script.gsub(/\$\{\{.*?\}\}/m, 'fixture')
-    [[0, 0], [17, 0], [0, 23]].each do |build_status, it_status|
+    [0, 17].each do |build_status|
       out, err, status = Open3.capture3(
-        {'SONAR_EVENT_NAME' => 'push', 'SONAR_BRANCH' => 'develop', 'TM_IT_CLASSES' => 'com.tapdata.tm.SampleIT'},
+        {'SONAR_EVENT_NAME' => 'push', 'SONAR_BRANCH' => 'develop'},
         'bash', '-c', <<~SH)
           set -eo pipefail
           update-alternatives() { :; }
@@ -83,30 +81,43 @@ class MavenWorkflowTest < Minitest::Test
           mvn() {
             printf '%s\n' "$*"
             if [[ "$1" == -U && "$2" == clean ]]; then return #{build_status}; fi
-            if [[ "$2" == -pl && "$3" == manager/tm && "$4" == verify ]]; then return #{it_status}; fi
           }
           #{script}
         SH
       assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas'
-      it_cmd = '-B -pl manager/tm verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dtm.skipITs=false -P idaas -Dit.test=com.tapdata.tm.SampleIT'
       scanner = '-U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
       if build_status.nonzero?
         assert_equal build_status, status.exitstatus
-        refute_includes out, it_cmd
-        refute_includes out, scanner
-      elsif it_status.nonzero?
-        assert_equal it_status, status.exitstatus
-        assert_includes out, it_cmd
         refute_includes out, scanner
       else
         assert status.success?, err
-        assert_includes out, it_cmd
         assert_includes out, scanner
       end
     end
-    verify_step = steps.find { |step| step['name'] == 'Verify TM IT classification & reports' }.fetch('run')
-    assert_includes verify_step, '--expected-classes "$TM_IT_CLASSES"'
     assert_equal 120, job.fetch('timeout-minutes')
+  end
+
+  def test_official_runner_it_workflow_uses_prepare_and_offline_parallel_shards
+    wf = workflow('engine-it.yml')
+    jobs = wf.fetch('jobs')
+    assert_equal %w[prepare tm-it engine-it-lite engine-it-realdb it-gate-summary], jobs.keys
+    jobs.each do |name, job|
+      assert_equal 'ubuntu-latest', job.fetch('runs-on'), "job #{name} must run on GitHub-hosted ubuntu-latest"
+    end
+    prep_run = jobs.fetch('prepare').fetch('steps').map { |s| s['run'].to_s }.join("\n")
+    assert_includes prep_run, '--shard-index 1 --shard-total 2'
+    assert_includes prep_run, '--shard-index 2 --shard-total 2'
+    assert_includes prep_run, 'tapdata-m2-delta.tar'
+    refute_includes prep_run, 'mysql-connector'
+
+    %w[tm-it engine-it-lite engine-it-realdb].each do |name|
+      run_text = jobs.fetch(name).fetch('steps').map { |s| s['run'].to_s }.join("\n")
+      assert_includes run_text, 'mvn -B -o -Pit', "job #{name} must execute Maven strictly offline (-o)"
+    end
+    realdb_run = jobs.fetch('engine-it-realdb').fetch('steps').map { |s| s['run'].to_s }.join("\n")
+    assert_includes realdb_run, 'postgres:15'
+    assert_includes realdb_run, 'wal_level=logical'
+    assert_includes realdb_run, 'mongo:6'
   end
 
   def sonar_parameters(env)

@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Stage A2 引擎增强底座实测（验证 C-02 / C-09 / C-11 / C-12 全链路）：
  * <ol>
- *   <li>DBForge 命名多槽位：独立 {@code mysql_src} + {@code mysql_tgt} + 真副本集 {@code ext_mongo} 外存；</li>
+ *   <li>DBForge 命名多槽位：独立 {@code pg_src} + {@code pg_tgt} + 真副本集 {@code ext_mongo} 外存；</li>
  *   <li>{@link TaskFixture#prepareCustom} 自定义 3 列物理列序模型；</li>
  *   <li>{@link DirectDbVerifiers.DirectJdbcVerifier} 独立生命周期物理列序、索引、含单引号值查询；</li>
  *   <li>{@link TaskNodeInspector} 运行中引擎节点真实类名内省；</li>
@@ -46,32 +46,35 @@ class EngineHarnessCapabilitiesIT {
 		DbForgeTestGate.requireOrSkip(
 				DbForgeTestGate.isDbForgeConfigured(),
 				"DBForge",
-				"EngineHarnessCapabilitiesIT 需要 DBForge 供应双 MySQL + 副本集 MongoDB 外存");
+				"EngineHarnessCapabilitiesIT 需要供应双 PostgreSQL + 副本集 MongoDB 外存");
+		RealConnectorGate.require("postgresql", "mongodb");
 
-		DbForgeLeasePool.LeaseEndpoint srcEp = DbForgeProvisioner.acquireSlot("a2_mysql_src", DbType.MYSQL);
-		DbForgeLeasePool.LeaseEndpoint tgtEp = DbForgeProvisioner.acquireSlot("a2_mysql_tgt", DbType.MYSQL);
+		DbForgeLeasePool.LeaseEndpoint srcEp = DbForgeProvisioner.acquireSlot("a2_pg_src", DbType.POSTGRESQL);
+		DbForgeLeasePool.LeaseEndpoint tgtEp = DbForgeProvisioner.acquireSlot("a2_pg_tgt", DbType.POSTGRESQL);
 		DbForgeLeasePool.LeaseEndpoint extMongo = DbForgeProvisioner.acquireSlot("a2_ext_mongo", DbType.MONGODB);
 
 		DirectDbVerifiers.DirectJdbcVerifier srcDb = DirectDbVerifiers.jdbc(srcEp.jdbcUrl(), srcEp.username(), srcEp.password());
 		DirectDbVerifiers.DirectJdbcVerifier tgtDb = DirectDbVerifiers.jdbc(tgtEp.jdbcUrl(), tgtEp.username(), tgtEp.password());
 
 		String table = "it_a2_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
-		srcDb.execute("CREATE TABLE `" + table + "` ("
+		srcDb.execute("CREATE TABLE \"" + table + "\" ("
 				+ "id INT PRIMARY KEY, "
 				+ "code VARCHAR(64) NOT NULL, "
 				+ "label VARCHAR(128))");
-		srcDb.executeUpdate("INSERT INTO `" + table + "` (id, code, label) VALUES (?, ?, ?)", 1, "C-01", "O'Brien's initial");
-		srcDb.executeUpdate("INSERT INTO `" + table + "` (id, code, label) VALUES (?, ?, ?)", 2, "C-02", "alpha");
+		srcDb.executeUpdate("INSERT INTO \"" + table + "\" (id, code, label) VALUES (?, ?, ?)", 1, "C-01", "O'Brien's initial");
+		srcDb.executeUpdate("INSERT INTO \"" + table + "\" (id, code, label) VALUES (?, ?, ?)", 2, "C-02", "alpha");
 
-		TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.mysql(
-				SRC_CONN_ID, srcEp.host(), srcEp.port(), srcEp.username(), srcEp.password(), srcEp.database());
-		TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.mysql(
-				TGT_CONN_ID, tgtEp.host(), tgtEp.port(), tgtEp.username(), tgtEp.password(), tgtEp.database());
+		String srcSchema = (srcEp.schema() != null && !srcEp.schema().isBlank()) ? srcEp.schema() : "public";
+		String tgtSchema = (tgtEp.schema() != null && !tgtEp.schema().isBlank()) ? tgtEp.schema() : "public";
+		TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.postgresql(
+				SRC_CONN_ID, srcEp.host(), srcEp.port(), srcEp.username(), srcEp.password(), srcEp.database(), srcSchema);
+		TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.postgresql(
+				TGT_CONN_ID, tgtEp.host(), tgtEp.port(), tgtEp.username(), tgtEp.password(), tgtEp.database(), tgtSchema);
 
-		Field idField = TaskFixture.field("id", "INT", "{\"type\":8}", true, 1);
+		Field idField = TaskFixture.field("id", "integer", "{\"type\":8}", true, 1);
 		idField.setPrimaryKeyPosition(1);
-		Field codeField = TaskFixture.field("code", "VARCHAR(64)", "{\"type\":10}", false, 2);
-		Field labelField = TaskFixture.field("label", "VARCHAR(128)", "{\"type\":10}", false, 3);
+		Field codeField = TaskFixture.field("code", "character varying(64)", "{\"type\":10,\"bytes\":64}", false, 2);
+		Field labelField = TaskFixture.field("label", "character varying(128)", "{\"type\":10,\"bytes\":128}", false, 3);
 		TaskFixture.TableModelSpec model = TaskFixture.TableModelSpec.table(table, Arrays.asList(idField, codeField, labelField));
 
 		EngineRuntime.EngineRuntimeConfig cfg = new EngineRuntime.EngineRuntimeConfig();
@@ -117,7 +120,7 @@ class EngineHarnessCapabilitiesIT {
 			assertEquals("O'Brien's initial", row1.get("label"));
 
 			// 实时增量写 1 条，确认 syncProgressHistory 已捕获上报
-			srcDb.executeUpdate("INSERT INTO `" + table + "` (id, code, label) VALUES (?, ?, ?)", 3, "C-03", "live-cdc");
+			srcDb.executeUpdate("INSERT INTO \"" + table + "\" (id, code, label) VALUES (?, ?, ?)", 3, "C-03", "live-cdc");
 			awaitCondition(() -> {
 				try {
 					return tgtDb.count(table) == 3;
@@ -138,7 +141,7 @@ class EngineHarnessCapabilitiesIT {
 			runtime.awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
 
 			// 停机窗口期间向源库写入新行，随后重建 EngineRuntime 挂载同一 MongoDB 外存
-			srcDb.executeUpdate("INSERT INTO `" + table + "` (id, code, label) VALUES (?, ?, ?)", 4, "C-04", "downtime-after-restart");
+			srcDb.executeUpdate("INSERT INTO \"" + table + "\" (id, code, label) VALUES (?, ?, ?)", 4, "C-04", "downtime-after-restart");
 
 			runtime = runtime.restartWithSameStorage();
 			// 原地置回 wait_run 续跑（保留 MockTM 中已持久的 syncProgress + 同一 MongoDB 外存）
@@ -170,14 +173,16 @@ class EngineHarnessCapabilitiesIT {
 			MockTM.ThrottleMock throttleMock = h.tm().enableThrottleMock();
 			assertNotNull(throttleMock);
 
-			EngineFeatureHarness.DbPair pair = h.mysqlToMysql("pack3_js");
+			EngineFeatureHarness.DbPair pair = h.postgresToPostgres("pack3_js");
 			String table = pair.table();
-			pair.sourceJdbc().execute("CREATE TABLE `" + table + "` (id INT PRIMARY KEY, name VARCHAR(64))");
-			pair.sourceJdbc().execute("INSERT INTO `" + table + "` (id, name) VALUES (1, 'alpha'), (2, 'beta')");
+			pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+			pair.sourceJdbc().execute("INSERT INTO \"" + table + "\" (id, name) VALUES (1, 'alpha'), (2, 'beta')");
 
+			Field pkId = TaskFixture.field("id", "integer", "{\"type\":8}", true, 1);
+			pkId.setPrimaryKeyPosition(1);
 			List<Field> fields = Arrays.asList(
-					TaskFixture.field("id", "int", "{\"type\":3}", true, 1),
-					TaskFixture.field("name", "varchar(64)", "{\"type\":10,\"bytes\":64}", false, 2)
+					pkId,
+					TaskFixture.field("name", "character varying(64)", "{\"type\":10,\"bytes\":64}", false, 2)
 			);
 
 			// 挂载 CuttableLink 代理到源连接，并用强类型流式管线插入 StandardJsProcessorNode
@@ -199,7 +204,7 @@ class EngineHarnessCapabilitiesIT {
 				assertEquals(4, mergeSample.getDag().getNodes().size());
 				assertEquals(3, mergeSample.getDag().getEdges().size());
 				TaskDto shareCdcSample = TaskDtoBuilder.buildLogCollectorTask(
-						h.newObjectIdHex(), "share-cdc-sample", pair.sourceSpec().id, "Mysql", List.of(table));
+						h.newObjectIdHex(), "share-cdc-sample", pair.sourceSpec().id, "Postgres", List.of(table));
 				assertEquals(TaskDto.SYNC_TYPE_LOG_COLLECTOR, shareCdcSample.getSyncType());
 				TaskDto memCacheSample = TaskDtoBuilder.buildMemCacheTask(
 						h.newObjectIdHex(), "mem-cache-sample", pair.sourceSpec().id, table, "it_cache", "id", List.of("id", "name"));
@@ -219,15 +224,15 @@ class EngineHarnessCapabilitiesIT {
 
 				// 2. C-14 HeldJdbcTransaction SAVEPOINT 部分回滚隔离：id=10 提交，id=11 回滚绝不泄漏
 				try (HeldJdbcTransaction tx = pair.sourceJdbc().beginTransaction()) {
-					tx.executeUpdate("INSERT INTO `" + table + "` (id, name) VALUES (?, ?)", 10, "committed_row");
+					tx.executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 10, "committed_row");
 					tx.savepoint("sp_rollback");
-					tx.executeUpdate("INSERT INTO `" + table + "` (id, name) VALUES (?, ?)", 11, "rolled_back_row");
+					tx.executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 11, "rolled_back_row");
 					tx.rollbackTo("sp_rollback");
 					tx.commit();
 				}
 
 				// 3. 插入后续存活哨兵行 id=12，待 id=10 与 id=12 均落目标后断言被回滚的 id=11 绝未泄漏
-				pair.sourceJdbc().execute("INSERT INTO `" + table + "` (id, name) VALUES (12, 'liveness')");
+				pair.sourceJdbc().execute("INSERT INTO \"" + table + "\" (id, name) VALUES (12, 'liveness')");
 				EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 10, Map.of("name", "COMMITTED_ROW"), Duration.ofSeconds(60));
 				EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 12, Map.of("name", "LIVENESS"), Duration.ofSeconds(60));
 				assertNull(pair.targetJdbc().queryRowByPk(table, "id", 11),

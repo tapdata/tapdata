@@ -9,6 +9,7 @@ import io.tapdata.dbforge.sdk.model.Lease;
 import io.tapdata.dbforge.sdk.model.Mode;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.testsupport.DbForgeLeasePool;
+import io.tapdata.testsupport.DbForgeTestGate;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -151,10 +152,9 @@ public final class DbForgeProvisioner implements AutoCloseable {
 	private DbForgeProvisioner() {
 	}
 
-	/** dbforge 动态供应是否启用：{@link #ENV_ENDPOINT} 非空即启用，否则回退静态 JSON 配置。 */
+	/** 动态数据库供应是否启用：支持远程 DBForge（{@link #ENV_ENDPOINT}）与本地 Docker 直连模式（{@code IT_LOCAL_DB_MODE=docker}）。 */
 	public static boolean enabled() {
-		String endpoint = System.getenv(ENV_ENDPOINT);
-		return endpoint != null && !endpoint.isEmpty();
+		return DbForgeTestGate.isDbForgeConfigured();
 	}
 
 	/**

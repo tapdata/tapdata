@@ -209,53 +209,10 @@ jobs:
           rsync --password-file=/tmp/rsync.passwd -avz --ignore-existing --partial-dir=.rsync-partial \
             --exclude='/com/tapdata/***' --exclude='/io/tapdata/***' \
             rsync://root@fileserver.tapdata.net:873/data/enterprise-temp/tapdata/repository/ /root/.m2/repository/
-      - name: Resolve TM IT classes
-        env:
-          PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
-        run: |
-          set -euo pipefail
-          cd tapdata
-          CHANGED_FILE="$RUNNER_TEMP/tm-changed-files.txt"
-          : > "$CHANGED_FILE"
-          DIFF_INCOMPLETE=false
-          if [[ "$SONAR_EVENT_NAME" == pull_request ]]; then
-            if ! git diff --no-renames --name-only -z "$SONAR_PR_BASE_SHA...HEAD" > "$CHANGED_FILE"; then
-              DIFF_INCOMPLETE=true
-            fi
-          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
-            if ! git diff --no-renames --name-only -z "$PUSH_BEFORE_SHA" HEAD > "$CHANGED_FILE"; then
-              DIFF_INCOMPLETE=true
-            fi
-          else
-            DIFF_INCOMPLETE=true
-          fi
-          if [[ "$DIFF_INCOMPLETE" == "true" ]]; then
-            echo "::warning::DIFF_INCOMPLETE while resolving TM IT classes; falling back to conservative pr-required,pr-on-change cohort"
-            TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
-              --classification .github/it-classification.json \
-              --module manager/tm \
-              --policies pr-required,pr-on-change \
-              --edition oss)"
-          else
-            TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
-              --classification .github/it-classification.json \
-              --module manager/tm \
-              --policies pr-required \
-              --edition oss \
-              --changed-files-file "$CHANGED_FILE" \
-              --include-changed-on-change)"
-          fi
-          echo "Resolved TM IT classes (diff_incomplete=${DIFF_INCOMPLETE}): ${TM_IT_CLASSES}"
-          printf 'TM_IT_CLASSES=%s\n' "$TM_IT_CLASSES" >> "$GITHUB_ENV"
       - name: Build Tapdata - And Analyze
         env:
           GITHUB_TOKEN: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          DBF_IT_ENDPOINT: ${{ vars.DBF_IT_ENDPOINT || vars.CONNECTOR_IT_DBFORGE_URL || 'http://dbforge.dbforge-system.svc.cluster.local:8080' }}
-          DBF_IT_TOKEN: ${{ secrets.DBF_IT_TOKEN || secrets.CONNECTOR_IT_DBFORGE_TOKEN }}
-          DBF_IT_ADMIN_KEY: ${{ secrets.DBF_IT_ADMIN_KEY }}
-          DBF_IT_ENDPOINT_SCOPE: ${{ vars.DBF_IT_ENDPOINT_SCOPE || 'internal' }}
-          DBF_IT_TTL_MINUTES: ${{ vars.DBF_IT_TTL_MINUTES || '60' }}
         run: |
           update-alternatives --set java /usr/java/jdk-17.0.12/bin/java
           export JAVA_HOME=/usr/java/jdk-17.0.12
@@ -279,10 +236,8 @@ jobs:
           # END sonar mode
           # Install reactor artifacts for the following scan; package/install overhead is intentional.
           # Do not add skipTests: keep the same unit-test coverage as the former clean test lifecycle.
-          # Persistent runner caches may contain previous failed downloads; force a resolution retry.
+          # TM/Engine L1+L2 ITs run in parallel on GitHub-hosted ubuntu-latest runners via engine-it.yml.
           mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas || exit "$?"
-          mvn -B -pl manager/tm verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
-            -Dtm.skipITs=false -P idaas "-Dit.test=${TM_IT_CLASSES:?TM_IT_CLASSES is required}" || exit "$?"
           mvn -U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             -Dsonar.projectKey=tapdata -Dsonar.host.url=${{ secrets.SONAR_HOST }} \
             -Dsonar.login=${{ secrets.SONAR_USER }} -Dsonar.password=${{ secrets.SONAR_PASS }} \
@@ -295,29 +250,6 @@ jobs:
           cd tapdata
           find ./ -name jacoco | grep iengine
           find ./ -name jacoco | grep manager
-      - name: Verify TM IT classification & reports
-        run: |
-          cd tapdata
-          python3 .github/scripts/verify-it-reports.py check-classification --root .
-          python3 .github/scripts/verify-it-reports.py verify-reports \
-            --root . \
-            --classification .github/it-classification.json \
-            --reports manager/tm/target/failsafe-reports \
-            --module manager/tm \
-            --policies pr-required \
-            --edition oss \
-            --expected-classes "$TM_IT_CLASSES" \
-            --jacoco-xml manager/tm/target/site/jacoco/jacoco.xml \
-            --summary-markdown "$GITHUB_STEP_SUMMARY"
-      - name: Upload TM integration test reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: tm-failsafe-reports-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            tapdata/manager/tm/target/failsafe-reports/
-            tapdata/manager/tm/target/site/jacoco/jacoco.xml
-          if-no-files-found: warn
       - name: Install Dependens
         run: |
           apt install -y jq

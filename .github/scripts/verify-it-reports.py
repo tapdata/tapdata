@@ -49,15 +49,6 @@ XFAIL_WRAPPERS = frozenset((
 ))
 JAVA_DECL_KEYWORDS = frozenset(('void', 'boolean', 'int', 'long', 'String', 'Object', 'T'))
 DEFECT_TOKEN_RE = re.compile(r'(?:TAP-\d+|[A-Z]+-DEF-\d+|#\d+)')
-JAVA_LEX_RE = re.compile(
-    r'(?P<COMMENT>//[^\n]*|/\*.*?\*/)'
-    r'|(?P<TEXTBLOCK>""".*?""")'
-    r'|(?P<STRING>"(?:\\.|[^"\\])*")'
-    r'|(?P<CHAR>\'(?:\\.|[^\'\\])*\')'
-    r'|(?P<IDENT>[A-Za-z_$][\w$]*)'
-    r'|(?P<SYM>[^\s\w$"\'])',
-    re.S,
-)
 
 
 @dataclass(frozen=True)
@@ -75,19 +66,70 @@ class VerifyOptions:
     allow_empty: bool = False
 
 
+def _scan_closed(source: str, start: int, closer: str) -> int:
+    end = source.find(closer, start)
+    return len(source) if end < 0 else end + len(closer)
+
+
+def _scan_quoted(source: str, pos: int, quote: str) -> int:
+    n = len(source)
+    i = pos + 1
+    while i < n:
+        ch = source[i]
+        if ch == '\\':
+            i += 2
+        elif ch == quote:
+            return i + 1
+        else:
+            i += 1
+    return n
+
+
+def _scan_ident_end(source: str, pos: int) -> int:
+    n = len(source)
+    i = pos + 1
+    while i < n and (source[i].isalnum() or source[i] in ('_', '$')):
+        i += 1
+    return i
+
+
+def _scan_java_token(source: str, pos: int) -> tuple[str, int]:
+    if source.startswith('//', pos):
+        end = source.find('\n', pos + 2)
+        return 'COMMENT', (len(source) if end < 0 else end)
+    if source.startswith('/*', pos):
+        return 'COMMENT', _scan_closed(source, pos + 2, '*/')
+    if source.startswith('"""', pos):
+        return 'TEXTBLOCK', _scan_closed(source, pos + 3, '"""')
+    ch = source[pos]
+    if ch == '"':
+        return 'STRING', _scan_quoted(source, pos, '"')
+    if ch == "'":
+        return 'CHAR', _scan_quoted(source, pos, "'")
+    if ch.isalpha() or ch in ('_', '$'):
+        return 'IDENT', _scan_ident_end(source, pos)
+    return 'SYM', pos + 1
+
+
 def _lex_java_code_tokens(source: str) -> list[tuple[str, str, int]]:
-    """Lex Java source into non-comment tokens (kind, text, line_no), skipping string contents."""
+    """Lex Java source into non-comment tokens (kind, text, line_no) in linear O(N) time."""
     tokens: list[tuple[str, str, int]] = []
+    n = len(source)
+    pos = 0
     line_no = 1
-    last_pos = 0
-    for match in JAVA_LEX_RE.finditer(source):
-        line_no += source.count('\n', last_pos, match.start())
-        kind = match.lastgroup or ''
-        text = match.group(0)
+    while pos < n:
+        ch = source[pos]
+        if ch.isspace():
+            if ch == '\n':
+                line_no += 1
+            pos += 1
+            continue
+        kind, end = _scan_java_token(source, pos)
+        text = source[pos:end]
         if kind != 'COMMENT':
             tokens.append((kind, text, line_no))
         line_no += text.count('\n')
-        last_pos = match.end()
+        pos = end
     return tokens
 
 
@@ -411,6 +453,17 @@ def _entry_matches_changes(entry: dict, changed: list[str], changed_set: set[str
     return any(glob_matches(f, pat) for pat in (entry.get('triggers') or []) for f in changed)
 
 
+def apply_shard(entries: list[dict], shard_index: int | None, shard_total: int | None) -> list[dict]:
+    if shard_index is None and shard_total is None:
+        return entries
+    if shard_index is None or shard_total is None:
+        raise ValueError('--shard-index and --shard-total must be provided together')
+    if shard_total < 1 or shard_index < 1 or shard_index > shard_total:
+        raise ValueError(f'Invalid shard specification: {shard_index}/{shard_total}')
+    ordered = sorted(entries, key=lambda e: (e['module'], e['class']))
+    return [e for idx, e in enumerate(ordered) if (idx % shard_total) == (shard_index - 1)]
+
+
 def filter_expected_entries(
     classification_path: Path,
     module: str,
@@ -632,6 +685,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser('list-classes', help='Print comma-separated IT classes for -Dit.test')
     _add_common_selection_args(p_list)
+    p_list.add_argument('--shard-index', type=int, default=None, help='1-based shard index for parallel runners')
+    p_list.add_argument('--shard-total', type=int, default=None, help='Total shard count for parallel runners')
     return parser
 
 
@@ -660,6 +715,7 @@ def _cmd_list_classes(args: argparse.Namespace) -> int:
         include_changed_on_change=args.include_changed_on_change,
         exclude_policies=_csv_set(args.exclude_policies) or None,
     )
+    entries = apply_shard(entries, args.shard_index, args.shard_total)
     if not entries:
         if args.allow_empty:
             return 0
