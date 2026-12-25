@@ -2,6 +2,8 @@
 require 'minitest/autorun'
 require 'yaml'
 require 'open3'
+require 'tmpdir'
+require 'fileutils'
 
 class MavenWorkflowTest < Minitest::Test
   ROOT = File.expand_path('../..', __dir__)
@@ -85,7 +87,7 @@ class MavenWorkflowTest < Minitest::Test
           #{script}
         SH
       assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas'
-      scanner = '-U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
+      scanner = '-B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
       if build_status.nonzero?
         assert_equal build_status, status.exitstatus
         refute_includes out, scanner
@@ -94,7 +96,98 @@ class MavenWorkflowTest < Minitest::Test
         assert_includes out, scanner
       end
     end
+
+    # PR partial mode runs full reactor compile (-DskipTests) then targeted verify -pl ... -amd + incremental sonar
+    out_p, err_p, st_p = Open3.capture3(
+      {
+        'SONAR_EVENT_NAME' => 'pull_request',
+        'SONAR_PR_KEY' => '3692',
+        'SONAR_PR_BRANCH' => 'feat/demo',
+        'SONAR_PR_BASE' => 'develop',
+        'SONAR_BUILD_SCOPE' => 'partial',
+        'SONAR_CHANGED_MODULES' => 'iengine/iengine-app',
+        'SONAR_PR_INCLUSIONS' => 'src/main/java/Foo.java',
+      },
+      'bash', '-c', <<~SH)
+        set -eo pipefail
+        update-alternatives() { :; }
+        cd() { :; }
+        mvn() { printf '%s\\n' "$*"; }
+        #{script}
+      SH
+    assert st_p.success?, err_p
+    assert_includes out_p, '-U install -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas'
+    assert_includes out_p, '-B verify -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas -pl iengine/iengine-app -amd'
+    assert_includes out_p, '-Dsonar.inclusions=src/main/java/Foo.java'
     assert_equal 120, job.fetch('timeout-minutes')
+  end
+
+  def test_pr_incremental_sonar_scope_and_branch_safety
+    scope_script = workflow('mr-ci.yaml').fetch('jobs').fetch('Scan-Tapdata').fetch('steps')
+      .find { |step| step['name'] == 'Resolve PR incremental Sonar scope' }.fetch('run')
+      .split('# BEGIN sonar scope', 2).last.split('# END sonar scope', 2).first
+
+    Dir.mktmpdir do |dir|
+      git = ->(*args) { Open3.capture3('git', '-C', dir, *args) }
+      git.call('init', '-b', 'develop')
+      git.call('config', 'user.email', 'ci@tapdata.io')
+      git.call('config', 'user.name', 'ci')
+      File.write(File.join(dir, 'pom.xml'), '<project><modules><module>manager</module><module>iengine</module></modules></project>')
+      FileUtils.mkdir_p(File.join(dir, 'iengine/iengine-app/src/main/java'))
+      FileUtils.mkdir_p(File.join(dir, 'manager/tm/src/main/java'))
+      FileUtils.mkdir_p(File.join(dir, '.github/scripts'))
+      File.write(File.join(dir, 'iengine/pom.xml'), '<project><modules><module>iengine-app</module></modules></project>')
+      File.write(File.join(dir, 'iengine/iengine-app/pom.xml'), '<project><artifactId>iengine-app</artifactId></project>')
+      File.write(File.join(dir, 'manager/pom.xml'), '<project><modules><module>tm</module></modules></project>')
+      File.write(File.join(dir, 'manager/tm/pom.xml'), '<project><artifactId>tm</artifactId></project>')
+      File.write(File.join(dir, 'iengine/iengine-app/src/main/java/A.java'), 'class A {}')
+      File.write(File.join(dir, 'iengine/iengine-app/src/main/java/Deleted.java'), 'class Deleted {}')
+      git.call('add', '.')
+      git.call('commit', '-m', 'base')
+      base_sha = git.call('rev-parse', 'HEAD').first.strip
+
+      run_scope = lambda do |env|
+        env_file = File.join(dir, 'gh.env')
+        File.write(env_file, '')
+        _o, e, s = Open3.capture3({'GITHUB_ENV' => env_file, 'SONAR_PR_BASE_SHA' => base_sha}.merge(env),
+                                  'bash', '-c', "set -euo pipefail\n#{scope_script}", chdir: dir)
+        assert s.success?, e
+        File.readlines(env_file, chomp: true).each_with_object({}) { |l, h| k, v = l.split('=', 2); h[k] = v }
+      end
+
+      # 1. Single leaf module + deleted file (deleted file excluded from sonar.inclusions)
+      File.write(File.join(dir, 'iengine/iengine-app/src/main/java/A.java'), 'class A { int x; }')
+      File.delete(File.join(dir, 'iengine/iengine-app/src/main/java/Deleted.java'))
+      git.call('add', '-A')
+      git.call('commit', '-m', 'modify iengine-app')
+      res_partial = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
+      assert_equal 'partial', res_partial['SONAR_BUILD_SCOPE']
+      assert_equal 'iengine/iengine-app', res_partial['SONAR_CHANGED_MODULES']
+      assert_equal 'src/main/java/A.java', res_partial['SONAR_PR_INCLUSIONS']
+
+      # 2. Push branch mode NEVER restricts modules or sonar.inclusions
+      res_push = run_scope.call('SONAR_EVENT_NAME' => 'push')
+      assert_equal 'full', res_push['SONAR_BUILD_SCOPE']
+      assert_equal '', res_push['SONAR_PR_INCLUSIONS']
+
+      # 3. Root pom.xml change safely falls back to full build & no inclusions override
+      File.write(File.join(dir, 'pom.xml'), '<project><modules><module>manager</module><module>iengine</module></modules><!-- touch --></project>')
+      git.call('add', 'pom.xml')
+      git.call('commit', '-m', 'touch root pom')
+      res_root = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
+      assert_equal 'full', res_root['SONAR_BUILD_SCOPE']
+      assert_equal '', res_root['SONAR_PR_INCLUSIONS']
+
+      # 4. Non-Maven script-only PR skips Java UT (scope=none) and scans only the script
+      git.call('reset', '--hard', base_sha)
+      File.write(File.join(dir, '.github/scripts/check.py'), 'print(1)\n')
+      git.call('add', '.github/scripts/check.py')
+      git.call('commit', '-m', 'script only')
+      res_none = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
+      assert_equal 'none', res_none['SONAR_BUILD_SCOPE']
+      assert_equal '', res_none['SONAR_CHANGED_MODULES']
+      assert_equal '.github/scripts/check.py', res_none['SONAR_PR_INCLUSIONS']
+    end
   end
 
   def test_official_runner_it_workflow_uses_prepare_and_offline_parallel_shards
