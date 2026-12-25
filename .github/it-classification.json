@@ -1385,6 +1385,8 @@
         "manager/tm/**/worker/**",
         "manager/tm/**/agent/**",
         "manager/tm/**/throttle/**",
+        "manager/tm/src/main/java/com/tapdata/tm/statemachine/config/TaskStateMachineConfig.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/DataSourceServiceImpl.java",
         "manager/tm-api/**/DataSourceEntity.java",
         "manager/tm/pom.xml"
       ],
@@ -1445,6 +1447,7 @@
         "manager/tm/**/task/**",
         "manager/tm/**/agent/**",
         "manager/tm/**/worker/**",
+        "manager/tm/src/main/java/com/tapdata/tm/permissions/service/ModuleAccess.java",
         "manager/tm-api/**/BaseRepository.java",
         "manager/tm/pom.xml"
       ],
@@ -1463,6 +1466,8 @@
       "triggers": [
         "manager/tm/**/skiperrortable/**",
         "manager/tm/**/task/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/skiperrortable/dto/TaskSkipErrorTableDto.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/permissions/DataPermissionHelper.java",
         "manager/tm/pom.xml"
       ],
       "editions": [

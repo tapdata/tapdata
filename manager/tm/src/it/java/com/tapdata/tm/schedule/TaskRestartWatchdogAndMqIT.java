@@ -1,6 +1,7 @@
 package com.tapdata.tm.schedule;
 
 import com.mongodb.client.result.UpdateResult;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.UnknownNode;
 import com.tapdata.tm.commons.task.dto.Dag;
@@ -29,6 +30,7 @@ import com.tapdata.tm.ws.endpoint.WebSocketClusterServer;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
 import com.tapdata.tm.ws.enums.MessageType;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -52,6 +54,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -89,12 +94,14 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
 
     private UserDetail admin;
     private String suffix;
+    private String originalThreadName;
     private final List<ObjectId> trackedTaskIds = new ArrayList<>();
     private final List<String> trackedThrottleAgents = new ArrayList<>();
     private final List<ObjectId> trackedMqIds = new ArrayList<>();
 
     @BeforeEach
     void setUpBase() {
+        originalThreadName = Thread.currentThread().getName();
         seed.forceBuildProfile("DAAS");
         seed.clearScheduleLock("restartTask_lock");
         seed.clearScheduleLock("engineRestartNeedStartTask_lock2");
@@ -110,17 +117,24 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
 
     @AfterEach
     void cleanExtra() {
-        messageQueueWatch.setClock(Clock.systemUTC());
-        for (ObjectId tid : trackedTaskIds) {
-            mongoTemplate.getCollection(COLL_MONITORING_LOGS).deleteMany(new Document("taskId", tid.toHexString()));
-            mongoTemplate.getCollection(COLL_THROTTLE_POLICY).deleteMany(new Document("taskId", tid.toHexString()));
-            mongoTemplate.getCollection(COLL_THROTTLE_LOG).deleteMany(new Document("taskId", tid.toHexString()));
-        }
-        for (String aid : trackedThrottleAgents) {
-            mongoTemplate.getCollection(COLL_THROTTLE_CAP).deleteOne(new Document("_id", aid));
-        }
-        for (ObjectId mqId : trackedMqIds) {
-            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteOne(new Document("_id", mqId));
+        try {
+            messageQueueWatch.setClock(Clock.systemUTC());
+            resetRestartScheduleWarnThrottleCaches();
+            for (ObjectId tid : trackedTaskIds) {
+                mongoTemplate.getCollection(COLL_MONITORING_LOGS).deleteMany(new Document("taskId", tid.toHexString()));
+                mongoTemplate.getCollection(COLL_THROTTLE_POLICY).deleteMany(new Document("taskId", tid.toHexString()));
+                mongoTemplate.getCollection(COLL_THROTTLE_LOG).deleteMany(new Document("taskId", tid.toHexString()));
+            }
+            for (String aid : trackedThrottleAgents) {
+                mongoTemplate.getCollection(COLL_THROTTLE_CAP).deleteOne(new Document("_id", aid));
+            }
+            for (ObjectId mqId : trackedMqIds) {
+                mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteOne(new Document("_id", mqId));
+            }
+        } finally {
+            if (originalThreadName != null) {
+                Thread.currentThread().setName(originalThreadName);
+            }
         }
     }
 
@@ -431,14 +445,17 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
         String agentId = "it-0355-eng-" + suffix;
         seed.seedOnlineWorker(agentId, admin);
 
-        ObjectId staleSchedId = seedSimpleTask("0355-stale", TaskDto.STATUS_SCHEDULING, agentId,
-                System.currentTimeMillis() - 60_000L);
-        ObjectId freshSchedId = seedSimpleTask("0355-fresh", TaskDto.STATUS_SCHEDULING, agentId,
-                System.currentTimeMillis() - 3_000L);
-        seed.backdateField(TmTestData.COLL_TASK, staleSchedId, "schedulingTime", Duration.ofSeconds(45));
-        seed.backdateField(TmTestData.COLL_TASK, freshSchedId, "schedulingTime", Duration.ofSeconds(45));
-
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
+            // 先完成 WS 建连并静默度过初始自动重派，再播种待测 scheduling 任务，确保由手动 schedulingTask() 真正赢得 CAS
+            awaitEngineOnlineRedispatchIdle(agentId);
+
+            ObjectId staleSchedId = seedSimpleTask("0355-stale", TaskDto.STATUS_SCHEDULING, agentId,
+                    System.currentTimeMillis() - 60_000L);
+            ObjectId freshSchedId = seedSimpleTask("0355-fresh", TaskDto.STATUS_SCHEDULING, agentId,
+                    System.currentTimeMillis() - 3_000L);
+            seed.backdateField(TmTestData.COLL_TASK, staleSchedId, "schedulingTime", Duration.ofSeconds(45));
+            seed.backdateField(TmTestData.COLL_TASK, freshSchedId, "schedulingTime", Duration.ofSeconds(45));
+
             taskRestartSchedule.schedulingTask();
 
             assertThat(seed.findTaskDoc(staleSchedId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
@@ -490,14 +507,17 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
         String agentB = "it-0357-b-" + suffix;
         seed.seedOnlineWorker(agentA, admin);
 
-        ObjectId ownA = seedSimpleTask("0357-ownA", TaskDto.STATUS_SCHEDULING, agentA, 0L);
-        ObjectId ownB = seedSimpleTask("0357-ownB", TaskDto.STATUS_SCHEDULING, agentB, 0L);
-        ObjectId nullOwner = seedSimpleTask("0357-null", TaskDto.STATUS_SCHEDULING, null, 0L);
-        ObjectId emptyOwner = seedSimpleTask("0357-empty", TaskDto.STATUS_SCHEDULING, "", 0L);
-
         try (MinimalEngineClient clientA = MinimalEngineClient.connect(localPort, agentA, admin.getExternalUserId())) {
+            // 先静默度过建连自动重派，再播种待测任务，确保由显式 reDispatchSchedulingTasksOf(agentA) 独占认领
+            awaitEngineOnlineRedispatchIdle(agentA);
+
+            ObjectId ownA = seedSimpleTask("0357-ownA", TaskDto.STATUS_SCHEDULING, agentA, 0L);
+            ObjectId ownB = seedSimpleTask("0357-ownB", TaskDto.STATUS_SCHEDULING, agentB, 0L);
+            ObjectId nullOwner = seedSimpleTask("0357-null", TaskDto.STATUS_SCHEDULING, null, 0L);
+            ObjectId emptyOwner = seedSimpleTask("0357-empty", TaskDto.STATUS_SCHEDULING, "", 0L);
+
             int count = taskRestartSchedule.reDispatchSchedulingTasksOf(agentA);
-            assertThat(count).isGreaterThanOrEqualTo(3);
+            assertThat(count).isEqualTo(3);
 
             assertThat(seed.findTaskDoc(ownA).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
             assertThat(seed.findTaskDoc(ownA).getString("agentId")).isEqualTo(agentA);
@@ -529,12 +549,27 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
         }
 
         seed.forceBuildProfile("DAAS");
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).deleteMany(new Document("process_id", cloudAgent));
         String delayedAgent = "it-0358-dly-" + suffix;
-        ObjectId workerOid = seed.seedOfflineWorker(delayedAgent, admin, System.currentTimeMillis() - 120_000L);
-        ObjectId retryTaskId = seedSimpleTask("0358-retry", TaskDto.STATUS_SCHEDULING, delayedAgent, 0L);
-
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, delayedAgent, admin.getExternalUserId())) {
-            assertThat(seed.findTaskDoc(retryTaskId).getString("status")).isEqualTo(TaskDto.STATUS_SCHEDULING);
+            awaitEngineOnlineRedispatchIdle(delayedAgent);
+
+            ObjectId workerOid = seed.seedOfflineWorker(delayedAgent, admin, System.currentTimeMillis() - 120_000L);
+            ObjectId retryTaskId = seedSimpleTask("0358-retry", TaskDto.STATUS_SCHEDULING, delayedAgent, 0L);
+            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                    new Document("_id", retryTaskId),
+                    new Document("$set", new Document("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name())
+                            .append("accessNodeProcessId", delayedAgent)
+                            .append("accessNodeProcessIdList", List.of(delayedAgent))));
+
+            long startedNanos = System.nanoTime();
+            taskRestartSchedule.onEngineOnlineAsync(delayedAgent);
+
+            // 刻意延迟 >=1000ms 再刷新 Worker 心跳，确保首轮 0ms 尝试因无在线 Worker 失败，必须走 2,000ms 有界重试才成功
+            ItAssertions.assertRemainsTrue(Duration.ofMillis(1100), Duration.ofMillis(100),
+                    () -> TaskDto.STATUS_SCHEDULING.equals(seed.findTaskDoc(retryTaskId).getString("status")),
+                    "首轮无在线 Worker 时任务应在 >=1000ms 窗口内持续停留在 scheduling");
+
             mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
                     new Document("_id", workerOid),
                     new Document("$set", new Document("ping_time", System.currentTimeMillis())));
@@ -543,6 +578,11 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
                 Document d = seed.findTaskDoc(retryTaskId);
                 return d != null && TaskDto.STATUS_WAIT_RUN.equals(d.getString("status"));
             }, "延迟刷新 Worker 心跳后有界重试应将任务推入 wait_run");
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos);
+            assertThat(elapsedMs)
+                    .as("onEngineOnlineAsync 必须经过至少 1 次 2,000ms 有界重试后才完成派发，实际耗时 %dms", elapsedMs)
+                    .isGreaterThanOrEqualTo(1_500L);
+            assertThat(seed.findTaskDoc(retryTaskId).getString("agentId")).isEqualTo(delayedAgent);
             engine.awaitMessage(m -> m.contains(retryTaskId.toHexString()) && m.contains("start"), Duration.ofSeconds(10));
         }
     }
@@ -968,6 +1008,27 @@ class TaskRestartWatchdogAndMqIT extends AbstractTmIntegrationTest {
                 .registrationSignature(AgentThrottleSignature.sign(
                         kp.getPrivate(), AgentThrottleSignature.capabilityPayload(agentId, now, pub, sessionId)))
                 .build(), admin);
+    }
+
+    private void awaitEngineOnlineRedispatchIdle(String agentId) throws Exception {
+        ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(20),
+                () -> WebSocketManager.getSessionByUid(agentId) != null,
+                "WS 会话应注册至 WebSocketManager: " + agentId);
+        Object targetRestart = AopTestUtils.getUltimateTargetObject(taskRestartSchedule);
+        ScheduledExecutorService engineOnlineExecutor =
+                (ScheduledExecutorService) ReflectionTestUtils.getField(targetRestart, "engineOnlineExecutor");
+        assertThat(engineOnlineExecutor).isNotNull();
+        engineOnlineExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
+    }
+
+    private void resetRestartScheduleWarnThrottleCaches() {
+        Object targetRestart = AopTestUtils.getUltimateTargetObject(taskRestartSchedule);
+        for (String field : List.of("lastSkipWarnAt", "lastMissingSettingWarnAt", "lastClampWarnAt")) {
+            Object val = ReflectionTestUtils.getField(targetRestart, field);
+            if (val instanceof AtomicLong counter) {
+                counter.set(0L);
+            }
+        }
     }
 
     private void enableThrottlePolicy(String taskId) {

@@ -24,22 +24,28 @@ import com.tapdata.tm.commons.throttle.ThrottlePhase;
 import com.tapdata.tm.commons.throttle.ThrottlePhaseLimit;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.ds.dto.BatchUpdateAgentSettingsRequest;
+import com.tapdata.tm.ds.dto.BatchUpdateAgentSettingsResponse;
+import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.MinimalEngineClient;
 import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.messagequeue.service.MessageQueueService;
+import com.tapdata.tm.schedule.TaskRestartSchedule;
 import com.tapdata.tm.statemachine.enums.DataFlowEvent;
 import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.service.TaskScheduleService;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.throttle.dto.TaskThrottlePolicyUpdateRequest;
+import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
 import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
 import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
 import com.tapdata.tm.worker.dto.TcmInfo;
 import com.tapdata.tm.worker.dto.WorkerDto;
 import com.tapdata.tm.worker.service.WorkerServiceImpl;
 import com.tapdata.tm.worker.vo.CalculationEngineVo;
+import com.tapdata.tm.ws.endpoint.WebSocketManager;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.util.ItAssertions;
@@ -66,14 +72,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.Semaphore;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -121,6 +128,12 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
 
     @Autowired
     private TaskThrottleExecutionGuardService throttleGuardService;
+
+    @Autowired
+    private DataSourceService dataSourceService;
+
+    @Autowired
+    private TaskRestartSchedule taskRestartSchedule;
 
     private UserDetail admin;
     private String suffix;
@@ -224,7 +237,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-02-07: 指定优先引擎 A 运行后改指引擎 B 保存重启精确切流至 B")
+    @DisplayName("TM-02-07: 指定优先引擎 A 运行后经 taskService 真实保存改指引擎 B 重启精确切流至 B")
     void tm02_07_shouldSwitchEngineFromAToBAfterSaveAndRestart() throws Exception {
         String agentA = "it-0207-a-" + suffix;
         String agentB = "it-0207-b-" + suffix;
@@ -234,24 +247,30 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         ObjectId tgtConn = seed.seedConnection(seed.uniqueName("tgt"), "Mysql", "mysql-pdk", null, admin);
         ObjectId taskId = seedMigrateTask("it-0207-switch", TaskDto.STATUS_WAIT_START, srcConn, tgtConn, admin);
 
-        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                new Document("_id", taskId),
-                new Document("$set", new Document("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name())
-                        .append("accessNodeProcessId", agentA)
-                        .append("accessNodeProcessIdList", List.of(agentA))));
+        TaskDto pinADto = taskService.findById(taskId, admin);
+        pinADto.setAccessNodeType(AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
+        pinADto.setAccessNodeProcessId(agentA);
+        pinADto.setAccessNodeProcessIdList(List.of(agentA));
+        taskService.updateById(pinADto, admin, false);
 
         try (MinimalEngineClient clientA = MinimalEngineClient.connect(localPort, agentA, admin.getExternalUserId());
              MinimalEngineClient clientB = MinimalEngineClient.connect(localPort, agentB, admin.getExternalUserId())) {
+            awaitEngineOnlineRedispatchIdle(agentA);
+            awaitEngineOnlineRedispatchIdle(agentB);
+
             taskService.start(taskId, admin);
             assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
             assertThat(seed.findTaskDoc(taskId).getString("agentId")).isEqualTo(agentA);
             clientA.awaitMessage(msg -> msg.contains(taskId.toHexString()) && msg.contains("start"), Duration.ofSeconds(10));
 
-            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                    new Document("_id", taskId),
-                    new Document("$set", new Document("status", TaskDto.STATUS_STOP)
-                            .append("accessNodeProcessId", agentB)
-                            .append("accessNodeProcessIdList", List.of(agentB))));
+            taskService.pause(taskId, admin, true);
+            assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_STOP);
+
+            TaskDto pinBDto = taskService.findById(taskId, admin);
+            pinBDto.setAccessNodeType(AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
+            pinBDto.setAccessNodeProcessId(agentB);
+            pinBDto.setAccessNodeProcessIdList(List.of(agentB));
+            taskService.updateById(pinBDto, admin, false);
 
             taskService.start(taskId, admin);
             assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
@@ -261,7 +280,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-02-08: 源连接更换引擎组 Tag A → Tag B 后重置已有任务成功调度至 Tag B 引擎")
+    @DisplayName("TM-02-08: 源连接经 dataSourceService 真实更新更换引擎组 Tag A → Tag B 后重置已有任务成功调度至 Tag B 引擎")
     void tm02_08_shouldSwitchToNewAgentGroupAfterConnectionChangesTagAndReset() {
         String agentA = "it-0208-a-" + suffix;
         String agentB = "it-0208-b-" + suffix;
@@ -278,12 +297,19 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(taskId).getString("agentId")).isEqualTo(agentA);
         assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
 
-        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                new Document("_id", taskId), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
-        mongoTemplate.getCollection(TmTestData.COLL_CONNECTIONS).updateOne(
-                new Document("_id", srcConn),
-                new Document("$set", new Document("accessNodeProcessId", groupB)
-                        .append("accessNodeProcessIdList", List.of(groupB))));
+        taskService.pause(taskId, admin, true);
+        assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_STOP);
+
+        BatchUpdateAgentSettingsRequest.AgentSettings agentSettings = new BatchUpdateAgentSettingsRequest.AgentSettings();
+        agentSettings.setAccessNodeType(AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER_AGENT_GROUP.name());
+        agentSettings.setAccessNodeProcessId(groupB);
+        BatchUpdateAgentSettingsRequest updateReq = new BatchUpdateAgentSettingsRequest();
+        updateReq.setRequestId("it-0208-retag-" + suffix);
+        updateReq.setConnectionIds(List.of(srcConn.toHexString()));
+        updateReq.setSettings(agentSettings);
+        BatchUpdateAgentSettingsResponse updateResp = dataSourceService.batchUpdateAgentSettings(updateReq, admin);
+        assertThat(updateResp.getUpdatedCount()).isEqualTo(1L);
+        assertThat(updateResp.getUpdatedConnectionIds()).containsExactly(srcConn.toHexString());
 
         taskService.renew(taskId, admin, false);
         assertThat(seed.findTaskDoc(taskId).getString("status")).isEqualTo(TaskDto.STATUS_RENEWING);
@@ -370,9 +396,13 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         }
     }
 
+    /**
+     * 覆盖口径说明：真实引擎并发启动许可池位于 {@code iengine-app/TapdataTaskScheduler}，归属 Engine 域 {@code ENG-01.2} 覆盖；
+     * 本 TM 侧 L2 用例仅验收 {@code TaskServiceImpl#batchStart} 批量并发派发、WS start 下发与单任务失败回报（HTTP {@code running}/{@code runError}）隔离。
+     */
     @Test
-    @DisplayName("TM-02-23: 批量并发启动许可池推进与单任务初始化失败隔离（失败释许可落 error，其余正常 running）")
-    void tm02_23_shouldIsolateSingleTaskInitFailureInConcurrentBatchStartPermitPool() throws Exception {
+    @DisplayName("TM-02-23: TM 侧批量派发与单任务失败隔离（batchStart 下发 WS start，失败任务 HTTP runError 落 error，其余收敛 running；引擎许可池归 ENG-01.2）")
+    void tm02_23_shouldIsolateSingleTaskFailureInBatchStartDispatchAndStatusCallbacks() throws Exception {
         String agentId = "it-0223-pool-" + suffix;
         seed.seedOnlineWorker(agentId, admin);
         String token = seed.seedAccessToken(admin);
@@ -384,17 +414,32 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             taskIds.add(seedMigrateTask("it-0223-t" + i, TaskDto.STATUS_WAIT_START, srcConn, tgtConn, admin));
         }
         String failingTaskHex = taskIds.get(1).toHexString();
-        Semaphore permitPool = new Semaphore(2);
         ExecutorService engineWorkers = Executors.newFixedThreadPool(4);
         List<String> handledTasks = new CopyOnWriteArrayList<>();
+        CountDownLatch allCallbacksDone = new CountDownLatch(4);
 
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
+            awaitEngineOnlineRedispatchIdle(agentId);
             engine.registerAutoResponder(
                     msg -> msg.contains("\"opType\":\"start\"") || msg.contains("\"start\""),
                     raw -> {
                         String tid = extractTaskId(raw);
                         if (tid != null && handledTasks.add(tid)) {
-                            engineWorkers.submit(() -> runEngineStartWithPermit(tid, agentId, token, permitPool, failingTaskHex));
+                            engineWorkers.submit(() -> {
+                                try {
+                                    HttpResponse<String> runningResp = httpPostJson(
+                                            "/api/Task/running/" + tid + "?agentId=" + agentId, "{}", agentBearerHeaders(token));
+                                    assertThat(runningResp.statusCode()).isEqualTo(200);
+                                    if (failingTaskHex.equals(tid)) {
+                                        HttpResponse<String> errResp = httpPostJson(
+                                                "/api/Task/runError/" + tid + "?agentId=" + agentId + "&errMsg=batch-init-fail",
+                                                "{}", agentBearerHeaders(token));
+                                        assertThat(errResp.statusCode()).isEqualTo(200);
+                                    }
+                                } finally {
+                                    allCallbacksDone.countDown();
+                                }
+                            });
                         }
                         return null;
                     });
@@ -402,16 +447,14 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             List<MutiResponseMessage> resp = taskService.batchStart(
                     taskIds, admin, new MockHttpServletRequest(), new MockHttpServletResponse());
             assertThat(resp).hasSize(4);
+            assertThat(resp).allSatisfy(item -> assertThat(item.getCode()).isEqualTo("ok"));
+            assertThat(allCallbacksDone.await(15, TimeUnit.SECONDS)).isTrue();
+            assertThat(handledTasks).hasSize(4);
 
-            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100), () -> {
-                boolean failDone = TaskDto.STATUS_ERROR.equals(seed.findTaskDoc(taskIds.get(1)).getString("status"));
-                boolean othersRunning = TaskDto.STATUS_RUNNING.equals(seed.findTaskDoc(taskIds.get(0)).getString("status"))
-                        && TaskDto.STATUS_RUNNING.equals(seed.findTaskDoc(taskIds.get(2)).getString("status"))
-                        && TaskDto.STATUS_RUNNING.equals(seed.findTaskDoc(taskIds.get(3)).getString("status"));
-                return failDone && othersRunning && permitPool.availablePermits() == 2;
-            }, "批量并发启动中失败任务应落 error 且释放许可，其余 3 个任务应全部收敛 running");
-
-            assertThat(permitPool.availablePermits()).isEqualTo(2);
+            assertThat(seed.findTaskDoc(taskIds.get(1)).getString("status")).isEqualTo(TaskDto.STATUS_ERROR);
+            assertThat(seed.findTaskDoc(taskIds.get(0)).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
+            assertThat(seed.findTaskDoc(taskIds.get(2)).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
+            assertThat(seed.findTaskDoc(taskIds.get(3)).getString("status")).isEqualTo(TaskDto.STATUS_RUNNING);
         } finally {
             engineWorkers.shutdownNow();
         }
@@ -622,15 +665,44 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
                 new Document("_id", exitedTaskId),
                 new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
 
-        try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
-            taskScheduleService.scheduling(staleSchedulingSnap, admin, false);
+        Object targetScheduler = AopTestUtils.getUltimateTargetObject(taskScheduleService);
+        TaskThrottleExecutionGuardService originalGuard = (TaskThrottleExecutionGuardService) ReflectionTestUtils.getField(
+                targetScheduler, "taskThrottleExecutionGuardService");
+        AtomicBoolean observedActiveEpochBeforeRelease = new AtomicBoolean(false);
+        TaskThrottleExecutionGuardService observingGuard = mock(TaskThrottleExecutionGuardService.class, delegatesTo(originalGuard));
+        doAnswer(inv -> {
+            TaskThrottleExecutionGuardService.AuthorizationDecision decision =
+                    originalGuard.authorizeStartOrTakeover(inv.getArgument(0), inv.getArgument(1));
+            TaskDto target = inv.getArgument(0);
+            if (target != null && exitedTaskId.equals(target.getId())) {
+                Document policyBeforeRelease = mongoTemplate.getCollection(COLL_THROTTLE_POLICY)
+                        .find(new Document("taskId", exitedTaskId.toHexString())).first();
+                assertThat(policyBeforeRelease).isNotNull();
+                assertThat(policyBeforeRelease.getLong("currentRunEpoch")).isGreaterThan(0L);
+                assertThat(policyBeforeRelease.getBoolean("protectedRunActive")).isTrue();
+                observedActiveEpochBeforeRelease.set(true);
+            }
+            return decision;
+        }).when(observingGuard).authorizeStartOrTakeover(any(TaskDto.class), any(String.class));
 
+        try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
+            awaitEngineOnlineRedispatchIdle(agentId);
+            ReflectionTestUtils.setField(targetScheduler, "taskThrottleExecutionGuardService", observingGuard);
+            try {
+                taskScheduleService.scheduling(staleSchedulingSnap, admin, false);
+            } finally {
+                ReflectionTestUtils.setField(targetScheduler, "taskThrottleExecutionGuardService", originalGuard);
+            }
+
+            assertThat(observedActiveEpochBeforeRelease.get()).isTrue();
             assertThat(seed.findTaskDoc(exitedTaskId).getString("status")).isEqualTo(TaskDto.STATUS_STOP);
             assertThat(engine.receivedMessages().stream().noneMatch(m -> m.contains(exitedTaskId.toHexString()))).isTrue();
             Document policyAfterExit = mongoTemplate.getCollection(COLL_THROTTLE_POLICY)
                     .find(new Document("taskId", exitedTaskId.toHexString())).first();
             assertThat(policyAfterExit).isNotNull();
-            assertThat(policyAfterExit.get("activeRunEpoch")).isNull();
+            assertThat(policyAfterExit.getLong("currentRunEpoch")).isGreaterThan(0L);
+            assertThat(policyAfterExit.getBoolean("protectedRunActive")).isFalse();
+            assertThat(policyAfterExit.getString("stopGateStatus")).isEqualTo(TaskThrottlePolicyEntity.STOP_GATE_NONE);
 
             ObjectId normalTaskId = seedMigrateTask("it-0335-normal", TaskDto.STATUS_SCHEDULING, conn, conn, admin);
             taskScheduleService.scheduling(taskService.findById(normalTaskId, admin), admin, false);
@@ -848,10 +920,10 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         Set<String> manualConnAllowed = taskScheduleService.connectionAllowedAgents(manualConnTask, admin, Map.of());
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#15/TM-DEF-37",
-                "TaskScheduleServiceImpl#resolveConnectionAgentPolicy(L486) 投影查 Connections 漏含 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 对 MANUALLY_SPECIFIED_BY_THE_USER 读 accessNodeProcessIdList.get(0)，导致单机手动连接策略全部静默失效",
-                "manual connection policy must resolve agent",
+                "TaskScheduleServiceImpl#resolveConnectionAgentPolicy(L486) 投影查 Connections 漏含 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 对 MANUALLY_SPECIFIED_BY_THE_USER 读 accessNodeProcessIdList.get(0)，导致单机手动连接策略全部静默返回 null",
+                "Expecting actual not to be null",
                 () -> assertThat(manualConnAllowed)
-                        .as("manual connection policy must resolve agent")
+                        .as("manual connection policy must resolve exactly [%s]", agent1)
                         .containsExactly(agent1)
         );
 
@@ -896,17 +968,27 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         progressDto.setAttrs(new HashMap<>(Map.of("syncProgress", Map.of("e1", "{}"))));
         assertThat(taskService.checkTaskMemoryHeap(progressDto, false, admin).getIsSafe()).isTrue();
 
-        ObjectId rpcFallbackTaskId = seedMigrateTask("it-03310-rpc", TaskDto.STATUS_WAIT_START, srcConn, tgtConn, admin);
-        TaskDto rpcDto = taskService.findById(rpcFallbackTaskId, admin);
-        String srcNodeId = rpcDto.getDag().getSources().get(0).getId();
-        ObjectId metaNumId = seedMetadataWithAvgObjSize(srcNodeId, srcConn, "t_num", 4096L);
-        ObjectId metaStrId = seedMetadataWithAvgObjSize(srcNodeId, srcConn, "t_str", "8192");
+        ObjectId rpcNumTaskId = seedMigrateTask("it-03310-rpc-num", TaskDto.STATUS_WAIT_START, srcConn, tgtConn, admin);
+        TaskDto rpcNumDto = taskService.findById(rpcNumTaskId, admin);
+        String numSrcNodeId = rpcNumDto.getDag().getSources().get(0).getId();
+        ObjectId metaNumId = seedMetadataWithAvgObjSize(numSrcNodeId, srcConn, "t_num", 4096L);
         try {
-            CheckTaskMemoryResult fallbackResult = taskService.checkTaskMemoryHeap(rpcDto, false, admin);
-            assertThat(fallbackResult.getIsSafe()).isTrue();
-            assertThat(seed.findTaskDoc(rpcFallbackTaskId).getBoolean("checkMemoryHeap")).isTrue();
+            CheckTaskMemoryResult numResult = taskService.checkTaskMemoryHeap(rpcNumDto, false, admin);
+            assertThat(numResult.getIsSafe()).isTrue();
+            assertThat(seed.findTaskDoc(rpcNumTaskId).getBoolean("checkMemoryHeap")).isTrue();
         } finally {
             mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).deleteOne(new Document("_id", metaNumId));
+        }
+
+        ObjectId rpcStrTaskId = seedMigrateTask("it-03310-rpc-str", TaskDto.STATUS_WAIT_START, srcConn, tgtConn, admin);
+        TaskDto rpcStrDto = taskService.findById(rpcStrTaskId, admin);
+        String strSrcNodeId = rpcStrDto.getDag().getSources().get(0).getId();
+        ObjectId metaStrId = seedMetadataWithAvgObjSize(strSrcNodeId, srcConn, "t_str", "8192");
+        try {
+            CheckTaskMemoryResult strResult = taskService.checkTaskMemoryHeap(rpcStrDto, false, admin);
+            assertThat(strResult.getIsSafe()).isTrue();
+            assertThat(seed.findTaskDoc(rpcStrTaskId).getBoolean("checkMemoryHeap")).isTrue();
+        } finally {
             mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).deleteOne(new Document("_id", metaStrId));
         }
 
@@ -959,7 +1041,7 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         seed.seedOnlineWorker(agentA, admin);
         seed.seedOnlineWorker(agentB, admin);
         ObjectId conn = seed.seedConnection(seed.uniqueName("c"), "Mysql", "mysql-pdk", null, admin);
-        ObjectId taskId = seedMigrateTask("it-03311-race", TaskDto.STATUS_WAIT_START, conn, conn, admin);
+        ObjectId taskId = seedMigrateTask("it-03311-race", TaskDto.STATUS_EDIT, conn, conn, admin);
         String taskHex = taskId.toHexString();
 
         ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -968,19 +1050,23 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         CountDownLatch t1ReachedStep2 = new CountDownLatch(1);
         CountDownLatch t2ReachedStep2 = new CountDownLatch(1);
         CountDownLatch t1FinishedStep2 = new CountDownLatch(1);
+        AtomicBoolean t2WaitSucceeded = new AtomicBoolean(false);
+        AtomicBoolean t1FinishWaitSucceeded = new AtomicBoolean(false);
+        Set<String> criticalSectionThreads = ConcurrentHashMap.newKeySet();
         StateMachineService synchronizedSm = mock(StateMachineService.class, delegatesTo(origSm));
         doAnswer(inv -> {
             TaskDto dto = inv.getArgument(0);
             if (taskId.equals(dto.getId())) {
+                criticalSectionThreads.add(Thread.currentThread().getName());
                 if (agentA.equals(dto.getAgentId())) {
                     t1ReachedStep2.countDown();
-                    t2ReachedStep2.await(2, TimeUnit.SECONDS);
+                    t2WaitSucceeded.set(t2ReachedStep2.await(5, TimeUnit.SECONDS));
                     Object res = origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
                     t1FinishedStep2.countDown();
                     return res;
                 } else if (agentB.equals(dto.getAgentId())) {
                     t2ReachedStep2.countDown();
-                    t1FinishedStep2.await(2, TimeUnit.SECONDS);
+                    t1FinishWaitSucceeded.set(t1FinishedStep2.await(5, TimeUnit.SECONDS));
                 }
             }
             return origSm.executeAboutTask(dto, DataFlowEvent.SCHEDULE_SUCCESS, inv.getArgument(2));
@@ -988,6 +1074,10 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
 
         try (MinimalEngineClient clientA = MinimalEngineClient.connect(localPort, agentA, admin.getExternalUserId());
              MinimalEngineClient clientB = MinimalEngineClient.connect(localPort, agentB, admin.getExternalUserId())) {
+            // 彻底静默度过双 WS 建连触发的 engine-online-redispatch，再将任务切入 scheduling 发起纯双线程竞态
+            awaitEngineOnlineRedispatchIdle(agentA);
+            awaitEngineOnlineRedispatchIdle(agentB);
+
             mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                     new Document("_id", taskId), new Document("$set", new Document("status", TaskDto.STATUS_SCHEDULING)));
             TaskDto snap1 = taskService.findById(taskId, admin);
@@ -1002,13 +1092,21 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             ReflectionTestUtils.setField(targetScheduler, "stateMachineService", synchronizedSm);
             try {
                 Future<?> f1 = pool.submit(() -> taskScheduleService.scheduling(snap1, admin, false));
-                t1ReachedStep2.await(500, TimeUnit.MILLISECONDS);
+                assertThat(t1ReachedStep2.await(5, TimeUnit.SECONDS))
+                        .as("Thread 1 must reach Step 2 stateMachineService.executeAboutTask within 5s")
+                        .isTrue();
                 Future<?> f2 = pool.submit(() -> taskScheduleService.scheduling(snap2, admin, false));
                 f1.get(15, TimeUnit.SECONDS);
                 f2.get(15, TimeUnit.SECONDS);
             } finally {
                 ReflectionTestUtils.setField(targetScheduler, "stateMachineService", origSm);
             }
+
+            assertThat(t2WaitSucceeded.get()).as("Thread 1 await for Thread 2 must succeed without timeout").isTrue();
+            assertThat(t1FinishWaitSucceeded.get()).as("Thread 2 await for Thread 1 finish must succeed without timeout").isTrue();
+            assertThat(criticalSectionThreads)
+                    .hasSize(2)
+                    .noneMatch(name -> name.contains("engine-online-redispatch"));
 
             Document doc = seed.findTaskDoc(taskId);
             assertThat(doc.getString("status")).isEqualTo(TaskDto.STATUS_WAIT_RUN);
@@ -1077,8 +1175,17 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
 
         Object targetScheduler = AopTestUtils.getUltimateTargetObject(taskScheduleService);
         MessageQueueService originalMq = (MessageQueueService) ReflectionTestUtils.getField(targetScheduler, "messageQueueService");
+        AtomicBoolean observedActiveEpochBeforeSendFail = new AtomicBoolean(false);
         MessageQueueService failingMq = mock(MessageQueueService.class);
-        doThrow(new RuntimeException("simulated-ws-mq-failure")).when(failingMq).sendMessage(any());
+        doAnswer(inv -> {
+            Document policyBeforeFail = mongoTemplate.getCollection(COLL_THROTTLE_POLICY)
+                    .find(new Document("taskId", failSendTaskId.toHexString())).first();
+            assertThat(policyBeforeFail).isNotNull();
+            assertThat(policyBeforeFail.getLong("currentRunEpoch")).isGreaterThan(0L);
+            assertThat(policyBeforeFail.getBoolean("protectedRunActive")).isTrue();
+            observedActiveEpochBeforeSendFail.set(true);
+            throw new RuntimeException("simulated-ws-mq-failure");
+        }).when(failingMq).sendMessage(any());
         ReflectionTestUtils.setField(targetScheduler, "messageQueueService", failingMq);
         try {
             RuntimeException ex = assertThrows(RuntimeException.class,
@@ -1089,62 +1196,57 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             ReflectionTestUtils.setField(targetScheduler, "messageQueueService", originalMq);
         }
 
+        assertThat(observedActiveEpochBeforeSendFail.get()).isTrue();
         Document policyAfterFail = mongoTemplate.getCollection(COLL_THROTTLE_POLICY)
                 .find(new Document("taskId", failSendTaskId.toHexString())).first();
         assertThat(policyAfterFail).isNotNull();
-        assertThat(policyAfterFail.get("activeRunEpoch")).isNull();
+        assertThat(policyAfterFail.getLong("currentRunEpoch")).isGreaterThan(0L);
+        assertThat(policyAfterFail.getBoolean("protectedRunActive")).isFalse();
+        assertThat(policyAfterFail.getString("stopGateStatus")).isEqualTo(TaskThrottlePolicyEntity.STOP_GATE_NONE);
     }
 
+    /**
+     * 覆盖口径说明：真实引擎并发启动许可池位于 {@code iengine-app/TapdataTaskScheduler}，归属 Engine 域 {@code ENG-01.2} 覆盖；
+     * 本 TM 侧 L2 用例仅验收多任务连续派发至同一引擎后的 WS {@code start} 投递与 HTTP {@code running}/{@code runError} 单任务失败隔离闭环。
+     */
     @Test
-    @DisplayName("TM-03.3-13: 引擎并发启动许可池满载与异常必归还防死锁（跨 TM WS 派单与 HTTP running/runError 闭环）")
-    void tm033_13_shouldEnforceStartTaskPermitPoolSaturationAndReleaseOnException() throws Exception {
+    @DisplayName("TM-03.3-13: TM 侧多任务派发与单任务异常状态隔离（WS start 全量下发，单任务 HTTP runError 落 error 不影响余任务 running；引擎许可池归 ENG-01.2）")
+    void tm033_13_shouldIsolateSingleTaskRunErrorDuringMultiTaskDispatchToSameEngine() throws Exception {
         String agentId = "it-03313-sem-" + suffix;
         seed.seedOnlineWorker(agentId, admin);
         String token = seed.seedAccessToken(admin);
         ObjectId conn = seed.seedConnection(seed.uniqueName("c"), "Mysql", "mysql-pdk", null, admin);
 
-        int maxConcurrent = 2;
         int totalTasks = 5;
         List<ObjectId> taskIds = new ArrayList<>();
         for (int i = 0; i < totalTasks; i++) {
             taskIds.add(seedMigrateTask("it-03313-t" + i, TaskDto.STATUS_WAIT_START, conn, conn, admin));
         }
         String failTaskHex = taskIds.get(2).toHexString();
-        Semaphore startTaskSemaphore = new Semaphore(maxConcurrent);
-        AtomicInteger activeInFlight = new AtomicInteger(0);
-        AtomicInteger maxObservedInFlight = new AtomicInteger(0);
-        CountDownLatch startedBatch = new CountDownLatch(totalTasks);
+        CountDownLatch allCallbacksDone = new CountDownLatch(totalTasks);
         ExecutorService executor = Executors.newFixedThreadPool(totalTasks);
         List<String> claimed = new CopyOnWriteArrayList<>();
 
         try (MinimalEngineClient engine = MinimalEngineClient.connect(localPort, agentId, admin.getExternalUserId())) {
+            awaitEngineOnlineRedispatchIdle(agentId);
             engine.registerAutoResponder(
                     msg -> msg.contains("\"opType\":\"start\"") || msg.contains("\"start\""),
                     raw -> {
                         String tid = extractTaskId(raw);
                         if (tid != null && claimed.add(tid)) {
                             executor.submit(() -> {
-                                boolean permitAcquired = false;
                                 try {
                                     HttpResponse<String> runningResp = httpPostJson(
                                             "/api/Task/running/" + tid + "?agentId=" + agentId, "{}", agentBearerHeaders(token));
                                     assertThat(runningResp.statusCode()).isEqualTo(200);
-                                    startTaskSemaphore.acquire();
-                                    permitAcquired = true;
-                                    int current = activeInFlight.incrementAndGet();
-                                    maxObservedInFlight.accumulateAndGet(current, Math::max);
                                     if (failTaskHex.equals(tid)) {
-                                        throw new IllegalStateException("simulated hazelcastTaskService.startTask failure");
+                                        HttpResponse<String> errResp = httpPostJson(
+                                                "/api/Task/runError/" + tid + "?agentId=" + agentId + "&errMsg=init-fail",
+                                                "{}", agentBearerHeaders(token));
+                                        assertThat(errResp.statusCode()).isEqualTo(200);
                                     }
-                                } catch (Throwable e) {
-                                    httpPostJson("/api/Task/runError/" + tid + "?agentId=" + agentId + "&errMsg=init-fail",
-                                            "{}", agentBearerHeaders(token));
                                 } finally {
-                                    if (permitAcquired) {
-                                        activeInFlight.decrementAndGet();
-                                        startTaskSemaphore.release();
-                                    }
-                                    startedBatch.countDown();
+                                    allCallbacksDone.countDown();
                                 }
                             });
                         }
@@ -1154,9 +1256,8 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             for (ObjectId tid : taskIds) {
                 taskService.start(tid, admin);
             }
-            assertThat(startedBatch.await(20, TimeUnit.SECONDS)).isTrue();
-            assertThat(maxObservedInFlight.get()).isLessThanOrEqualTo(maxConcurrent);
-            assertThat(startTaskSemaphore.availablePermits()).isEqualTo(maxConcurrent);
+            assertThat(allCallbacksDone.await(20, TimeUnit.SECONDS)).isTrue();
+            assertThat(claimed).hasSize(totalTasks);
 
             for (ObjectId tid : taskIds) {
                 String expected = failTaskHex.equals(tid.toHexString()) ? TaskDto.STATUS_ERROR : TaskDto.STATUS_RUNNING;
@@ -1167,24 +1268,15 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         }
     }
 
-    private void runEngineStartWithPermit(
-            String taskHex, String agentId, String token, Semaphore pool, String failingTaskHex) {
-        boolean acquired = false;
-        try {
-            httpPostJson("/api/Task/running/" + taskHex + "?agentId=" + agentId, "{}", agentBearerHeaders(token));
-            pool.acquire();
-            acquired = true;
-            if (failingTaskHex.equals(taskHex)) {
-                throw new RuntimeException("simulated-init-error");
-            }
-        } catch (Throwable e) {
-            httpPostJson("/api/Task/runError/" + taskHex + "?agentId=" + agentId + "&errMsg=batch-init-fail",
-                    "{}", agentBearerHeaders(token));
-        } finally {
-            if (acquired) {
-                pool.release();
-            }
-        }
+    private void awaitEngineOnlineRedispatchIdle(String agentId) throws Exception {
+        ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(20),
+                () -> WebSocketManager.getSessionByUid(agentId) != null,
+                "WS 会话应注册至 WebSocketManager: " + agentId);
+        Object targetRestart = AopTestUtils.getUltimateTargetObject(taskRestartSchedule);
+        ScheduledExecutorService engineOnlineExecutor =
+                (ScheduledExecutorService) ReflectionTestUtils.getField(targetRestart, "engineOnlineExecutor");
+        assertThat(engineOnlineExecutor).isNotNull();
+        engineOnlineExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
     }
 
     private static String extractTaskId(String rawWsMessage) {

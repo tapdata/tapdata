@@ -28,6 +28,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -49,6 +51,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -321,31 +324,43 @@ class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
                 new String[]{TaskDto.STATUS_RENEW_FAILED, "confirm"},
                 new String[]{TaskDto.STATUS_RENEW_FAILED, "renew_delete_failed"}
         );
-        List<String> failedSelfLoops = new ArrayList<>();
+        List<Executable> selfLoopAssertions = new ArrayList<>();
         for (String[] pair : noTimestampSelfLoops) {
             ObjectId id = seedTask(pair[0], null);
             String body = mockMvc.perform(asUser(get("/api/state/task/{id}/{event}", id.toHexString(), pair[1]), admin))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.code").value("ok"))
-                    .andExpect(jsonPath("$.data.before").value(pair[0]))
-                    .andExpect(jsonPath("$.data.after").value(pair[0]))
                     .andReturn()
                     .getResponse()
                     .getContentAsString();
             assertThat(seed.findTaskDoc(id).getString("status")).isEqualTo(pair[0]);
-            JsonNode data = JSON.readTree(body).path("data");
-            if ("fail".equals(data.path("code").asText())
-                    && "update status failed".equals(data.path("message").asText())) {
-                failedSelfLoops.add(pair[0] + "+" + pair[1]);
-            }
+            JsonNode root = JSON.readTree(body);
+            String topCode = root.path("code").asText();
+            JsonNode data = root.path("data");
+            String dataCode = data.path("code").asText();
+            String dataMsg = data.path("message").asText();
+            String edgeLabel = pair[0] + "+" + pair[1];
+            assertThat(data.path("before").asText()).as("%s before", edgeLabel).isEqualTo(pair[0]);
+            assertThat(data.path("after").asText()).as("%s after", edgeLabel).isEqualTo(pair[0]);
+            selfLoopAssertions.add(() -> {
+                assertThat(topCode)
+                        .as("self-loop [%s] HTTP code must be ok", edgeLabel)
+                        .isEqualTo("ok");
+                assertThat(dataCode)
+                        .as("self-loop [%s] data.code must be ok (message=%s)", edgeLabel, dataMsg)
+                        .isEqualTo("ok");
+            });
         }
-        ItAssertions.expectKnownDefectAssertion(
+        ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#13/TM-DEF-30",
                 "TaskStateMachineConfig#commonAction(L159) 对无时间戳自环边按 modifiedCount==0 误判 CAS 失败返回 fail",
-                "self-loop transitions without setOperTime must return StateMachineResult ok",
-                () -> assertThat(failedSelfLoops)
-                        .as("self-loop transitions without setOperTime must return StateMachineResult ok")
-                        .isEmpty()
+                AssertionError.class,
+                err -> err instanceof MultipleFailuresError mfe
+                        && mfe.getFailures().size() == noTimestampSelfLoops.size()
+                        && mfe.getFailures().stream().allMatch(f -> f.getMessage() != null
+                                && f.getMessage().contains("data.code must be ok (message=update status failed)")
+                                && f.getMessage().contains("expected: \"ok\"")
+                                && f.getMessage().contains("but was: \"fail\"")),
+                () -> assertAll("5 no-timestamp self-loop edges", selfLoopAssertions)
         );
     }
 

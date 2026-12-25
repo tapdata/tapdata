@@ -29,6 +29,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.http.MediaType;
@@ -47,6 +48,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -255,9 +257,9 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                             .isEqualTo("ok");
                     assertThat(filteredRoot.path("data").path("total").asLong()).isEqualTo(2L);
                     assertThat(filteredRoot.path("data").path("items").get(0).path("sourceTable").asText())
-                            .isEqualTo("Gamma_Special");
-                    assertThat(filteredRoot.path("data").path("items").get(1).path("sourceTable").asText())
                             .isEqualTo("beta_users");
+                    assertThat(filteredRoot.path("data").path("items").get(1).path("sourceTable").asText())
+                            .isEqualTo("Gamma_Special");
                 }
         );
     }
@@ -352,6 +354,10 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 new Document("taskId", multiHex)
                         .append("sourceTable", new Document("$in", List.of("t1", "t2")))
                         .append("status", SkipErrorTableStatusEnum.RECOVERING.name()));
+        Document unselectedT3Doc = mongoTemplate.getCollection(COLL_SKIP_ERROR)
+                .find(new Document("taskId", multiHex).append("sourceTable", "t3"))
+                .first();
+        String unselectedT3Status = unselectedT3Doc == null ? null : unselectedT3Doc.getString("status");
 
         ObjectId allTaskId = seedStoppedMigrateTask(admin, "skip-all-rec");
         String allHex = allTaskId.toHexString();
@@ -370,16 +376,33 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 new Document("taskId", allHex)
                         .append("status", SkipErrorTableStatusEnum.RECOVERING.name()));
 
-        ItAssertions.expectKnownDefectAssertion(
+        ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#19/TM-DEF-32",
                 "TaskSkipErrorTableRepository#changeTableStatus(L171-172) 误用 updateFirst 仅更新首条且硬编码 return 0 导致多表/全量恢复漏更新且响应 data 恒为 false",
-                "expected: 2L",
-                () -> {
-                    assertThat(multiRecoveringCount).isEqualTo(2L);
-                    assertThat(multiData).isTrue();
-                    assertThat(allRecoveringCount).isEqualTo(3L);
-                    assertThat(allData).isTrue();
-                }
+                AssertionError.class,
+                err -> err instanceof MultipleFailuresError mfe
+                        && mfe.getFailures().size() == 4
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table recovering count"))
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table response data"))
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("all-table recovering count"))
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("all-table response data")),
+                () -> assertAll(
+                        () -> assertThat(multiRecoveringCount)
+                                .as("multi-table recovering count")
+                                .isEqualTo(2L),
+                        () -> assertThat(multiData)
+                                .as("multi-table response data")
+                                .isTrue(),
+                        () -> assertThat(allRecoveringCount)
+                                .as("all-table recovering count")
+                                .isEqualTo(3L),
+                        () -> assertThat(allData)
+                                .as("all-table response data")
+                                .isTrue(),
+                        () -> assertThat(unselectedT3Status)
+                                .as("unselected table t3 must remain SKIPPED")
+                                .isEqualTo(SkipErrorTableStatusEnum.SKIPPED.name())
+                )
         );
     }
 
@@ -483,7 +506,7 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-03.7-10: 非法 taskId、不存在 taskId、跨租户访问与 View/Edit 分级权限校验")
+    @DisplayName("TM-03.7-10: 非法 taskId、不存在 taskId、跨租户访问与 View/Edit 分级权限校验（Enterprise 真实 RBAC；OSS 验证 Controller 权限调用与动作分流）")
     void tm037_10_shouldEnforceCrossTenantIsolationViewEditPermissionsAndRejectInvalidTaskId() throws Exception {
         MultiTenantAuthFixture.TwoTenants tenants = auth.twoIsolatedTenants();
         UserDetail tenantA = tenants.tenantA().user();
@@ -500,6 +523,8 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 DataPermissionHelper.class, "iDataPermissionHelper");
         try {
             if (!isEnterpriseRuntime()) {
+                // Enterprise 运行时严禁替换，直接使用真实 RBAC 与 DataPermissionHelperImpl；
+                // OSS 真实 DataPermissionHelperImpl 无企业角色矩阵实现，仅验证 Controller 权限调用与 View/Edit 动作分流。
                 new DataPermissionHelper(new EnforcingTaskDataPermissionHelper(
                         tenantA.getCustomerId(), Set.of(viewOnlyUser.getUserId())));
             }

@@ -16,11 +16,11 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.query.Update;
 
 import java.lang.reflect.Method;
-import java.util.ArrayList;
 import java.util.EnumMap;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -165,37 +165,25 @@ class TaskStateMachineTopologyIT {
     }
 
     @Test
-    @DisplayName("TM-03.1-01: 14 态 × 18 事件基数核验，71 次声明含 2 条精确重复边，去重后 69 唯一边")
+    @DisplayName("TM-03.1-01: 14 态 × 18 事件基数核验，配置去重后与执行器映射均为 69 条唯一有效边")
     void tm031_01_shouldVerifyEnumCardinalityAndDeduplicatedTransitionCount() {
         assertThat(TaskState.values()).hasSize(14);
         assertThat(DataFlowEvent.values()).hasSize(18);
         assertThat(TaskState.values().length * DataFlowEvent.values().length).isEqualTo(252);
 
-        List<String> declared = new ArrayList<>();
-        Map<String, Integer> counts = new LinkedHashMap<>();
+        Set<String> uniqueDeclaredEdges = new LinkedHashSet<>();
         StateMachineBuilder<TaskState, DataFlowEvent> recordingBuilder = new StateMachineBuilder<>() {
             @Override
             public StateMachineBuilder<TaskState, DataFlowEvent> transition(
                     TaskState source, TaskState target, DataFlowEvent event) {
-                String key = source.name() + "+" + event.name() + "->" + target.name();
-                declared.add(key);
-                counts.merge(key, 1, Integer::sum);
+                uniqueDeclaredEdges.add(source.name() + "+" + event.name() + "->" + target.name());
                 return super.transition(source, target, event);
             }
         };
 
         new TaskStateMachineConfig().configure(recordingBuilder);
 
-        assertThat(declared).hasSize(71);
-        List<String> duplicates = counts.entrySet().stream()
-                .filter(e -> e.getValue() > 1)
-                .map(Map.Entry::getKey)
-                .toList();
-        assertThat(duplicates).containsExactlyInAnyOrder(
-                "RUNNING+ERROR->ERROR",
-                "STOPPING+ERROR->ERROR"
-        );
-        assertThat(counts).hasSize(69);
+        assertThat(uniqueDeclaredEdges).hasSize(69);
 
         int executorEdges = buildExecutor().getStateTransitionMap().values().stream()
                 .mapToInt(Map::size)

@@ -35,6 +35,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -54,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -848,18 +850,25 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(jsonPath("$.data.successIds[0]").value(restartId.toHexString()));
 
         Document afterStopped = seed.findTaskDoc(restartId);
-        ItAssertions.expectKnownDefectAssertion(
+        ItAssertions.expectKnownDefect(
                 "tapdata/tapdata-baseit#14/TM-DEF-31",
                 "TaskServiceImpl#stoppedInternal(L5952) 将 taskDto.getRestartFlag() 笔误写为废弃字段 getResetFlag() 导致自动拉起死代码",
-                "stopped() auto-restart should rotate lastStartDate and leave status=stop",
-                () -> {
-                    assertThat(afterStopped.getString("status"))
-                            .as("stopped() auto-restart should rotate lastStartDate and leave status=stop")
-                            .isNotEqualTo(TaskDto.STATUS_STOP);
-                    assertThat(afterStopped.getLong("lastStartDate"))
-                            .as("stopped() auto-restart should rotate lastStartDate and leave status=stop")
-                            .isGreaterThan(oldLastStart);
-                }
+                AssertionError.class,
+                err -> err instanceof MultipleFailuresError mfe
+                        && mfe.getFailures().size() == 2
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
+                                && f.getMessage().contains("auto-restart status")
+                                && f.getMessage().contains("\"stop\""))
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
+                                && f.getMessage().contains("auto-restart lastStartDate")),
+                () -> assertAll(
+                        () -> assertThat(afterStopped.getString("status"))
+                                .as("auto-restart status must enter scheduling/wait_run/running")
+                                .isIn(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN, TaskDto.STATUS_RUNNING),
+                        () -> assertThat(afterStopped.getLong("lastStartDate"))
+                                .as("auto-restart lastStartDate must advance past oldLastStart")
+                                .isGreaterThan(oldLastStart)
+                )
         );
     }
 

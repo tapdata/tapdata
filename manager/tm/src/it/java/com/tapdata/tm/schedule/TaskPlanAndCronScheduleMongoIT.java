@@ -1,5 +1,6 @@
 package com.tapdata.tm.schedule;
 
+import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.UnknownNode;
@@ -11,9 +12,10 @@ import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.schedule.service.ScheduleService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
+import com.tapdata.tm.task.service.TransformSchemaService;
 import com.tapdata.tm.taskrebalance.constant.TaskRebalanceJobStatus;
+import com.tapdata.tm.taskrebalance.service.TaskRebalanceJobService;
 import io.tapdata.testsupport.ItAwait;
-import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -24,24 +26,37 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.opentest4j.MultipleFailuresError;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.CronTrigger;
 import org.quartz.TriggerBuilder;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.util.AopTestUtils;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 @Tag("tm-l1")
 class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
@@ -479,32 +494,85 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
                 .append("user_id", admin.getUserId())
                 .append("customId", admin.getCustomerId()));
 
-        try (LogCapture logs = LogCapture.start(ScheduleService.class)) {
-            CompletableFuture<Void> swallowFuture = CompletableFuture.runAsync(
-                    () -> scheduleService.executeTask(taskService.findById(blockedPauseTaskId, admin)));
-            try {
-                ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(50),
-                        () -> logs.contains("ERROR", "schedule task pause error"),
-                        "pause 被重平衡锁阻断后应记录 schedule task pause error");
+        Object targetSchedule = AopTestUtils.getUltimateTargetObject(scheduleService);
+        TransformSchemaService origTransform = (TransformSchemaService) ReflectionTestUtils.getField(
+                targetSchedule, "transformSchema");
+        Object targetTaskService = AopTestUtils.getUltimateTargetObject(taskService);
+        TaskRebalanceJobService origRebalanceJobSvc = (TaskRebalanceJobService) ReflectionTestUtils.getField(
+                targetTaskService, "taskRebalanceJobService");
 
-                mongoTemplate.getCollection(COLL_REBALANCE_JOB).deleteOne(new Document("_id", blockingJobId));
-                mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
-                        new Document("_id", blockedPauseTaskId),
-                        new Document("$set", new Document("status", TaskDto.STATUS_WAIT_START)));
+        AtomicInteger pauseBlockedCalls = new AtomicInteger(0);
+        AtomicInteger transformCallsAfterPause = new AtomicInteger(0);
+        AtomicInteger startCallsAfterPause = new AtomicInteger(0);
 
-                swallowFuture.get(10, TimeUnit.SECONDS);
-            } finally {
-                swallowFuture.cancel(true);
+        TransformSchemaService observingTransform = mock(TransformSchemaService.class, delegatesTo(origTransform));
+        doAnswer(inv -> {
+            TaskDto target = inv.getArgument(0);
+            if (target != null && blockedPauseTaskId.equals(target.getId())) {
+                transformCallsAfterPause.incrementAndGet();
             }
+            origTransform.transformSchemaBeforeDynamicTableName(inv.getArgument(0), inv.getArgument(1));
+            return null;
+        }).when(observingTransform).transformSchemaBeforeDynamicTableName(any(TaskDto.class), any(UserDetail.class));
 
-            String statusAfterSwallow = seed.findTaskDoc(blockedPauseTaskId).getString("status");
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#16/TM-DEF-33",
-                    "ScheduleService#executeTask(L113-123) 的 exceptionally 吞掉 pause/renew 异常并返回正常值 \"error\" 且下游未校验结果，导致流水线继续执行 performTaskWithSpin 与 taskService.start",
-                    "expected: \"wait_start\"",
-                    () -> assertThat(statusAfterSwallow).isEqualTo(TaskDto.STATUS_WAIT_START)
-            );
+        TaskRebalanceJobService observingRebalanceJobSvc = mock(
+                TaskRebalanceJobService.class, delegatesTo(origRebalanceJobSvc));
+        doAnswer(inv -> {
+            String tid = inv.getArgument(0);
+            boolean blocked = origRebalanceJobSvc.hasBlockingActiveJob(tid, inv.getArgument(1), inv.getArgument(2));
+            if (blockedPauseTaskId.toHexString().equals(tid) && blocked) {
+                StackTraceElement[] frames = Thread.currentThread().getStackTrace();
+                boolean fromStart = Arrays.stream(frames).anyMatch(f ->
+                        "startInternal".equals(f.getMethodName()) || "start".equals(f.getMethodName()));
+                if (fromStart) {
+                    startCallsAfterPause.incrementAndGet();
+                } else {
+                    pauseBlockedCalls.incrementAndGet();
+                }
+            }
+            return blocked;
+        }).when(observingRebalanceJobSvc).hasBlockingActiveJob(anyString(), anyLong(), any());
+
+        ReflectionTestUtils.setField(targetSchedule, "transformSchema", observingTransform);
+        ReflectionTestUtils.setField(targetTaskService, "taskRebalanceJobService", observingRebalanceJobSvc);
+        try {
+            // 不删重平衡锁、不人为强改任务状态、不依赖固定日志文案；真实跑完 pause 抛异常与 performTaskWithSpin 异常路径
+            try {
+                scheduleService.executeTask(taskService.findById(blockedPauseTaskId, admin));
+            } catch (RuntimeException ex) {
+                Throwable root = ex instanceof CompletionException && ex.getCause() != null ? ex.getCause() : ex;
+                if (!(root instanceof BizException biz && "task.rebalance.taskRebalancing".equals(biz.getErrorCode()))) {
+                    throw ex;
+                }
+            }
+        } finally {
+            ReflectionTestUtils.setField(targetSchedule, "transformSchema", origTransform);
+            ReflectionTestUtils.setField(targetTaskService, "taskRebalanceJobService", origRebalanceJobSvc);
         }
+
+        assertThat(pauseBlockedCalls.get())
+                .as("pause must genuinely hit active rebalance lock")
+                .isGreaterThanOrEqualTo(1);
+
+        ItAssertions.expectKnownDefect(
+                "tapdata/tapdata-baseit#16/TM-DEF-33",
+                "ScheduleService#executeTask(L113-123) 的 exceptionally 吞掉 pause/renew 异常并返回正常值 \"error\" 且 performTaskWithSpin 超时后仍继续调用 transformSchema 与 taskService.start",
+                AssertionError.class,
+                err -> err instanceof MultipleFailuresError mfe
+                        && mfe.getFailures().size() == 2
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
+                                && f.getMessage().contains("transformSchema invocations after pause failure"))
+                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
+                                && f.getMessage().contains("taskService.start invocations after pause failure")),
+                () -> assertAll(
+                        () -> assertThat(transformCallsAfterPause.get())
+                                .as("transformSchema invocations after pause failure must be 0")
+                                .isZero(),
+                        () -> assertThat(startCallsAfterPause.get())
+                                .as("taskService.start invocations after pause failure must be 0")
+                                .isZero()
+                )
+        );
     }
 
     @Test
