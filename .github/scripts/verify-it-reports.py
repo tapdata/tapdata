@@ -48,7 +48,7 @@ XFAIL_WRAPPERS = frozenset((
     'expectKnownDefect',
 ))
 JAVA_DECL_KEYWORDS = frozenset(('void', 'boolean', 'int', 'long', 'String', 'Object', 'T'))
-DEFECT_TOKEN_RE = re.compile(r'(?:TAP-\d+|[A-Z]+-DEF-\d+|#\d+)')
+DEFECT_TOKEN_RE = re.compile(r'(?:\bTAP-\d{1,10}\b|\b[A-Z]{1,16}-DEF-\d{1,10}\b|#\d{1,10}\b)')
 
 
 @dataclass(frozen=True)

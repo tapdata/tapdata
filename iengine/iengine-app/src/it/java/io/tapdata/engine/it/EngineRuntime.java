@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -103,23 +104,31 @@ public class EngineRuntime implements AutoCloseable {
 	}
 
 	public static EngineRuntime start(EngineRuntimeConfig config) throws Exception {
-		int port = config.port > 0 ? config.port : Integer.parseInt(System.getProperty(DEFAULT_TM_PORT_PROP, String.valueOf(DEFAULT_TM_PORT)));
-		String instanceNo = StringUtils.isNotBlank(config.instanceNo) ? config.instanceNo : DEFAULT_INSTANCE_NO;
+		EngineRuntimeConfig effective = config.copy();
+		if (effective.existingMockTM == null
+				&& "rocksdb".equalsIgnoreCase(effective.externalStorageType)
+				&& EngineRuntimeConfig.DEFAULT_ROCKSDB_URI.equals(effective.externalStorageUri)) {
+			effective.externalStorageUri = EngineRuntimeConfig.DEFAULT_ROCKSDB_URI
+					+ "-" + ProcessHandle.current().pid()
+					+ "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+		}
+		int port = effective.port > 0 ? effective.port : Integer.parseInt(System.getProperty(DEFAULT_TM_PORT_PROP, String.valueOf(DEFAULT_TM_PORT)));
+		String instanceNo = StringUtils.isNotBlank(effective.instanceNo) ? effective.instanceNo : DEFAULT_INSTANCE_NO;
 		ensureIdeDefaultsIfNeeded(port, instanceNo);
 		checkEnv();
 
 		// 1. 启动或复用 MockTM 并预置引擎启动必需数据（含外存双模式配置）
-		boolean ownsMockTM = (config.existingMockTM == null);
+		boolean ownsMockTM = (effective.existingMockTM == null);
 		MockTM mockTM;
 		if (ownsMockTM) {
 			mockTM = new MockTM(port);
 			mockTM.setAccessCode(DEFAULT_ACCESS_CODE);
-			mockTM.setConnectorJarDir(config.connectorJarDir);
-			seedBaseData(mockTM, instanceNo, config);
+			mockTM.setConnectorJarDir(effective.connectorJarDir);
+			seedBaseData(mockTM, instanceNo, effective);
 			mockTM.start();
 			logger.info("Engine IT: MockTM started at {}", mockTM.getBaseUrl());
 		} else {
-			mockTM = config.existingMockTM;
+			mockTM = effective.existingMockTM;
 			port = mockTM.getPort();
 			logger.info("Engine IT: reusing existing MockTM at {}", mockTM.getBaseUrl());
 		}
@@ -127,7 +136,7 @@ public class EngineRuntime implements AutoCloseable {
 		// 2. 公共 system property：不设置 pdk_external_jar_path（无本地预置目录），
 		//    connector 由引擎按任务配置（DatabaseType 的 pdkHash/jarFile/jarRid）经
 		//    PdkUtil.downloadPdkFileIfNeed 从 MockTM 下载到 {user.dir}/dist 后加载
-		if (config.cleanDownloadedJars) {
+		if (effective.cleanDownloadedJars) {
 			cleanDownloadedConnectorJars();
 		}
 		System.setProperty("pdk_load_new_jar_at_runtime", "true");
@@ -144,9 +153,9 @@ public class EngineRuntime implements AutoCloseable {
 		//     落在本 fork 独占目录，避免并行 fork 互相串扰。
 		overrideProcessEnv("backend_url", "http://127.0.0.1:" + port + "/api/");
 		overrideProcessEnv("TAPDATA_WORK_DIR", System.getProperty("user.dir"));
-		if ("mongodb".equalsIgnoreCase(config.externalStorageType) && StringUtils.isNotBlank(config.externalStorageUri)) {
+		if ("mongodb".equalsIgnoreCase(effective.externalStorageType) && StringUtils.isNotBlank(effective.externalStorageUri)) {
 			// 让 CacheInvalidationService 等直连管理端 Mongo 的组件也复用同一 DBForge 真实副本集（服务 TAP-13457）
-			overrideProcessEnv("TAPDATA_MONGO_URI", config.externalStorageUri.trim());
+			overrideProcessEnv("TAPDATA_MONGO_URI", effective.externalStorageUri.trim());
 		}
 
 		// 3. 启动引擎 Spring 上下文（与 Application.main 相同配置，但不 System.exit）
@@ -174,7 +183,7 @@ public class EngineRuntime implements AutoCloseable {
 		taskScheduler.startScheduleTask(TapdataTaskScheduler.SCHEDULE_STOP_TASK_NAME);
 		logger.info("Engine IT: engine started, instanceNo={}, backend={}", instanceNo, mockTM.getBaseUrl());
 
-		return new EngineRuntime(mockTM, context, instanceNo, true, ownsMockTM, config.copy());
+		return new EngineRuntime(mockTM, context, instanceNo, true, ownsMockTM, effective.copy());
 	}
 
 	/**
@@ -692,6 +701,7 @@ public class EngineRuntime implements AutoCloseable {
 
 	/** 配置项 */
 	public static class EngineRuntimeConfig {
+		public static final String DEFAULT_ROCKSDB_URI = "/engine-it-persistence/state";
 		/** MockTM 端口，默认取 -Dengine.it.tm.port，再默认 18080 */
 		public int port;
 		/** 引擎实例号（agentId/process_id），需与 failsafe environmentVariables 的 process_id 一致 */
@@ -701,7 +711,7 @@ public class EngineRuntime implements AutoCloseable {
 		/** 外存类型：{@code rocksdb}（默认）或 {@code mongodb}（C-12 生产同款副本集 Mongo 外存） */
 		public String externalStorageType = "rocksdb";
 		/** 外存 URI：RocksDB 为相对 {@code TAPDATA_WORK_DIR} 路径，MongoDB 为带鉴权/副本集参数的完整 URI */
-		public String externalStorageUri = "/engine-it-persistence/state";
+		public String externalStorageUri = DEFAULT_ROCKSDB_URI;
 		/** 复用已有 MockTM（重启引擎挂载同一外存时使用） */
 		public MockTM existingMockTM;
 		/** 启动前是否清空 {@code {user.dir}/dist} 已下载 connector jar（重启时可置 false） */

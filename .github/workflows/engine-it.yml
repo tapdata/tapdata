@@ -678,7 +678,9 @@ jobs:
             --edition oss \
             --summary-markdown "$GITHUB_STEP_SUMMARY"
 
-          if [[ "$PREPARE_RESULT" != "success" || "$TM_RESULT" != "success" || "$ENGINE_LITE_RESULT" != "success" || "$ENGINE_REALDB_RESULT" != "success" ]]; then
-            echo "::error::Upstream IT job failed: prepare=${PREPARE_RESULT}, tm=${TM_RESULT}, engine-lite=${ENGINE_LITE_RESULT}, engine-realdb=${ENGINE_REALDB_RESULT}"
-            exit 1
-          fi
+          for res in "$PREPARE_RESULT" "$TM_RESULT" "$ENGINE_LITE_RESULT" "$ENGINE_REALDB_RESULT"; do
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Upstream IT job failed: prepare=${PREPARE_RESULT}, tm=${TM_RESULT}, engine-lite=${ENGINE_LITE_RESULT}, engine-realdb=${ENGINE_REALDB_RESULT}"
+              exit 1
+            fi
+          done
