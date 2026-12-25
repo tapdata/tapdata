@@ -24,13 +24,15 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
 import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.service.FileSchemaRefreshStore.Operation;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -61,8 +63,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+@Tag("tm-l1")
+@RequiresMongo
 @Timeout(30)
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
 class FileSchemaRefreshStoreIT {
     private MongoClient client;
     private MongoTemplate mongo;
@@ -70,8 +73,10 @@ class FileSchemaRefreshStoreIT {
 
     @BeforeEach
     void setUp() {
-        client = MongoClients.create(System.getProperty("audit.it.mongoUri"));
-        mongo = new MongoTemplate(client, "file_model_refresh_" + UUID.randomUUID().toString().replace("-", ""));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "file_model_refresh");
+        client = MongoClients.create(mongoUri);
+        mongo = new MongoTemplate(client, dbName);
         store = new FileSchemaRefreshStore(mongo);
     }
 

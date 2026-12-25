@@ -49,4 +49,6 @@ public class InspectResult extends BaseEntity implements Serializable {
 	private boolean repeat;
 
 	private boolean judgeAutomaticCheck;
+
+	private boolean detailsIncomplete;
 }

@@ -16,6 +16,7 @@ public class CustomQueryRequest implements Serializable {
     private String timezone;
     private int timeoutSeconds = 600;
     private boolean ignoreCase = true;
+    private String requestId;
 
     public static java.time.ZoneId zoneId(String timezone) {
         return java.time.ZoneId.of(timezone == null || timezone.trim().isEmpty() ? "UTC" : timezone);

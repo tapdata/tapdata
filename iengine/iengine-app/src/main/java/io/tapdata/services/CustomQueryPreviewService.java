@@ -15,8 +15,14 @@ import io.tapdata.pdk.apis.functions.PDKMethod;
 import io.tapdata.pdk.core.monitor.PDKInvocationMonitor;
 import io.tapdata.schema.EmptyTapTableMap;
 import io.tapdata.service.skeleton.annotation.RemoteService;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import com.tapdata.tm.commons.inspect.CustomQueryConfig;
 import com.tapdata.tm.commons.inspect.CustomQueryRequest;
 import io.tapdata.inspect.CustomQueryRunner;
@@ -24,8 +30,39 @@ import org.apache.commons.collections4.MapUtils;
 
 @RemoteService
 public class CustomQueryPreviewService {
+    static final long CANCEL_TOMBSTONE_TTL_MILLIS = 60_000L;
+    static final int MAX_CANCEL_TOMBSTONES = 1024;
+    static final ConcurrentHashMap<String, PreviewCancellation> ACTIVE_PREVIEWS = new ConcurrentHashMap<>();
+    static final LinkedHashMap<String, Long> CANCELLED_TOMBSTONES = new LinkedHashMap<>();
+
+    public boolean cancel(String requestId) {
+        if (requestId == null || requestId.isBlank()) return false;
+        PreviewCancellation cancellation;
+        synchronized (CANCELLED_TOMBSTONES) {
+            cancellation = ACTIVE_PREVIEWS.get(requestId);
+            if (cancellation == null) {
+                recordCancelledTombstone(requestId, System.currentTimeMillis());
+                return false;
+            }
+        }
+        cancellation.cancel();
+        return true;
+    }
+
     public CustomQueryConfig.Snapshot test(CustomQueryRequest request) {
         request.validate();
+        String requestId = request.getRequestId();
+        PreviewCancellation cancellation = null;
+        if (requestId != null && !requestId.isBlank()) {
+            synchronized (CANCELLED_TOMBSTONES) {
+                if (consumeCancelledTombstone(requestId, System.currentTimeMillis())) {
+                    throw new CancellationException("Custom query cancelled");
+                }
+                cancellation = new PreviewCancellation();
+                PreviewCancellation previous = ACTIVE_PREVIEWS.putIfAbsent(requestId, cancellation);
+                if (previous != null) throw new IllegalStateException("Duplicate custom query preview request id");
+            }
+        }
         String associateId = "inspect_preview_" + UUID.randomUUID();
         ConnectorNode node = null;
         boolean cleanupTransferred = false;
@@ -39,10 +76,15 @@ public class CustomQueryPreviewService {
                 throw new IllegalStateException("Custom query preview requires the HTTP Mongo operator");
             node = createConnectorNode(associateId, (HttpClientMongoOperator) mongo, type, connection.getConfig());
             PDKInvocationMonitor.invoke(node, PDKMethod.INIT, node::connectorInit, getClass().getSimpleName());
+            if (cancellation != null && cancellation.isCancelled()) {
+                throw new CancellationException("Custom query cancelled");
+            }
             ConnectorNode previewNode = node;
             cleanupTransferred = true;
             CustomQueryConfig.Snapshot snapshot = CustomQueryRunner.execute(node, request, 20, true,
-                    new CustomQueryConfig.SideSummary(), () -> release(previewNode, associateId));
+                    new CustomQueryConfig.SideSummary(), () -> release(previewNode, associateId),
+                    cancellation == null ? null : cancellation.cancelled,
+                    cancellation == null ? null : cancellation::register);
             if (snapshot.getColumns().isEmpty()) throw new IllegalArgumentException("This empty query result has no discoverable columns; test with representative data or use a connector with result metadata support");
             snapshot.setTimezone(request.getTimezone());
             for (Map<String, Object> row : snapshot.getRows()) row.replaceAll((key, value) ->
@@ -51,14 +93,75 @@ public class CustomQueryPreviewService {
             CustomQueryConfig schemaConfig = new CustomQueryConfig();
             schemaConfig.setIgnoreCase(request.isIgnoreCase()); schemaConfig.columnNames(snapshot);
             return snapshot;
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | CancellationException e) {
             throw e;
         } catch (Exception e) {
             throw new IllegalStateException("Custom query test failed: " + e.getMessage(), e);
         } finally {
+            if (cancellation != null) {
+                synchronized (CANCELLED_TOMBSTONES) {
+                    ACTIVE_PREVIEWS.remove(requestId, cancellation);
+                }
+            }
             if (!cleanupTransferred) release(node, associateId);
         }
     }
+
+    static void recordCancelledTombstone(String requestId, long nowMillis) {
+        pruneCancelledTombstones(nowMillis);
+        CANCELLED_TOMBSTONES.remove(requestId);
+        CANCELLED_TOMBSTONES.put(requestId, nowMillis + CANCEL_TOMBSTONE_TTL_MILLIS);
+        while (CANCELLED_TOMBSTONES.size() > MAX_CANCEL_TOMBSTONES) {
+            Iterator<String> it = CANCELLED_TOMBSTONES.keySet().iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    static boolean consumeCancelledTombstone(String requestId, long nowMillis) {
+        pruneCancelledTombstones(nowMillis);
+        return CANCELLED_TOMBSTONES.remove(requestId) != null;
+    }
+
+    private static void pruneCancelledTombstones(long nowMillis) {
+        Iterator<Map.Entry<String, Long>> it = CANCELLED_TOMBSTONES.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> entry = it.next();
+            if (entry.getValue() <= nowMillis) {
+                it.remove();
+            } else {
+                break;
+            }
+        }
+    }
+
+    static final class PreviewCancellation {
+        final AtomicBoolean cancelled = new AtomicBoolean();
+        private final AtomicBoolean triggered = new AtomicBoolean();
+        private final AtomicReference<Runnable> action = new AtomicReference<>();
+
+        boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        void register(Runnable runnable) {
+            action.set(runnable);
+            if (cancelled.get() && triggered.compareAndSet(false, true)) {
+                runnable.run();
+            }
+        }
+
+        void cancel() {
+            cancelled.set(true);
+            Runnable runnable = action.get();
+            if (runnable != null && triggered.compareAndSet(false, true)) {
+                runnable.run();
+            }
+        }
+    }
+
     static void resolveTimezone(CustomQueryRequest request, Connections connection) {
         if (request.getTimezone() == null || request.getTimezone().isBlank()) {
             Object timezone = connection.getConfig() == null ? null : connection.getConfig().get("timezone");

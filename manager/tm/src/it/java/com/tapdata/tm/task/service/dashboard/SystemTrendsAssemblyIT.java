@@ -35,9 +35,12 @@ import com.tapdata.tm.v2.api.usage.repository.UsageRepository;
 import com.tapdata.tm.worker.repository.WorkerRepository;
 import io.tapdata.common.sample.request.Sample;
 import io.tapdata.common.sample.request.SampleRequest;
+import io.tapdata.testsupport.DbForgeTestGate;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
-import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -69,6 +72,8 @@ import static org.mockito.Mockito.when;
  * 提供 mock；在真实 Mongo 副本集上验证 measurement 与 API 查询链路、节点归属、无身份数据标记，
  * 以及节点未部署 API Server 时的组件状态。</p>
  */
+@Tag("tm-l1")
+@RequiresMongo
 class SystemTrendsAssemblyIT {
 
     private static final String NODE_A = "node-A";
@@ -77,17 +82,14 @@ class SystemTrendsAssemblyIT {
 
     @Test
     void assemblesDashboardTrendsFromRealMongoWithNodeAttribution() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo replica set (transactions are required)");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         try (MongoClient client = MongoClients.create(mongoUri)) {
-            Assumptions.assumeTrue(isReplicaSetOrMongos(client),
-                    "TAPDATA_TEST_MONGO_URI must point to a replica set or mongos: the API trend query starts a SNAPSHOT transaction");
+            DbForgeTestGate.requireOrSkip(isReplicaSetOrMongos(client),
+                    "MongoDB ReplicaSet",
+                    "API 趋势事务查询需要副本集或 mongos。");
 
-            String databaseName = "tap12023_trends_" + UUID.randomUUID().toString().replace("-", "");
+            String databaseName = MongoTestGate.resolveDatabaseName(mongoUri, "tap12023_trends");
             MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databaseName));
             try {
                 String taskId = new ObjectId().toHexString();
@@ -188,7 +190,7 @@ class SystemTrendsAssemblyIT {
                     context.close();
                 }
             } finally {
-                mongoTemplate.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, databaseName);
             }
         }
     }

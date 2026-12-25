@@ -209,6 +209,112 @@ jobs:
           rsync --password-file=/tmp/rsync.passwd -avz --ignore-existing --partial-dir=.rsync-partial \
             --exclude='/com/tapdata/***' --exclude='/io/tapdata/***' \
             rsync://root@fileserver.tapdata.net:873/data/enterprise-temp/tapdata/repository/ /root/.m2/repository/
+      - name: Resolve PR incremental Sonar scope
+        run: |
+          set -euo pipefail
+          cd tapdata
+          # BEGIN sonar scope
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import os, pathlib, subprocess, sys
+
+          def emit(scope, modules, main_inc, test_inc):
+              print(f"SONAR_BUILD_SCOPE={scope}")
+              print(f"SONAR_CHANGED_MODULES={modules}")
+              print(f"SONAR_PR_INCLUSIONS={main_inc}")
+              print(f"SONAR_PR_TEST_INCLUSIONS={test_inc}")
+
+          if os.environ.get("SONAR_EVENT_NAME") != "pull_request":
+              emit("full", "", "", "")
+              sys.exit(0)
+
+          base_sha = os.environ.get("SONAR_PR_BASE_SHA", "").strip()
+          if not base_sha:
+              emit("full", "", "", "")
+              sys.exit(0)
+
+          proc = subprocess.run(
+              ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...HEAD"],
+              capture_output=True,
+          )
+          if proc.returncode != 0:
+              emit("full", "", "", "")
+              sys.exit(0)
+
+          changed = [p for p in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+          if not changed:
+              emit("none", "", "", "")
+              sys.exit(0)
+
+          root = pathlib.Path(".").resolve()
+          pom_dirs = set()
+          aggregators = set()
+          for pom in root.rglob("pom.xml"):
+              if ".git" in pom.parts or "target" in pom.parts:
+                  continue
+              rel_dir = pom.parent.relative_to(root).as_posix()
+              pom_dirs.add(rel_dir)
+              if "<modules>" in pom.read_text(encoding="utf-8", errors="ignore"):
+                  aggregators.add(rel_dir)
+
+          full_trigger = False
+          changed_modules = set()
+          main_inc = set()
+          test_inc = set()
+
+          for rel_path in changed:
+              if rel_path == ".github/workflows/mr-ci.yaml":
+                  full_trigger = True
+              p = pathlib.PurePosixPath(rel_path)
+              cur = p.parent
+              owner = "."
+              while True:
+                  cur_s = cur.as_posix()
+                  if cur_s in pom_dirs:
+                      owner = cur_s
+                      break
+                  if cur_s == ".":
+                      break
+                  cur = cur.parent
+              if p.name == "pom.xml" and owner in aggregators:
+                  full_trigger = True
+              elif owner != "." and owner not in aggregators:
+                  changed_modules.add(owner)
+
+              if (root / rel_path).is_file():
+                  mod_rel = rel_path if owner == "." else rel_path[len(owner) + 1:]
+                  if mod_rel.startswith(("src/test/", "src/it/", "tests/")):
+                      test_inc.add(mod_rel)
+                  else:
+                      main_inc.add(mod_rel)
+
+          if full_trigger:
+              scope = "full"
+              mod_csv = ""
+          else:
+              scope = "partial" if changed_modules else "none"
+              mod_csv = ",".join(sorted(changed_modules))
+
+          # PR mode narrows SonarScanner to PR-changed files (relative to each Maven module root)
+          # unless a root/aggregator pom.xml changed or the diff exceeds 120 files.
+          agg_pom_changed = any(
+              pathlib.PurePosixPath(rp).name == "pom.xml"
+              and (pathlib.PurePosixPath(rp).parent.as_posix() in aggregators)
+              for rp in changed
+          )
+          if agg_pom_changed:
+              main_csv = ""
+              test_csv = ""
+          else:
+              if 0 < len(main_inc) <= 120:
+                  main_csv = ",".join(sorted(main_inc))
+              elif not main_inc and test_inc and len(test_inc) <= 120:
+                  main_csv = "pom.xml"
+              else:
+                  main_csv = ""
+              test_csv = ",".join(sorted(test_inc)) if 0 < len(test_inc) <= 120 else ""
+          emit(scope, mod_csv, main_csv, test_csv)
+          PY
+          # END sonar scope
       - name: Build Tapdata - And Analyze
         env:
           GITHUB_TOKEN: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
@@ -228,17 +334,35 @@ jobs:
                         "-Dsonar.pullrequest.branch=$SONAR_PR_BRANCH"
                         "-Dsonar.pullrequest.base=$SONAR_PR_BASE"
                         "-Dsonar.java.skipUnchanged=true")
+            if [[ -n "${SONAR_PR_INCLUSIONS:-}" ]]; then
+              sonar_args+=("-Dsonar.inclusions=$SONAR_PR_INCLUSIONS")
+            fi
+            if [[ -n "${SONAR_PR_TEST_INCLUSIONS:-}" ]]; then
+              sonar_args+=("-Dsonar.test.inclusions=$SONAR_PR_TEST_INCLUSIONS")
+            fi
           else
             : "${SONAR_BRANCH:?Sonar branch is required}"
             git check-ref-format --branch "$SONAR_BRANCH" >/dev/null || exit "$?"
             sonar_args=("-Dsonar.branch.name=$SONAR_BRANCH")
           fi
           # END sonar mode
-          # Install reactor artifacts for the following scan; package/install overhead is intentional.
-          # Do not add skipTests: keep the same unit-test coverage as the former clean test lifecycle.
-          # Persistent runner caches may contain previous failed downloads; force a resolution retry.
-          mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=false -P idaas || exit "$?"
-          mvn -U -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+          # PR mode compiles the reactor and executes unit tests + JaCoCo only for changed modules & dependents (-amd);
+          # non-PR branch builds and root/aggregator POM changes keep full clean install + full Sonar coverage.
+          echo "Build scope: ${SONAR_BUILD_SCOPE:-full} (modules=${SONAR_CHANGED_MODULES:-<all>})"
+          case "${SONAR_BUILD_SCOPE:-full}" in
+            partial)
+              mvn -U install -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
+              mvn -B verify -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas \
+                -pl "${SONAR_CHANGED_MODULES:?SONAR_CHANGED_MODULES is required for partial scope}" -amd || exit "$?"
+              ;;
+            none)
+              mvn -B test-compile -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
+              ;;
+            *)
+              mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas || exit "$?"
+              ;;
+          esac
+          mvn -B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
             -Dsonar.projectKey=tapdata -Dsonar.host.url=${{ secrets.SONAR_HOST }} \
             -Dsonar.login=${{ secrets.SONAR_USER }} -Dsonar.password=${{ secrets.SONAR_PASS }} \
             "${sonar_args[@]}" \
@@ -248,8 +372,23 @@ jobs:
       - name: Prevent Skip Unittest
         run: |
           cd tapdata
-          find ./ -name jacoco | grep iengine
-          find ./ -name jacoco | grep manager
+          case "${SONAR_BUILD_SCOPE:-full}" in
+            none)
+              echo "No Java/Maven modules changed in PR; unit-test jacoco check skipped."
+              ;;
+            partial)
+              if [[ "${SONAR_CHANGED_MODULES:-}" == *iengine/* ]]; then
+                find ./ -name jacoco | grep iengine
+              fi
+              if [[ "${SONAR_CHANGED_MODULES:-}" == *manager/* ]]; then
+                find ./ -name jacoco | grep manager
+              fi
+              ;;
+            *)
+              find ./ -name jacoco | grep iengine
+              find ./ -name jacoco | grep manager
+              ;;
+          esac
       - name: Install Dependens
         run: |
           apt install -y jq
@@ -261,13 +400,6 @@ jobs:
         with:
           scanMetadataReportFile: tapdata/target/sonar/report-task.txt
           pollingTimeoutSec: 1200
-      - name: Upload TM integration test reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: tm-failsafe-reports-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: tapdata/manager/tm/target/failsafe-reports/
-          if-no-files-found: warn
       - name: Send SonarQube Quality Gate to Pr Comment
         if: ${{ always() && steps.sonar.outcome == 'failure' }}
         run: |

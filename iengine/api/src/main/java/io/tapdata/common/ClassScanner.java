@@ -81,6 +81,8 @@ public class ClassScanner {
 				set.add(Class.forName(className.replaceAll("/", ".")));
 			} catch (ClassNotFoundException e) {
 				logger.error("Class[" + className + "] not found Exception");
+			} catch (NoClassDefFoundError e) {
+				logger.debug("Skip class[{}] due to missing optional dependency: {}", className, e.getMessage());
 			}
 		}
 		return set;

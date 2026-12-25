@@ -13,10 +13,12 @@ import com.tapdata.tm.ds.repository.DataSourceRepository;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.user.service.UserService;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -31,15 +33,18 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
+@Tag("tm-l1")
+@RequiresMongo
 @Timeout(30)
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
 class ConnectionConfigUpdateMongoIT {
     @ParameterizedTest
     @CsvSource({"false, false", "true, false", "true, true"})
     void accessCodeUpdateAfterPutPreservesEncryptedCredentials(boolean module, boolean list) {
-        try (var client = MongoClients.create(System.getProperty("audit.it.mongoUri"));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "tm_config");
+        try (var client = MongoClients.create(mongoUri);
              var permissions = mockStatic(DataPermissionHelper.class)) {
-            MongoTemplate mongo = new MongoTemplate(client, "tm_config_" + UUID.randomUUID().toString().replace("-", ""));
+            MongoTemplate mongo = new MongoTemplate(client, dbName);
             try {
                 var repository = new DataSourceRepository(mongo);
                 var user = new UserDetail(new ObjectId().toHexString(), "tenant", "admin", "fixture",

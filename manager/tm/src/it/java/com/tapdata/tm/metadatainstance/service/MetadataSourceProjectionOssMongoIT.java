@@ -10,9 +10,12 @@ import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.DataPermissionHelperImpl;
 import com.tapdata.tm.permissions.IDataPermissionHelper;
 import com.tapdata.tm.utils.MetadataInstancesFilterUtil;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -29,8 +32,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Run with the OSS Maven profile against a dedicated MongoDB instance. */
+@Tag("tm-l1")
+@RequiresMongo
 @EnabledIfSystemProperty(named = "tm.test.implArtifactId", matches = "tm-oss")
-@EnabledIfSystemProperty(named = "tm.ossProjection.it.mongoUri", matches = ".+")
 @Isolated
 @Timeout(30)
 class MetadataSourceProjectionOssMongoIT {
@@ -45,14 +49,13 @@ class MetadataSourceProjectionOssMongoIT {
 
     @BeforeEach
     void setUp() {
-        String uri = System.getProperty("tm.ossProjection.it.mongoUri");
-        assertNotNull(uri, "Set the dedicated local MongoDB URI");
-        assertTrue(uri.startsWith("mongodb://127.0.0.1:"), "Use the isolated localhost MongoDB instance");
+        String uri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(uri, "tap13120");
         previousHelper = (IDataPermissionHelper) ReflectionTestUtils.getField(DataPermissionHelper.class,
                 "iDataPermissionHelper");
         client = MongoClients.create(uri);
         new DataPermissionHelper(new DataPermissionHelperImpl());
-        mongo = new MongoTemplate(client, "tap13120_" + UUID.randomUUID().toString().replace("-", ""));
+        mongo = new MongoTemplate(client, dbName);
         mongo.getCollection("MetadataInstances").insertMany(List.of(
                 model(SOURCE, "Orders.Special", "tenant-a", "reader", "a.reader"),
                 model(SOURCE, "Orders.Special", "tenant-a", "other", "a.other"),

@@ -10,7 +10,10 @@ import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.userLog.service.UserLogService;
 import org.bson.Document;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -28,18 +31,19 @@ import static org.mockito.Mockito.when;
 
 /** L1：真实 MongoDB 验证告警统计口径，测试数据库名称随机隔离。 */
 @Timeout(60)
+@Tag("tm-l1")
+@RequiresMongo
 class AlarmEventStatsIT {
     private static String mongoUri() {
-        String uri = System.getenv("TAPDATA_IT_MONGO_URI");
-        assumeTrue(uri != null && !uri.isBlank(), "需要已授权临时 MongoDB：TAPDATA_IT_MONGO_URI");
-        return uri;
+        return MongoTestGate.requireMongoUri();
     }
 
     @Test
     @DisplayName("今日恢复次数不重复统计引擎上线通知事件")
     void should_not_double_count_recovered_engine_events() {
-        String database = "tap13209_" + UUID.randomUUID().toString().replace("-", "");
-        try (MongoClient client = MongoClients.create(mongoUri())) {
+        String uri = mongoUri();
+        String database = MongoTestGate.resolveDatabaseName(uri, "tap13209_alarm");
+        try (MongoClient client = MongoClients.create(uri)) {
             MongoTemplate mongo = new MongoTemplate(client, database);
             try {
                 ModuleAccess moduleAccess = mock(ModuleAccess.class);
@@ -59,7 +63,7 @@ class AlarmEventStatsIT {
 
                 assertEquals(2, stats.getTodayRecovered());
             } finally {
-                client.getDatabase(database).drop();
+                MongoTestGate.cleanupDatabase(client, uri, database);
             }
         }
     }

@@ -1,0 +1,714 @@
+# 开源仓全量 L1/L2 集成测试 CI（TM + Engine，全员 GitHub 官方 ubuntu-latest 免费 Runner）
+#
+# 架构：1 Prepare + 4 并行离线分片 + 1 Summary（共 6 Runner，峰值 4 并发，公仓 100% 免费）
+#   1. prepare（1 台）：强检分类完整性 → 解析 86/86 全量分片清单（不做 triggers 跳过）→
+#      一次性编译并暖齐全部 Maven 依赖与 Failsafe/JaCoCo 插件 → 下载 postgres/mongodb 两个连接器 Fat JAR →
+#      动静分离持久化（静态三方 ~/.m2 进 Cache；本次 com/io.tapdata 快照 + 连接器打单 tar 进 1 天 Artifact）；
+#   2. tm-it（2 台并行，各 40 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker mongo:6(rs0)；
+#   3. engine-it-lite（1 台，4 类）：恢复缓存 + 离线 mvn -B -o，纯 Fake-PDK 零外库；
+#   4. engine-it-realdb（1 台，2 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker postgres:15(logical) & mongo:6(rs0)；
+#   5. it-gate-summary（1 台）：汇集全部 4 份报告，对 manager/tm (80) 与 iengine/iengine-app (6) 做 86/86 终极对账。
+name: Engine Integration Tests
+
+on:
+  push:
+    branches: [ "main", "develop", "release-v*.*" ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      connectors_bom_version:
+        description: '从 Nexus 拉取连接器使用的 connectors-bom 版本（留空自动取最新 release）'
+        required: false
+        type: string
+        default: ''
+      connectors_modules:
+        description: '需要从 Nexus 拉取的基准连接器 artifactId 列表（逗号分隔，遵循 PG+Mongo 三载体铁律）'
+        required: false
+        type: string
+        default: 'postgres-connector,mongodb-connector'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-it-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare Dependencies & Shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      m2_cache_key: ${{ steps.plan.outputs.m2_cache_key }}
+      tm_shard_1: ${{ steps.plan.outputs.tm_shard_1 }}
+      tm_shard_2: ${{ steps.plan.outputs.tm_shard_2 }}
+      engine_lite_classes: ${{ steps.plan.outputs.engine_lite_classes }}
+      engine_realdb_classes: ${{ steps.plan.outputs.engine_realdb_classes }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Check IT classification & compute full-run shards
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/verify-it-reports.py check-classification --root .
+
+          POM_HASH="$(find . -name 'pom.xml' -not -path './.git/*' | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+          CACHE_KEY="oss-m2-thirdparty-v1-${RUNNER_OS}-${POM_HASH}"
+
+          TM_SHARD_1="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module manager/tm \
+            --policies pr-required,pr-on-change \
+            --edition oss \
+            --shard-index 1 --shard-total 2)"
+          TM_SHARD_2="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module manager/tm \
+            --policies pr-required,pr-on-change \
+            --edition oss \
+            --shard-index 2 --shard-total 2)"
+          ENGINE_LITE="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module iengine/iengine-app \
+            --policies pr-required \
+            --edition oss)"
+          ENGINE_REALDB="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module iengine/iengine-app \
+            --policies pr-on-change \
+            --edition oss)"
+
+          echo "m2_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "tm_shard_1=${TM_SHARD_1}" >> "$GITHUB_OUTPUT"
+          echo "tm_shard_2=${TM_SHARD_2}" >> "$GITHUB_OUTPUT"
+          echo "engine_lite_classes=${ENGINE_LITE}" >> "$GITHUB_OUTPUT"
+          echo "engine_realdb_classes=${ENGINE_REALDB}" >> "$GITHUB_OUTPUT"
+
+          echo "Cache key: ${CACHE_KEY}"
+          echo "TM shard 1 count: $(echo "$TM_SHARD_1" | tr ',' '\n' | wc -l | tr -d ' ')"
+          echo "TM shard 2 count: $(echo "$TM_SHARD_2" | tr ',' '\n' | wc -l | tr -d ' ')"
+          echo "Engine lite: ${ENGINE_LITE}"
+          echo "Engine realdb: ${ENGINE_REALDB}"
+
+      - name: Restore third-party Maven repository cache
+        id: m2-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.plan.outputs.m2_cache_key }}
+          restore-keys: |
+            oss-m2-thirdparty-v1-${{ runner.os }}-
+
+      - name: Configure Central-first Maven settings (US CDN first, Nexus fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+            <profiles>
+              <profile>
+                <id>central-first</id>
+                <repositories>
+                  <repository>
+                    <id>central-fast</id>
+                    <url>https://repo.maven.apache.org/maven2</url>
+                    <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </repository>
+                </repositories>
+                <pluginRepositories>
+                  <pluginRepository>
+                    <id>central-fast</id>
+                    <url>https://repo.maven.apache.org/maven2</url>
+                    <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </pluginRepository>
+                </pluginRepositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>central-first</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+
+      - name: Build reactor & warm up IT/Failsafe/JaCoCo plugins once
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MAVEN_OPTS="-Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true"
+          MVN_NET_FLAGS=(
+            -B -ntp
+            -Daether.connector.basic.threads=16
+            -Dmaven.artifact.threads=16
+            -Daether.connector.connectTimeout=15000
+            -Daether.connector.requestTimeout=60000
+          )
+          # 1. 一次性编译安装 TM + Engine 依赖链（跳过无关 tapdata-test/tapdata-cli，99% 三方包走美国 Maven Central）
+          mvn "${MVN_NET_FLAGS[@]}" install -T1C -P idaas \
+            -pl manager/tm,iengine/iengine-app -am \
+            -DskipTests -DskipITs=true -Dtm.skipITs=true -Dmaven.javadoc.skip=true
+          # 2. 用秒级零外库 HygieneGuard 真实走一遍 -Pit verify，100% 暖齐 Failsafe/JUnit5/JaCoCo 插件且兼容 failIfNoTests=true
+          mvn "${MVN_NET_FLAGS[@]}" -Pit -P idaas -pl manager/tm verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test=com.tapdata.tm.it.guard.ItHygieneGuardIT \
+            -Dmaven.javadoc.skip=true
+          mvn "${MVN_NET_FLAGS[@]}" -Pit -pl iengine/iengine-app verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test=io.tapdata.engine.it.guard.EngineItHygieneGuardIT \
+            -Dmaven.javadoc.skip=true
+
+      - name: Resolve benchmark connectors metadata
+        id: conn_meta
+        shell: bash
+        env:
+          NEXUS_PUBLIC_URL: ${{ vars.NEXUS_CONNECTORS_PUBLIC_URL || 'https://nexus.tapdata.net/repository/maven-public' }}
+          INPUT_BOM_VERSION: ${{ inputs.connectors_bom_version || '' }}
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
+        run: |
+          set -euo pipefail
+          BOM_VERSION="${INPUT_BOM_VERSION}"
+          if [[ -z "$BOM_VERSION" ]]; then
+            META_URL="${NEXUS_PUBLIC_URL%/}/io/tapdata/connectors-bom/maven-metadata.xml"
+            BOM_VERSION="$(curl -sk --retry 5 --retry-all-errors --connect-timeout 15 --max-time 30 "$META_URL" | sed -n 's/.*<release>\([^<]*\)<\/release>.*/\1/p' | head -n 1 || true)"
+            if [[ -z "$BOM_VERSION" ]]; then
+              BOM_VERSION="2.0.11.20261024.5"
+              echo "::warning::未能从 ${META_URL} 解析最新 release，回退至默认 connectors-bom=${BOM_VERSION}"
+            fi
+          fi
+          MOD_HASH="$(printf '%s' "$INPUT_MODULES" | sha256sum | awk '{print substr($1,1,12)}')"
+          CACHE_KEY="it-connectors-v1-${RUNNER_OS}-${BOM_VERSION}-${MOD_HASH}"
+          echo "bom_version=${BOM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Connectors BOM=${BOM_VERSION} cache_key=${CACHE_KEY}"
+
+      - name: Restore benchmark connectors cache
+        id: conn-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/it-bundle/connectors
+          key: ${{ steps.conn_meta.outputs.cache_key }}
+
+      - name: Download benchmark connectors (PG + Mongo) with resume on cache miss
+        if: steps.conn-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          NEXUS_PUBLIC_URL: ${{ vars.NEXUS_CONNECTORS_PUBLIC_URL || 'https://nexus.tapdata.net/repository/maven-public' }}
+          BOM_VERSION: ${{ steps.conn_meta.outputs.bom_version }}
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
+        run: |
+          set -euo pipefail
+          CONN_DIR="${RUNNER_TEMP}/it-bundle/connectors"
+          mkdir -p "$CONN_DIR"
+          BOM_POM="${RUNNER_TEMP}/connectors-bom-${BOM_VERSION}.pom"
+          BOM_URL="${NEXUS_PUBLIC_URL%/}/io/tapdata/connectors-bom/${BOM_VERSION}/connectors-bom-${BOM_VERSION}.pom"
+          curl -fSLk --retry 6 --retry-all-errors --retry-delay 2 --connect-timeout 20 --max-time 60 -o "$BOM_POM" "$BOM_URL"
+
+          VERSIONS="$(python3 - "$BOM_POM" "$INPUT_MODULES" <<'PYEOF'
+          import sys, xml.etree.ElementTree as ET
+          pom_path, modules_csv = sys.argv[1], sys.argv[2]
+          root = ET.parse(pom_path).getroot()
+          ns = {'m': 'http://maven.apache.org/POM/4.0.0'}
+          versions = {}
+          for dep in root.findall('.//m:dependencyManagement/m:dependencies/m:dependency', ns):
+              gid = (dep.findtext('m:groupId', '', ns) or '').strip()
+              aid = (dep.findtext('m:artifactId', '', ns) or '').strip()
+              ver = (dep.findtext('m:version', '', ns) or '').strip()
+              if gid == 'io.tapdata' and aid and ver:
+                  versions[aid] = ver
+          for raw in modules_csv.split(','):
+              aid = raw.strip()
+              if not aid:
+                  continue
+              if aid not in versions:
+                  raise SystemExit(f'Artifact {aid} not found in connectors-bom')
+              print(f'{aid}:{versions[aid]}')
+          PYEOF
+          )"
+
+          while IFS=':' read -r aid ver; do
+            [[ -n "$aid" && -n "$ver" ]] || continue
+            jar_path="${CONN_DIR}/${aid}-${ver}.jar"
+            jar_url="${NEXUS_PUBLIC_URL%/}/io/tapdata/${aid}/${ver}/${aid}-${ver}.jar"
+            echo "Downloading ${aid}:${ver} with HTTP resume from ${jar_url}"
+            for attempt in 1 2 3 4 5; do
+              if curl -fSLk -C - --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 20 --max-time 300 -o "$jar_path" "$jar_url"; then
+                if jar tf "$jar_path" >/dev/null 2>&1; then
+                  break
+                fi
+                echo "::warning::${jar_path} archive check failed on attempt ${attempt}, retrying clean download"
+                rm -f "$jar_path"
+              else
+                echo "::warning::Download interrupted for ${aid}:${ver} (attempt ${attempt}/5), resuming..."
+              fi
+              if [[ "$attempt" -eq 5 ]]; then
+                echo "::error::Failed to download ${aid}:${ver} after 5 resume attempts"
+                exit 1
+              fi
+            done
+          done <<< "$VERSIONS"
+          rm -f "$BOM_POM"
+
+      - name: Save benchmark connectors cache
+        if: steps.conn-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/it-bundle/connectors
+          key: ${{ steps.conn_meta.outputs.cache_key }}
+
+      - name: Verify benchmark connectors integrity
+        shell: bash
+        env:
+          INPUT_MODULES: ${{ inputs.connectors_modules || 'postgres-connector,mongodb-connector' }}
+        run: |
+          set -euo pipefail
+          CONN_DIR="${RUNNER_TEMP}/it-bundle/connectors"
+          IFS=',' read -r -a ARTIFACTS <<< "$INPUT_MODULES"
+          for aid in "${ARTIFACTS[@]}"; do
+            aid="$(echo "$aid" | xargs)"
+            [[ -n "$aid" ]] || continue
+            jar_file="$(find "$CONN_DIR" -maxdepth 1 -type f -name "${aid}-*.jar" | head -n 1 || true)"
+            if [[ -z "$jar_file" || ! -s "$jar_file" ]]; then
+              echo "::error::未成功准备连接器 ${aid}（dir=${CONN_DIR}）"
+              exit 1
+            fi
+            size_bytes="$(wc -c < "$jar_file" | tr -d ' ')"
+            if [[ "$size_bytes" -lt 1048576 ]]; then
+              echo "::error::连接器 ${jar_file} 体积仅 ${size_bytes} bytes（< 1MB），疑似未 shade 薄包"
+              exit 1
+            fi
+            if ! jar tf "$jar_file" | grep -iqE '^[^/]*spec[^/]*\.json$'; then
+              echo "::error::连接器 ${jar_file} 缺少根目录 *spec*.json"
+              exit 1
+            fi
+            echo "[OK] $(basename "$jar_file") (${size_bytes} bytes)"
+          done
+      - name: Package dynamic Tapdata SNAPSHOT bundle & strip from static cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 清理 _remote.repositories 确保下游 mvn -o 离线模式无条件信任本地缓存
+          find "$HOME/.m2/repository" -name '_remote.repositories' -delete
+          find "$HOME/.m2/repository" -name '*.lastUpdated' -delete
+
+          BUNDLE_DIR="${RUNNER_TEMP}/it-bundle"
+          mkdir -p "$BUNDLE_DIR"
+          TAP_DIRS=()
+          for d in com/tapdata io/tapdata org/tapdata; do
+            if [[ -d "$HOME/.m2/repository/$d" ]]; then
+              TAP_DIRS+=("$d")
+            fi
+          done
+          if [[ "${#TAP_DIRS[@]}" -eq 0 ]]; then
+            echo "::error::未在 ~/.m2/repository 发现任何 Tapdata 构建产物"
+            exit 1
+          fi
+          tar -C "$HOME/.m2/repository" -cf "$BUNDLE_DIR/tapdata-m2-delta.tar" "${TAP_DIRS[@]}"
+          ls -lh "$BUNDLE_DIR/tapdata-m2-delta.tar"
+
+          # 从持久三方缓存中剥离动态自产快照，避免跨 PR 缓存膨胀与陈旧污染
+          for d in "${TAP_DIRS[@]}"; do
+            rm -rf "$HOME/.m2/repository/$d"
+          done
+
+      - name: Save clean third-party Maven cache
+        if: steps.m2-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.plan.outputs.m2_cache_key }}
+
+      - name: Upload dynamic run bundle (SNAPSHOTs + PG/Mongo connectors)
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/it-bundle
+          retention-days: 1
+
+  tm-it:
+    name: TM IT (shard ${{ matrix.shard }}/2)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Restore third-party Maven cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.prepare.outputs.m2_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/it-bundle
+
+      - name: Overlay Tapdata SNAPSHOTs into ~/.m2
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          tar -C "$HOME/.m2/repository" -xf "${RUNNER_TEMP}/it-bundle/tapdata-m2-delta.tar"
+
+      - name: Start local Docker MongoDB 6 (replicaSet rs0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name it-mongo \
+            -p 127.0.0.1:27017:27017 \
+            mongo:6 \
+            mongod --replSet rs0 --bind_ip_all --quiet
+          for i in $(seq 1 60); do
+            if docker exec it-mongo mongosh --quiet --eval "db.adminCommand('ping').ok" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec it-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for i in $(seq 1 60); do
+            if docker exec it-mongo mongosh --quiet --eval 'quit(rs.isMaster().ismaster ? 0 : 1)' >/dev/null 2>&1; then
+              echo "MongoDB 6 replicaSet rs0 is PRIMARY on 127.0.0.1:27017"
+              break
+            fi
+            sleep 1
+          done
+          docker exec it-mongo mongosh --quiet --eval 'quit(rs.isMaster().ismaster ? 0 : 1)'
+
+      - name: Run TM IT shard offline
+        shell: bash
+        env:
+          IT_CLASSES: ${{ matrix.shard == 1 && needs.prepare.outputs.tm_shard_1 || needs.prepare.outputs.tm_shard_2 }}
+          IT_LOCAL_DB_MODE: docker
+          IT_DIRECT_MONGO_URI: mongodb://127.0.0.1:27017
+          TAPDATA_IT_MONGO_URI: mongodb://127.0.0.1:27017
+        run: |
+          set -euo pipefail
+          : "${IT_CLASSES:?IT_CLASSES is required}"
+          echo "Running manager/tm IT shard ${{ matrix.shard }}/2 (offline): ${IT_CLASSES}"
+          mvn -B -o -Pit -P idaas -pl manager/tm verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dit.test=${IT_CLASSES}"
+
+      - name: Verify TM IT shard reports & JaCoCo coverage
+        shell: bash
+        env:
+          IT_CLASSES: ${{ matrix.shard == 1 && needs.prepare.outputs.tm_shard_1 || needs.prepare.outputs.tm_shard_2 }}
+        run: |
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports manager/tm/target/failsafe-reports \
+            --module manager/tm \
+            --policies pr-required,pr-on-change \
+            --edition oss \
+            --expected-classes "$IT_CLASSES" \
+            --jacoco-xml manager/tm/target/site/jacoco/jacoco.xml \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload TM IT shard reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-it-reports-tm-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            manager/tm/target/failsafe-reports/**
+            manager/tm/target/site/jacoco/jacoco.xml
+          retention-days: 7
+          if-no-files-found: ignore
+
+  engine-it-lite:
+    name: Engine IT (Fake-PDK lite)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Restore third-party Maven cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.prepare.outputs.m2_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/it-bundle
+
+      - name: Overlay Tapdata SNAPSHOTs into ~/.m2
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          tar -C "$HOME/.m2/repository" -xf "${RUNNER_TEMP}/it-bundle/tapdata-m2-delta.tar"
+
+      - name: Run Engine lite ITs offline
+        shell: bash
+        env:
+          IT_CLASSES: ${{ needs.prepare.outputs.engine_lite_classes }}
+          ENGINE_IT_CONNECTOR_JAR_DIR: ${{ runner.temp }}/it-bundle/connectors
+        run: |
+          set -euo pipefail
+          : "${IT_CLASSES:?engine_lite_classes is required}"
+          echo "Running iengine-app lite ITs (offline): ${IT_CLASSES}"
+          mvn -B -o -Pit -pl iengine/iengine-app verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dit.test=${IT_CLASSES}"
+
+      - name: Verify Engine lite IT reports & JaCoCo coverage
+        shell: bash
+        env:
+          IT_CLASSES: ${{ needs.prepare.outputs.engine_lite_classes }}
+        run: |
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports iengine/iengine-app/target/failsafe-reports \
+            --module iengine/iengine-app \
+            --policies pr-required \
+            --edition oss \
+            --expected-classes "$IT_CLASSES" \
+            --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Engine lite IT reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-it-reports-engine-lite-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            iengine/iengine-app/target/failsafe-reports/**
+            iengine/iengine-app/target/site/jacoco/jacoco.xml
+          retention-days: 7
+          if-no-files-found: ignore
+
+  engine-it-realdb:
+    name: Engine IT (PG15 + Mongo6 real-db)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Zulu)
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Restore third-party Maven cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ needs.prepare.outputs.m2_cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/it-bundle
+
+      - name: Overlay Tapdata SNAPSHOTs into ~/.m2
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          tar -C "$HOME/.m2/repository" -xf "${RUNNER_TEMP}/it-bundle/tapdata-m2-delta.tar"
+
+      - name: Start local Docker PostgreSQL 15 (logical) & MongoDB 6 (rs0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name it-postgres \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=postgres \
+            -p 127.0.0.1:5432:5432 \
+            postgres:15 \
+            postgres -c wal_level=logical -c max_replication_slots=20 -c max_wal_senders=20 -c max_connections=200
+
+          docker run -d --name it-mongo \
+            -p 127.0.0.1:27017:27017 \
+            mongo:6 \
+            mongod --replSet rs0 --bind_ip_all --quiet
+
+          for i in $(seq 1 60); do
+            if docker exec it-postgres pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec it-postgres pg_isready -U postgres -d postgres
+          docker exec it-postgres psql -U postgres -d postgres -tAc "SHOW wal_level;" | grep -qx "logical"
+          echo "PostgreSQL 15 (wal_level=logical) is READY on 127.0.0.1:5432"
+
+          for i in $(seq 1 60); do
+            if docker exec it-mongo mongosh --quiet --eval "db.adminCommand('ping').ok" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec it-mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for i in $(seq 1 60); do
+            if docker exec it-mongo mongosh --quiet --eval 'quit(rs.isMaster().ismaster ? 0 : 1)' >/dev/null 2>&1; then
+              echo "MongoDB 6 replicaSet rs0 is PRIMARY on 127.0.0.1:27017"
+              break
+            fi
+            sleep 1
+          done
+          docker exec it-mongo mongosh --quiet --eval 'quit(rs.isMaster().ismaster ? 0 : 1)'
+
+      - name: Run Engine real-db ITs offline
+        shell: bash
+        env:
+          IT_CLASSES: ${{ needs.prepare.outputs.engine_realdb_classes }}
+          ENGINE_IT_CONNECTOR_JAR_DIR: ${{ runner.temp }}/it-bundle/connectors
+          IT_LOCAL_DB_MODE: docker
+          IT_DIRECT_PG_HOST: 127.0.0.1
+          IT_DIRECT_PG_PORT: '5432'
+          IT_DIRECT_PG_USER: postgres
+          IT_DIRECT_PG_PASSWORD: postgres
+          IT_DIRECT_MONGO_URI: mongodb://127.0.0.1:27017
+          TAPDATA_IT_MONGO_URI: mongodb://127.0.0.1:27017
+        run: |
+          set -euo pipefail
+          : "${IT_CLASSES:?engine_realdb_classes is required}"
+          echo "Running iengine-app real-db ITs (offline): ${IT_CLASSES}"
+          mvn -B -o -Pit -pl iengine/iengine-app verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Dit.test=${IT_CLASSES}"
+
+      - name: Verify Engine real-db IT reports & JaCoCo coverage
+        shell: bash
+        env:
+          IT_CLASSES: ${{ needs.prepare.outputs.engine_realdb_classes }}
+        run: |
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports iengine/iengine-app/target/failsafe-reports \
+            --module iengine/iengine-app \
+            --policies pr-on-change \
+            --edition oss \
+            --expected-classes "$IT_CLASSES" \
+            --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Engine real-db IT reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oss-it-reports-engine-realdb-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            iengine/iengine-app/target/failsafe-reports/**
+            iengine/iengine-app/target/site/jacoco/jacoco.xml
+          retention-days: 7
+          if-no-files-found: ignore
+
+  it-gate-summary:
+    name: IT Gate Summary (86/86 Full Reconciliation)
+    needs: [prepare, tm-it, engine-it-lite, engine-it-realdb]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download all shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: oss-it-reports-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/all-reports
+
+      - name: Reconcile 100% OSS TM & Engine IT coverage
+        shell: bash
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          TM_RESULT: ${{ needs.tm-it.result }}
+          ENGINE_LITE_RESULT: ${{ needs.engine-it-lite.result }}
+          ENGINE_REALDB_RESULT: ${{ needs.engine-it-realdb.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "::error::Prepare job did not succeed (result=${PREPARE_RESULT}); skipping report reconciliation"
+            exit 1
+          fi
+          TM_MERGED="${RUNNER_TEMP}/merged/tm"
+          ENG_MERGED="${RUNNER_TEMP}/merged/engine"
+          mkdir -p "$TM_MERGED" "$ENG_MERGED"
+
+          find "${RUNNER_TEMP}/all-reports" -path '*tm-shard*' -name 'TEST-*.xml' -exec cp {} "$TM_MERGED/" \; || true
+          find "${RUNNER_TEMP}/all-reports" -path '*engine-*' -name 'TEST-*.xml' -exec cp {} "$ENG_MERGED/" \; || true
+
+          python3 .github/scripts/verify-it-reports.py check-classification --root .
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports "$TM_MERGED" \
+            --module manager/tm \
+            --policies pr-required,pr-on-change \
+            --edition oss \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+          python3 .github/scripts/verify-it-reports.py verify-reports \
+            --root . \
+            --classification .github/it-classification.json \
+            --reports "$ENG_MERGED" \
+            --module iengine/iengine-app \
+            --policies pr-required,pr-on-change \
+            --edition oss \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+          for res in "$PREPARE_RESULT" "$TM_RESULT" "$ENGINE_LITE_RESULT" "$ENGINE_REALDB_RESULT"; do
+            if [[ "$res" != "success" ]]; then
+              echo "::error::Upstream IT job failed: prepare=${PREPARE_RESULT}, tm=${TM_RESULT}, engine-lite=${ENGINE_LITE_RESULT}, engine-realdb=${ENGINE_REALDB_RESULT}"
+              exit 1
+            fi
+          done

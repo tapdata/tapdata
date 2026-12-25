@@ -1,0 +1,1326 @@
+{
+  "schema": 1,
+  "description": "TapData L1/L2 declarative integration test classification (for TAP-13459 / TAP-13461 CI gates)",
+  "tests": [
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiEngineClusterHarnessIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.EngineNonTaskRunnerHarnessIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.TaskDtoBuilderAllProcessorsIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FakePdkConnectorHarnessIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.guard.EngineItHygieneGuardIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/iengine-app/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.EngineHarnessCapabilitiesIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.actuator.ElasticsearchHealthIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.alarm.controller.AlarmLegacyCloseIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.alarm.service.AlarmEventQueryIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.alarm.service.AlarmEventStatsIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/alarm/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.alarm.service.RecoveryNotificationDeliveryIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.application.ApplicationNonAdminCreateIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditAccessDeniedIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditAlarmLegacyCloseIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditAsyncOperationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditAuthenticationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditBatchOperationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditCatalogEventsIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditClientProjectionMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditCompletionCorrelationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditConfigChangeIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditCredentialExposureIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditCredentialLoggingIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditCredentialUpdateMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditHistoryCompatIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditLegacyRedactionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditObjectIdentityIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditOutcomeAggregationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditQueryExportIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRedactionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRegistryMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRegistryOwnershipIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRequestContextIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRetentionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditServiceLifecycleIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.query.AuditVisibilityIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.init.PatchesRunnerIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/init/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.init.patches.daas.AuditAndRecoveryPatchIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/init/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.init.patches.daas.DashboardMetricsIndexesIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/init/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.inspect.service.InspectAlarmNotificationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.guard.ItHygieneGuardIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.cluster.MultiTmClusterHarnessIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ws/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/**",
+        "manager/tm/src/main/java/com/tapdata/tm/changestream/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/config/**",
+        "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.TmAuthAndDagFixtureIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.TmHarnessCapabilitiesIT",
+      "layer": "tm-l2",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/ws/**",
+        "manager/tm/**/Settings/**",
+        "manager/tm/**/accessToken/**",
+        "manager/tm/src/it/java/com/tapdata/tm/it/harness/**",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.EnterpriseTmAssemblyCapabilitiesIT",
+      "layer": "tm-l2",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/it/java/com/tapdata/tm/it/harness/**",
+        "manager/tm/**/webhook/**",
+        "manager/tm/**/inspect/**",
+        "manager/tm/**/permissions/**",
+        "test-support/**"
+      ],
+      "editions": [
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.message.service.MailPartialDeliveryIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.message.service.SystemNotificationRetireIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.service.MetadataInstancesComparePrimaryKeyIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.modules.service.PublishAtomicMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/modules/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.service.AttributedTaskMeasurementSummaryIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.service.MeasurementBigIntegerMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.notification.record.service.NotificationRecordIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.permissions.service.ModuleAccessIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskDagUnknownNodeConversionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.controller.SystemTrendsContractIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.FieldModTypeSchemaIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.ScriptNodeDdlSchemaTransformIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.ScriptNodeNewFieldOrderIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.TaskExpressionNewTableIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.TaskUnknownNodeStartIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.TaskViewCdcStartIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.dashboard.SystemTrendsAssemblyIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/task/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.taskrebalance.TaskRebalanceServiceIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.throttle.TaskThrottleMultiTmIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.throttle.TaskThrottlePolicyContractIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.throttle.TaskThrottleScheduleAndMetricsIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.user.service.RolePermissionMappingIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.userLog.service.UserLogSanitizationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.utils.ConnectionExcelExportIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.v2.api.monitor.service.ApiMetricsRawScheduleExecutorIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/v2/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.it.TmExternalProtocolHarnessIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.webhook.controller.WebHookAccessIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.cluster.controller.ClusterAndNodeTaskAccessIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.service.impl.ConnectionConfigUpdateMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/ds/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.service.impl.OracleNumberModelLoadIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.service.MetadataSourceProjectionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.service.MetadataSourceProjectionOssMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/metadatainstance/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.controller.DashboardAccessAndScopeIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.FileSchemaRefreshStoreIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/task/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.user.service.ClusterRolePermissionMappingIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.init.patches.daas.MessageQueueTtlIndexPatchIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.service.MeasurementAggregationStreamingIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.service.MeasurementAggregationStreamingMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.schedule.MessageQueueWatchMultiTmIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskHeartbeatProjectionAndDagIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskHeartbeatProjectionMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.ShareCacheSaveIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.inspect.InspectBatch6BCrossTmRoutingMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.inspect.service.InspectRunnerHistoryIT",
+      "layer": "tm-enterprise-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false,
+      "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    }
+  ]
+}

@@ -4,7 +4,10 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -25,18 +28,18 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /** L1：真实 MongoDB 验证补丁持久化契约，测试数据库名称随机隔离。 */
 @Timeout(60)
+@Tag("tm-l1")
+@RequiresMongo
 class AuditAndRecoveryPatchIT {
     private static String mongoUri() {
-        String uri = System.getenv("TAPDATA_IT_MONGO_URI");
-        assumeTrue(uri != null && !uri.isBlank(), "需要已授权临时 MongoDB：TAPDATA_IT_MONGO_URI");
-        return uri;
+        return MongoTestGate.requireMongoUri();
     }
 
     @Test
     @DisplayName("历史修复：真实持久化脱敏和恢复状态，重复执行幂等且不重放通知")
     void should_repair_persisted_history_idempotently() {
         String uri = mongoUri();
-        String database = "tap13209_" + UUID.randomUUID().toString().replace("-", "");
+        String database = MongoTestGate.resolveDatabaseName(uri, "tap13209_repair");
         try (MongoClient client = MongoClients.create(uri)) {
             MongoTemplate mongo = new MongoTemplate(client, database);
             try {
@@ -76,7 +79,7 @@ class AuditAndRecoveryPatchIT {
                 assertEquals(audit, mongo.getCollection("UserLogs").find(new Document("_id", auditId)).first());
                 assertEquals(recovery, mongo.getCollection("AlarmInfo").find(new Document("_id", recoveryId)).first());
             } finally {
-                client.getDatabase(database).drop();
+                MongoTestGate.cleanupDatabase(client, uri, database);
             }
         }
     }
@@ -85,7 +88,7 @@ class AuditAndRecoveryPatchIT {
     @DisplayName("历史修复：多节点同时启动时并发清洗不失败且全部脱敏")
     void should_sanitize_concurrently_from_multiple_nodes() throws Exception {
         String uri = mongoUri();
-        String database = "tap13209_" + UUID.randomUUID().toString().replace("-", "");
+        String database = MongoTestGate.resolveDatabaseName(uri, "tap13209_concurrent");
         try (MongoClient client = MongoClients.create(uri)) {
             MongoTemplate mongo = new MongoTemplate(client, database);
             ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -117,7 +120,7 @@ class AuditAndRecoveryPatchIT {
                 }
             } finally {
                 pool.shutdownNow();
-                client.getDatabase(database).drop();
+                MongoTestGate.cleanupDatabase(client, uri, database);
             }
         }
     }

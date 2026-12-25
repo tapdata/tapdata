@@ -16,8 +16,10 @@ import io.tapdata.utils.AppType;
 import io.tapdata.utils.UnitTestUtils;
 import org.bson.Document;
 import org.bson.types.ObjectId;
-import org.junit.jupiter.api.Assumptions;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.mockito.MockedStatic;
@@ -50,6 +52,8 @@ import static org.mockito.Mockito.spy;
 
 /** L1：真实 MongoDB 验证 4.25-2/4.25-3 存量升级、用户配置保留与 executedPatches 防跳过/防重跑契约。 */
 @Timeout(60)
+@Tag("tm-l1")
+@RequiresMongo
 class PatchesRunnerIT {
 
     private static final String ADMIN_ROLE_OID = "5b9a0a383fcba02649524bf1";
@@ -59,15 +63,7 @@ class PatchesRunnerIT {
     private static final String DASHBOARD_PATCH_ID = "java:" + V4_25_3_DashboardMetricsIndexes.class.getName() + ":4.25-5";
 
     private static String mongoUri() {
-        String uri = System.getenv("TAPDATA_IT_MONGO_URI");
-        if (uri == null || uri.isBlank()) {
-            uri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        }
-        Assumptions.assumeTrue(uri != null && !uri.isBlank(),
-                "需要隔离 MongoDB 连接环境变量 TAPDATA_IT_MONGO_URI 或 TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
-        return uri;
+        return MongoTestGate.requireMongoUri();
     }
 
     @Test
@@ -560,10 +556,11 @@ class PatchesRunnerIT {
 
     private void withIsolatedMongo(MongoCallback callback) throws Exception {
         String uri = mongoUri();
-        String prefix = "tap13351_patches_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        String defaultDb = MongoTestGate.resolveDatabaseName(uri, "tap13351_patches_def");
+        String obsDb = MongoTestGate.resolveDatabaseName(uri, "tap13351_patches_obs");
         MongoClient client = MongoClients.create(uri);
-        MongoTemplate defaultTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, prefix + "_default"));
-        MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, prefix + "_obs"));
+        MongoTemplate defaultTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, defaultDb));
+        MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, obsDb));
         GenericApplicationContext applicationContext = new GenericApplicationContext();
         ApplicationContext previousContext = SpringContextHelper.applicationContext;
         Throwable failure = null;
@@ -585,8 +582,10 @@ class PatchesRunnerIT {
                     applicationContext.close();
                 }
             });
-            failure = attemptCleanup(failure, () -> defaultTemplate.getDb().drop());
-            failure = attemptCleanup(failure, () -> obsTemplate.getDb().drop());
+            failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, uri, defaultDb));
+            if (!obsDb.equals(defaultDb)) {
+                failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, uri, obsDb));
+            }
             failure = attemptCleanup(failure, client::close);
             if (failure instanceof Exception exception) {
                 throw exception;
