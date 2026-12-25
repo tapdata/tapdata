@@ -38,7 +38,7 @@ jobs:
   prepare:
     name: Prepare Dependencies & Shards
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     outputs:
       m2_cache_key: ${{ steps.plan.outputs.m2_cache_key }}
       tm_shard_1: ${{ steps.plan.outputs.tm_shard_1 }}
@@ -111,19 +111,61 @@ jobs:
           restore-keys: |
             oss-m2-thirdparty-v1-${{ runner.os }}-
 
+      - name: Configure Central-first Maven settings (US CDN first, Nexus fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'EOF'
+          <settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+            <profiles>
+              <profile>
+                <id>central-first</id>
+                <repositories>
+                  <repository>
+                    <id>central-fast</id>
+                    <url>https://repo.maven.apache.org/maven2</url>
+                    <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </repository>
+                </repositories>
+                <pluginRepositories>
+                  <pluginRepository>
+                    <id>central-fast</id>
+                    <url>https://repo.maven.apache.org/maven2</url>
+                    <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>
+                    <snapshots><enabled>false</enabled></snapshots>
+                  </pluginRepository>
+                </pluginRepositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>central-first</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+
       - name: Build reactor & warm up IT/Failsafe/JaCoCo plugins once
         shell: bash
         run: |
           set -euo pipefail
           export MAVEN_OPTS="-Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true"
-          # 1. 一次性编译安装全仓主模块及 iengine-app test-jar（仅此 Runner 联网）
-          mvn -B install -T1C -P idaas \
-            -DskipTests -DskipITs=true -Dtm.skipITs=true -Dmaven.javadoc.skip=true -q
+          MVN_NET_FLAGS=(
+            -B -ntp
+            -Daether.connector.basic.threads=16
+            -Dmaven.artifact.threads=16
+            -Daether.connector.connectTimeout=15000
+            -Daether.connector.requestTimeout=60000
+          )
+          # 1. 一次性编译安装 TM + Engine 依赖链（跳过无关 tapdata-test/tapdata-cli，99% 三方包走美国 Maven Central）
+          mvn "${MVN_NET_FLAGS[@]}" install -T1C -P idaas \
+            -pl manager/tm,iengine/iengine-app -am \
+            -DskipTests -DskipITs=true -Dtm.skipITs=true -Dmaven.javadoc.skip=true
           # 2. 暖齐 manager/tm 与 iengine/iengine-app 在 -Pit verify 阶段所需的全部插件与测试依赖（执行 0 个测试）
-          mvn -B -Pit -P idaas -pl manager/tm,iengine/iengine-app verify \
+          mvn "${MVN_NET_FLAGS[@]}" -Pit -P idaas -pl manager/tm,iengine/iengine-app verify \
             -Dtest=NONE -Dit.test=WarmupNonExistentIT \
             -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
-            -Dmaven.javadoc.skip=true -q
+            -Dmaven.javadoc.skip=true
 
       - name: Download benchmark connectors (PG + Mongo) from public Nexus
         shell: bash
@@ -196,11 +238,11 @@ jobs:
           EOF
           } > "$TMP_POM"
 
-          mvn -B -f "$TMP_POM" dependency:copy-dependencies \
+          mvn -B -ntp -f "$TMP_POM" dependency:copy-dependencies \
             -DincludeGroupIds=io.tapdata \
             -DexcludeTransitive=true \
             -DoutputDirectory="$CONN_DIR" \
-            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true -q
+            -Dmaven.wagon.http.ssl.insecure=true -Dmaven.wagon.http.ssl.allowall=true
 
           for aid in "${ARTIFACTS[@]}"; do
             aid="$(echo "$aid" | xargs)"
@@ -602,6 +644,10 @@ jobs:
           ENGINE_REALDB_RESULT: ${{ needs.engine-it-realdb.result }}
         run: |
           set -euo pipefail
+          if [[ "$PREPARE_RESULT" != "success" ]]; then
+            echo "::error::Prepare job did not succeed (result=${PREPARE_RESULT}); skipping report reconciliation"
+            exit 1
+          fi
           TM_MERGED="${RUNNER_TEMP}/merged/tm"
           ENG_MERGED="${RUNNER_TEMP}/merged/engine"
           mkdir -p "$TM_MERGED" "$ENG_MERGED"
