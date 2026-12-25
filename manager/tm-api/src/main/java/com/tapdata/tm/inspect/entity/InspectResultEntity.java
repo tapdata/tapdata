@@ -34,6 +34,8 @@ public class InspectResultEntity extends BaseEntity {
     private Long firstTargetTotal;       // ": 0, // 目标总数=
 
 
+    private String agentName;
+    private String agentIp;
     private String agentId;         //": "",     // 执行本次校验的 agent id
     private List<Stats> stats;         // 统计指标
     // 主键相等记录数、源库有目标库无的记录数，目标库有源库无的记录数，源库总记录数，目标库总记录数，循环比对次数，行数据校验相等记录数，行数据校验不相等记录数

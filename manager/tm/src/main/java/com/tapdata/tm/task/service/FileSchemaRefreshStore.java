@@ -3,6 +3,7 @@ package com.tapdata.tm.task.service;
 import com.mongodb.MongoException;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
+import com.tapdata.tm.commons.schema.MetadataTransformerDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.metadatainstance.entity.MetadataInstancesEntity;
@@ -25,6 +26,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
@@ -45,6 +47,24 @@ public class FileSchemaRefreshStore {
     static final long ORDINARY_LEASE_MILLIS = 90_000L;
     private static final String ORDINARY_DEADLINE = "fileModelOrdinaryDeadline";
     private static final String RELOAD_SOURCES = "fileModelReloadSources";
+    // One receipt per task. Retain the outcome after releasing the lease so that a different
+    // TM instance can observe the committed publication without consulting historical progress.
+    private static final String RELOAD_ID = "fileModelReloadId";
+    private static final String RELOAD_EDIT = "fileModelReloadEditVersion";
+    private static final String RELOAD_RESULT = "fileModelReloadResult";
+
+    enum ReloadResult {
+        RUNNING, PUBLISHED, FAILED, TIMED_OUT, SUPERSEDED;
+
+        MetadataTransformerDto.StatusEnum status() {
+            return switch (this) {
+                case RUNNING -> MetadataTransformerDto.StatusEnum.running;
+                case PUBLISHED -> MetadataTransformerDto.StatusEnum.done;
+                default -> MetadataTransformerDto.StatusEnum.error;
+            };
+        }
+    }
+
     private final MongoTemplate mongo;
     private final TransactionTemplate transaction;
 
@@ -159,6 +179,17 @@ public class FileSchemaRefreshStore {
         return beginOrdinaryTransform(task, transformId, reloadSources, false);
     }
 
+    private static Criteria liveTask(ObjectId taskId) {
+        return where("_id").is(taskId).and("is_deleted").ne(true)
+                .and("status").nin(TaskDto.STATUS_DELETING, TaskDto.STATUS_DELETE_FAILED);
+    }
+
+    boolean savingFileEdit(TaskDto task) {
+        return mongo.exists(Query.query(liveTask(task.getId()).and("editVersion").is(task.getEditVersion())
+                .and(ORDINARY_EDIT_VERSION).is(task.getEditVersion()).and(ORDINARY_DEADLINE).gt(new Date())
+                .and(RELOAD_SOURCES).exists(false).and("transformed").ne(true)), TaskEntity.class);
+    }
+
     long ordinaryLeaseEnd(TaskDto task) {
         Query query = Query.query(where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(ORDINARY_EDIT_VERSION).is(task.getEditVersion()).and("transformed").ne(true));
@@ -173,21 +204,23 @@ public class FileSchemaRefreshStore {
     }
 
     private boolean beginOrdinaryTransform(TaskDto task, String transformId, Set<String> reloadSources, boolean pendingOnly) {
-        Criteria snapshot = where("_id").is(task.getId()).and("editVersion").is(task.getEditVersion())
+        Criteria snapshot = liveTask(task.getId()).and("editVersion").is(task.getEditVersion())
                 .and(TRANSFORM_ID).is(task.getTransformUuid());
         // Autosave and startup recovery compete for the same pending edit, including delayed retries.
         if (pendingOnly) {
             snapshot.and("transformed").ne(true);
         }
         Criteria version = new Criteria().andOperator(snapshot, inactiveOrdinary(task.getEditVersion(), new Date()));
+        long preparation = reloadSources == null ? 0 : FileSchemaRefreshService.discoveryBudget(reloadSources.size());
         Update begin = new Update().set(TRANSFORM_ID, transformId)
                 .set(ORDINARY_EDIT_VERSION, task.getEditVersion())
-                .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusMillis(ORDINARY_LEASE_MILLIS)));
+                .set(ORDINARY_DEADLINE, Date.from(Instant.now().plusMillis(preparation + ORDINARY_LEASE_MILLIS)));
         if (reloadSources == null) {
             begin.unset(RELOAD_SOURCES).set("transformed", false);
         } else {
             // Reload keeps the current edit and its published readiness until the atomic replacement.
-            begin.set(RELOAD_SOURCES, reloadSources);
+            recordResult(begin.set(RELOAD_SOURCES, reloadSources)
+                    .set(RELOAD_ID, transformId).set(RELOAD_EDIT, task.getEditVersion()), ReloadResult.RUNNING);
         }
         if (mongo.updateFirst(Query.query(new Criteria().andOperator(version, olderTransform(transformId),
                 inactiveFence(new Date()))), begin, TaskEntity.class).getMatchedCount() == 1) {
@@ -217,17 +250,34 @@ public class FileSchemaRefreshStore {
         }));
     }
 
+    // Start a full transform window after discovery and DAG preparation. Never revive an
+    // expired claim or overwrite the owner selected by a save, DDL or another refresh.
+    boolean renewReload(ObjectId taskId, String transformId) {
+        Date now = new Date();
+        Query claim = Query.query(new Criteria().andOperator(
+                liveTask(taskId).and(TRANSFORM_ID).is(transformId).and(RELOAD_SOURCES).exists(true)
+                        .and(ORDINARY_DEADLINE).gt(now),
+                sameOrdinaryEditVersion(), inactiveFence(now)));
+        return mongo.updateFirst(claim, new Update().set(ORDINARY_DEADLINE,
+                new Date(now.getTime() + ORDINARY_LEASE_MILLIS)), TaskEntity.class).getMatchedCount() == 1;
+    }
+
     void publishRuntimeDdl(ObjectId taskId, Runnable publication) {
         transaction.executeWithoutResult(status -> {
             // A running transform read its inputs before this DDL. Invalidate it only if the delta commits.
             Query query = Query.query(where("_id").is(taskId));
-            query.fields().include(FENCE);
+            query.fields().include(FENCE).include(RELOAD_SOURCES);
             var row = mongo.findAndModify(query, new Update().inc("fileModelPublishFence", 1)
                             .unset(FENCE).unset(DEADLINE).unset(ORDINARY_EDIT_VERSION)
                             .unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES),
                     org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
             if (row == null) {
                 throw new IllegalStateException("Task disappeared while publishing runtime DDL");
+            }
+            if (row.containsKey(RELOAD_SOURCES)) {
+                // The same transaction invalidated the reload. Its callback can no longer clear running.
+                mongo.updateFirst(Query.query(where("_id").is(taskId)),
+                        recordResult(new Update(), ReloadResult.SUPERSEDED), TaskEntity.class);
             }
             String refreshId = row.getString(FENCE);
             if (refreshId != null) {
@@ -242,7 +292,11 @@ public class FileSchemaRefreshStore {
 
     public boolean publishOrdinary(ObjectId taskId, String transformId, Runnable publication) {
         try {
-            return publishClaimedOrdinary(taskId, transformId, publication);
+            boolean published = publishClaimedOrdinary(taskId, transformId, publication);
+            if (!published) {
+                failOwnedReload(taskId, transformId, ReloadResult.SUPERSEDED);
+            }
+            return published;
         } catch (RuntimeException failure) {
             finishOrdinaryTransform(taskId, transformId);
             throw failure;
@@ -255,7 +309,7 @@ public class FileSchemaRefreshStore {
             // A slow autosave may finish after its lease, but only until a successor changes the transform ID.
             Date now = new Date();
             Query claim = Query.query(new Criteria().andOperator(
-                    where("_id").is(taskId).and(TRANSFORM_ID).is(transformId).and(ORDINARY_EDIT_VERSION).exists(true),
+                    liveTask(taskId).and(TRANSFORM_ID).is(transformId).and(ORDINARY_EDIT_VERSION).exists(true),
                     new Criteria().orOperator(where(RELOAD_SOURCES).exists(false), where(ORDINARY_DEADLINE).gt(now)),
                     inactiveFence(now), sameOrdinaryEditVersion()));
             claim.fields().include(RELOAD_SOURCES);
@@ -270,7 +324,21 @@ public class FileSchemaRefreshStore {
             if (sources != null) {
                 verifyReload(previous, models(taskId, transformId), sources);
             }
-            finishOrdinaryTransform(taskId, transformId);
+            Update finish = releaseOrdinary();
+            if (sources != null) {
+                recordResult(finish, ReloadResult.PUBLISHED);
+            }
+            // A callback may enter with a valid lease and spend the remaining time writing models.
+            // Roll back those writes if we can no longer commit the matching receipt.
+            Criteria owner = liveTask(taskId).and(TRANSFORM_ID).is(transformId);
+            if (sources != null) {
+                owner.and(ORDINARY_DEADLINE).gt(new Date());
+            }
+            if (mongo.updateFirst(Query.query(new Criteria().andOperator(owner, sameOrdinaryEditVersion())),
+                    finish, TaskEntity.class).getMatchedCount() != 1) {
+                status.setRollbackOnly();
+                return false;
+            }
             return true;
         }));
     }
@@ -291,13 +359,101 @@ public class FileSchemaRefreshStore {
         Set<String> names = current.stream().map(MetadataInstancesEntity::getQualifiedName).collect(Collectors.toSet());
         Set<String> nodes = current.stream().map(MetadataInstancesEntity::getNodeId).collect(Collectors.toSet());
         if (!nodes.containsAll(sources) || previous.stream().anyMatch(model -> !names.contains(model.getQualifiedName()))) {
-            throw new IllegalStateException("Incomplete file task model reload");
+            long missingSources = sources.stream().filter(id -> !nodes.contains(id)).count();
+            long missingModels = previous.stream().filter(model -> !names.contains(model.getQualifiedName())).count();
+            throw new IllegalStateException("Incomplete file task model reload (missing sources: " + missingSources
+                    + ", missing previous models: " + missingModels + ")");
         }
     }
 
+    private static Update releaseOrdinary() {
+        return new Update().unset(ORDINARY_EDIT_VERSION).unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES);
+    }
+
+    private static Update recordResult(Update update, ReloadResult result) {
+        return update.set(RELOAD_RESULT, result.name()).set(TaskDto.FIELD_TRANSFORM_STATUS, result.status().name());
+    }
+
+    private boolean failOwnedReload(ObjectId taskId, String transformId, ReloadResult result) {
+        Criteria own = liveTask(taskId).and(TRANSFORM_ID).is(transformId).and(RELOAD_SOURCES).exists(true);
+        Query query = Query.query(new Criteria().andOperator(own, sameOrdinaryEditVersion()));
+        if (result != ReloadResult.TIMED_OUT) {
+            // If a late engine failure gets here before the polling request, it must not
+            // turn a real deadline expiry into a conflict or a transform error.
+            Query expired = Query.query(new Criteria().andOperator(own, sameOrdinaryEditVersion(),
+                    where(ORDINARY_DEADLINE).lte(new Date())));
+            if (mongo.updateFirst(expired, recordResult(releaseOrdinary(), ReloadResult.TIMED_OUT),
+                    TaskEntity.class).getMatchedCount() == 1) {
+                return true;
+            }
+        }
+        return mongo.updateFirst(query, recordResult(releaseOrdinary(), result), TaskEntity.class)
+                .getMatchedCount() == 1;
+    }
+
+    ReloadResult reloadResult(TaskDto task, String transformId, boolean timedOut) {
+        Query query = Query.query(liveTask(task.getId()).and(TRANSFORM_ID).is(transformId)
+                .and("editVersion").is(task.getEditVersion()).and(RELOAD_ID).is(transformId)
+                .and(RELOAD_EDIT).is(task.getEditVersion()));
+        query.fields().include(RELOAD_RESULT).include(ORDINARY_DEADLINE);
+        var row = mongo.findOne(query, org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
+        if (row == null) {
+            return ReloadResult.SUPERSEDED;
+        }
+        ReloadResult result = outcome(row, new Date());
+        if (result == ReloadResult.TIMED_OUT || (timedOut && result == ReloadResult.RUNNING)) {
+            // The publisher may already hold the transaction lock. If it committed first,
+            // read that outcome instead of returning a spurious timeout.
+            if (!failOwnedReload(task.getId(), transformId, ReloadResult.TIMED_OUT)) {
+                row = mongo.findOne(query, org.bson.Document.class, mongo.getCollectionName(TaskEntity.class));
+                return row == null ? ReloadResult.SUPERSEDED : outcome(row, new Date());
+            }
+            return ReloadResult.TIMED_OUT;
+        }
+        return result;
+    }
+
+    private static ReloadResult outcome(org.bson.Document row, Date now) {
+        if (!(row.get(RELOAD_RESULT) instanceof String value)) {
+            return ReloadResult.FAILED;
+        }
+        ReloadResult result;
+        try {
+            result = ReloadResult.valueOf(value);
+        } catch (IllegalArgumentException unknown) {
+            return ReloadResult.FAILED;
+        }
+        if (result == ReloadResult.RUNNING) {
+            Date deadline = row.getDate(ORDINARY_DEADLINE);
+            if (deadline == null || !deadline.after(now)) {
+                return ReloadResult.TIMED_OUT;
+            }
+        }
+        return result;
+    }
+
+    Map<ObjectId, ReloadResult> currentReloads(List<ObjectId> taskIds) {
+        Query query = Query.query(where("_id").in(taskIds).and(RELOAD_RESULT).exists(true));
+        query.fields().include(TRANSFORM_ID).include("editVersion").include(RELOAD_ID)
+                .include(RELOAD_EDIT).include(RELOAD_RESULT).include(ORDINARY_DEADLINE);
+        Map<ObjectId, ReloadResult> results = new HashMap<>();
+        Date now = new Date();
+        for (var row : mongo.find(query, org.bson.Document.class, mongo.getCollectionName(TaskEntity.class))) {
+            if (row.get(RELOAD_ID) == null || !Objects.equals(row.get(RELOAD_ID), row.get(TRANSFORM_ID))
+                    || !Objects.equals(row.get(RELOAD_EDIT), row.get("editVersion"))) {
+                continue;
+            }
+            results.put(row.getObjectId("_id"), outcome(row, now));
+        }
+        return results;
+    }
+
     void finishOrdinaryTransform(ObjectId taskId, String transformId) {
-        mongo.updateFirst(Query.query(where("_id").is(taskId).and(TRANSFORM_ID).is(transformId)),
-                new Update().unset(ORDINARY_EDIT_VERSION).unset(ORDINARY_DEADLINE).unset(RELOAD_SOURCES), TaskEntity.class);
+        if (!failOwnedReload(taskId, transformId, ReloadResult.FAILED)) {
+            mongo.updateFirst(Query.query(where("_id").is(taskId).and(TRANSFORM_ID).is(transformId)
+                    .and(ORDINARY_EDIT_VERSION).exists(true).and(RELOAD_SOURCES).exists(false)),
+                    releaseOrdinary(), TaskEntity.class);
+        }
     }
 
     public boolean publish(Operation operation, Supplier<MetadataInstancesDto> publication) {

@@ -27,7 +27,9 @@ import org.springframework.http.HttpStatus;
 
 import java.util.Collections;
 import java.util.ArrayDeque;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiConsumer;
@@ -227,6 +229,290 @@ class FileSchemaRefreshServiceTest {
 
         verify(store).stopDiscovery(operation, "SUPERSEDED", "TASK_VERSION_CHANGED");
         verifyNoInteractions(transforms);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"csv", "excel"})
+    void reloadUsesNodeConfigAndRejectsRepliesForAnotherSource(String type) {
+        ProductComponent product = mock(ProductComponent.class);
+        EngineMessageExecutionService execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, product, null, null, Runnable::run);
+        TableNode node = new TableNode();
+        node.setId("source");
+        node.setDatabaseType(type);
+        node.setTableName("file");
+        node.setConnectionId(new ObjectId().toHexString());
+        node.setNodeConfig(Map.of("header", "name,id,extra"));
+        task.setAgentId("engine-a");
+        var model = new MetadataInstancesDto();
+        Field field = new Field();
+        field.setFieldName("extra");
+        model.setFields(List.of(field));
+        var replies = new ArrayDeque<>(List.of("source", "other"));
+        doAnswer(call -> {
+            ServiceCaller request = call.getArgument(0);
+            Object[] args = request.getArgs();
+            assertThat(((Map<?, ?>) args[5]).get("header")).isEqualTo("name,id,extra");
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            callback.accept(JsonUtil.toJsonUseJackson(new Discovery((String) args[0],
+                    task.getId().toHexString(), replies.remove(), model)), null);
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            var sources = Map.of(node.getId(), node);
+            var input = routed.discoverReload(task, sources, user, 30_000).get("source");
+            assertThat(input.getFields().get(0).getFieldName()).isEqualTo("extra");
+            assertThat(input.getNodeId()).isEqualTo(node.getId());
+            assertThat(input.getTaskId()).isEqualTo(task.getId().toHexString());
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 30_000))
+                    .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_FAILED");
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 0))
+                    .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_TIMEOUT");
+        }
+        verifyNoInteractions(store, transforms);
+    }
+
+    private static TableNode configuredFile(String id) {
+        TableNode node = new TableNode();
+        node.setId(id);
+        node.setTableName("orders");
+        node.setConnectionId(new ObjectId().toHexString());
+        node.setDatabaseType("csv");
+        return node;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"table", "connection"})
+    void draftNodeRejectsWholeBatchBeforeAnyDispatch(String missing) {
+        var sources = new LinkedHashMap<String, TableNode>();
+        sources.put("valid", configuredFile("valid"));
+        TableNode draft = configuredFile("draft");
+        if ("table".equals(missing)) {
+            draft.setTableName("  ");
+        } else {
+            draft.setConnectionId(null);
+        }
+        sources.put("draft", draft);
+        var engine = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(engine);
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 500))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        assertThat(error.getReason()).isEqualTo("FILE_MODEL_NOT_CONFIGURED");
+                    });
+            verifyNoInteractions(engine);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"immediate", "wrong-node", "engine-error", "timeout"})
+    void reloadStopsSubmittingAndDoesNotWaitBehindAHungNode(String scenario) {
+        var sources = new LinkedHashMap<String, TableNode>();
+        for (int i = 0; i < 10; i++) {
+            sources.put("n" + i, configuredFile("n" + i));
+        }
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        doAnswer(call -> {
+            ServiceCaller request = call.getArgument(0);
+            Object[] args = request.getArgs();
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            if ("immediate".equals(scenario) || ("engine-error".equals(scenario) && "n1".equals(args[2]))) {
+                callback.accept(null, new IllegalStateException("engine failed"));
+            } else if ("wrong-node".equals(scenario) && "n1".equals(args[2])) {
+                callback.accept(JsonUtil.toJsonUseJackson(new Discovery((String) args[0],
+                        task.getId().toHexString(), "wrong-id", new MetadataInstancesDto())), null);
+            }
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            boolean timeout = "timeout".equals(scenario);
+            long timeoutMillis = timeout ? 300 : 1000;
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, timeoutMillis))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error ->
+                            assertThat(error.getStatusCode()).isEqualTo(timeout ? HttpStatus.GATEWAY_TIMEOUT : HttpStatus.BAD_GATEWAY));
+            verify(execution, times("immediate".equals(scenario) ? 1 : 2)).call(any(), any());
+        }
+    }
+
+    @Test
+    void cancellationPreventsFurtherDispatchWithoutClearingInterrupt() {
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        var source = Map.of("a", configuredFile("a"));
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> routed.discoverReload(task, source, user, 30_000))
+                    .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_INTERRUPTED");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
+    void requestBudgetReservesPreparationAndPublicationAcrossWaves() {
+        long single = FileSchemaRefreshService.reloadRequestTimeout(1);
+        assertThat(single).isGreaterThanOrEqualTo(90_000L + 2 * FileSchemaRefreshStore.ORDINARY_LEASE_MILLIS);
+        assertThat(FileSchemaRefreshService.reloadRequestTimeout(2)).isEqualTo(single);
+        assertThat(FileSchemaRefreshService.reloadRequestTimeout(3)).isEqualTo(single + 30_000);
+        assertThat(FileSchemaRefreshService.reloadRequestTimeout(Integer.MAX_VALUE)).isGreaterThan(single);
+    }
+
+    @Test
+    void failureSummaryLimitsFramesAndOmitsMessages() {
+        var error = new IllegalStateException("private file", new IllegalArgumentException("private parameters"));
+        StackTraceElement[] frames = new StackTraceElement[100];
+        java.util.Arrays.setAll(frames, i -> new StackTraceElement("Reader", "frame" + i, "private", i));
+        error.setStackTrace(frames);
+        assertThat(FileSchemaRefreshService.failureSummary(error))
+                .contains("IllegalStateException", "Reader.frame2", "IllegalArgumentException")
+                .doesNotContain("private", "Reader.frame3");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"waves", "queued", "late", "hung"})
+    void reloadTimesEachDispatchAndJudgesArrivalBeforeParsing(String scenario) {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var engine = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run) {
+            @Override
+            long reloadClockMillis() {
+                return clock.get();
+            }
+        };
+        var sources = new LinkedHashMap<String, TableNode>();
+        sources.put("a", configuredFile("a"));
+        sources.put("b", configuredFile("b"));
+        if ("waves".equals(scenario) || "hung".equals(scenario)) {
+            sources.put("c", configuredFile("c"));
+        }
+        var first = new ArrayDeque<Runnable>();
+        doAnswer(call -> {
+            Object[] args = call.<ServiceCaller>getArgument(0).getArgs();
+            var model = new MetadataInstancesDto();
+            model.setFields(List.of(new Field()));
+            var payload = JsonUtil.toJsonUseJackson(new Discovery((String) args[0], task.getId().toHexString(),
+                    (String) args[2], model));
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            if ("a".equals(args[2])) {
+                first.add(() -> callback.accept(payload, null));
+            } else {
+                clock.addAndGet(20_000);
+                if ("b".equals(args[2]) && !"hung".equals(scenario)) {
+                    first.remove().run();
+                }
+                if ("late".equals(scenario)) {
+                    clock.set(30_001);
+                }
+                callback.accept(payload, null);
+                if ("queued".equals(scenario)) {
+                    clock.set(30_001);
+                }
+            }
+            return null;
+        }).when(engine).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(engine);
+            if ("late".equals(scenario) || "hung".equals(scenario)) {
+                assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 30_000))
+                        .isInstanceOf(RefreshRequestException.class).hasMessageContaining("FILE_SCHEMA_LOAD_TIMEOUT");
+            } else {
+                assertThat(routed.discoverReload(task, sources, user, 30_000)).containsOnlyKeys(sources.keySet());
+                assertThat(clock.get()).isGreaterThan(30_000);
+            }
+        }
+    }
+
+    @Test
+    void reloadCollectsOutOfOrderResponsesAndIgnoresDuplicateCallbacks() {
+        var sources = new LinkedHashMap<String, TableNode>();
+        for (String id : List.of("first", "second", "third")) {
+            sources.put(id, configuredFile(id));
+        }
+        var engine = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        var delayed = new ArrayDeque<Runnable>();
+        doAnswer(call -> {
+            Object[] args = call.<ServiceCaller>getArgument(0).getArgs();
+            var model = new MetadataInstancesDto();
+            model.setFields(List.of(new Field()));
+            var reply = JsonUtil.toJsonUseJackson(new Discovery((String) args[0], task.getId().toHexString(), (String) args[2], model));
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            if ("first".equals(args[2])) {
+                delayed.add(() -> callback.accept(reply, null));
+            } else {
+                callback.accept(reply, null);
+                callback.accept(null, new IllegalStateException("duplicate"));
+                if ("third".equals(args[2])) {
+                    delayed.remove().run();
+                }
+            }
+            return null;
+        }).when(engine).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(engine);
+            assertThat(routed.discoverReload(task, sources, user, 2000))
+                    .containsOnlyKeys("first", "second", "third");
+            verify(engine, times(3)).call(any(), any());
+        }
+    }
+
+    @Test
+    void missingFileNodeIdRejectsEntireBatchBeforeDispatch() {
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        TableNode valid = configuredFile("source");
+        var sources = new LinkedHashMap<String, TableNode>();
+        sources.put("source", valid);
+        TableNode missing = new TableNode();
+        missing.setId(null);
+        sources.put(null, missing);
+        doAnswer(call -> { throw new AssertionError("Unexpected dispatch"); }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class)) {
+            instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            assertThatThrownBy(() -> routed.discoverReload(task, sources, user, 30_000))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+                        assertThat(error.getReason()).isEqualTo("FILE_SOURCE_NODE_REQUIRED");
+                    });
+            verifyNoInteractions(execution);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing-engine", "dispatch", "parse"})
+    void reloadMapsEngineFailuresToBadGateway(String failure) {
+        var execution = mock(EngineMessageExecutionService.class);
+        var routed = new FileSchemaRefreshService(store, transforms, tasks, mock(ProductComponent.class), null, null, Runnable::run);
+        TableNode source = configuredFile("source");
+        task.setAgentId("engine-a");
+        doAnswer(call -> {
+            if ("dispatch".equals(failure)) {
+                throw new IllegalStateException("unavailable");
+            }
+            BiConsumer<Object, Throwable> callback = call.getArgument(1);
+            callback.accept("invalid", null);
+            return null;
+        }).when(execution).call(any(), any());
+        try (var instances = mockStatic(InstanceFactory.class); var json = mockStatic(JsonUtil.class)) {
+            if (!"missing-engine".equals(failure)) {
+                instances.when(() -> InstanceFactory.instance(EngineMessageExecutionService.class, true)).thenReturn(execution);
+            }
+            json.when(() -> JsonUtil.parseJsonUseJacksonOrThrow("invalid", Discovery.class))
+                    .thenThrow(new IllegalArgumentException("invalid model"));
+            assertThatThrownBy(() -> routed.discoverReload(task, Map.of("source", source), user, 30_000))
+                    .isInstanceOfSatisfying(RefreshRequestException.class, error -> {
+                        assertThat(error.getStatusCode()).isEqualTo(HttpStatus.BAD_GATEWAY);
+                        assertThat(error.getReason()).isEqualTo("FILE_SCHEMA_LOAD_FAILED");
+                    });
+            if ("parse".equals(failure)) {
+                json.verify(() -> JsonUtil.parseJsonUseJacksonOrThrow("invalid", Discovery.class));
+            }
+        }
     }
 
     @Test

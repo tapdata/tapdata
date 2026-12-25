@@ -1,5 +1,8 @@
 package com.tapdata.tm.config;
 
+import com.tapdata.tm.task.service.FileSchemaRefreshService.RefreshRequestException;
+import org.springframework.http.HttpStatus;
+
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -62,6 +65,20 @@ public class ScheduleConfig {
 		executor.setMaxPoolSize(4);
 		executor.setQueueCapacity(64);
 		executor.setThreadNamePrefix("FileSchemaRefresh-");
+		return executor;
+	}
+
+	// A whole reload can wait for an autosave. Never block the pool completing that save.
+	@Bean(value = "FileSchemaReloadExecutor", defaultCandidate = false)
+	public ThreadPoolTaskExecutor fileSchemaReloadExecutor() {
+		ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+		executor.setCorePoolSize(2);
+		executor.setMaxPoolSize(8);
+		executor.setQueueCapacity(0);
+		executor.setRejectedExecutionHandler((task, pool) -> {
+			throw new RefreshRequestException(HttpStatus.SERVICE_UNAVAILABLE, "FILE_SCHEMA_RELOAD_BUSY");
+		});
+		executor.setThreadNamePrefix("FileSchemaReload-");
 		return executor;
 	}
 
