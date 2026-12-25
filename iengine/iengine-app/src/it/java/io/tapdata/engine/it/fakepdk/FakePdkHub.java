@@ -180,6 +180,7 @@ public final class FakePdkHub {
         private final AtomicLong streamOffset = new AtomicLong(0L);
         private final AtomicInteger streamReadInvocations = new AtomicInteger(0);
         private final AtomicInteger streamReadOneByOneInvocations = new AtomicInteger(0);
+        private final AtomicInteger streamReadConsumerBatches = new AtomicInteger(0);
         private final List<String> lastStreamReadTables = new CopyOnWriteArrayList<>();
         private final List<Map<String, Object>> processControlEvents = new CopyOnWriteArrayList<>();
         private final List<TestItem> testItems = new CopyOnWriteArrayList<>();
@@ -222,6 +223,7 @@ public final class FakePdkHub {
             rawState.put("streamOffset", streamOffset);
             rawState.put("streamReadInvocations", streamReadInvocations);
             rawState.put("streamReadOneByOneInvocations", streamReadOneByOneInvocations);
+            rawState.put("streamReadConsumerBatches", streamReadConsumerBatches);
             rawState.put("lastStreamReadTables", lastStreamReadTables);
             rawState.put("processControlEvents", processControlEvents);
             rawState.put("testItems", testItems);
@@ -463,6 +465,11 @@ public final class FakePdkHub {
 
         public int streamReadOneByOneInvocations() {
             return streamReadOneByOneInvocations.get();
+        }
+
+        /** 返回 {@code streamRead} 向 {@code StreamReadConsumer#accept} 投递事件批次的总次数。 */
+        public int streamReadConsumerBatches() {
+            return streamReadConsumerBatches.get();
         }
 
         public List<String> lastStreamReadTables() {

@@ -486,10 +486,18 @@ class FanoutAndSnapshotOrderPostgresIT {
                         "无重置重启失败时 MonitoringLogs 应记录 21009/21001/initSnapshotOrder 异常，status=" + firstRestartStatus);
             }
 
-            // 若首次无重置重启成功进入 running（修复 DEF-64 后），继续验证二次无重置重启仍成功且顺序不被二次 reverse 反转
+            // 若首次无重置重启成功进入 running（修复 DEF-64 后），立即校验首次重启首层仍为子表，
+            // 再继续验证二次无重置重启仍成功且首层仍为子表（奇偶双锁，堵死两次 Collections.reverse 负负得正漏洞）
+            boolean firstRestartKeepsSubTableFirst = false;
             String secondRestartStatus = firstRestartStatus;
             boolean secondRestartKeepsSubTableFirst = false;
             if (TaskDto.STATUS_RUNNING.equals(firstRestartStatus)) {
+                SnapshotOrderController firstRestartCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
+                if (firstRestartCtrl != null && !firstRestartCtrl.getSnapshotOrderList().isEmpty()) {
+                    firstRestartKeepsSubTableFirst = firstRestartCtrl.getSnapshotOrderList().get(0).getNodeControllers()
+                            .stream()
+                            .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
+                }
                 secondRestartStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
                 if (TaskDto.STATUS_RUNNING.equals(secondRestartStatus)) {
                     SnapshotOrderController secondCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
@@ -501,8 +509,9 @@ class FanoutAndSnapshotOrderPostgresIT {
                 }
             }
 
+            boolean observedFirstSubOrder = firstRestartKeepsSubTableFirst;
             String observedSecondStatus = secondRestartStatus;
-            boolean observedSubFirstOrder = secondRestartKeepsSubTableFirst;
+            boolean observedSecondSubOrder = secondRestartKeepsSubTableFirst;
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#127/ENG-DEF-64",
                     "SnapshotOrderController#create:61-63 丢弃 mergeTableNode 致 SUB_TABLE_FIRST_MERGE_MODE 首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，无重置重启报 21009/21001 且恢复后存在二次反转风险",
@@ -510,10 +519,12 @@ class FanoutAndSnapshotOrderPostgresIT {
                     () -> assertAll(
                             () -> assertEquals(TaskDto.STATUS_RUNNING, firstRestartStatus,
                                     "ENG-DEF-64 SUB_TABLE_FIRST: 首次无重置重启必须成功进入 running，实际=" + firstRestartStatus),
+                            () -> assertTrue(observedFirstSubOrder,
+                                    "ENG-DEF-64 SUB_TABLE_FIRST: 首次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生奇数次顺序反转"),
                             () -> assertEquals(TaskDto.STATUS_RUNNING, observedSecondStatus,
                                     "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启必须仍成功进入 running，实际=" + observedSecondStatus),
-                            () -> assertTrue(observedSubFirstOrder,
-                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生顺序反转")
+                            () -> assertTrue(observedSecondSubOrder,
+                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生偶数次顺序反转")
                     ));
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);

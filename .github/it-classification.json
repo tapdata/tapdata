@@ -98,6 +98,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CustomSqlFilter*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
@@ -120,6 +121,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CustomSqlFilter*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskDtoBuilder.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
       "editions": [
@@ -168,6 +170,7 @@
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/TaskDto.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/StreamReadModes*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
       ],
@@ -456,7 +459,7 @@
         "oss",
         "enterprise"
       ],
-      "requires_mongo": false,
+      "requires_mongo": true,
       "requires_dbforge": true
     },
     {

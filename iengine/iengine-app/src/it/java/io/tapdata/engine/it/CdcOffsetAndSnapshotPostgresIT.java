@@ -35,6 +35,7 @@ import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.entity.params.PDKMethodInvoker;
 import io.tapdata.testsupport.DbForgeLeasePool;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
@@ -307,19 +308,23 @@ class CdcOffsetAndSnapshotPostgresIT {
             assertNotNull(slotName, "停机前 MonitoringLogs 应记录本任务创建的 PG 复制槽名");
             harness.stopCleanly(taskId);
 
-            harness.runtime().resubmitExistingTask(taskId);
-            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            try (LogCapture restartLogs = LogCapture.startByNames("job-file-log-" + taskId, "")) {
+                harness.runtime().resubmitExistingTask(taskId);
+                harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
-            // 1. 强断言引擎 INFO 日志证实读取并无损解压了压缩断点（Use existing stream offset 含真实 sourceOffset/lsn）、
-            // 复用原逻辑复制槽，且等待源 PG 系统视图 pg_replication_slots 中该复制槽 active=true（流式订阅真正就绪）后再写增量行
-            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(250),
-                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
-                        String s = String.valueOf(log);
-                        return s.contains("Use existing stream offset") && s.contains("sourceOffset") && s.contains("lsn");
-                    })
-                            && countMonitoringLogs(taskId, "Using an existing logical replication slot") > slotReuseLogsBeforeRestart
-                            && isPgReplicationSlotActive(pair.sourceJdbc(), slotName),
-                    "无重置重启必须无损解压 _v2_tap_zip_ 并还原包含 sourceOffset/lsn 的 PostgresOffset、复用原复制槽 " + slotName + " 且进入 active=true 消费态");
+                // 1. 强断言引擎 INFO 日志证实读取并无损解压了压缩断点（Use existing stream offset 含真实 sourceOffset/lsn）、
+                // 复用原逻辑复制槽、PG 系统视图 active=true，且精确等到 Debezium 输出 Connector PostgreSQL incremental start succeed 后再写增量行
+                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(250),
+                        () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                            String s = String.valueOf(log);
+                            return s.contains("Use existing stream offset") && s.contains("sourceOffset") && s.contains("lsn");
+                        })
+                                && countMonitoringLogs(taskId, "Using an existing logical replication slot") > slotReuseLogsBeforeRestart
+                                && isPgReplicationSlotActive(pair.sourceJdbc(), slotName)
+                                && restartLogs.contains("Connector PostgreSQL incremental start succeed"),
+                        "无重置重启必须无损解压 _v2_tap_zip_ 并还原包含 sourceOffset/lsn 的 PostgresOffset、复用原复制槽 "
+                                + slotName + " 且完成 Connector PostgreSQL incremental start succeed");
+            }
 
             // 2. 写入重启后增量行并验证续跑精确落库且不重拉历史
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 3, "after_uncompress_restart");
@@ -516,6 +521,9 @@ class CdcOffsetAndSnapshotPostgresIT {
                 pgPair.sourceSpec().id, table,
                 pgPair.targetSpec().id, table,
                 ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+        // 显式设置 increaseReadSize=20 (>= 6)，确保单批 6 条事件由连接器一次性经 1 次 consumer.accept 交付给限速切片器
+        TableNode e2eSourceNode = (TableNode) TaskDtoBuilder.findNode(e2eTask, TaskDtoBuilder.SOURCE_NODE_ID);
+        e2eSourceNode.setIncreaseReadSize(20);
         TaskThrottlePolicyDto e2ePolicy = TaskThrottlePolicyDto.builder()
                 .tenantId("it-tenant")
                 .taskKind(TaskDto.SYNC_TYPE_SYNC)
@@ -545,16 +553,21 @@ class CdcOffsetAndSnapshotPostgresIT {
             assertTrue(activeRt.getController().isPhaseEnabled(ThrottlePhase.CDC),
                     "CDC 阶段主动限速策略必须生效");
 
+            int consumerBatchesBefore = pgPair.source().streamReadConsumerBatches();
             long batchSeqBefore = activeRt.currentBatchSeq();
             List<Map<String, Object>> singleBatch = new ArrayList<>(6);
             for (int i = 1; i <= 6; i++) {
                 singleBatch.add(row(i, "sliced_" + i));
             }
-            // 单批次投递 6 条事件，在 eventsPerSec=20 (normalBurst=2) 策略下被真实切分为 >= 3 个独立切片
+            // 单批次投递 6 条事件，在 increaseReadSize=20 下经 1 次回调交付并在 eventsPerSec=20 (normalBurst=2) 策略下切分为 >= 3 个独立切片
             pgPair.source().emitInsertBatch(table, singleBatch);
 
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), table, 6L, Duration.ofSeconds(60));
+            int consumerBatchesDelta = pgPair.source().streamReadConsumerBatches() - consumerBatchesBefore;
             long slicesDispatched = activeRt.currentBatchSeq() - batchSeqBefore;
+            System.out.println("[eng03_2_15] consumerBatchesDelta=" + consumerBatchesDelta + ", slicesDispatched=" + slicesDispatched);
+            assertEquals(1, consumerBatchesDelta,
+                    "单批 6 条事件在 increaseReadSize=20 下应经恰好 1 次 streamRead consumer.accept 回调交付，实际=" + consumerBatchesDelta);
             assertTrue(slicesDispatched >= 3L,
                     "单批 6 条在 eventsPerSec=20 策略下应真实切分为 >= 3 个限速切片，实际 slicesDispatched=" + slicesDispatched);
             assertEquals("sliced_6", pgPair.targetJdbc().queryRowByPk(table, "id", 6).get("name"));

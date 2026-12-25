@@ -825,6 +825,10 @@ public class FakePdkConnector implements TapConnector {
                     batch.add(streamLog.get(i));
                 }
                 cursor = end;
+                Object batchesObj = state.get("streamReadConsumerBatches");
+                if (batchesObj instanceof AtomicInteger ai) {
+                    ai.incrementAndGet();
+                }
                 consumer.accept(batch, buildStreamOffset(state, cursor));
             }
         } catch (InterruptedException e) {
