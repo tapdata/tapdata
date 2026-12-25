@@ -161,10 +161,14 @@ jobs:
           mvn "${MVN_NET_FLAGS[@]}" install -T1C -P idaas \
             -pl manager/tm,iengine/iengine-app -am \
             -DskipTests -DskipITs=true -Dtm.skipITs=true -Dmaven.javadoc.skip=true
-          # 2. 暖齐 manager/tm 与 iengine/iengine-app 在 -Pit verify 阶段所需的全部插件与测试依赖（执行 0 个测试）
-          mvn "${MVN_NET_FLAGS[@]}" -Pit -P idaas -pl manager/tm,iengine/iengine-app verify \
-            -Dtest=NONE -Dit.test=WarmupNonExistentIT \
-            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false \
+          # 2. 用秒级零外库 HygieneGuard 真实走一遍 -Pit verify，100% 暖齐 Failsafe/JUnit5/JaCoCo 插件且兼容 failIfNoTests=true
+          mvn "${MVN_NET_FLAGS[@]}" -Pit -P idaas -pl manager/tm verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test=com.tapdata.tm.it.guard.ItHygieneGuardIT \
+            -Dmaven.javadoc.skip=true
+          mvn "${MVN_NET_FLAGS[@]}" -Pit -pl iengine/iengine-app verify \
+            -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false \
+            -Dit.test=io.tapdata.engine.it.guard.EngineItHygieneGuardIT \
             -Dmaven.javadoc.skip=true
 
       - name: Download benchmark connectors (PG + Mongo) from public Nexus
