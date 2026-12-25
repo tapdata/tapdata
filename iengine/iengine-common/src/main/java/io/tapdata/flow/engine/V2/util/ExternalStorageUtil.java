@@ -60,6 +60,7 @@ public class ExternalStorageUtil {
 		addConfig(externalStorageDto, ConstructType.IMAP, name);
 		try {
 			PersistenceStorage.getInstance().initMapStoreConfig(referenceId, config, name);
+			SharedCacheMapStore.install(config, name, externalStorageDto);
 			logger.info("Init IMap store config succeed, name: " + name);
 		} catch (Exception e) {
 			throw new RuntimeException(LOG_PREFIX + "Init hazelcast IMap persistence failed. " + e.getMessage(), e);
