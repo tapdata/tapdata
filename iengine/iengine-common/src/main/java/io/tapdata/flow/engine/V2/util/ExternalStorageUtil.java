@@ -229,6 +229,7 @@ public class ExternalStorageUtil {
 		switch (syncType) {
 			case TaskDto.SYNC_TYPE_SYNC:
 			case TaskDto.SYNC_TYPE_MIGRATE:
+			case TaskDto.SYNC_TYPE_MEM_CACHE:
 				for (Node node : nodes) {
 					if (StringUtils.isNotBlank(node.getExternalStorageId())) {
 						ids.add(node.getExternalStorageId());
@@ -296,6 +297,7 @@ public class ExternalStorageUtil {
 			externalStorageDto = getExternalStorageDto(externalStorageDtoMap, node);
 		}
 		if (null == externalStorageDto) {
+			requireImplicitCacheStorage(node);
 			externalStorageDto = getDefaultExternalStorage(externalStorageDtoMap, node);
 		}
 		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
@@ -361,10 +363,18 @@ public class ExternalStorageUtil {
 			externalStorageDto = getExternalStorageDto(node, clientMongoOperator);
 		}
 		if (null == externalStorageDto) {
+			requireImplicitCacheStorage(node);
 			externalStorageDto = getDefaultExternalStorage(node, clientMongoOperator);
 		}
 		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
 		return externalStorageDto;
+	}
+
+	private static void requireImplicitCacheStorage(Node node) {
+		String id = node.getExternalStorageId();
+		if (node instanceof CacheNode && StringUtils.isNotBlank(id) && !"default".equals(id)) {
+			throw new IllegalStateException("Bound cache storage is unavailable");
+		}
 	}
 
 	private static ExternalStorageDto getShareCacheExternalStorageDto(@NotNull Node node, @NotNull ClientMongoOperator clientMongoOperator) {

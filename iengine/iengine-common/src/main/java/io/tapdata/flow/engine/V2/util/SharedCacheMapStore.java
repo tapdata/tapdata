@@ -23,9 +23,13 @@ final class SharedCacheMapStore implements MapStore<String, Object>, MapLoaderLi
     }
 
     static void install(Config config, String name, ExternalStorageDto storage) {
-        if (storage == null || !"mongodb".equals(storage.getType()) || !name.startsWith(CacheUtil.CACHE_NAME_PREFIX)
-                || storage.getAttrs() == null || !CacheCollection.owns(storage.getAttrs().get(CacheCollection.OWNER),
-                storage.getId(), storage.getTable(), storage.getAttrs())) {
+        if (storage == null || !"mongodb".equals(storage.getType()) || !name.startsWith(CacheUtil.CACHE_NAME_PREFIX)) {
+            return;
+        }
+        // A blank template table uses the existing per-map collection. Keep its name across upgrades.
+        boolean perMap = storage.getTable() == null || storage.getTable().isBlank();
+        if (!perMap && (storage.getAttrs() == null || !CacheCollection.owns(storage.getAttrs().get(CacheCollection.OWNER),
+                storage.getId(), storage.getTable(), storage.getAttrs()))) {
             return;
         }
         MapStoreConfig store = config.getMapConfig(name).getMapStoreConfig();

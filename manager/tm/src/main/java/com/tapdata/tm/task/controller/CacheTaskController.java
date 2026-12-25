@@ -7,6 +7,7 @@ import com.tapdata.tm.audit.AuditAction;
 import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.*;
 import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.task.constant.TaskOpStatusEnum;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.config.security.UserDetail;
@@ -241,9 +242,9 @@ public class CacheTaskController extends BaseController {
     }
 
 
-    @Operation(summary = "启动同步任务")
     /** Rebind a stopped cache without rebuilding the DAG from a partial UI payload.
      * Start is a separate, permission-checked operation. Never reset the old collection. */
+    @Operation(summary = "为共享缓存分配独立外存集合")
     @PostMapping("isolate/{id}")
     @Audited(value = AuditAction.LIVE_CACHE_UPDATE, objectId = "#id")
     public ResponseMessage<String> isolate(@PathVariable("id") String id,
@@ -252,7 +253,7 @@ public class CacheTaskController extends BaseController {
         return success(dataPermissionCheckOfId(user, id, DataPermissionActionEnums.Edit, () -> {
             TaskDto task = taskService.findById(MongoUtils.toObjectId(id));
             if (task == null || !TaskDto.SYNC_TYPE_MEM_CACHE.equals(task.getSyncType())
-                    || !(TaskDto.STATUS_STOP.equals(task.getStatus()) || TaskDto.STATUS_WAIT_START.equals(task.getStatus()))
+                    || !TaskOpStatusEnum.to_start_status.v().contains(task.getStatus())
                     || task.getDag().getCacheNode().size() != 1) {
                 throw new BizException("Task.StartStatusInvalid");
             }
@@ -267,6 +268,7 @@ public class CacheTaskController extends BaseController {
         }));
     }
 
+    @Operation(summary = "启动同步任务")
     @PutMapping("start/{id}")
     @Audited(value = AuditAction.TASK_START, objectId = "#id")
     public ResponseMessage<Void> start(@PathVariable("id") String id) {

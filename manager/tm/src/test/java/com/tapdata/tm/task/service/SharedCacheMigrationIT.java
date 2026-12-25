@@ -28,7 +28,7 @@ class SharedCacheMigrationIT {
         template.setTable("shared");
         template.setType("mongodb");
         template.setDefaultStorage(true);
-        when(repo.findById(eq(template.getId()), any(Field.class), same(user))).thenReturn(Optional.of(template));
+        when(repo.findById(eq(template.getId()), any(Field.class))).thenReturn(Optional.of(template));
 
         CacheNode a = node("A", template);
         CacheNode b = node("B", template);
@@ -44,19 +44,29 @@ class SharedCacheMigrationIT {
         assertFalse(first.isDefaultStorage());
         assertEquals("td_cache_" + a.getExternalStorageId(), first.getTable());
         assertEquals("td_cache_" + b.getExternalStorageId(), second.getTable());
-        when(repo.findById(eq(first.getId()), any(Field.class), same(user))).thenReturn(Optional.of(first));
+        when(repo.findById(eq(first.getId()), any(Field.class))).thenReturn(Optional.of(first));
         CacheNode edited = node("A", template);
         assertFalse(binding.bind(edited, a, user));
         assertEquals(a.getExternalStorageId(), edited.getExternalStorageId());
         assertFalse(binding.bind(edited, a, user));
         assertTrue(binding.bind(node("C", first), null, user));
 
-        when(repo.findOne(any(org.springframework.data.mongodb.core.query.Query.class), same(user)))
+        when(repo.findOne(any(org.springframework.data.mongodb.core.query.Query.class)))
                 .thenReturn(Optional.of(template));
         CacheNode implicit = node("D", template);
         implicit.setExternalStorageId(null);
         assertTrue(binding.bind(implicit, null, user));
         assertNotEquals(template.getId().toHexString(), implicit.getExternalStorageId());
+
+        implicit.setExternalStorageId("default");
+        assertTrue(binding.bind(implicit, null, user));
+        implicit.setExternalStorageId("invalid");
+        assertThrows(com.tapdata.tm.base.exception.BizException.class, () -> binding.bind(implicit, null, user));
+        template.setCustomId("tenant-a");
+        when(user.getCustomerId()).thenReturn("tenant-b");
+        assertThrows(com.tapdata.tm.base.exception.BizException.class, () -> binding.bind(node("E", template), null, user));
+        when(user.getCustomerId()).thenReturn("tenant-a");
+        assertTrue(binding.bind(node("E", template), null, user));
 
         var dto = new ExternalStorageDto();
         dto.setType("mongodb");

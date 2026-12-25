@@ -8,6 +8,14 @@ import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 
+import com.tapdata.constant.ConnectorConstant;
+import com.tapdata.mongo.HttpClientMongoOperator;
+import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import org.springframework.data.mongodb.core.query.Query;
+
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -51,5 +59,46 @@ class SharedCacheMapStoreTest {
         assertSame(original, cfg.getImplementation());
         ((MapLoaderLifecycleSupport) cfg.getImplementation()).destroy();
         verify(original).destroy();
+    }
+
+    @Test
+    void preservesPerMapStorageOnShutdown() {
+        storage.setTable(" ");
+        storage.setAttrs(null);
+        var cfg = config.getMapConfig(NAME).getMapStoreConfig().setImplementation(original);
+        SharedCacheMapStore.install(config, NAME, storage);
+        assertInstanceOf(SharedCacheMapStore.class, cfg.getImplementation()).destroy();
+        verify(original).doDestroy();
+        verifyNoMoreInteractions(original);
+    }
+
+    @Test
+    void loadsBoundStorageForCacheTasksInsteadOfLegacyDefault() {
+        var task = new TaskDto();
+        task.setSyncType(TaskDto.SYNC_TYPE_MEM_CACHE);
+        var dag = mock(DAG.class);
+        task.setDag(dag);
+        var node = new CacheNode();
+        node.setId("cache");
+        String id = storage.getId().toHexString();
+        node.setExternalStorageId(id);
+        when(dag.getNodes()).thenReturn(List.of(node));
+        var legacy = new ExternalStorageDto();
+        legacy.setId(new ObjectId());
+        legacy.setDefaultStorage(true);
+        legacy.setType("mongodb");
+        legacy.setTable("shared");
+        var client = mock(HttpClientMongoOperator.class);
+        when(client.find(any(Query.class), eq(ConnectorConstant.EXTERNAL_STORAGE_COLLECTION), eq(ExternalStorageDto.class)))
+                .thenAnswer(call -> {
+                    Query query = call.getArgument(0);
+                    return query.getQueryObject().toJson().contains(id) ? List.of(legacy, storage) : List.of(legacy);
+                });
+        var map = ExternalStorageUtil.getExternalStorageMap(task, client);
+        assertSame(storage, ExternalStorageUtil.getExternalStorage(map, node, client, dag.getNodes(), null));
+        legacy.setTable(null);
+        map.remove(id);
+        assertThrows(IllegalStateException.class,
+                () -> ExternalStorageUtil.getExternalStorage(map, node, client, dag.getNodes(), null));
     }
 }

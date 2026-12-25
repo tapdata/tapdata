@@ -483,10 +483,6 @@ public class TaskServiceImpl extends TaskService{
     //@Transactional
     public TaskDto create(TaskDto taskDto, UserDetail user) {
         clearIncomingCacheKeyRevisions(taskDto);
-        if (TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType()) && getCacheNode(taskDto) instanceof CacheNode cache
-                && sharedCacheBinding.bind(cache, null, user)) {
-            taskDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
-        }
         //新增任务校验
         taskDto.setStatus(TaskDto.STATUS_EDIT);
         restrictNewTaskAlarmReceivers(taskDto, user);
@@ -514,6 +510,11 @@ public class TaskServiceImpl extends TaskService{
         checkTaskName(taskDto.getName(), user, taskDto.getId());
 
         dateNodeService.checkTaskDateNode(taskDto, user);
+
+        if (TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType()) && getCacheNode(taskDto) instanceof CacheNode cache
+                && sharedCacheBinding.bind(cache, null, user)) {
+            taskDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+        }
 
         boolean rename = false;
         if (taskDto.getId() != null) {
@@ -769,6 +770,11 @@ public class TaskServiceImpl extends TaskService{
             }
         }
 
+        //改名不能重复
+        if (StringUtils.isNotBlank(taskDto.getName()) && !taskDto.getName().equals(oldTaskDto.getName())) {
+            checkTaskName(taskDto.getName(), user, taskDto.getId());
+        }
+
         if (TaskDto.SYNC_TYPE_MEM_CACHE.equals(taskDto.getSyncType()) && getCacheNode(taskDto) instanceof CacheNode cache) {
             CacheNode previous = getCacheNode(oldTaskDto) instanceof CacheNode old ? old : null;
             if (previous != null && TaskOpStatusEnum.to_start_status.v().contains(oldTaskDto.getStatus())) {
@@ -778,11 +784,6 @@ public class TaskServiceImpl extends TaskService{
             }
         }
         updateShareCacheKeyRevision(taskDto, oldTaskDto);
-
-        //改名不能重复
-        if (StringUtils.isNotBlank(taskDto.getName()) && !taskDto.getName().equals(oldTaskDto.getName())) {
-            checkTaskName(taskDto.getName(), user, taskDto.getId());
-        }
 
         // supplement migrate_field_rename_processor fieldMapping data
         //supplementMigrateFieldMapping(taskDto, user);
