@@ -210,24 +210,42 @@ jobs:
             --exclude='/com/tapdata/***' --exclude='/io/tapdata/***' \
             rsync://root@fileserver.tapdata.net:873/data/enterprise-temp/tapdata/repository/ /root/.m2/repository/
       - name: Resolve TM IT classes
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
         run: |
           set -euo pipefail
           cd tapdata
           CHANGED_FILE="$RUNNER_TEMP/tm-changed-files.txt"
           : > "$CHANGED_FILE"
+          DIFF_INCOMPLETE=false
           if [[ "$SONAR_EVENT_NAME" == pull_request ]]; then
-            git diff --name-only "$SONAR_PR_BASE_SHA...HEAD" > "$CHANGED_FILE" || true
+            if ! git diff --no-renames --name-only -z "$SONAR_PR_BASE_SHA...HEAD" > "$CHANGED_FILE"; then
+              DIFF_INCOMPLETE=true
+            fi
+          elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ && ! "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
+            if ! git diff --no-renames --name-only -z "$PUSH_BEFORE_SHA" HEAD > "$CHANGED_FILE"; then
+              DIFF_INCOMPLETE=true
+            fi
           else
-            git diff-tree --no-commit-id --name-only -r HEAD > "$CHANGED_FILE" || true
+            DIFF_INCOMPLETE=true
           fi
-          TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
-            --classification .github/it-classification.json \
-            --module manager/tm \
-            --policies pr-required \
-            --edition oss \
-            --changed-files-file "$CHANGED_FILE" \
-            --include-changed-on-change)"
-          echo "Resolved TM IT classes: ${TM_IT_CLASSES}"
+          if [[ "$DIFF_INCOMPLETE" == "true" ]]; then
+            echo "::warning::DIFF_INCOMPLETE while resolving TM IT classes; falling back to conservative pr-required,pr-on-change cohort"
+            TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+              --classification .github/it-classification.json \
+              --module manager/tm \
+              --policies pr-required,pr-on-change \
+              --edition oss)"
+          else
+            TM_IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+              --classification .github/it-classification.json \
+              --module manager/tm \
+              --policies pr-required \
+              --edition oss \
+              --changed-files-file "$CHANGED_FILE" \
+              --include-changed-on-change)"
+          fi
+          echo "Resolved TM IT classes (diff_incomplete=${DIFF_INCOMPLETE}): ${TM_IT_CLASSES}"
           printf 'TM_IT_CLASSES=%s\n' "$TM_IT_CLASSES" >> "$GITHUB_ENV"
       - name: Build Tapdata - And Analyze
         env:
@@ -291,6 +309,15 @@ jobs:
             --expected-classes "$TM_IT_CLASSES" \
             --jacoco-xml manager/tm/target/site/jacoco/jacoco.xml \
             --summary-markdown "$GITHUB_STEP_SUMMARY"
+      - name: Upload TM integration test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tm-failsafe-reports-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            tapdata/manager/tm/target/failsafe-reports/
+            tapdata/manager/tm/target/site/jacoco/jacoco.xml
+          if-no-files-found: warn
       - name: Install Dependens
         run: |
           apt install -y jq
@@ -302,15 +329,6 @@ jobs:
         with:
           scanMetadataReportFile: tapdata/target/sonar/report-task.txt
           pollingTimeoutSec: 1200
-      - name: Upload TM integration test reports
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: tm-failsafe-reports-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            tapdata/manager/tm/target/failsafe-reports/
-            tapdata/manager/tm/target/site/jacoco/jacoco.xml
-          if-no-files-found: warn
       - name: Send SonarQube Quality Gate to Pr Comment
         if: ${{ always() && steps.sonar.outcome == 'failure' }}
         run: |

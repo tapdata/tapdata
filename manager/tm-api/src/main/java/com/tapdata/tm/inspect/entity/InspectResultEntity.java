@@ -47,4 +47,6 @@ public class InspectResultEntity extends BaseEntity {
 
     private InspectDto inspect;
 
+    private Boolean detailsIncomplete;
+
 }

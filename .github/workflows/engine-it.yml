@@ -14,6 +14,7 @@ name: Engine Integration Tests
 
 on:
   push:
+    branches: [ "main", "develop", "release-v*.*" ]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -88,15 +89,22 @@ jobs:
             exit 0
           fi
 
-          CHANGED_FILES=""
+          CHANGED_FILE="$RUNNER_TEMP/iengine-changed-files.txt"
+          : > "$CHANGED_FILE"
+          DIFF_INCOMPLETE=false
+
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             BASE_REF="${{ github.event.pull_request.base.ref }}"
-            if [[ ! "${BASE_REF}" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+            if ! git check-ref-format --branch "${BASE_REF}" >/dev/null 2>&1; then
               echo "Invalid base ref: ${BASE_REF}"
               exit 1
             fi
-            git fetch origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            CHANGED_FILES=$(git diff --name-only "origin/${BASE_REF}...HEAD" || true)
+            if git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+              && git diff --no-renames --name-only -z "origin/${BASE_REF}...HEAD" > "$CHANGED_FILE"; then
+              :
+            else
+              DIFF_INCOMPLETE=true
+            fi
           else
             BEFORE="${{ github.event.before }}"
             if [[ -n "${BEFORE}" && ! "${BEFORE}" =~ ^[0-9a-f]{40}$ && ! "${BEFORE}" =~ ^0+$ ]]; then
@@ -104,30 +112,54 @@ jobs:
               exit 1
             fi
             if [[ -z "${BEFORE}" || "${BEFORE}" =~ ^0+$ ]]; then
-              CHANGED_FILES=$(git diff-tree --no-commit-id --name-only -r HEAD || true)
+              DIFF_INCOMPLETE=true
             else
-              CHANGED_FILES=$(git diff --name-only "${BEFORE}...HEAD" || true)
+              if ! git diff --no-renames --name-only -z "${BEFORE}" HEAD > "$CHANGED_FILE"; then
+                DIFF_INCOMPLETE=true
+              fi
             fi
           fi
 
-          echo "=== Changed files ==="
-          echo "${CHANGED_FILES}"
+          CHANGED_COUNT="$(tr -cd '\0' < "$CHANGED_FILE" | wc -c | tr -d ' ')"
+          echo "=== Changed files (${CHANGED_COUNT}, diff_incomplete=${DIFF_INCOMPLETE}) ==="
+          tr '\0' '\n' < "$CHANGED_FILE"
 
-          IENGINE_CHANGED=false
-          while IFS= read -r f; do
+          if [[ "${DIFF_INCOMPLETE}" == "true" ]]; then
+            echo "::warning::DIFF_INCOMPLETE in Engine IT planner; falling back to conservative pr-required,pr-on-change cohort"
+            IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+              --classification .github/it-classification.json \
+              --module iengine/iengine-app \
+              --policies pr-required,pr-on-change \
+              --edition oss)"
+            echo "iengine_changed=true" >> "$GITHUB_OUTPUT"
+            echo "it_classes=${IT_CLASSES}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 单一算子优先计算 triggers 命中或变更 *IT.java（避免外层前缀漏掉跨模块 trigger）
+          ON_CHANGE_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module iengine/iengine-app \
+            --policies "" \
+            --exclude-policies pr-required \
+            --edition oss \
+            --changed-files-file "$CHANGED_FILE" \
+            --include-changed-on-change \
+            --allow-empty)"
+
+          MODULE_AFFECTED=false
+          while IFS= read -r -d '' f; do
             [[ -n "$f" ]] || continue
-            # [[ == ]] 的 * 可匹配斜杠：iengine/ 任意深度文件、根聚合 pom.xml 与 IT 分类/门禁变更均触发引擎 IT
             if [[ "$f" == iengine/* ]] || [[ "$f" == pom.xml ]] \
               || [[ "$f" == .github/workflows/engine-it.yml ]] \
               || [[ "$f" == .github/scripts/verify-it-reports.py ]] \
               || [[ "$f" == .github/it-classification.json ]]; then
-              IENGINE_CHANGED=true
+              MODULE_AFFECTED=true
+              break
             fi
-          done <<< "${CHANGED_FILES}"
+          done < "$CHANGED_FILE"
 
-          if [[ "${IENGINE_CHANGED}" == "true" ]]; then
-            CHANGED_FILE="$RUNNER_TEMP/iengine-changed-files.txt"
-            printf '%s\n' "${CHANGED_FILES}" > "$CHANGED_FILE"
+          if [[ "${MODULE_AFFECTED}" == "true" || -n "${ON_CHANGE_CLASSES}" ]]; then
             IT_CLASSES="$(python3 .github/scripts/verify-it-reports.py list-classes \
               --classification .github/it-classification.json \
               --module iengine/iengine-app \
@@ -137,11 +169,11 @@ jobs:
               --include-changed-on-change)"
             echo "iengine_changed=true" >> "$GITHUB_OUTPUT"
             echo "it_classes=${IT_CLASSES}" >> "$GITHUB_OUTPUT"
-            echo "iengine changed, will run engine IT: ${IT_CLASSES}"
+            echo "iengine affected, will run engine IT: ${IT_CLASSES}"
           else
             echo "iengine_changed=false" >> "$GITHUB_OUTPUT"
             echo "it_classes=" >> "$GITHUB_OUTPUT"
-            echo "iengine not changed, skip engine IT"
+            echo "iengine not affected, skip engine IT"
           fi
 
   test:
