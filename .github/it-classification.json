@@ -1343,6 +1343,7 @@
         "manager/tm-api/src/main/java/com/tapdata/tm/base/reporitory/BaseRepository.java",
         "manager/tm-api/src/main/java/com/tapdata/tm/task/entity/TaskEntity.java",
         "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataInstancesFilterUtil.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
         "manager/tm/src/it/java/com/tapdata/tm/task/TaskEditAndLdpNewTablesMongoIT.java"
@@ -1367,8 +1368,12 @@
         "manager/tm/src/main/java/com/tapdata/tm/taskrebalance/**",
         "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
         "manager/tm/src/main/java/com/tapdata/tm/group/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/autoinspect/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
         "manager/tm-api/src/main/java/com/tapdata/tm/task/entity/TaskEntity.java",
-        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/**",
         "manager/tm/src/it/java/com/tapdata/tm/task/TaskLifecycleCopyRenewDeleteMongoIT.java"
       ],
       "editions": [

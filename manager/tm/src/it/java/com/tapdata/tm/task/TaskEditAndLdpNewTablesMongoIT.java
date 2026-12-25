@@ -202,8 +202,9 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
             unauthPatch.put("pageVersion", tabAPage);
             unauthPatch.put("desc", "unauthorized-edit");
             HttpResponse<String> unauthResp = httpPatchJson("/api/Task", MAPPER.writeValueAsString(unauthPatch), viewer.bearerHeaders());
-            assertNotEquals("ok", MAPPER.readTree(unauthResp.body()).path("code").asText(),
-                    "Enterprise 无 Edit 权限必须拒收: " + unauthResp.body());
+            assertEquals(200, unauthResp.statusCode(), "Enterprise 无 Edit 权限响应状态应为 200: " + unauthResp.body());
+            assertEquals("insufficient.permissions", MAPPER.readTree(unauthResp.body()).path("code").asText(),
+                    "Enterprise 无 Edit 权限必须精确返回 insufficient.permissions: " + unauthResp.body());
             assertEquals("v1-tabA", seed.findTaskDoc(taskId).getString("desc"));
         }
     }
@@ -507,6 +508,8 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         List<String> reverseNewTables = seed.findTaskDoc(reverseId).getList("ldpNewTables", String.class);
         assertNotNull(forwardNewTables, "前置哨兵：正序必须落库非空 ldpNewTables");
         assertNotNull(reverseNewTables, "前置哨兵：反序必须落库非空 ldpNewTables");
+        assertTrue(forwardNewTables.contains("t3") && reverseNewTables.contains("t3"),
+                "前置哨兵：正反序均须包含必新增表 t3（防双空列表误 XPASS）: forward=" + forwardNewTables + ", reverse=" + reverseNewTables);
 
         // Strict XFAIL：多节点 syncProgress 反转顺序后差集必须完全稳定，不能被末节点覆盖
         ItAssertions.expectKnownDefectAssertion(
@@ -634,6 +637,8 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         }
 
         assertTrue(barrierReached.get(), "哨兵断言：两个并发请求必须在 checkTask 后 save 前汇合");
+        assertTrue(responseCodes.stream().allMatch(c -> "ok".equals(c) || "Task.OldVersion".equals(c)),
+                "前置哨兵：并发响应码只允许为 ok 或 Task.OldVersion（防吞 500 等无关异常）: codes=" + responseCodes);
         long okCount = responseCodes.stream().filter("ok"::equals).count();
         long oldVersionCount = responseCodes.stream().filter("Task.OldVersion"::equals).count();
 
@@ -1116,15 +1121,18 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertNotNull(fallbackResult, "前置哨兵：updateById 返回非空 DTO");
         assertEquals(TaskDto.STATUS_EDIT, fallbackResult.getStatus(), "前置哨兵：回退 create 已将 DTO 置 edit");
         seed.track(TmTestData.COLL_TASK, absentId);
+        if (fallbackResult.getId() != null) {
+            seed.track(TmTestData.COLL_TASK, fallbackResult.getId());
+        }
 
-        Document absentDoc = seed.findTaskDoc(absentId);
+        Document persistedDoc = fallbackResult.getId() == null ? null : seed.findTaskDoc(fallbackResult.getId());
         long persistedCount = seed.countTasksByName(absentName);
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#2/TM-DEF-42",
                 "TaskServiceImpl#checkTask:L745-L748 缺失任务回退 create 时未置 id=null，BaseRepository#save 对非空 id 走 updateFirst 匹配 0 行静默丢弃新文档",
                 "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库",
                 () -> assertAll("updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库",
-                        () -> assertNotNull(absentDoc, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库"),
+                        () -> assertNotNull(persistedDoc, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库"),
                         () -> assertEquals(1L, persistedCount, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库")));
 
         // 3. 编辑已有任务（importTask=false）篡改 alarmReceivers/emailReceivers → 强保原值

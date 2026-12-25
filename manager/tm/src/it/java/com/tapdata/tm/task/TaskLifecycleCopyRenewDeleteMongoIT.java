@@ -776,30 +776,33 @@ class TaskLifecycleCopyRenewDeleteMongoIT extends AbstractTmIntegrationTest {
         String agentId = trackMqReceiver("agent-309-" + shortTag());
         seed.seedOnlineWorker(agentId, adminId.user());
 
-        // 1. 普通业务异常隔离：tBad(running -> StartStatusInvalid) 与 tDeleted(deleting -> Task.Deleted) 均被记录且不中断后续项
+        // 1. 普通业务异常隔离：tBad(running -> StartStatusInvalid) 与 tDeleted(deleting -> Task.Deleted) 均被记录且不中断后续合法任务启动
         ObjectId tBad = trackTask(seed.seedMigrateTask(seed.uniqueName("tm01309-bad"), TaskDto.STATUS_RUNNING,
                 srcConnId, tgtConnId, List.of("t1"), adminId.user()));
         ObjectId tDeleted = trackTask(seed.seedMigrateTask(seed.uniqueName("tm01309-del"), TaskDto.STATUS_DELETING,
                 srcConnId, tgtConnId, List.of("t1"), adminId.user()));
-        ObjectId tMissingDag = trackTask(seed.seedTask(new Document()
-                .append("name", seed.uniqueName("tm01309-valid"))
-                .append("syncType", TaskDto.SYNC_TYPE_MIGRATE)
-                .append("type", TaskDto.TYPE_INITIAL_SYNC_CDC)
-                .append("status", TaskDto.STATUS_WAIT_START)
-                .append("transformed", true)
-                .append("dag", new Document("nodes", List.of()).append("edges", List.of()))
-                .append("user_id", adminId.user().getUserId())
-                .append("customId", adminId.user().getCustomerId())));
+        ObjectId tValid = trackTask(seed.seedMigrateTask(seed.uniqueName("tm01309-valid"), TaskDto.STATUS_WAIT_START,
+                srcConnId, tgtConnId, List.of("t1"), adminId.user()));
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(tValid)),
+                new Update().set("transformed", true), TmTestData.COLL_TASK);
 
         List<MutiResponseMessage> partial = taskService.batchStart(
-                List.of(tBad, tDeleted, tMissingDag), adminId.user(), new MockHttpServletRequest(), new MockHttpServletResponse());
+                List.of(tBad, tDeleted, tValid), adminId.user(), new MockHttpServletRequest(), new MockHttpServletResponse());
         assertEquals(3, partial.size(), "普通业务异常必须隔离继续处理完整批");
         Map<String, String> codeById = new LinkedHashMap<>();
         for (MutiResponseMessage m : partial) {
             codeById.put(m.getId(), m.getCode());
         }
-        assertEquals("Task.StartStatusInvalid", codeById.get(tBad.toHexString()));
-        assertEquals("Task.Deleted", codeById.get(tDeleted.toHexString()));
+        String validCode = codeById.get(tValid.toHexString());
+        String validStatusAfter = seed.findTaskDoc(tValid).getString("status");
+        assertAll("普通业务异常隔离且后续合法任务真实启动推进状态",
+                () -> assertEquals("Task.StartStatusInvalid", codeById.get(tBad.toHexString())),
+                () -> assertEquals("Task.Deleted", codeById.get(tDeleted.toHexString())),
+                () -> assertTrue(validCode == null || validCode.isEmpty() || "ok".equals(validCode),
+                        "合法任务续跑必须无错误码: code=" + validCode),
+                () -> assertTrue(Set.of(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN).contains(validStatusAfter),
+                        "合法任务启动后状态必须推进至 scheduling 或 wait_run: actual=" + validStatusAfter)
+        );
 
         // 2. License 异常中断整批：Task.LicenseScheduleLimit 与 License.NodeInstanceIdInvalid 均立即向上抛出
         ObjectId tWait1 = trackTask(seed.seedMigrateTask(seed.uniqueName("tm01309-l1"), TaskDto.STATUS_WAIT_START,
@@ -840,7 +843,7 @@ class TaskLifecycleCopyRenewDeleteMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-01.3-10 batchStop/batchDelete/batchRenew 部分失败隔离、Clear.Slot 原消息保留与分组引用按 ok 精准清理")
     void tm01_3_10_shouldIsolatePartialFailuresInBatchOpsAndCleanGroupRefsOnlyForDeleted() throws Exception {
-        // 1. batchStop 混合存在/不存在任务 → 逐项返回 MutiResponseMessage
+        // 1. batchStop 混合存在/不存在任务 → 按 id 精确断言成功与失败项，并旁路校验状态推进至 stopping
         ObjectId stoppableId = trackTask(seed.seedMigrateTask(seed.uniqueName("tm01310-stop"), TaskDto.STATUS_RUNNING,
                 srcConnId, tgtConnId, List.of("t1"), adminId.user()));
         ObjectId missingId = new ObjectId();
@@ -850,6 +853,16 @@ class TaskLifecycleCopyRenewDeleteMongoIT extends AbstractTmIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
         JsonNode stopItems = MAPPER.readTree(stopResp).path("data");
         assertEquals(2, stopItems.size());
+        Map<String, String> stopCodes = parseBatchCodes(stopItems);
+        String stopOkCode = stopCodes.get(stoppableId.toHexString());
+        assertAll("batchStop 逐项成功/失败隔离与真库状态流转",
+                () -> assertEquals("Task.NotFound", stopCodes.get(missingId.toHexString()),
+                        "不存在任务应精确返回 Task.NotFound: " + stopResp),
+                () -> assertTrue(stopOkCode == null || stopOkCode.isEmpty() || "ok".equals(stopOkCode),
+                        "合法 running 任务停止必须无错误码: " + stopResp),
+                () -> assertEquals(TaskDto.STATUS_STOPPING, seed.findTaskDoc(stoppableId).getString("status"),
+                        "合法 running 任务经 batchStop 后库中状态应推进至 stopping")
+        );
 
         // 2. batchRenew 混合合法 stop 任务与非法 running 任务（需在线 Agent）
         String agentId = trackMqReceiver("agent-310-" + shortTag());
