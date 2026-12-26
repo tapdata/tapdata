@@ -300,7 +300,7 @@ class FieldChangeRuleAndDynamicTableIT {
         assertEquals("text", noByteField.getDataType());
         assertNull(noByteField.getChangeRuleId());
 
-        // 3. 真生产缺陷（TM-DEF-63）：Node 级规则 accept == null 时在 FieldChangeRuleGroup#getRule:L72 抛 NPE
+        // 3. 真生产缺陷（TM-DEF-57）：Node 级规则 accept == null 时在 FieldChangeRuleGroup#getRule:L72 抛 NPE
         FieldChangeRuleGroup nullAcceptGroup = new FieldChangeRuleGroup();
         FieldChangeRule nullAcceptRule = new FieldChangeRule();
         nullAcceptRule.setId("node-null-accept");
@@ -310,7 +310,7 @@ class FieldChangeRuleAndDynamicTableIT {
         nullAcceptGroup.add("n1", nullAcceptRule);
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#11/TM-DEF-63",
+                "tapdata/tapdata-baseit#11/TM-DEF-57",
                 "FieldChangeRuleGroup#getRule:L72 未对 fieldChangeRule.getAccept() 判空直接调用 equals 抛 NullPointerException",
                 NullPointerException.class,
                 "getAccept",
@@ -319,7 +319,7 @@ class FieldChangeRuleAndDynamicTableIT {
                     assertNull(matched);
                 });
 
-        // 4. 真生产缺陷（TM-DEF-64）：MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process:L95 拆箱抛 NPE
+        // 4. 真生产缺陷（TM-DEF-58）：MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process:L95 拆箱抛 NPE
         FieldChangeRuleGroup nullMultipleGroup = new FieldChangeRuleGroup();
         FieldChangeRule nullMultipleRule = new FieldChangeRule();
         nullMultipleRule.setId("multi-null");
@@ -333,7 +333,7 @@ class FieldChangeRuleAndDynamicTableIT {
         targetField.setTapType(PdkSchemaConvert.getJsonParser().toJson(new TapString(32L, false)));
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#11/TM-DEF-64",
+                "tapdata/tapdata-baseit#11/TM-DEF-58",
                 "FieldChangeRuleGroup#process:L95 对 null Double multiple 直接比较 multiple > 0 拆箱抛 NullPointerException",
                 NullPointerException.class,
                 "doubleValue",

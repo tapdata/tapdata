@@ -576,7 +576,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         assertEquals(4, activeData.path("total").asInt());
         assertEquals("tgt-a", activeData.path("stageId").asText());
 
-        // 2. 真生产缺陷（TM-DEF-70）：当 finished == total (progress == 1.0) 时，
+        // 2. 真生产缺陷（TM-DEF-64）：当 finished == total (progress == 1.0) 时，
         //    L117 (int)(useTime / (1 - 1.0)) 除零产生 Double.POSITIVE_INFINITY 强转为 Integer.MAX_VALUE (2147483647)
         JsonNode doneData = pushedByFlowId.get(completedTaskId.toHexString());
         assertNotNull(doneData, "前置哨兵：finished==total 任务必须收到 WS 进度消息");
@@ -584,7 +584,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         int actualRemainingTime = doneData.path("remainingTime").asInt();
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-70",
+                "tapdata/tapdata-baseit#12/TM-DEF-64",
                 "TransformerSchedule#ws:L117 在 finished==total(progress=1.0) 时除零溢出为 Integer.MAX_VALUE(" + actualRemainingTime + ") 而非 0",
                 "进度 100% 时 remainingTime 应为 0",
                 () -> assertEquals(0, actualRemainingTime,

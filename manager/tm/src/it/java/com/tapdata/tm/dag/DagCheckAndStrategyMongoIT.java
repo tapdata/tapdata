@@ -247,7 +247,7 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                 () -> taskService.checkDagAgentConflict(taskAgentConflict, adminId.user(), false));
         assertEquals("Task.AgentConflict", taskAgentEx.getErrorCode());
 
-        // 6. Strict XFAIL (TM-DEF-55): 非分组手动单 Agent（MANUALLY_SPECIFIED_BY_THE_USER）连接冲突校验静默失效
+        // 6. Strict XFAIL (复用既有 TM-DEF-37 / TAP-13715): 非分组手动单 Agent（MANUALLY_SPECIFIED_BY_THE_USER）连接冲突校验静默失效
         //    根因：TaskScheduleServiceImpl#resolveConnectionAgentPolicy:L486 投影遗漏 accessNodeProcessIdList，
         //    而 DataSourceEntity#getAccessNodeProcessId:L353 非分组模式仅读取 accessNodeProcessIdList.get(0)，导致永远返回空串被跳过
         ObjectId manualConnA = seedConnectionWithManualAgent("tm0108-manual-a", agentAlpha);
@@ -256,7 +256,7 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                 manualConnA, "orders", manualConnB, "orders_out", adminId.user());
         TaskDto manualConflictTask = taskService.findById(manualConflictTaskId, adminId.user());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#8/TM-DEF-55",
+                "tapdata/tapdata-baseit#15/TM-DEF-37",
                 "TaskScheduleServiceImpl#resolveConnectionAgentPolicy:L486 投影未包含 accessNodeProcessIdList，导致 DataSourceEntity#getAccessNodeProcessId:L353 对 MANUALLY_SPECIFIED_BY_THE_USER 连接恒返空串，单 Agent 策略冲突校验静默失效",
                 "手动指定单 Agent 连接无交集必须抛出 Task.SourceAgentConflict",
                 () -> {

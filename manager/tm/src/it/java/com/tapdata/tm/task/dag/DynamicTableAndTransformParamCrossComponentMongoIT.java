@@ -349,13 +349,13 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         assertNotEquals(TaskDto.STATUS_STOP, restartedDoc.getString("status"),
                 "前置哨兵：restartTask 必须确实执行到该重启任务并推进状态");
 
-        // 真生产缺陷（TM-DEF-65）：TaskRestartSchedule#restartTask:L86 query.fields().include("_id", "restartUserId")
+        // 真生产缺陷（TM-DEF-59）：TaskRestartSchedule#restartTask:L86 query.fields().include("_id", "restartUserId")
         // 漏投影 syncType 与 dag，导致 L93 transformSchemaBeforeDynamicTableName 因 syncType==null 静默返回，跨日重启后目标表名仍停留在旧日期
         Document restartMeta = findTargetNodeMeta(restartTaskId, "tgt-node");
         assertNotNull(restartMeta, "前置哨兵：目标虚拟表元数据存在");
         String actualRestartTableName = restartMeta.getString("original_name");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#11/TM-DEF-65",
+                "tapdata/tapdata-baseit#11/TM-DEF-59",
                 "TaskRestartSchedule#restartTask:L86 漏投影 syncType/dag 导致 L93 transformSchemaBeforeDynamicTableName 恒静默跳过",
                 "跨日重启后目标表名必须刷新为今日动态表名",
                 () -> assertEquals("restart_out_" + today, actualRestartTableName,
