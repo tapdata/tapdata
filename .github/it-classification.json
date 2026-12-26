@@ -180,6 +180,28 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ShareCacheWriteRekeyInvalidationMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkCacheNode.java",
+        "iengine/iengine-common/src/main/java/com/tapdata/cache/**",
+        "iengine/iengine-common/src/main/java/io/tapdata/construct/constructImpl/DocumentIMap.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/error/ShareCacheExCode_20.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ShareCacheWriteRekeyInvalidationMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.guard.EngineItHygieneGuardIT",
       "layer": "engine-l1",
       "policy": "pr-required",
