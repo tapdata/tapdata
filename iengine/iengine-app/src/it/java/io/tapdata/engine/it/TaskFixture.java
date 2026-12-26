@@ -676,7 +676,9 @@ public class TaskFixture {
 				dto.setDatabase_name(String.valueOf(database));
 			}
 			if ("mongodb".equals(spec.databaseType) && spec.config != null) {
-				dto.setDatabase_uri("mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
+				Object uriVal = spec.config.get("uri");
+				dto.setDatabase_uri(uriVal != null ? String.valueOf(uriVal)
+						: "mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
 			}
 			map.put(spec.id, dto);
 		}
