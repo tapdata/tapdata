@@ -496,8 +496,7 @@ public final class EngineFeatureHarness implements AutoCloseable {
         Throwable failure = null;
         for (String taskId : new ArrayList<>(startedTaskIds)) {
             try {
-                runtime.requestStopTask(taskId);
-                runtime.awaitTaskStatus(taskId, 30, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, TaskDto.STATUS_COMPLETE);
+                stopIfRunning(taskId);
             } catch (Throwable t) {
                 failure = recordFailure(failure, t);
             }
