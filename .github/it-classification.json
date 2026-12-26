@@ -1431,6 +1431,127 @@
       ],
       "requires_mongo": false,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.MigrateProcessorsSchemaDeductionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/error/TapDynamicTableNameExCode_35.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.MigrateNodeTableInfoAndDateValidationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/dag/MigrateNodeTableInfoAndDateValidationMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.FieldChangeRuleAndDynamicTableIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/deduction/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/dynamic/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/FieldChangeRule*.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/DAG*.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/error/TapDynamicTableNameExCode_35.java",
+        "manager/tm/src/it/java/com/tapdata/tm/task/dag/FieldChangeRuleAndDynamicTableIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.DynamicTableAndTransformParamCrossComponentMongoIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/**",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/dag/DynamicTableAndTransformParamCrossComponentMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.TransformScheduleAndPersistenceMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/**",
+        "manager/tm/src/main/java/com/tapdata/tm/transform/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/service/TransformScheduleAndPersistenceMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/**",
+        "manager/tm/src/main/java/com/tapdata/tm/transform/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ws/**",
+        "manager/tm/src/main/java/com/tapdata/tm/lock/**",
+        "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm/src/main/java/com/tapdata/tm/permissions/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/service/TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
