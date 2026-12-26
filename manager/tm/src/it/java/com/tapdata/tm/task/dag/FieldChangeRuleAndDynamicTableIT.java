@@ -319,7 +319,7 @@ class FieldChangeRuleAndDynamicTableIT {
                     assertNull(matched);
                 });
 
-        // 4. 真生产缺陷（TM-DEF-58）：MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process:L95 拆箱抛 NPE
+        // 4. 真生产缺陷（复用 TM-DEF-57，FieldChangeRuleGroup 空指针缺陷）：MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process:L95 拆箱抛 NPE
         FieldChangeRuleGroup nullMultipleGroup = new FieldChangeRuleGroup();
         FieldChangeRule nullMultipleRule = new FieldChangeRule();
         nullMultipleRule.setId("multi-null");
@@ -333,7 +333,7 @@ class FieldChangeRuleAndDynamicTableIT {
         targetField.setTapType(PdkSchemaConvert.getJsonParser().toJson(new TapString(32L, false)));
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#11/TM-DEF-58",
+                "tapdata/tapdata-baseit#11/TM-DEF-57",
                 "FieldChangeRuleGroup#process:L95 对 null Double multiple 直接比较 multiple > 0 拆箱抛 NullPointerException",
                 NullPointerException.class,
                 "doubleValue",

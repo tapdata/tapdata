@@ -4,21 +4,17 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
 import com.tapdata.tm.commons.dag.DAG;
-import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
-import com.tapdata.tm.commons.dag.process.FieldModTypeProcessorNode;
 import com.tapdata.tm.commons.dag.process.HuaweiDrsKafkaConvertorNode;
 import com.tapdata.tm.commons.dag.process.JsProcessorNode;
 import com.tapdata.tm.commons.dag.process.MigrateJsProcessorNode;
 import com.tapdata.tm.commons.dag.process.script.py.MigratePyProcessNode;
 import com.tapdata.tm.commons.dag.process.script.py.PyProcessNode;
-import com.tapdata.tm.commons.schema.DataSourceDefinitionDto;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.MetadataTransformerDto;
-import com.tapdata.tm.commons.schema.Schema;
 import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
 import com.tapdata.tm.commons.schema.TransformerWsMessageResult;
 import com.tapdata.tm.commons.schema.bean.SourceDto;
@@ -66,16 +62,11 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -102,6 +93,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final String COLL_DDL_TASK_HISTORIES = "DDlTaskHistories";
     private static final String COLL_METADATA_TRANSFORMER = "MetadataTransformer";
+    private static final String COLL_METADATA_TRANSFORMER_ITEM = "MetadataTransformerItem";
     private static final String COLL_FILE_REFRESH_OP = "FileSchemaRefreshOperation";
     private static final String COLL_MONGO_LOCK = "Mongo_lock_doc";
     private static final String LOCK_TRANSFORM_RETRY = "task_transform_retry";
@@ -142,6 +134,8 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
     private final List<String> trackedTaskIds = new ArrayList<>();
     private final List<String> trackedOpIds = new ArrayList<>();
     private final List<String> trackedLockKeys = new ArrayList<>();
+    private final List<String> trackedAgentIds = new ArrayList<>();
+    private final List<Object> trackedMessageQueueIds = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -178,9 +172,20 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         for (String tid : trackedTaskIds) {
             mongoTemplate.getCollection(COLL_DDL_TASK_HISTORIES).deleteMany(new Document("taskId", tid));
             mongoTemplate.getCollection(COLL_METADATA_TRANSFORMER).deleteMany(new Document("dataFlowId", tid));
+            mongoTemplate.getCollection(COLL_METADATA_TRANSFORMER_ITEM).deleteMany(new Document("dataFlowId", tid));
             mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).deleteMany(new Document("taskId", tid));
         }
         trackedTaskIds.clear();
+        for (String agentId : trackedAgentIds) {
+            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteMany(new Document("$or", Arrays.asList(
+                    new Document("receiver", agentId),
+                    new Document("sender", agentId))));
+        }
+        trackedAgentIds.clear();
+        for (Object mqId : trackedMessageQueueIds) {
+            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteOne(new Document("_id", mqId));
+        }
+        trackedMessageQueueIds.clear();
         for (String opId : trackedOpIds) {
             mongoTemplate.getCollection(COLL_FILE_REFRESH_OP).deleteOne(new Document("_id", opId));
         }
@@ -264,27 +269,43 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         seedInitialTaskVirtualMeta(taskId, "src-node", "2000000000001", "orders");
         String qn = "T_" + dbType + "_orders_" + tgtConnId.toHexString() + "_" + taskId.toHexString();
 
-        // 1. 异租户普通用户无任务编辑权限 -> 两接口均被 withTaskEditPermission 拒绝
+        // 1. 异租户普通用户无任务编辑权限 -> 两接口均被 withTaskEditPermission / checkDagWrite 精准拒绝且无任何库副作用
         MultiTenantAuthFixture.Identity outsider = auth.regularUser("other-tenant-" + shortId());
         TransformerWsMessageResult unauthReq = new TransformerWsMessageResult();
         unauthReq.setTaskId(taskId.toHexString());
         unauthReq.setTransformUuid("2000000000002");
+        unauthReq.setDag(taskService.findById(taskId, adminId.user()).getDag());
+        unauthReq.setBatchInsertMetaDataList(new ArrayList<>(List.of(
+                virtualMetaWithOrderedFields(taskId, "tgt-node", qn, "orders", Collections.singletonList("unauth_col")))));
+
+        Set<String> expectedAuthDenyCodes = Set.of("Task.NotFound", "DataPermission.NotAuth");
 
         MvcResult unauthV1 = mockMvc.perform(asUser(post("/api/Task/transformer/resultWithHistory")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(JsonUtil.toJsonUseJackson(unauthReq)), outsider.user()))
                 .andExpect(status().isOk())
                 .andReturn();
-        assertNotEquals("ok", MAPPER.readTree(unauthV1.getResponse().getContentAsString()).path("code").asText(),
-                "无编辑权限访问 resultWithHistory 必须被拦截");
+        String unauthV1Code = MAPPER.readTree(unauthV1.getResponse().getContentAsString()).path("code").asText();
+        assertNotEquals("SystemError", unauthV1Code, "无权限访问 resultWithHistory 不得退化为 SystemError");
+        assertTrue(expectedAuthDenyCodes.contains(unauthV1Code),
+                "无编辑权限访问 resultWithHistory 必须返回合法拒绝码（Task.NotFound/DataPermission.NotAuth），实际=" + unauthV1Code);
 
         MvcResult unauthV2 = mockMvc.perform(asUser(post("/api/Task/transformer/resultWithHistoryV2")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(gzipBase64JsonString(unauthReq)), outsider.user()))
                 .andExpect(status().isOk())
                 .andReturn();
-        assertNotEquals("ok", MAPPER.readTree(unauthV2.getResponse().getContentAsString()).path("code").asText(),
-                "无编辑权限访问 resultWithHistoryV2 必须被拦截");
+        String unauthV2Code = MAPPER.readTree(unauthV2.getResponse().getContentAsString()).path("code").asText();
+        assertNotEquals("SystemError", unauthV2Code, "无权限访问 resultWithHistoryV2 不得退化为 SystemError");
+        assertTrue(expectedAuthDenyCodes.contains(unauthV2Code),
+                "无编辑权限访问 resultWithHistoryV2 必须返回合法拒绝码（Task.NotFound/DataPermission.NotAuth），实际=" + unauthV2Code);
+
+        assertEquals(0L, mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                        .countDocuments(new Document("qualified_name", qn)),
+                "无权限请求被拒后不得向 MetadataInstances 写入任何元数据");
+        assertEquals(0L, mongoTemplate.getCollection(COLL_DDL_TASK_HISTORIES)
+                        .countDocuments(new Document("taskId", taskId.toHexString())),
+                "无权限请求被拒后不得向 DDlTaskHistories 写入任何历史");
 
         // 2. 含 CacheNode 的通用共享缓存 DAG 写入 -> checkDagWrite 拒绝抛 Task.ShareCacheUseDedicatedUpdate
         CacheNode cacheNode = new CacheNode();
@@ -413,11 +434,12 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         assertTrue(lockService.lock(lockKey, 15, 100), "测试线程应先成功持有 Mongo_lock_doc 分布式锁");
         try {
             transformSchemaAsyncService.transformSchema(lockTask, adminId.user(), lockTaskId);
-            // 验证锁依然被测试线程持有且异步推演尚未越过锁完成
+            // 验证锁依然被测试线程持有，且在远超单次推演耗时（~17ms）的 500ms 持续观察窗口内异步推演始终被阻塞
             awaitUntil(Duration.ofSeconds(3), () -> mongoTemplate.getCollection(COLL_MONGO_LOCK)
                     .countDocuments(new Document("_id", lockKey)) == 1, "Mongo_lock_doc 中应存在活跃分布式锁");
-            assertNotEquals(Boolean.TRUE, seed.findTaskDoc(lockTaskId).getBoolean("transformed"),
-                    "持有分布式锁期间，同 taskId 的异步推演必须阻塞等待");
+            ItAssertions.assertRemainsTrue(Duration.ofMillis(500),
+                    () -> !Boolean.TRUE.equals(seed.findTaskDoc(lockTaskId).getBoolean("transformed")),
+                    "持有分布式锁 500ms 窗口内，同 taskId 的异步推演必须持续阻塞不得提前推进 transformed=true");
         } finally {
             lockService.release(lockKey);
         }
@@ -426,10 +448,15 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         awaitUntil(Duration.ofSeconds(10),
                 () -> Boolean.TRUE.equals(seed.findTaskDoc(lockTaskId).getBoolean("transformed")),
                 "释放分布式锁后，TransformSchemaAsyncService 必须完成推演并置 transformed=true");
+        awaitUntil(Duration.ofSeconds(5),
+                () -> mongoTemplate.getCollection(COLL_MONGO_LOCK).countDocuments(new Document("_id", lockKey)) == 0,
+                "异步推演完成后分布式锁必须已释放");
 
         // 2. 底层 transformSchema(taskDto, user) 抛异常时捕获并将任务 transformDagHash 重置为 0
         ObjectId errTaskId = seedSimpleSyncTask("tm02607-err", "4000000000002");
         trackedTaskIds.add(errTaskId.toHexString());
+        String errLockKey = LockType.TRANSFORM_SCHEMA.name() + "_" + errTaskId.toHexString();
+        trackedLockKeys.add(errLockKey);
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", errTaskId),
                 new Document("$set", new Document("transformDagHash", 778899)));
@@ -441,6 +468,9 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
             Document doc = seed.findTaskDoc(errTaskId);
             return doc != null && Integer.valueOf(0).equals(doc.getInteger("transformDagHash"));
         }, "底层 transformSchema 抛异常时必须捕获并将任务 transformDagHash 重置为 0");
+        awaitUntil(Duration.ofSeconds(5),
+                () -> mongoTemplate.getCollection(COLL_MONGO_LOCK).countDocuments(new Document("_id", errLockKey)) == 0,
+                "异常分支异步推演退出后分布式锁必须已释放");
     }
 
     // ==================== TM-02.6-08 ====================
@@ -468,11 +498,14 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
                     "checkTaskContainJs 必须识别节点类型: " + scriptNode.getClass().getSimpleName());
         }
 
-        // 2. 播种两个在线引擎（autoWorker 与 manualWorker），给 DatabaseTypes 注入 properties 字段，
+        // 2. 播种两个在线引擎（autoAgent 与 manualAgent），给 DatabaseTypes 注入 properties 字段，
         //    经真实 transformSchema(taskDto, user, true) -> sendTransformer 验证：
-        //    (a) 自动模式路由到在线引擎且 MessageQueue.type="pipe"，GZIP+Base64 解压后 definitionDtoMap.*.properties == null
+        //    (a) 自动模式路由到可用在线引擎且 MessageQueue.type="pipe" / MessageType.TRANSFORMER，properties 已剥离
+        //    (b) 手动模式精准路由到指定的 manualAgent，properties 已剥离
         String autoAgent = "agent-auto-" + shortId();
         String manualAgent = "agent-manual-" + shortId();
+        trackedAgentIds.add(autoAgent);
+        trackedAgentIds.add(manualAgent);
         seed.seedOnlineWorker(autoAgent, adminId.user());
         seed.seedOnlineWorker(manualAgent, adminId.user());
 
@@ -481,6 +514,37 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
                 new Document("$set", new Document("properties", new Document("connection.host.ip", "secret"))));
         seed.evictAllCaches();
 
+        // (a) 自动分配模式（AUTOMATIC_PLATFORM_ALLOCATION）
+        ObjectId autoTaskId = seedJsSyncTaskForRouting("tm02608-auto",
+                AccessNodeTypeEnum.AUTOMATIC_PLATFORM_ALLOCATION.name(), Collections.emptyList(), false);
+        trackedTaskIds.add(autoTaskId.toHexString());
+        TaskDto autoTask = taskService.findById(autoTaskId, adminId.user());
+        transformSchemaService.transformSchema(autoTask, adminId.user(), true);
+
+        List<Document> autoRouteCandidates = new ArrayList<>();
+        autoRouteCandidates.addAll(seed.findMessageQueueDocs(autoAgent));
+        autoRouteCandidates.addAll(seed.findMessageQueueDocs(manualAgent));
+        Document autoMqDoc = autoRouteCandidates.stream()
+                .filter(d -> "pipe".equals(d.getString("type")))
+                .filter(d -> {
+                    Document data = d.get("data", Document.class);
+                    if (data == null || !MessageType.TRANSFORMER.getType().equals(data.getString("type"))) {
+                        return false;
+                    }
+                    TransformerWsMessageDto dto = decodeTransformerPayload(data.getString("data"));
+                    return dto.getTaskDto() != null && autoTaskId.equals(dto.getTaskDto().getId());
+                })
+                .findFirst()
+                .orElse(null);
+        assertNotNull(autoMqDoc, "自动模式必须将 type=pipe / MessageType.TRANSFORMER 消息投递至可用在线引擎");
+        trackedMessageQueueIds.add(autoMqDoc.get("_id"));
+        TransformerWsMessageDto autoDecodedDto = decodeTransformerPayload(autoMqDoc.get("data", Document.class).getString("data"));
+        assertNotNull(autoDecodedDto.getDefinitionDtoMap().get(dbType));
+        assertNull(autoDecodedDto.getDefinitionDtoMap().get(dbType).getProperties(),
+                "自动模式 sendTransformer 必须剥离 definitionDtoMap.*.properties");
+
+        // (b) 手动指定模式（MANUALLY_SPECIFIED_BY_THE_USER -> manualAgent）
+        int manualCountBefore = seed.findMessageQueueDocs(manualAgent).size();
         ObjectId manualTaskId = seedJsSyncTaskForRouting("tm02608-manual", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name(),
                 Collections.singletonList(manualAgent), false);
         trackedTaskIds.add(manualTaskId.toHexString());
@@ -488,16 +552,15 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         transformSchemaService.transformSchema(manualTask, adminId.user(), true);
 
         List<Document> manualQueueDocs = seed.findMessageQueueDocs(manualAgent);
-        assertFalse(manualQueueDocs.isEmpty(), "手动指定模式必须路由到指定的 manualAgent 队列");
+        assertEquals(manualCountBefore + 1, manualQueueDocs.size(), "手动指定模式必须精准向 manualAgent 队列投递 1 条消息");
         Document mqDoc = manualQueueDocs.get(manualQueueDocs.size() - 1);
+        trackedMessageQueueIds.add(mqDoc.get("_id"));
         assertEquals("pipe", mqDoc.getString("type"));
         Document dataDoc = mqDoc.get("data", Document.class);
         assertEquals(MessageType.TRANSFORMER.getType(), dataDoc.getString("type"));
 
-        String gzipBase64 = dataDoc.getString("data");
-        assertNotNull(gzipBase64);
-        String decodedJson = new String(GZIPUtil.unGzip(Base64.getDecoder().decode(gzipBase64)), StandardCharsets.UTF_8);
-        TransformerWsMessageDto decodedDto = JsonUtil.parseJsonUseJackson(decodedJson, TransformerWsMessageDto.class);
+        TransformerWsMessageDto decodedDto = decodeTransformerPayload(dataDoc.getString("data"));
+        assertEquals(manualTaskId, decodedDto.getTaskDto().getId(), "手动模式投递载荷必须属于 manualTaskId");
         assertNotNull(decodedDto.getDefinitionDtoMap().get(dbType));
         assertNull(decodedDto.getDefinitionDtoMap().get(dbType).getProperties(),
                 "sendTransformer 必须剥离 definitionDtoMap 中各 DataSourceDefinitionDto.properties");
@@ -505,6 +568,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         // 3. 无可用引擎边界（手动指定离线/不存在引擎）：
         //    (a) 非文件源 -> 静默返回不抛异常且不发 MessageQueue
         String ghostAgent = "agent-offline-" + shortId();
+        trackedAgentIds.add(ghostAgent);
         ObjectId nonFileNoEngineTaskId = seedJsSyncTaskForRouting("tm02608-noeng-db",
                 AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name(), Collections.singletonList(ghostAgent), false);
         trackedTaskIds.add(nonFileNoEngineTaskId.toHexString());
@@ -576,7 +640,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         assertEquals(4, activeData.path("total").asInt());
         assertEquals("tgt-a", activeData.path("stageId").asText());
 
-        // 2. 真生产缺陷（TM-DEF-64）：当 finished == total (progress == 1.0) 时，
+        // 2. 真生产缺陷（TM-DEF-63）：当 finished == total (progress == 1.0) 时，
         //    L117 (int)(useTime / (1 - 1.0)) 除零产生 Double.POSITIVE_INFINITY 强转为 Integer.MAX_VALUE (2147483647)
         JsonNode doneData = pushedByFlowId.get(completedTaskId.toHexString());
         assertNotNull(doneData, "前置哨兵：finished==total 任务必须收到 WS 进度消息");
@@ -584,7 +648,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         int actualRemainingTime = doneData.path("remainingTime").asInt();
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-64",
+                "tapdata/tapdata-baseit#12/TM-DEF-63",
                 "TransformerSchedule#ws:L117 在 finished==total(progress=1.0) 时除零溢出为 Integer.MAX_VALUE(" + actualRemainingTime + ") 而非 0",
                 "进度 100% 时 remainingTime 应为 0",
                 () -> assertEquals(0, actualRemainingTime,
@@ -629,7 +693,24 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         assertEquals("FAILED", afterExpired.getState());
         assertEquals("REFRESH_TIMEOUT", afterExpired.getErrorCode());
 
-        // 场景 C：含错误或 transformedFileNodes 缺目标 nodeId 收敛为 FAILED / TRANSFORM_FAILED
+        // 场景 B2：state 已非 RUNNING（FAILED/REFRESH_TIMEOUT）后，即使再收到合法 transformUuid 的正常回调也必须忽略且保持终态不变
+        TransformerWsMessageResult afterTerminalRes = new TransformerWsMessageResult();
+        afterTerminalRes.setTaskId(taskA.toHexString());
+        afterTerminalRes.setFileRefreshOperationId(opA.getId());
+        afterTerminalRes.setTransformUuid("5000000000001");
+        afterTerminalRes.setTransformedFileNodes(List.of("file-src"));
+        afterTerminalRes.setDag(taskService.findById(taskA, adminId.user()).getDag());
+        afterTerminalRes.setBatchInsertMetaDataList(new ArrayList<>(List.of(
+                fileSourceModel(taskA, "file-src", excelConnId, "late_after_terminal_col"))));
+        transformSchemaService.transformerResult(adminId.user(), afterTerminalRes, false);
+        FileSchemaRefreshStore.Operation afterTerminalCallback = fileSchemaRefreshStore.find(opA.getId());
+        assertEquals("FAILED", afterTerminalCallback.getState(), "state != RUNNING 时正常回调必须被忽略不得变更状态");
+        assertEquals("REFRESH_TIMEOUT", afterTerminalCallback.getErrorCode(), "state != RUNNING 时正常回调不得改写 errorCode");
+        assertNull(mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                        .find(new Document("taskId", taskA.toHexString()).append("transformUuid", "5000000000001")).first(),
+                "已终态操作收到迟到正常回调不得发布源模型");
+
+        // 场景 C：transformedFileNodes 缺目标 nodeId 或 transformSchema 含非空错误 map 均收敛为 FAILED / TRANSFORM_FAILED
         ObjectId taskC = seedFileSyncTask("tm02610-c", excelConnId, "report_c.xlsx", "v1");
         trackedTaskIds.add(taskC.toHexString());
         FileSchemaRefreshStore.Operation opC = createPendingFileOp(taskC, "file-src", "v1", Date.from(Instant.now().plusSeconds(60)));
@@ -643,6 +724,23 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         FileSchemaRefreshStore.Operation afterMissingNode = fileSchemaRefreshStore.find(opC.getId());
         assertEquals("FAILED", afterMissingNode.getState());
         assertEquals("TRANSFORM_FAILED", afterMissingNode.getErrorCode());
+
+        // 场景 C2：transformedFileNodes 含目标 nodeId，但 result.getTransformSchema() 含非空错误 map -> 收敛为 FAILED / TRANSFORM_FAILED
+        ObjectId taskC2 = seedFileSyncTask("tm02610-c2", excelConnId, "report_c2.xlsx", "v1");
+        trackedTaskIds.add(taskC2.toHexString());
+        FileSchemaRefreshStore.Operation opC2 = createPendingFileOp(taskC2, "file-src", "v1", Date.from(Instant.now().plusSeconds(60)));
+        assertTrue(fileSchemaRefreshStore.begin(opC2, "5000000000022", fileSourceModel(taskC2, "file-src", excelConnId, "col_c2")));
+        TransformerWsMessageResult errorMapRes = new TransformerWsMessageResult();
+        errorMapRes.setTaskId(taskC2.toHexString());
+        errorMapRes.setFileRefreshOperationId(opC2.getId());
+        errorMapRes.setTransformUuid("5000000000022");
+        errorMapRes.setTransformedFileNodes(List.of("file-src"));
+        errorMapRes.setTransformSchema(Map.of(taskC2.toHexString(),
+                Collections.singletonList(new Message("error", "file refresh transform error", null, null))));
+        transformSchemaService.transformerResult(adminId.user(), errorMapRes, false);
+        FileSchemaRefreshStore.Operation afterErrorMap = fileSchemaRefreshStore.find(opC2.getId());
+        assertEquals("FAILED", afterErrorMap.getState(), "非空 transformSchema 错误 map 必须收敛为 FAILED");
+        assertEquals("TRANSFORM_FAILED", afterErrorMap.getErrorCode(), "非空 transformSchema 错误 map 必须产出 TRANSFORM_FAILED");
 
         // 场景 D：并发发布冲突（任务 editVersion 变更导致 publish 返回 false）收敛为 SUPERSEDED / REFRESH_SUPERSEDED
         ObjectId taskD = seedFileSyncTask("tm02610-d", excelConnId, "report_d.xlsx", "v1");
@@ -783,6 +881,12 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         byte[] gz = GZIPUtil.gzip(rawJson.getBytes(StandardCharsets.UTF_8));
         String b64 = Base64.getEncoder().encodeToString(gz);
         return JsonUtil.toJsonUseJackson(b64);
+    }
+
+    private static TransformerWsMessageDto decodeTransformerPayload(String gzipBase64) {
+        assertNotNull(gzipBase64, "MessageQueue transformer 载荷 data 不得为 null");
+        String decodedJson = new String(GZIPUtil.unGzip(Base64.getDecoder().decode(gzipBase64)), StandardCharsets.UTF_8);
+        return JsonUtil.parseJsonUseJackson(decodedJson, TransformerWsMessageDto.class);
     }
 
     private List<String> readOrderedFieldNames(String qualifiedName) {
@@ -994,13 +1098,15 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
 
     private void seedWsTransformer(String dataFlowId, String stageId, int finished, int total, long pingTime) {
         ObjectId id = new ObjectId();
+        // 注：MetadataTransformerEntity#beginTimestamp 为 int 字段（与 Dto 的 long 错配），写入毫秒 long 会触发 Spring Data ConversionFailedException 溢出
+        int beginTimestampInt = (int) (System.currentTimeMillis() / 1000L - 5L);
         mongoTemplate.getCollection(COLL_METADATA_TRANSFORMER).insertOne(new Document("_id", id)
                 .append("dataFlowId", dataFlowId)
                 .append("stageId", stageId)
                 .append("status", MetadataTransformerDto.StatusEnum.running.name())
                 .append("finished", finished)
                 .append("total", total)
-                .append("beginTimestamp", 1000)
+                .append("beginTimestamp", beginTimestampInt)
                 .append("pingTime", pingTime)
                 .append("user_id", adminId.user().getUserId())
                 .append("customId", adminId.user().getCustomerId()));

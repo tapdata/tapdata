@@ -1366,8 +1366,7 @@
       "layer": "tm-l1-lite",
       "policy": "pr-on-change",
       "triggers": [
-        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/DAG.java",
-        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/check/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
         "manager/tm/src/it/java/com/tapdata/tm/dag/DagStaticValidationIT.java"
       ],
       "editions": [
@@ -1384,9 +1383,12 @@
       "policy": "pr-on-change",
       "triggers": [
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/entity/DataSourceEntity.java",
         "manager/tm-api/src/main/java/com/tapdata/tm/task/constant/DagOutputTemplateEnum.java",
         "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataInstancesFilterUtil.java",
         "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
         "manager/tm/src/main/java/com/tapdata/tm/agent/**",
         "manager/tm/src/it/java/com/tapdata/tm/dag/DagCheckAndStrategyMongoIT.java"
       ],
@@ -1499,6 +1501,8 @@
         "manager/tm/src/main/java/com/tapdata/tm/schedule/**",
         "manager/tm/src/main/java/com/tapdata/tm/cluster/**",
         "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/metadataInstancesCompare/**",
+        "manager/tm/src/main/java/com/tapdata/tm/transform/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
         "manager/tm/src/it/java/com/tapdata/tm/task/dag/DynamicTableAndTransformParamCrossComponentMongoIT.java"
       ],
@@ -1543,6 +1547,8 @@
         "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
         "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
         "manager/tm/src/main/java/com/tapdata/tm/permissions/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm/src/main/java/com/tapdata/tm/agent/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
         "manager/tm/src/it/java/com/tapdata/tm/task/service/TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT.java"
       ],

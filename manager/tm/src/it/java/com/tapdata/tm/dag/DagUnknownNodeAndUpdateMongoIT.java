@@ -19,6 +19,7 @@ import com.tapdata.tm.task.service.TaskNodeService;
 import com.tapdata.tm.task.service.TaskScheduleService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.impl.dagcheckstrategy.DataInspectStrategyImpl;
+import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.TmMongoL1;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
@@ -26,6 +27,7 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
@@ -58,6 +60,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * 调度器置 error 防循环重试、自动校验优雅报错、dag vs dagNotHistory 写历史与共享缓存写护栏。
  */
 @TmMongoL1
+@Tag(ItTags.PR_REQUIRED)
 @DisplayName("TM-02.1 未知节点拦截、损坏 DAG 守卫与 DAG 历史更新（L1 真 Mongo）")
 class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
 
@@ -342,9 +345,13 @@ class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
         List<TaskDagCheckLog> logs = dataInspectStrategy.getLogs(loaded, adminId.user(), Locale.US);
         assertNotNull(logs);
         assertFalse(logs.isEmpty(), "应返回不支持数据校验的 ERROR 级别日志");
+        assertTrue(logs.stream().noneMatch(l -> l.getLog().contains("check error")
+                        || l.getLog().contains("No enum constant")),
+                "严禁命中兜底 catch(Exception) 输出 check error 或 No enum constant，实际=" + logs);
         assertTrue(logs.stream().anyMatch(l -> l.getGrade() == Level.ERROR
-                        && l.getLog().contains("dev_inspect_unknown")),
-                "日志应为 Level.ERROR 且包含未知节点类型（不触发 NodeEnum.valueOf IllegalArgumentException），实际=" + logs);
+                        && l.getLog().contains("FutureInspectOp(dev_inspect_unknown)")
+                        && l.getLog().contains("does not support inspection")),
+                "日志应为 Level.ERROR 且精准命中 DATA_INSPECT_NOT_SUPORTS 格式化结果（含 FutureInspectOp(dev_inspect_unknown) 与不支持校验提示），实际=" + logs);
     }
 
     @Test
@@ -404,7 +411,6 @@ class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
         for (int i = 0; i < 5; i++) {
             observedHashes.add(taskDagService.calculationDagHash(sameTask));
         }
-        assertTrue(observedHashes.size() > 1, "前置哨兵：相同 DAG 多次调用产生了随机哈希: " + observedHashes);
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#7/TM-DEF-49",

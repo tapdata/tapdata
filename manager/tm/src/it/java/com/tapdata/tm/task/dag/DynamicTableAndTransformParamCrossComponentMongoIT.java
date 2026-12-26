@@ -4,15 +4,12 @@ import com.tapdata.tm.cluster.dto.ComponentStoppedRequest;
 import com.tapdata.tm.cluster.service.ClusterComponentStopService;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.dynamic.CouplingLocation;
-import com.tapdata.tm.commons.dag.dynamic.DynamicTableConfig;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.JoinProcessorNode;
 import com.tapdata.tm.commons.dag.process.TableRenameProcessNode;
 import com.tapdata.tm.commons.dag.vo.FieldChangeRule;
-import com.tapdata.tm.commons.schema.DifferenceField;
 import com.tapdata.tm.commons.schema.DifferenceTypeEnum;
 import com.tapdata.tm.commons.schema.MetadataInstancesCompareDto;
 import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
@@ -30,6 +27,7 @@ import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -37,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
@@ -57,6 +56,9 @@ import static org.junit.jupiter.api.Assertions.*;
 class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmIntegrationTest {
 
     private static final String COLL_METADATA_COMPARE = "MetadataInstancesCompare";
+    private static final String COLL_METADATA_TRANSFORMER = "MetadataTransformer";
+    private static final String COLL_METADATA_TRANSFORMER_ITEM = "MetadataTransformerItem";
+    private static final String LOCK_RESTART_TASK = "restartTask_lock";
     private static final String MYSQL_EXPRESSION = """
             {
               "bigint": {"to": "TapNumber"},
@@ -86,6 +88,8 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
     private String pdkHash;
     private ObjectId srcConnId;
     private ObjectId tgtConnId;
+    private final List<String> trackedTaskIds = new ArrayList<>();
+    private final List<String> trackedAgentIds = new ArrayList<>();
 
     @BeforeEach
     void setUpBaseMetadata() {
@@ -102,6 +106,27 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         tgtConnId = seedPdkConnection(seed.uniqueName("dyn-tgt"), dbType, pdkId, pdkHash);
         seedDatabaseMeta(srcConnId);
         seedDatabaseMeta(tgtConnId);
+    }
+
+    @AfterEach
+    void tearDownSideEffects() {
+        for (String tid : trackedTaskIds) {
+            mongoTemplate.getCollection(COLL_METADATA_TRANSFORMER).deleteMany(new Document("dataFlowId", tid));
+            mongoTemplate.getCollection(COLL_METADATA_TRANSFORMER_ITEM).deleteMany(new Document("dataFlowId", tid));
+            mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).deleteMany(new Document("taskId", tid));
+            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteMany(new Document("$or", Arrays.asList(
+                    new Document("data.taskId", tid),
+                    new Document("data.dataFlowId", tid),
+                    new Document("data.id", tid))));
+        }
+        trackedTaskIds.clear();
+        for (String agentId : trackedAgentIds) {
+            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteMany(new Document("$or", Arrays.asList(
+                    new Document("receiver", agentId),
+                    new Document("sender", agentId))));
+        }
+        trackedAgentIds.clear();
+        seed.clearScheduleLock(LOCK_RESTART_TASK);
     }
 
     private ObjectId seedPdkConnection(String name, String type, String pdkIdVal, String hash) {
@@ -158,6 +183,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         // 3. syncType=migrate -> 不误触推演
         ObjectId migTaskId = seed.seedMigrateTask(seed.uniqueName("tm0123-mig"), TaskDto.STATUS_STOP,
                 srcConnId, tgtConnId, Collections.singletonList("orders"), adminId.user());
+        trackedTaskIds.add(migTaskId.toHexString());
         TaskDto migTask = taskService.findById(migTaskId, adminId.user());
         transformSchemaService.transformSchemaBeforeDynamicTableName(migTask, adminId.user());
         assertNull(seed.findTaskDoc(migTaskId).getString("transformUuid"), "migrate 任务不得误触动态表名推演");
@@ -259,6 +285,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         String engineCron = "agent-dyn-cron-" + shortId();
         String engineA = "agent-dyn-a-" + shortId();
         String engineB = "agent-dyn-b-" + shortId();
+        trackedAgentIds.addAll(Arrays.asList(engineCron, engineA, engineB));
         seed.seedOnlineWorker(engineCron, adminId.user());
         seed.seedOnlineWorker(engineA, adminId.user());
         seed.seedOnlineWorker(engineB, adminId.user());
@@ -349,13 +376,13 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         assertNotEquals(TaskDto.STATUS_STOP, restartedDoc.getString("status"),
                 "前置哨兵：restartTask 必须确实执行到该重启任务并推进状态");
 
-        // 真生产缺陷（TM-DEF-59）：TaskRestartSchedule#restartTask:L86 query.fields().include("_id", "restartUserId")
+        // 真生产缺陷（TM-DEF-58）：TaskRestartSchedule#restartTask:L86 query.fields().include("_id", "restartUserId")
         // 漏投影 syncType 与 dag，导致 L93 transformSchemaBeforeDynamicTableName 因 syncType==null 静默返回，跨日重启后目标表名仍停留在旧日期
         Document restartMeta = findTargetNodeMeta(restartTaskId, "tgt-node");
         assertNotNull(restartMeta, "前置哨兵：目标虚拟表元数据存在");
         String actualRestartTableName = restartMeta.getString("original_name");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#11/TM-DEF-59",
+                "tapdata/tapdata-baseit#11/TM-DEF-58",
                 "TaskRestartSchedule#restartTask:L86 漏投影 syncType/dag 导致 L93 transformSchemaBeforeDynamicTableName 恒静默跳过",
                 "跨日重启后目标表名必须刷新为今日动态表名",
                 () -> assertEquals("restart_out_" + today, actualRestartTableName,
@@ -364,6 +391,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         // 守卫验证：migrate 任务与 needDynamicTableName=null 任务通过 reDispatch 绝不误触动态表名推演
         ObjectId migTaskId = seed.seedMigrateTask(seed.uniqueName("tm02515-mig-guard"), TaskDto.STATUS_SCHEDULING,
                 srcConnId, tgtConnId, Collections.singletonList("orders"), adminId.user());
+        trackedTaskIds.add(migTaskId.toHexString());
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", migTaskId),
                 new Document("$set", new Document("agentId", engineB).append("pingTime", 0L)));
@@ -411,7 +439,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
                     new Document("source", "src-node").append("target", "js-node"),
                     new Document("source", "js-node").append("target", "tgt-node"));
         }
-        return seed.seedTask(new Document()
+        ObjectId taskId = seed.seedTask(new Document()
                 .append("name", seed.uniqueName(prefix))
                 .append("syncType", TaskDto.SYNC_TYPE_SYNC)
                 .append("type", TaskDto.TYPE_INITIAL_SYNC_CDC)
@@ -421,6 +449,8 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
                 .append("user_id", adminId.user().getUserId())
                 .append("customId", adminId.user().getCustomerId())
                 .append("createUser", adminId.user().getUsername()));
+        trackedTaskIds.add(taskId.toHexString());
+        return taskId;
     }
 
     private ObjectId seedDynamicSyncTask(
@@ -495,7 +525,9 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         if (agentId != null) {
             taskDoc.append("agentId", agentId);
         }
-        return seed.seedTask(taskDoc);
+        ObjectId taskId = seed.seedTask(taskDoc);
+        trackedTaskIds.add(taskId.toHexString());
+        return taskId;
     }
 
     private TaskDto buildSyncParamTask(String targetNodeId, String existDataProcessMode, boolean withChangeRule) {
@@ -528,7 +560,9 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         raw.setEdges(Collections.singletonList(new Edge(src.getId(), tgt.getId())));
 
         TaskDto task = new TaskDto();
-        task.setId(new ObjectId());
+        ObjectId taskId = new ObjectId();
+        task.setId(taskId);
+        trackedTaskIds.add(taskId.toHexString());
         task.setSyncType(TaskDto.SYNC_TYPE_SYNC);
         task.setDag(DAG.build(raw));
         return task;
@@ -565,7 +599,9 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
                 new Edge(rename2.getId(), tgt.getId())));
 
         TaskDto task = new TaskDto();
-        task.setId(new ObjectId());
+        ObjectId taskId = new ObjectId();
+        task.setId(taskId);
+        trackedTaskIds.add(taskId.toHexString());
         task.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
         task.setDag(DAG.build(raw));
         return task;
@@ -573,9 +609,6 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
 
     private void seedApplyCompareRecord(String nodeId, String qualifiedName, String columnName) {
         ObjectId id = new ObjectId();
-        DifferenceField diff = new DifferenceField();
-        diff.setColumnName(columnName);
-        diff.setType(DifferenceTypeEnum.Additional);
         Document doc = new Document("_id", id)
                 .append("nodeId", nodeId)
                 .append("qualifiedName", qualifiedName)

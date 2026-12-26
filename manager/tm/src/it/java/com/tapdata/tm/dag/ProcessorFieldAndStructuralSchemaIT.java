@@ -501,7 +501,6 @@ class ProcessorFieldAndStructuralSchemaIT {
         d2.setAdd(false);
         d2.setHours(-4);
 
-        assertTrue(d1.equals(d2), "前置哨兵：当前 DateProcessorNode 未覆写 equals 导致修改 @EqField 后误返 true");
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#9/TM-DEF-52",
                 "DateProcessorNode 标注了 @EqField(dataTypes/add/hours) 但未覆写 equals(Object)，沿用父类 Node 的 Lombok equals 导致忽略子类配置差异",
@@ -680,10 +679,6 @@ class ProcessorFieldAndStructuralSchemaIT {
         // 2. 对照验证 3 参 mergeSchema(inputs, schema, options) 因未覆写回退 ProcessorNode#mergeSchema -> Strict XFAIL (TM-DEF-53)
         Schema threeArgMerged = unionNode.mergeSchema(List.of(buildUnionSchema1(), buildUnionSchema2()), null, new DAG.Options());
         Map<String, Field> threeArgMap = fieldMap(threeArgMerged);
-        assertFalse(parseTapType(threeArgMap.get("mixed_col")) instanceof TapString,
-                "前置哨兵：当前 3 参未覆写导致 mixed_col 维持 TapNumber 未宽化");
-        assertTrue(threeArgMerged.getIndices().stream().anyMatch(TableIndex::isUnique),
-                "前置哨兵：当前 3 参未覆写导致唯一索引未被剔除");
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#9/TM-DEF-53",

@@ -12,6 +12,7 @@ import com.tapdata.tm.commons.dag.process.FieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.process.JoinProcessorNode;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.Message;
+import io.tapdata.testsupport.annotation.ItTags;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -33,7 +34,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * TM-02.2（tapdata/tapdata-baseit#8，PR 改动触发，L1-lite 4 条原子用例）：
  * DAG 静态拓扑校验（尾节点非数据节点、日志挖掘/共享缓存豁免、表达式选表豁免、禁用节点剔除与 Join 节点单输入级联禁用）。
  */
-@Tag("tm-l1-lite")
+@Tag(ItTags.TM_L1_LITE)
+@Tag(ItTags.CARRIER_L1_LITE)
+@Tag(ItTags.PR_ON_CHANGE)
 @Timeout(30)
 @DisplayName("TM-02.2 DAG 静态拓扑校验、豁免与 Join 级联禁用（L1-lite）")
 class DagStaticValidationIT {

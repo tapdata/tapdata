@@ -123,10 +123,6 @@ class DagModelAndSerializationIT {
                         + ", restored=" + restoredNode.getClass().getSimpleName() + ")");
             }
         }
-        assertTrue(mismatchedCtors.stream().anyMatch(s -> s.contains("PyProcessNode")),
-                "前置哨兵：PyProcessNode 无参构造器存在 type 错配: " + mismatchedCtors);
-        assertTrue(mismatchedCtors.stream().anyMatch(s -> s.contains("MigrateAddDateFieldProcessorNode")),
-                "前置哨兵：MigrateAddDateFieldProcessorNode 无参构造器存在 type 错配: " + mismatchedCtors);
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#7/TM-DEF-48",
@@ -255,7 +251,18 @@ class DagModelAndSerializationIT {
         assertTrue(serializedDagJson.contains("\"isTransformed\":true"), "原始 isTransformed=true 必须覆写运行期默认值: " + serializedDagJson);
         assertTrue(serializedDagJson.contains("\"customKey\":\"original-secret-value\""), serializedDagJson);
 
-        // 2. 构造 Gson 嵌套回读 JSON（嵌套键在顶层 isTransformed=false 之前与之后各测一次）验证原始值优先
+        // 2. 将第 1 步生成的真实 gsonJson 串联回读为 UnknownNode，再结合手工构造嵌套键前后顺序验证原始值优先
+        UnknownNode roundTrippedFromGson = JsonUtil.parseJsonUseJackson(gsonJson, UnknownNode.class);
+        assertAll("真实 Gson 嵌套产物经 Jackson 回读后原始属性完整保真",
+                () -> assertEquals("unk-gson-1", roundTrippedFromGson.getId()),
+                () -> assertEquals("Gson Unknown", roundTrippedFromGson.getName()),
+                () -> assertEquals(uniqueUnknownType, roundTrippedFromGson.getType()),
+                () -> assertEquals(true, roundTrippedFromGson.getUnknownProperties().get("isTransformed")),
+                () -> assertEquals("original-secret-value", roundTrippedFromGson.getUnknownProperties().get("customKey")),
+                () -> assertEquals(Map.of("k", "v"), roundTrippedFromGson.getUnknownProperties().get("nested")),
+                () -> assertFalse(roundTrippedFromGson.getUnknownProperties().containsKey(UnknownNode.GSON_PRESERVED_PROPERTIES_KEY))
+        );
+
         Map<String, Object> gsonNestedAfter = new LinkedHashMap<>();
         gsonNestedAfter.put("id", "unk-gson-2");
         gsonNestedAfter.put("type", uniqueUnknownType);

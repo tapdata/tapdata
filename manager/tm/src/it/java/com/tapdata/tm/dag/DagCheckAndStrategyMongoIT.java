@@ -31,6 +31,7 @@ import com.tapdata.tm.task.service.impl.dagcheckstrategy.TaskSettingStrategyImpl
 import com.tapdata.tm.task.utils.CacheUtils;
 import com.tapdata.tm.task.vo.TaskDagCheckLogVo;
 import com.tapdata.tm.task.vo.TaskLogInfoVo;
+import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.TmMongoL1;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
@@ -38,6 +39,7 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -67,6 +69,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * dagCheck 保存态 19 项 vs 启动态 5 项分流、getLogs 过滤/占位符/缓存/模型推演校验，以及 5 类核心校验策略实测。
  */
 @TmMongoL1
+@Tag(ItTags.PR_ON_CHANGE)
 @DisplayName("TM-02.2 DAG 确认校验、策略分流与校验日志持久化（L1 真 Mongo）")
 class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
 
@@ -154,8 +157,10 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                     "非法拓扑 " + expectedCode + " 不得推进状态至 wait_start");
         }
 
-        // 5. 悬空边（指向不存在节点 ghost-node）：DAG.build 令 graphlib 为 ghost-node 建 null 顶点，
-        //    DAG#validate -> filterDisabledNode:L276 未判空直接 next.getAttrs() 抛 NPE，导致 DAG.EdgeNotLink 不可达 (TM-DEF-54)
+        // 5. 悬空边（指向不存在节点 ghost-node）：双耦合根因导致 DAG.EdgeNotLink 不可达 (TM-DEF-54)：
+        //    (1) DAG#filterDisabledNode:L276 未对悬空边引入的 null 节点判空即调用 next.getAttrs() 抛 NPE；
+        //    (2) DAG#ignoreDisabledNode:L188 使用 (!nodeIds.contains(from) || !nodeIds.contains(target)) 会连同悬空边一并跳过，
+        //        修复时须仅跳过连向已禁用节点的边，保留悬空边供 checkDag 产出 DAG.EdgeNotLink。
         ObjectId danglingTaskId = seed.seedSyncTask(seed.uniqueName("tm0107-dangling"),
                 TaskDto.STATUS_EDIT, srcConnId, "orders", tgtConnId, "orders_out", adminId.user());
         TaskDto danglingDto = taskService.findById(danglingTaskId, adminId.user());
@@ -164,7 +169,7 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#8/TM-DEF-54",
-                "DAG#filterDisabledNode:L276 未对悬空边引入的 null 节点判空即调用 next.getAttrs() 抛出 NullPointerException，导致 DAG.EdgeNotLink 校验不可达",
+                "双耦合根因：DAG#filterDisabledNode:L276 未判空直接 next.getAttrs() 抛 NullPointerException，且 DAG#ignoreDisabledNode:L188 须仅跳过连向已禁用节点的边、保留悬空边供 checkDag 产出 DAG.EdgeNotLink",
                 "NullPointerException",
                 () -> {
                     BizException ex = assertThrows(BizException.class,
@@ -194,6 +199,8 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                 () -> taskService.confirmById(badSrcTask, adminId.user(), true, false));
         assertEquals("Task.ListWarnMessage", badSrcEx.getErrorCode());
         assertTrue(extractWarnCodes(badSrcEx).contains("DAG.SourceIsNotData"));
+        assertEquals(TaskDto.STATUS_EDIT, seed.findTaskDoc(badSrcTaskId).getString("status"),
+                "源节点非数据节点时任务状态必须维持 edit");
 
         // 2. 迁移任务未选表 -> DAG.MigrateTaskNotContainsTable
         DatabaseNode emptyMigrateSrc = databaseNode("m-src", srcConnId, List.of(), "custom");
@@ -206,6 +213,8 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                 () -> taskService.confirmById(noTableTask, adminId.user(), true, false));
         assertEquals("Task.ListWarnMessage", noTableEx.getErrorCode());
         assertTrue(extractWarnCodes(noTableEx).contains("DAG.MigrateTaskNotContainsTable"));
+        assertEquals(TaskDto.STATUS_EDIT, seed.findTaskDoc(noTableTaskId).getString("status"),
+                "迁移任务未选表时任务状态必须维持 edit");
 
         // 3. 多独立链路 -> TaskDagCheckLogServiceImpl#dagCheck 拒绝
         TableNode link1Src = tableNode("l1-s", "t1", srcConnId);
@@ -474,12 +483,14 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
         seedTaskNodeMetadata(taskId, tgtNodeId, "orders");
 
         TaskDagCheckLogVo partialModelVo = taskDagCheckLogService.getLogs(queryDto, adminId.user(), Locale.US);
-        assertAll("transformed=true 迁移缺表触发 MODEL_PROCESS_FAIL 且列出缺失表并清缓存",
+        assertAll("transformed=true 迁移缺表触发 MODEL_PROCESS_FAIL 且仅列出缺失表并清缓存",
                 () -> assertTrue(partialModelVo.isOver()),
                 () -> assertFalse(CacheUtils.isExist(cacheKey)),
                 () -> assertTrue(partialModelVo.getList().stream()
-                        .anyMatch(l -> l.getGrade() == Level.ERROR && l.getLog().contains("order_items")),
-                        "缺表报错日志应列出缺失的 order_items，实际=" + partialModelVo.getList())
+                        .anyMatch(l -> l.getGrade() == Level.ERROR
+                                && l.getLog().contains("order_items")
+                                && !l.getLog().contains("\"orders\"")),
+                        "缺表报错日志应列出缺失的 order_items 且不含已存在的 \"orders\"，实际=" + partialModelVo.getList())
         );
     }
 
@@ -553,7 +564,14 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                 "TaskDagCheckLogServiceImpl#getLogs:L184 对表达式选表且 tableNames==null 的源 DatabaseNode 未判空直接调用 .size() 抛出 NullPointerException",
                 NullPointerException.class,
                 "getTableNames()",
-                () -> taskDagCheckLogService.getLogs(exprDto, adminId.user(), Locale.US));
+                () -> {
+                    TaskDagCheckLogVo vo = taskDagCheckLogService.getLogs(exprDto, adminId.user(), Locale.US);
+                    assertNotNull(vo, "修复后应返回非空 TaskDagCheckLogVo");
+                    assertTrue(vo.isOver(), "transformed=true 时 vo.isOver() 必须为 true");
+                    assertEquals(0, vo.getErrorNum(), "表达式选表目标模型已齐时不应产生 ERROR 日志");
+                    assertTrue(vo.getList().stream().anyMatch(l -> l.getGrade() == Level.INFO),
+                            "修复后应包含 MODEL_PROCESS_INFO 级别日志，实际=" + vo.getList());
+                });
     }
 
     // ==================== TM-02.2-10 ====================
@@ -601,11 +619,6 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
         List<TaskDagCheckLog> oneSideLogs = joinNodeStrategy.getLogs(oneSideTask, adminId.user(), Locale.SIMPLIFIED_CHINESE);
 
         // Strict XFAIL (TM-DEF-51): 锁定 L53 (&& 漏检单侧为空) 与 L57 (anyMatch 导致报错节点仍追加 JOIN_NODE_PASS)
-        assertTrue(badAllLogs.stream().anyMatch(l -> l.getGrade() == Level.INFO && l.getLog().contains("检测通过")),
-                "前置哨兵：当前源码 L57 因误用 anyMatch 在报错时仍错误追加了 JOIN_NODE_PASS");
-        assertTrue(oneSideLogs.stream().noneMatch(l -> l.getGrade() == Level.ERROR),
-                "前置哨兵：当前源码 L53 因误用 && 漏检单侧 rightNodeId 为空");
-
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#8/TM-DEF-51",
                 "JoinNodeStrategyImpl#getLogs:L53 使用 && 漏检单侧节点 ID 为空，L57 使用 anyMatch 而非 noneMatch 导致报错节点仍追加 INFO 级 JOIN_NODE_PASS",
