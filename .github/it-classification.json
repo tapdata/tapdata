@@ -1321,6 +1321,42 @@
       "requires_mongo": false,
       "requires_dbforge": false,
       "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.MigrateProcessorsSchemaDeductionIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/error/TapDynamicTableNameExCode_35.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.dag.MigrateNodeTableInfoAndDateValidationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/dag/MigrateNodeTableInfoAndDateValidationMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
