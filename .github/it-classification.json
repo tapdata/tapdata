@@ -64,6 +64,33 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.OssCommunityGuardFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/iengine-oss/**",
+        "iengine/api/src/main/java/io/tapdata/exception/TapOssNonsupportFunctionException.java",
+        "iengine/api/src/main/java/io/tapdata/error/EngineExCode_33.java",
+        "iengine/api/src/main/java/io/tapdata/factory/InspectFactory.java",
+        "iengine/api/src/main/java/io/tapdata/inspect/InspectService.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/inspect/InspectFactory.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/websocket/handler/DataInspectEventHandler.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/sharecdc/impl/ShareCdcFactory.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkShareCDCNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/OssCommunityGuardFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.guard.EngineItHygieneGuardIT",
       "layer": "engine-l1",
       "policy": "pr-required",

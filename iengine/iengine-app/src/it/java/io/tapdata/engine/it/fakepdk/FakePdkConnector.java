@@ -784,6 +784,10 @@ public class FakePdkConnector implements TapConnector {
             int recordSize,
             StreamReadConsumer consumer) throws Throwable {
         Map<String, Object> state = stateOf(ctx);
+        Object countObj = state.get("streamReadInvocations");
+        if (countObj instanceof AtomicLong counter) {
+            counter.incrementAndGet();
+        }
         @SuppressWarnings("unchecked")
         List<TapEvent> streamLog = (List<TapEvent>) state.get("streamLog");
         Object streamSignal = state.get("streamSignal");

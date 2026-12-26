@@ -161,6 +161,7 @@ public final class FakePdkHub {
         private final AtomicReference<Throwable> writeError = new AtomicReference<>();
         private final AtomicLong writeDelayMs = new AtomicLong(0L);
         private final AtomicLong streamOffset = new AtomicLong(0L);
+        private final AtomicLong streamReadInvocations = new AtomicLong(0L);
         private final List<TestItem> testItems = new CopyOnWriteArrayList<>();
         /** 不可变校验请求快照列表（纯 JDK Map，跨 ClassLoader 安全） */
         private final List<Map<String, Object>> capturedInspectCalls = new CopyOnWriteArrayList<>();
@@ -186,6 +187,7 @@ public final class FakePdkHub {
             rawState.put("writeError", writeError);
             rawState.put("writeDelayMs", writeDelayMs);
             rawState.put("streamOffset", streamOffset);
+            rawState.put("streamReadInvocations", streamReadInvocations);
             rawState.put("testItems", testItems);
             rawState.put("capturedInspectCalls", capturedInspectCalls);
             rawState.put("inspectProfile", inspectProfile);
@@ -464,6 +466,10 @@ public final class FakePdkHub {
                 }
             }
             return out;
+        }
+
+        public long streamReadInvocations() {
+            return streamReadInvocations.get();
         }
 
         public long targetRowCount(String tableName) {

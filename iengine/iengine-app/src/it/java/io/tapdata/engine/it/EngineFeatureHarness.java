@@ -8,6 +8,7 @@ import io.tapdata.engine.it.mock.MockTM;
 import io.tapdata.testsupport.DbForgeLeasePool;
 import io.tapdata.testsupport.DbForgeTestGate;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.MongoTestGate;
 import io.tapdata.testsupport.RealConnectorGate;
 
 import java.io.File;
@@ -38,13 +39,22 @@ public final class EngineFeatureHarness implements AutoCloseable {
 
     private EngineRuntime runtime;
     private final DirectDbVerifiers.DirectMongoVerifier externalStorageMongo;
+    private final MongoTestGate.IsolatedMongoDatabase externalStorageDb;
     private final List<Runnable> cleanups = new ArrayList<>();
     private final List<String> startedTaskIds = new ArrayList<>();
     private boolean closed;
 
     private EngineFeatureHarness(EngineRuntime runtime, DirectDbVerifiers.DirectMongoVerifier externalStorageMongo) {
+        this(runtime, externalStorageMongo, null);
+    }
+
+    private EngineFeatureHarness(
+            EngineRuntime runtime,
+            DirectDbVerifiers.DirectMongoVerifier externalStorageMongo,
+            MongoTestGate.IsolatedMongoDatabase externalStorageDb) {
         this.runtime = runtime;
         this.externalStorageMongo = externalStorageMongo;
+        this.externalStorageDb = externalStorageDb;
     }
 
     /** 启动纯内存零外库引擎底座（仅需 Fake-PDK，不要求配置 DBForge Key，供 346 条 Zero-DB 秒跑用例使用）。 */
@@ -83,6 +93,39 @@ public final class EngineFeatureHarness implements AutoCloseable {
         rt.tm().registerExternalStorage("507f1f77bcf86cd799439011", mongoUri);
         DirectDbVerifiers.DirectMongoVerifier extVerifier = DirectDbVerifiers.mongo(mongoUri, extMongo.database());
         return new EngineFeatureHarness(rt, extVerifier);
+    }
+
+    /** 基于 MongoTestGate 申请独立随机副本集库作为 MongoDB 外存的引擎底座（零 DBForge 依赖，关闭时自动精准删库）。 */
+    public static EngineFeatureHarness openWithMongoExternalStorageWithGate() throws Exception {
+        RealConnectorGate.require("mongodb");
+        MongoTestGate.IsolatedMongoDatabase extDb = MongoTestGate.openReplicaSetDatabase("ext_sc");
+        try {
+            String mongoUri = MongoTestGate.withDatabase(extDb.uri(), extDb.databaseName());
+            EngineRuntime.EngineRuntimeConfig cfg = new EngineRuntime.EngineRuntimeConfig();
+            cfg.connectorJarDir = resolveConnectorDir();
+            cfg.externalStorageType = "mongodb";
+            cfg.externalStorageUri = mongoUri;
+            EngineRuntime rt = EngineRuntime.start(cfg);
+            rt.tm().registerSyntheticJar(FakePdkHub.JAR_FILE_NAME, FakePdkHub.fakePdkJarBytes());
+            rt.tm().registerExternalStorage("507f1f77bcf86cd799439011", mongoUri);
+            DirectDbVerifiers.DirectMongoVerifier extVerifier = DirectDbVerifiers.mongo(mongoUri, extDb.databaseName());
+            return new EngineFeatureHarness(rt, extVerifier, extDb);
+        } catch (Throwable t) {
+            extDb.close();
+            throw t;
+        }
+    }
+
+    /** 返回 MongoDB 外存独立随机库名（仅在 {@link #openWithMongoExternalStorageWithGate()} 模式下非空）。 */
+    public String externalStorageDatabaseName() {
+        return externalStorageDb != null ? externalStorageDb.databaseName() : null;
+    }
+
+    /** 返回 MongoDB 外存完整 URI（含随机隔离库名）。 */
+    public String externalStorageUri() {
+        return externalStorageDb != null
+                ? MongoTestGate.withDatabase(externalStorageDb.uri(), externalStorageDb.databaseName())
+                : null;
     }
 
     public EngineRuntime runtime() {
@@ -124,6 +167,41 @@ public final class EngineFeatureHarness implements AutoCloseable {
         onClose(srcEp::close);
         onClose(tgtEp::close);
         return new FakePdkPair(table, srcSpec, tgtSpec, srcEp, tgtEp);
+    }
+
+    /** 基于 MongoTestGate 申请源/目标物理隔离的副本集 MongoDB（独立随机库名，关闭时自动精准删除，绝不依赖 DBForge）。 */
+    public DbPair mongoToMongoWithGate(String tablePrefix) {
+        RealConnectorGate.require("mongodb");
+        MongoTestGate.IsolatedMongoDatabase srcDb = MongoTestGate.openReplicaSetDatabase("src_" + tablePrefix);
+        onClose(srcDb::close);
+        MongoTestGate.IsolatedMongoDatabase tgtDb = MongoTestGate.openReplicaSetDatabase("tgt_" + tablePrefix);
+        onClose(tgtDb::close);
+        String srcUri = MongoTestGate.withDatabase(srcDb.uri(), srcDb.databaseName());
+        String tgtUri = MongoTestGate.withDatabase(tgtDb.uri(), tgtDb.databaseName());
+        String table = uniqueTable(tablePrefix);
+        TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), srcUri, srcDb.databaseName())
+                .name("mongo-src-" + table);
+        TaskFixture.ConnSpec tgtSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), tgtUri, tgtDb.databaseName())
+                .name("mongo-tgt-" + table);
+        DirectDbVerifiers.DirectMongoVerifier srcMongo = DirectDbVerifiers.mongo(srcUri, srcDb.databaseName());
+        onClose(srcMongo::close);
+        DirectDbVerifiers.DirectMongoVerifier tgtMongo = DirectDbVerifiers.mongo(tgtUri, tgtDb.databaseName());
+        onClose(tgtMongo::close);
+        return new DbPair(table, srcSpec, tgtSpec, null, null, srcMongo, tgtMongo);
+    }
+
+    /** 基于 MongoTestGate 申请单个独立随机库作为真 MongoDB 源（供共享缓存源表使用，关闭时自动精准删除）。 */
+    public MongoSourceHandle mongoSourceWithGate(String tablePrefix) {
+        RealConnectorGate.require("mongodb");
+        MongoTestGate.IsolatedMongoDatabase srcDb = MongoTestGate.openReplicaSetDatabase("src_" + tablePrefix);
+        onClose(srcDb::close);
+        String srcUri = MongoTestGate.withDatabase(srcDb.uri(), srcDb.databaseName());
+        String table = uniqueTable(tablePrefix);
+        TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.mongodbUri(newObjectIdHex(), srcUri, srcDb.databaseName())
+                .name("mongo-src-" + table);
+        DirectDbVerifiers.DirectMongoVerifier srcMongo = DirectDbVerifiers.mongo(srcUri, srcDb.databaseName());
+        onClose(srcMongo::close);
+        return new MongoSourceHandle(table, srcSpec, srcMongo, srcUri, srcDb.databaseName());
     }
 
     /** 申请三载体标准组合：DBForge MongoDB 源 + MongoDB 目标（Engine 默认文档型载体）。 */
@@ -301,11 +379,63 @@ public final class EngineFeatureHarness implements AutoCloseable {
         return taskId;
     }
 
-    /** 优雅停止任务并等待进入终态。 */
+    /** 优雅停止任务并严格校验进入 {@code stop/stopped} 终态（红线 #8：绝不放行 {@code error/runError} 态）。 */
     public void stopCleanly(String taskId) {
+        String current = runtime.getTaskStatus(taskId);
+        if (TaskDto.STATUS_ERROR.equals(current) || "runError".equals(current)) {
+            startedTaskIds.remove(taskId);
+            throw new AssertionError("任务 " + taskId + " 在优雅停机前已进入异常终态 " + current
+                    + "，errorEvents=" + runtime.tm().getErrorEvents(taskId));
+        }
+        if (TaskDto.STATUS_STOP.equals(current) || "stopped".equals(current)) {
+            startedTaskIds.remove(taskId);
+            return;
+        }
         runtime.requestStopTask(taskId);
         runtime.awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
         startedTaskIds.remove(taskId);
+    }
+
+    /** 仅用于负例测试的 {@code finally} 兜底清理：若任务尚未进入终态则请求停机避免后台泄漏。 */
+    public void stopIfRunning(String taskId) {
+        if (taskId == null) {
+            return;
+        }
+        String current = runtime.getTaskStatus(taskId);
+        if (current == null
+                || TaskDto.STATUS_ERROR.equals(current)
+                || "runError".equals(current)
+                || TaskDto.STATUS_STOP.equals(current)
+                || "stopped".equals(current)
+                || TaskDto.STATUS_COMPLETE.equals(current)) {
+            startedTaskIds.remove(taskId);
+            return;
+        }
+        runtime.requestStopTask(taskId);
+        runtime.awaitTaskStatus(taskId, 30, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, "runError", TaskDto.STATUS_COMPLETE);
+        startedTaskIds.remove(taskId);
+    }
+
+    /** 等待负例任务进入 {@code error/runError} 终态。 */
+    public Map<String, Object> awaitTaskError(String taskId, long timeoutSeconds) {
+        Map<String, Object> task = runtime.awaitTaskStatus(taskId, timeoutSeconds, TaskDto.STATUS_ERROR, "runError");
+        startedTaskIds.remove(taskId);
+        return task;
+    }
+
+    /** 轮询等待任务在 MockTM 中落入至少一条 errorEvents 记录。 */
+    public List<Map<String, Object>> awaitErrorEvents(String taskId, Duration timeout) {
+        return ItAwait.awaitValue(timeout, Duration.ofMillis(200),
+                () -> runtime.tm().getErrorEvents(taskId),
+                events -> events != null && !events.isEmpty(),
+                "任务 " + taskId + " 应上报至少一条 errorEvent");
+    }
+
+    /** 记录手工提交的 taskId 以便 harness.close() 兜底停止。 */
+    public void trackTask(String taskId) {
+        if (taskId != null && !startedTaskIds.contains(taskId)) {
+            startedTaskIds.add(taskId);
+        }
     }
 
     /** 轮询等待 JDBC 目标表行数达到预期值。 */
@@ -373,6 +503,11 @@ public final class EngineFeatureHarness implements AutoCloseable {
             }
         }
         startedTaskIds.clear();
+        try {
+            runtime.close();
+        } catch (Throwable t) {
+            failure = recordFailure(failure, t);
+        }
         for (int i = cleanups.size() - 1; i >= 0; i--) {
             try {
                 cleanups.get(i).run();
@@ -388,10 +523,12 @@ public final class EngineFeatureHarness implements AutoCloseable {
                 failure = recordFailure(failure, t);
             }
         }
-        try {
-            runtime.close();
-        } catch (Throwable t) {
-            failure = recordFailure(failure, t);
+        if (externalStorageDb != null) {
+            try {
+                externalStorageDb.close();
+            } catch (Throwable t) {
+                failure = recordFailure(failure, t);
+            }
         }
         if (failure != null) {
             if (failure instanceof RuntimeException re) {
@@ -508,5 +645,14 @@ public final class EngineFeatureHarness implements AutoCloseable {
             TaskFixture.ConnSpec targetSpec,
             FakePdkHub.Endpoint source,
             FakePdkHub.Endpoint target) {
+    }
+
+    /** 单个独立隔离副本集 MongoDB 源句柄（供共享缓存源表等场景使用）。 */
+    public record MongoSourceHandle(
+            String table,
+            TaskFixture.ConnSpec sourceSpec,
+            DirectDbVerifiers.DirectMongoVerifier sourceMongo,
+            String uri,
+            String database) {
     }
 }

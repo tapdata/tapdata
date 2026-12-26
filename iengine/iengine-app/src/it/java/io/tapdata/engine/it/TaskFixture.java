@@ -151,6 +151,39 @@ public class TaskFixture {
 					.pdkType("pdk")
 					.config(config);
 		}
+
+		/** 基于完整 MongoDB URI 构造连接规格（自动经 MongoTestGate.withDatabase 注入目标 database，支持本地 rs0 与随机库名隔离）。 */
+		public static ConnSpec mongodbUri(String id, String uri, String database) {
+			String effectiveUri = StringUtils.isNotBlank(database)
+					? io.tapdata.testsupport.MongoTestGate.withDatabase(uri, database)
+					: uri;
+			com.mongodb.ConnectionString cs = new com.mongodb.ConnectionString(effectiveUri);
+			String host = "127.0.0.1";
+			int port = 27017;
+			if (!cs.getHosts().isEmpty()) {
+				String first = cs.getHosts().get(0);
+				int colon = first.lastIndexOf(':');
+				if (colon > 0) {
+					host = first.substring(0, colon);
+					port = Integer.parseInt(first.substring(colon + 1));
+				} else {
+					host = first;
+				}
+			}
+			Map<String, Object> config = new LinkedHashMap<>();
+			config.put("isUri", true);
+			config.put("uri", effectiveUri);
+			config.put("host", host);
+			config.put("port", port);
+			config.put("database", database);
+			return new ConnSpec()
+					.id(id)
+					.name(id)
+					.databaseType("mongodb")
+					.pdkHash("mongodb-pdk-hash")
+					.pdkType("pdk")
+					.config(config);
+		}
 	
 		/**
 		 * PostgreSQL 连接（config key 与 postgres connector 的 CommonDbConfig/PostgresConfig 一致：

@@ -122,6 +122,12 @@ public class MockTM {
 	private record CustomEndpointRule(String method, String resourcePrefix, CustomEndpointHandler handler) {
 	}
 
+	private static final class BadRequestException extends RuntimeException {
+		private BadRequestException(String message) {
+			super(message);
+		}
+	}
+
 	private volatile String accessCode = "it-access-code";
 	private volatile File connectorJarDir;
 
@@ -280,6 +286,17 @@ public class MockTM {
 				}
 			}
 			list.add(deepCopy(doc));
+		}
+	}
+
+	/** 按 {@code _id} 删除集合内单条文档（线程安全）。 */
+	public void deleteById(String collection, String id) {
+		synchronized (storeLock) {
+			List<Map<String, Object>> list = collections.get(collection);
+			if (list == null) {
+				return;
+			}
+			list.removeIf(doc -> id.equals(String.valueOf(doc.get("_id"))));
 		}
 	}
 
@@ -697,6 +714,14 @@ public class MockTM {
 					resource.startsWith("pdk/jar") ? "application/octet-stream" : "application/json");
 			exchange.setStatusCode(200);
 			exchange.getResponseSender().send(ByteBuffer.wrap(response));
+		} catch (BadRequestException e) {
+			byte[] response = error(400, e.getMessage());
+			try {
+				exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+				exchange.setStatusCode(400);
+				exchange.getResponseSender().send(ByteBuffer.wrap(response));
+			} catch (Exception ignore) {
+			}
 		} catch (Exception e) {
 			byte[] response = error(500, "MockTM internal error: " + e.getMessage());
 			try {
@@ -926,6 +951,30 @@ public class MockTM {
 				}
 			}
 			return ok(matched);
+		}
+		// MetadataInstances/node/tableMap：TapTableUtil.getTableNameQualifiedNameMap(nodeId) 精确查询
+		if ("MetadataInstances".equals(collection) && "node/tableMap".equals(sub)) {
+			JsonNode where = parseCollectionWhere(query);
+			List<Map<String, Object>> docs = find("MetadataInstances/node/tableMap").stream()
+					.filter(doc -> matches(where, doc))
+					.collect(java.util.stream.Collectors.toList());
+			if (docs.isEmpty()) {
+				return ok(Collections.emptyMap());
+			}
+			Object tableMap = docs.get(0).get("tableMap");
+			return ok(tableMap instanceof Map<?, ?> ? tableMap : Collections.emptyMap());
+		}
+		// MetadataInstances/tapTables：TapTableUtil.getTapTableByConnectionId / TapTableMap.findSchema 精确查询
+		if ("MetadataInstances".equals(collection) && "tapTables".equals(sub)) {
+			JsonNode where = parseCollectionWhere(query);
+			List<Map<String, Object>> docs = find("MetadataInstances/tapTables").stream()
+					.filter(doc -> matches(where, doc))
+					.collect(java.util.stream.Collectors.toList());
+			if (docs.isEmpty()) {
+				return ok(null);
+			}
+			Object tapTable = docs.get(0).get("tapTable");
+			return ok(tapTable != null ? tapTable : docs.get(0));
 		}
 		// {collection}/health：心跳集合查询（独立存储于 collection + "/health"）
 		if ("health".equals(sub)) {
@@ -1188,6 +1237,32 @@ public class MockTM {
 			}
 			return ok(progress);
 		}
+		// Task/errorEvents/{taskId}：TaskDtoUtil.updateErrorEvent 上报任务错误事件列表（严格要求 JSON 对象数组）
+		if ("Task".equals(collection) && sub != null && sub.startsWith("errorEvents/")) {
+			String taskId = sub.substring("errorEvents/".length());
+			JsonNode bodyNode = parseStrictJson(body, "Task/errorEvents/" + taskId);
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST Task/errorEvents/" + taskId + " requires JSON array payload");
+			}
+			List<Map<String, Object>> events = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isObject()) {
+					throw new BadRequestException("POST Task/errorEvents/" + taskId + " item[" + i + "] must be a JSON object");
+				}
+				events.add(objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			synchronized (storeLock) {
+				for (Map<String, Object> doc : collections.computeIfAbsent("Task", k -> new ArrayList<>())) {
+					if (taskId.equals(String.valueOf(doc.get("_id")))) {
+						doc.put("errorEvents", events);
+						return ok(events);
+					}
+				}
+			}
+			return ok(events);
+		}
 		// Task 状态回调端点（按 agentId / taskRecordId / 状态机精确 Fencing，彻底移除 3000ms 时间窗口猜测）
 		if ("Task".equals(collection) && sub != null && sub.contains("/")) {
 			String action = sub.substring(0, sub.indexOf('/'));
@@ -1227,14 +1302,52 @@ public class MockTM {
 			}
 			return ok(Collections.emptyList());
 		}
-		// {collection}/batch：批量插入
+		// {collection}/batch：严格要求 JSON 对象数组（非法载荷返回 400，严禁盲返 200）
 		if ("batch".equals(sub)) {
-			JsonNode bodyNode = parseJson(body);
-			if (bodyNode != null && bodyNode.isArray()) {
-				for (JsonNode item : bodyNode) {
-					insert(collection, objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
-					}));
+			JsonNode bodyNode = parseStrictJson(body, collection + "/batch");
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST " + collection + "/batch requires JSON array payload");
+			}
+			List<Map<String, Object>> parsedDocs = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isObject()) {
+					throw new BadRequestException("POST " + collection + "/batch item[" + i + "] must be a JSON object");
 				}
+				parsedDocs.add(objectMapper.convertValue(item, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			for (Map<String, Object> doc : parsedDocs) {
+				insert(collection, doc);
+			}
+			return ok(Collections.emptyList());
+		}
+		// {collection}/batchJson：严格要求每个元素为可解析为 JSON 对象的字符串
+		if ("batchJson".equals(sub)) {
+			JsonNode bodyNode = parseStrictJson(body, collection + "/batchJson");
+			if (bodyNode == null || !bodyNode.isArray()) {
+				throw new BadRequestException("POST " + collection + "/batchJson requires JSON array payload");
+			}
+			List<Map<String, Object>> parsedDocs = new ArrayList<>(bodyNode.size());
+			for (int i = 0; i < bodyNode.size(); i++) {
+				JsonNode item = bodyNode.get(i);
+				if (item == null || !item.isTextual()) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] must be a JSON string");
+				}
+				JsonNode objNode;
+				try {
+					objNode = objectMapper.readTree(item.asText());
+				} catch (JsonProcessingException e) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] invalid JSON: " + e.getOriginalMessage());
+				}
+				if (objNode == null || !objNode.isObject()) {
+					throw new BadRequestException("POST " + collection + "/batchJson item[" + i + "] must be a JSON object");
+				}
+				parsedDocs.add(objectMapper.convertValue(objNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				}));
+			}
+			for (Map<String, Object> doc : parsedDocs) {
+				insert(collection, doc);
 			}
 			return ok(Collections.emptyList());
 		}
@@ -2071,6 +2184,17 @@ public class MockTM {
 			return null;
 		}
 		return parseJsonString(new String(body, StandardCharsets.UTF_8));
+	}
+
+	private JsonNode parseStrictJson(byte[] body, String endpoint) {
+		if (body == null || body.length == 0) {
+			throw new BadRequestException("Empty JSON body for " + endpoint);
+		}
+		try {
+			return objectMapper.readTree(new String(body, StandardCharsets.UTF_8));
+		} catch (JsonProcessingException e) {
+			throw new BadRequestException("Invalid JSON for " + endpoint + ": " + e.getOriginalMessage());
+		}
 	}
 
 	private JsonNode parseJsonString(String json) throws IOException {
