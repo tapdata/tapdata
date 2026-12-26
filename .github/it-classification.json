@@ -1359,6 +1359,43 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.DagStaticValidationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/DAG.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/check/**",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/DagStaticValidationIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.DagCheckAndStrategyMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/constant/DagOutputTemplateEnum.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataInstancesFilterUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/main/java/com/tapdata/tm/agent/**",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/DagCheckAndStrategyMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
