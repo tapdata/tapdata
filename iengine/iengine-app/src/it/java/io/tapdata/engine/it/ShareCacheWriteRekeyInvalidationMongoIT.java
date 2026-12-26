@@ -256,29 +256,34 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
             invokeProcessEvents(node, List.of(update));
 
             // 旁路直查真实外存 MongoDB：旧键无残余、新键为最新投影行
+            String oldLookupKey = CacheUtil.cacheKey("OLD_K");
+            String newLookupKey = CacheUtil.cacheKey("NEW_K");
+            String pk1Key = CacheUtil.cacheKey("pk1");
             Document oldDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "OLD_K-")).first();
-            assertNull(oldDoc, "修改缓存键后外存旧键 OLD_K- 必须已被 CacheUtil.removeRecord 彻底移除");
+                    .find(new Document("key", oldLookupKey)).first();
+            assertNull(oldDoc, "修改缓存键后外存旧键 " + oldLookupKey + " 必须已被 CacheUtil.removeRecord 彻底移除");
 
             Document newDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "NEW_K-")).first();
-            assertNotNull(newDoc, "修改缓存键后外存新键 NEW_K- 必须存在");
+                    .find(new Document("key", newLookupKey)).first();
+            assertNotNull(newDoc, "修改缓存键后外存新键 " + newLookupKey + " 必须存在");
             Document recordMapDoc = extractDocumentIMapPayload(newDoc);
             assertNotNull(recordMapDoc);
-            Document pkRow = recordMapDoc.get("pk1-", Document.class);
-            assertNotNull(pkRow, "新键下必须以真实主键 pk1- 存储记录");
+            Document pkRow = recordMapDoc.get(pk1Key, Document.class);
+            assertNotNull(pkRow, "新键下必须以真实主键 " + pk1Key + " 存储记录");
             assertEquals("v2", pkRow.getString("name"));
             assertFalse(pkRow.containsKey("unselected"), "新键落外存必须仅保留投影字段");
 
-            // 旁路直查真实 MongoDB CacheInvalidations 集合：同时发布了 OLD_K- 与 NEW_K- 两条失效文档
+            // 旁路直查真实 MongoDB CacheInvalidations 集合（按 _id 升序排序）：同时发布了旧键与新键两条失效文档
             List<Document> invalidations = harness.externalStorageMongo().collection("CacheInvalidations")
-                    .find(new Document("mapName", mapName)).into(new ArrayList<>());
+                    .find(new Document("mapName", mapName))
+                    .sort(new Document("_id", 1))
+                    .into(new ArrayList<>());
             assertTrue(invalidations.size() >= invalidationsBefore + 2,
                     "变更缓存键必须发布旧键与新键两条失效文档，实际新增=" + (invalidations.size() - invalidationsBefore));
             List<String> newKeys = invalidations.subList((int) invalidationsBefore, invalidations.size())
                     .stream().map(d -> d.getString("key")).toList();
-            assertTrue(newKeys.contains("OLD_K-") && newKeys.contains("NEW_K-"),
-                    "CacheInvalidations 必须同时包含 OLD_K- 和 NEW_K-，实际=" + newKeys);
+            assertTrue(newKeys.contains(oldLookupKey) && newKeys.contains(newLookupKey),
+                    "CacheInvalidations 必须同时包含旧键与新键，实际=" + newKeys);
         } finally {
             node.doClose();
             harness.externalStorageMongo().dropCollection(extColl);
@@ -301,35 +306,38 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
             ));
 
             // 1. 删第 1 行 pk1 -> 外存文档仍保留 pk2
+            String grpKey = CacheUtil.cacheKey("G1");
+            String pk1Key = CacheUtil.cacheKey("pk1");
+            String pk2Key = CacheUtil.cacheKey("pk2");
             invokeProcessEvents(node, List.of(
                     TapDeleteRecordEvent.create().table("t1").before(Map.of("_id", "pk1", "grp", "G1", "val", "one")).referenceTime(System.currentTimeMillis())
             ));
             Document afterFirstDel = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "G1-")).first();
+                    .find(new Document("key", grpKey)).first();
             assertNotNull(afterFirstDel, "同键两行删去第 1 行后物理文档必须保留");
             Document payload1 = extractDocumentIMapPayload(afterFirstDel);
-            assertFalse(payload1.containsKey("pk1-"), "pk1- 必须已移除");
-            assertTrue(payload1.containsKey("pk2-"), "pk2- 必须仍保留在文档中");
+            assertFalse(payload1.containsKey(pk1Key), pk1Key + " 必须已移除");
+            assertTrue(payload1.containsKey(pk2Key), pk2Key + " 必须仍保留在文档中");
 
             // 2. 控制事件（非 I/U/D）：真正执行 processEvents 走 else 跳过分支且不修改外存
             HeartbeatEvent controlEvent = new HeartbeatEvent();
             controlEvent.setReferenceTime(System.currentTimeMillis());
             invokeProcessEvents(node, List.of(controlEvent));
-            Document afterCtrl = harness.externalStorageMongo().collection(extColl).find(new Document("key", "G1-")).first();
-            assertNotNull(afterCtrl, "控制事件跳过后外存文档 G1- 不得被误删");
+            Document afterCtrl = harness.externalStorageMongo().collection(extColl).find(new Document("key", grpKey)).first();
+            assertNotNull(afterCtrl, "控制事件跳过后外存文档 " + grpKey + " 不得被误删");
             assertEquals(1, extractDocumentIMapPayload(afterCtrl).size(), "控制事件不得篡改外存条目数");
 
             // 3. 删第 2 行 pk2（末行）-> 物理文档被 dataMap.delete 彻底清除，且发布失效事件
             long invBeforeLastDel = harness.externalStorageMongo().collection("CacheInvalidations")
-                    .countDocuments(new Document("mapName", mapName).append("key", "G1-"));
+                    .countDocuments(new Document("mapName", mapName).append("key", grpKey));
             invokeProcessEvents(node, List.of(
                     TapDeleteRecordEvent.create().table("t1").before(Map.of("_id", "pk2", "grp", "G1", "val", "two")).referenceTime(System.currentTimeMillis())
             ));
             Document afterSecondDel = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "G1-")).first();
+                    .find(new Document("key", grpKey)).first();
             assertNull(afterSecondDel, "末行删除后物理文档必须被 dataMap.delete 彻底清除");
             long invAfterLastDel = harness.externalStorageMongo().collection("CacheInvalidations")
-                    .countDocuments(new Document("mapName", mapName).append("key", "G1-"));
+                    .countDocuments(new Document("mapName", mapName).append("key", grpKey));
             assertTrue(invAfterLastDel > invBeforeLastDel, "末行删除后必须向 CacheInvalidations 发布失效事件");
         } finally {
             node.doClose();
@@ -413,7 +421,7 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
                         .referenceTime(System.currentTimeMillis());
                 ev.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "INITIAL_SYNC");
                 batchEvents.add(ev);
-                expectedKeys.add(k + "-");
+                expectedKeys.add(CacheUtil.cacheKey(k));
             }
             invokeProcessEvents(node, batchEvents);
 
@@ -435,7 +443,7 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
             CacheInvalidationService realService = HazelcastUtil.getCacheInvalidationService();
             assertNotNull(realService);
             String hugeKey = "H".repeat(1024 * 1024 + 128);
-            realService.publishSnapshotInvalidations(oversizedMap, List.of("small-key-", hugeKey), true);
+            realService.publishSnapshotInvalidations(oversizedMap, List.of(CacheUtil.cacheKey("small-key"), hugeKey), true);
 
             List<Document> oversizedDocs = harness.externalStorageMongo().collection("CacheInvalidations")
                     .find(new Document("mapName", oversizedMap)).into(new ArrayList<>());
@@ -474,8 +482,9 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
         // 1. deliveryRequired=true（全量快照）：重试 3 次（退避 100ms, 200ms）后抛 IllegalStateException
         insertAttempts.set(0);
         attemptTimestamps.clear();
+        String k1Key = CacheUtil.cacheKey("k1");
         IllegalStateException snapEx = assertThrows(IllegalStateException.class,
-                () -> failingService.publishSnapshotInvalidations("share-cache-fail-snap", List.of("k1-"), true));
+                () -> failingService.publishSnapshotInvalidations("share-cache-fail-snap", List.of(k1Key), true));
         assertTrue(snapEx.getMessage().contains("Cannot publish shared cache snapshot invalidation"));
         assertEquals(3, insertAttempts.get(), "deliveryRequired=true 必须精确尝试 3 次");
         long gap1Ms = TimeUnit.NANOSECONDS.toMillis(attemptTimestamps.get(1) - attemptTimestamps.get(0));
@@ -485,7 +494,7 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
 
         // 2. deliveryRequired=false（CDC 单条失效）：仅尝试 1 次，吞错仅打日志不抛异常
         insertAttempts.set(0);
-        failingService.publishInvalidation("share-cache-fail-cdc", "k1-");
+        failingService.publishInvalidation("share-cache-fail-cdc", k1Key);
         assertEquals(1, insertAttempts.get(), "CDC 失效通知失败仅尝试 1 次且不得阻断写入");
 
         // 3. 写数据本身失败 + finally 通知也失败 -> 主异常通过 addSuppressed 保留通知异常
@@ -604,38 +613,47 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
         bulkRevs.add(new Document("_id", deletedDestroyFenceCache).append("revision", "r050"));
         bulkRevs.add(new Document("_id", deletedActiveCache).append("revision", "r050"));
         bulkRevs.add(new Document("_id", higherLocalCache).append("revision", "r100"));
-        revColl.insertMany(bulkRevs);
+        try {
+            revColl.insertMany(bulkRevs);
 
-        // 仅给 liveCacheBatch2 与 higherLocalCache 写入活跃任务；其余 3 个 deleted* 模拟任务已删除（live == null）
-        upsertExtMongoMemCacheTask(liveCacheBatch2, "r200");
-        upsertExtMongoMemCacheTask(higherLocalCache, "r100");
+            // 仅给 liveCacheBatch2 与 higherLocalCache 写入活跃任务；其余 3 个 deleted* 模拟任务已删除（live == null）
+            upsertExtMongoMemCacheTask(liveCacheBatch2, "r200");
+            upsertExtMongoMemCacheTask(higherLocalCache, "r100");
 
-        generations.put(liveCacheBatch2, "active:old");
-        generations.put(deletedKeyRevCache, "key-revision:r050");
-        generations.put(deletedDestroyFenceCache, "destroying:v2:123:fence");
-        generations.put(deletedActiveCache, "active:keep-me");
-        generations.put(higherLocalCache, "key-revision:r999");
+            generations.put(liveCacheBatch2, "active:old");
+            generations.put(deletedKeyRevCache, "key-revision:r050");
+            generations.put(deletedDestroyFenceCache, "destroying:v2:123:fence");
+            generations.put(deletedActiveCache, "active:keep-me");
+            generations.put(higherLocalCache, "key-revision:r999");
 
-        Method refreshMethod = CacheInvalidationService.class.getDeclaredMethod("refreshCacheKeyRevisions");
-        refreshMethod.setAccessible(true);
-        refreshMethod.invoke(service);
+            Method refreshMethod = CacheInvalidationService.class.getDeclaredMethod("refreshCacheKeyRevisions");
+            refreshMethod.setAccessible(true);
+            refreshMethod.invoke(service);
 
-        assertEquals("key-revision:r200", generations.get(liveCacheBatch2),
-                "超 200 条后的第 2 批活跃缓存必须被刷新为 key-revision:r200");
-        assertNull(generations.get(deletedKeyRevCache),
-                "任务已删（live==null）时仅移除 key-revision: 前缀代次");
-        assertEquals("destroying:v2:123:fence", generations.get(deletedDestroyFenceCache),
-                "任务已删时严禁误删 destroying: 围栏");
-        assertEquals("active:keep-me", generations.get(deletedActiveCache),
-                "任务已删时严禁误删非 key-revision: 前缀代次");
-        assertEquals("key-revision:r999", generations.get(higherLocalCache),
-                "本地已有更高 key-revision:r999 时必须拒绝被旧值 r100 覆盖");
+            assertEquals("key-revision:r200", generations.get(liveCacheBatch2),
+                    "超 200 条后的第 2 批活跃缓存必须被刷新为 key-revision:r200");
+            assertNull(generations.get(deletedKeyRevCache),
+                    "任务已删（live==null）时仅移除 key-revision: 前缀代次");
+            assertEquals("destroying:v2:123:fence", generations.get(deletedDestroyFenceCache),
+                    "任务已删时严禁误删 destroying: 围栏");
+            assertEquals("active:keep-me", generations.get(deletedActiveCache),
+                    "任务已删时严禁误删非 key-revision: 前缀代次");
+            assertEquals("key-revision:r999", generations.get(higherLocalCache),
+                    "本地已有更高 key-revision:r999 时必须拒绝被旧值 r100 覆盖");
+        } finally {
+            revColl.deleteMany(new Document("_id", new Document("$regex", "^" + prefix)));
+            harness.externalStorageMongo().collection("Task")
+                    .deleteMany(new Document("_id", new Document("$in", List.of("ext-task-" + liveCacheBatch2, "ext-task-" + higherLocalCache))));
+            for (String name : List.of(liveCacheBatch2, deletedKeyRevCache, deletedDestroyFenceCache, deletedActiveCache, higherLocalCache)) {
+                generations.remove(name);
+            }
+        }
     }
 
     @Test
     @Order(10)
     @DisplayName("ENG-12.4-09 ExternalStorageCacheService#destroy 发布 destroying:v2: 围栏并清理 cacheStoreMap（TAP-12961）")
-    void eng12_4_09_destroyPublishesDestroyingV2FenceWithRenewalEvictsMapsAndAllowsReregister() throws Exception {
+    void eng12_4_09_destroyPublishesDestroyingV2FenceWithRenewalEvictsMapsAndAllowsReregister() throws Throwable {
         HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
         ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
         IMap<String, String> generations = hz.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
@@ -684,52 +702,60 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
         String cacheName = "sc_destroy_fence_" + shortId();
         DataFlowCacheConfig cfg = buildDirectCacheConfig(cacheName, "k", null, List.of("_id", "k"), List.of("_id"));
         service.registerCache(cfg);
-        assertNotNull(service.getConfig(cacheName));
-        // 触发创建 cacheStoreMap
-        Method getStoreMethod = ExternalStorageCacheService.class.getDeclaredMethod("getCacheStore", String.class);
-        getStoreMethod.setAccessible(true);
-        assertNotNull(getStoreMethod.invoke(service, cacheName));
-
-        @SuppressWarnings("unchecked")
-        Map<String, ?> cacheStoreMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheStoreMap");
-        @SuppressWarnings("unchecked")
-        Map<String, ?> cacheStoreConfigMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheStoreConfigMap");
-        @SuppressWarnings("unchecked")
-        Map<String, ?> cacheGetterMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheGetterMap");
-        @SuppressWarnings("unchecked")
-        com.google.common.cache.Cache<String, ?> cacheConfigMap =
-                (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(service, "cacheConfigMap");
-
-        assertTrue(cacheStoreMap.containsKey(cacheName));
-        CompletableFuture<Void> destroyFuture = CompletableFuture.runAsync(() -> service.destroy(cacheName));
         try {
-            assertTrue(destroyEntered.await(10, TimeUnit.SECONDS), "应进入物理 store.destroy()");
+            assertNotNull(service.getConfig(cacheName));
+            // 事前通过真实读路径填充 cacheStoreMap / cacheStoreConfigMap / cacheConfigMap / cacheGetterMap 四大本地映射
+            service.getCache(cacheName, false, "k");
 
-            // 物理销毁在分布式锁外进行期间：destroying:v2: 围栏已发布、4 个本地 Map 均已原子驱逐
-            String fence = generations.get(cacheName);
-            assertNotNull(fence);
-            assertTrue(fence.startsWith("destroying:v2:"), "销毁期间必须发布 destroying:v2: 围栏，实际=" + fence);
-            assertFalse(cacheStoreMap.containsKey(cacheName), "TAP-12961: destroy 必须驱逐 cacheStoreMap");
-            assertFalse(cacheStoreConfigMap.containsKey(cacheName), "destroy 必须驱逐 cacheStoreConfigMap");
-            assertNull(cacheConfigMap.getIfPresent(cacheName), "destroy 必须驱逐 cacheConfigMap");
-            assertFalse(cacheGetterMap.containsKey(cacheName), "destroy 必须驱逐 cacheGetterMap");
+            @SuppressWarnings("unchecked")
+            Map<String, ?> cacheStoreMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheStoreMap");
+            @SuppressWarnings("unchecked")
+            Map<String, ?> cacheStoreConfigMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheStoreConfigMap");
+            @SuppressWarnings("unchecked")
+            Map<String, ?> cacheGetterMap = (Map<String, ?>) ReflectionTestUtils.getField(service, "cacheGetterMap");
+            @SuppressWarnings("unchecked")
+            com.google.common.cache.Cache<String, ?> cacheConfigMap =
+                    (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(service, "cacheConfigMap");
 
-            // 等待周期续约（1s）至少触发 1 次
-            ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(100),
-                    () -> renewCalls.get() >= 1,
-                    "销毁耗时超过 1s 时必须周期续约 destroying:v2: 围栏租约");
+            assertTrue(cacheStoreMap.containsKey(cacheName), "destroy 前 cacheStoreMap 必须已有条目");
+            assertTrue(cacheStoreConfigMap.containsKey(cacheName), "destroy 前 cacheStoreConfigMap 必须已有条目");
+            assertNotNull(cacheConfigMap.getIfPresent(cacheName), "destroy 前 cacheConfigMap 必须已有条目");
+            assertTrue(cacheGetterMap.containsKey(cacheName), "destroy 前 cacheGetterMap 必须已有条目");
+
+            CompletableFuture<Void> destroyFuture = CompletableFuture.runAsync(() -> service.destroy(cacheName));
+            try {
+                assertTrue(destroyEntered.await(10, TimeUnit.SECONDS), "应进入物理 store.destroy()");
+
+                // 物理销毁在分布式锁外进行期间：destroying:v2: 围栏已发布、4 个本地 Map 均已原子驱逐
+                String fence = generations.get(cacheName);
+                assertNotNull(fence);
+                assertTrue(fence.startsWith("destroying:v2:"), "销毁期间必须发布 destroying:v2: 围栏，实际=" + fence);
+                assertFalse(cacheStoreMap.containsKey(cacheName), "TAP-12961: destroy 必须驱逐 cacheStoreMap");
+                assertFalse(cacheStoreConfigMap.containsKey(cacheName), "destroy 必须驱逐 cacheStoreConfigMap");
+                assertNull(cacheConfigMap.getIfPresent(cacheName), "destroy 必须驱逐 cacheConfigMap");
+                assertFalse(cacheGetterMap.containsKey(cacheName), "destroy 必须驱逐 cacheGetterMap");
+
+                // 等待周期续约（1s）至少触发 1 次
+                ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(100),
+                        () -> renewCalls.get() >= 1,
+                        "销毁耗时超过 1s 时必须周期续约 destroying:v2: 围栏租约");
+            } finally {
+                releaseDestroy.countDown();
+            }
+            destroyFuture.get(15, TimeUnit.SECONDS);
+
+            assertEquals(1, physicalDestroyCalls.get());
+            assertNull(generations.get(cacheName), "物理销毁结束后必须移除 destroying:v2: 围栏");
+
+            // 销毁结束后可正常重新注册
+            service.registerCache(cfg);
+            assertNotNull(service.getConfig(cacheName));
+            assertTrue(generations.get(cacheName).startsWith("active:"));
         } finally {
             releaseDestroy.countDown();
+            service.destroy(cacheName);
+            generations.remove(cacheName);
         }
-        destroyFuture.get(15, TimeUnit.SECONDS);
-
-        assertEquals(1, physicalDestroyCalls.get());
-        assertNull(generations.get(cacheName), "物理销毁结束后必须移除 destroying:v2: 围栏");
-
-        // 销毁结束后可正常重新注册
-        service.registerCache(cfg);
-        assertNotNull(service.getConfig(cacheName));
-        assertTrue(generations.get(cacheName).startsWith("active:"));
     }
 
     @Test
@@ -788,19 +814,20 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
         service.registerCache(cfg);
 
         // 直接用真实 DocumentIMap 写入 MongoDB 外存：
-        // (1) mixedKey 同时含 "null-"（刻意插在前面）与真实主键 "pk1-"
-        // (2) onlyNullKey 仅含单条 "null-"
+        // (1) mixedKey 同时含历史兼容 "null-"（刻意插在前面）与真实主键
+        // (2) onlyNullKey 仅含单条历史兼容 "null-"
+        IMap<String, String> generations = hz.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
         DocumentIMap<Map<String, Map<String, Object>>> rawMap =
                 new DocumentIMap<>(hz, "it-usable-seed", mapName, buildMongoExternalStorageDto());
         try {
             Map<String, Map<String, Object>> mixed = new LinkedHashMap<>();
             mixed.put("null-", Map.of("k", "mixed", "val", "stale_polluted_null_key"));
-            mixed.put("pk1-", Map.of("_id", "pk1", "k", "mixed", "val", "real_pk_row"));
-            rawMap.insert("mixed-", mixed);
+            mixed.put(CacheUtil.cacheKey("pk1"), Map.of("_id", "pk1", "k", "mixed", "val", "real_pk_row"));
+            rawMap.insert(CacheUtil.cacheKey("mixed"), mixed);
 
             Map<String, Map<String, Object>> onlyNull = new LinkedHashMap<>();
             onlyNull.put("null-", Map.of("k", "legacy", "val", "compat_singleton_row"));
-            rawMap.insert("legacy-", onlyNull);
+            rawMap.insert(CacheUtil.cacheKey("legacy"), onlyNull);
 
             // 驱逐 Hazelcast 本地缓存，确保走真实外存冷读
             hz.getMap(mapName).evictAll();
@@ -820,6 +847,8 @@ class ShareCacheWriteRekeyInvalidationMongoIT {
             assertEquals("compat_singleton_row", legacySingle.get("val"),
                     "仅剩单条 null- 记录时为向后兼容必须仍可冷读返回");
         } finally {
+            service.destroy(cacheName);
+            generations.remove(cacheName);
             rawMap.destroy();
             harness.externalStorageMongo().dropCollection(extColl);
         }

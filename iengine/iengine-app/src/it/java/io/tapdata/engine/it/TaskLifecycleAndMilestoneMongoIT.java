@@ -1,17 +1,21 @@
 package io.tapdata.engine.it;
 
 import com.hazelcast.jet.core.Edge;
+import com.tapdata.entity.JetDag;
+import com.tapdata.entity.task.config.TaskGlobalVariable;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.ErrorEvent;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.engine.it.fakepdk.FakePdkHub;
+import io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderService;
 import io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler;
 import io.tapdata.flow.engine.V2.task.TaskClient;
 import io.tapdata.flow.engine.V2.task.TaskService;
+import io.tapdata.flow.engine.V2.task.TerminalMode;
 import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
-import com.tapdata.entity.JetDag;
+import io.tapdata.inspect.AutoRecovery;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RequiresMongo;
@@ -24,6 +28,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.Method;
 import java.net.ServerSocket;
@@ -32,10 +37,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -251,9 +256,10 @@ class TaskLifecycleAndMilestoneMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-01-13 纯增量源表缺失快速失败与资源零泄漏")
+    @DisplayName("ENG-01-13 纯增量源表缺失快速失败与 MongoDB 目标资源清理归零（nopg 轨）")
     void eng01_13_pureCdcMissingSourceTableFailsFastWithZeroLeak() {
-        // 构造纯增量任务指向真 MongoDB 目标，源端在 doCdc 阶段抛出“源表不存在”真实连接器异常，验证快败与线程/资源归零
+        // nopg 轨覆盖范围：验证 HazelcastSourcePdkDataNode#doCdc 源表缺失异常快败，并校验真实 MongoDB 目标侧资源、
+        // AutoRecovery、SnapshotOrderService、TaskGlobalVariable、TaskClient 与任务专属线程全部彻底清理归零。
         EngineFeatureHarness.DbPair mongoPair = harness.mongoToMongoWithGate("pure_cdc_missing");
         String table = mongoPair.table();
         FakePdkHub.Endpoint missingTableSrc = FakePdkHub.createEndpoint("missing_cdc_src").withDefaultTable(table);
@@ -282,11 +288,30 @@ class TaskLifecycleAndMilestoneMongoIT {
             assertTrue(String.valueOf(errors).contains("does not exist for CDC stream read"),
                     "纯增量源表缺失必须精准暴露源表缺失错误，实际=" + errors);
 
-            // 断言任务客户端、AutoRecovery 与所有数据面/控制面/连接器工作线程全部归零
-            // （排除共享复用的 Task-Operation-Handler 池线程及 ObsLoggerFactory 延迟刷盘宽限期的 Consume-ObsHttpTMLog4jAppender 线程）
+            // 1. 断言任务客户端、AutoRecovery、SnapshotOrderService、TaskGlobalVariable 与 Mongo 目标侧资源彻底清理归零
             ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
                     () -> !scheduler.getTaskClientMap().containsKey(taskIdHex),
                     "纯增量源表缺失失败后 TaskClient 必须从 taskClientMap 移除");
+
+            @SuppressWarnings("unchecked")
+            Map<String, AutoRecovery> autoRecoveryInstances =
+                    (Map<String, AutoRecovery>) ReflectionTestUtils.getField(AutoRecovery.class, "instances");
+            assertNotNull(autoRecoveryInstances);
+            assertFalse(autoRecoveryInstances.containsKey(taskIdHex),
+                    "纯增量源表缺失失败后 AutoRecovery.instances 不得残留该 taskId");
+            assertNull(SnapshotOrderService.getInstance().getController(taskIdHex),
+                    "纯增量源表缺失失败后 SnapshotOrderService 控制器必须已清理");
+            assertTrue(TaskGlobalVariable.INSTANCE.getTaskGlobalVariable(taskIdHex).isEmpty(),
+                    "纯增量源表缺失失败后 TaskGlobalVariable 不得残留条目");
+            assertEquals(0L, mongoPair.targetMongo().count(table),
+                    "源表缺失快败后真实 MongoDB 目标集合不得写入脏数据");
+            String connectorMem = String.valueOf(
+                    io.tapdata.pdk.core.connector.TapConnectorManager.getInstance().memory(null, "detail"));
+            assertFalse(connectorMem.contains(taskIdHex),
+                    "纯增量源表缺失失败后 TapConnectorManager 不得残留该任务的目标/源连接器资源绑定");
+
+            // 2. 断言所有数据面/控制面/连接器工作线程全部归零
+            // （排除共享复用的 Task-Operation-Handler 池线程及 ObsLoggerFactory 延迟刷盘宽限期的 Consume-ObsHttpTMLog4jAppender 线程）
             List<String> leakedThreads = new ArrayList<>();
             try {
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200), () -> {
@@ -365,7 +390,7 @@ class TaskLifecycleAndMilestoneMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-01.1-02 仅全量任务耗时 <5s 极快完成时 COMPLETE 延迟上报窗口与最终稳态收口")
+    @DisplayName("ENG-01.1-02 仅全量任务耗时 <5s 极快完成时实证命中 COMPLETE 延迟上报守卫与最终稳态收口")
     void eng01_1_02_fastInitialSyncHonors5sCompleteDelayWindowAndConverges() {
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("fast_complete");
         String coll = pair.table();
@@ -381,27 +406,37 @@ class TaskLifecycleAndMilestoneMongoIT {
                 Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(coll, mongoIntPkFields()))));
 
         TapdataTaskScheduler scheduler = harness.runtime().getBean(TapdataTaskScheduler.class);
-        AtomicLong clientCreateTime = new AtomicLong(-1L);
-
         String taskId = harness.runtime().submitTask(task);
         harness.trackTask(taskId);
 
-        // 在任务运行期捕获 TaskClient.getCreateTime()（若极快先落数据则以提交时刻作为下界兜底）
-        long submitTs = System.currentTimeMillis();
-        ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(100), () -> {
+        // 1. 等待 2 行落齐且 Jet 作业置 TerminalMode.COMPLETE、!isRunning()，确认仍在 <5s 窗口内
+        TaskClient<TaskDto> client = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(50), () -> {
             TaskClient<TaskDto> c = scheduler.getTaskClientMap().get(taskId);
-            if (c != null && clientCreateTime.get() < 0) {
-                clientCreateTime.set(c.getCreateTime());
+            if (c != null && !c.isRunning() && c.getTerminalMode() == TerminalMode.COMPLETE
+                    && pair.targetMongo().count(coll) == 2L) {
+                return c;
             }
-            return TaskDto.STATUS_COMPLETE.equals(harness.runtime().getTaskStatus(taskId));
-        }, "极快全量任务最终必须稳态收敛至 complete");
-        long completeObservedAt = System.currentTimeMillis();
-        long baseCreateTime = clientCreateTime.get() > 0 ? clientCreateTime.get() : submitTs;
-        long elapsedSinceCreate = completeObservedAt - baseCreateTime;
+            return null;
+        }, c -> c != null, "极快全量任务应在完成 2 行同步后尽快置为 TerminalMode.COMPLETE 且 !isRunning()");
 
-        assertTrue(elapsedSinceCreate >= 4_500L,
+        long createTime = client.getCreateTime();
+        long elapsedBeforeGuard = System.currentTimeMillis() - createTime;
+        assertTrue(elapsedBeforeGuard < 5_000L,
+                "前置要求极快全量在 <5s 窗口内完成（以便实证命中 L977 延迟守卫），实际耗时=" + elapsedBeforeGuard + "ms");
+
+        // 2. 在 <5s 窗口内主动同步触发 scheduler.errorOrStopTask() -> 实证命中 L977 守卫不提前上报 complete
+        scheduler.errorOrStopTask();
+        assertNotEquals(TaskDto.STATUS_COMPLETE, harness.runtime().getTaskStatus(taskId),
+                "TapdataTaskScheduler#errorOrStopTask:977 在 createTime 起 <5s 内主动扫描时不得提前上报 complete");
+        assertTrue(scheduler.getTaskClientMap().containsKey(taskId),
+                "命中 <5s 延迟守卫时 taskClientMap 必须保留该 TaskClient 等待满 5s 后再收口");
+
+        // 3. 等待满 5s 后自然收口至 complete
+        harness.runtime().awaitTaskStatus(taskId, 30, TaskDto.STATUS_COMPLETE);
+        long elapsedAtComplete = System.currentTimeMillis() - createTime;
+        assertTrue(elapsedAtComplete >= 4_900L,
                 "TapdataTaskScheduler#errorOrStopTask:977 须保证任务启动周期满 5s 后才上报 complete，实际耗时="
-                        + elapsedSinceCreate + "ms");
+                        + elapsedAtComplete + "ms");
         assertEquals(2L, pair.targetMongo().count(coll), "目标集合必须逐行一致包含 2 条记录");
         assertEquals("fast_1", pair.targetMongo().findFirstByField(coll, "_id", 1).getString("name"));
         assertEquals("fast_2", pair.targetMongo().findFirstByField(coll, "_id", 2).getString("name"));

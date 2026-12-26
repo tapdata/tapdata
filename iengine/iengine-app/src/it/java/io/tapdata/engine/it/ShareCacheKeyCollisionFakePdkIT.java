@@ -7,7 +7,6 @@ import com.tapdata.entity.dataflow.DataFlowCacheConfig;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
-import io.tapdata.testsupport.annotation.EngineFakePdk;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
@@ -26,16 +25,17 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * ENG-12.5 共享缓存复合键拼接碰撞与 {@code null} / {@code "null"} / 缺失字段语义碰撞回归（v3.3 P1 高危点，Fake-PDK 零外库）。
  *
  * <p>覆盖 {@code tapdata/tapdata-baseit#200} 2 条零外库用例：{@code ENG-12.5-04}、{@code ENG-12.5-05}。
  */
-@EngineFakePdk
+@Tag(ItTags.ENGINE_FAKE_PDK)
+@Tag(ItTags.CARRIER_FAKE_PDK)
 @Tag("engine-l1-lite")
 @Tag(ItTags.PR_ON_CHANGE)
 @DisplayName("ENG-12.5 复合键短横线拼接碰撞与 null/'null'/缺失键语义碰撞（v3.3 P1, Fake-PDK）")
@@ -124,11 +124,10 @@ class ShareCacheKeyCollisionFakePdkIT {
         Object[] valsMissing = CacheUtil.getKeyValues(List.of("k"), missingFieldRow);
         assertNotNull(valsNull);
         assertNotNull(valsLiteral);
-        assertNotNull(valsMissing);
 
         String keyNull = CacheUtil.cacheKey(valsNull);
         String keyLiteral = CacheUtil.cacheKey(valsLiteral);
-        String keyMissing = CacheUtil.cacheKey(valsMissing);
+        String keyMissing = valsMissing == null ? null : CacheUtil.cacheKey(valsMissing);
 
         // 2. 经真实 ExternalStorageCacheService 验证 null 与 "null" 写入后是否串数据
         HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
@@ -144,20 +143,24 @@ class ShareCacheKeyCollisionFakePdkIT {
             List<Map<String, Object>> readNull = cacheService.getAndSetCacheArray(cacheName, false, new Object[]{null});
             List<Map<String, Object>> readLiteral = cacheService.getAndSetCacheArray(cacheName, false, "null");
 
-            // 正向期望契约：三者语义必须严格隔离，互不碰撞串读（锁定 ENG-DEF-77，修复后自然 XPASS）
+            // 正向期望契约：三者语义必须严格隔离，互不碰撞串读（合并共用 ENG-DEF-76，修复后自然 XPASS）
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-77",
-                    "CacheUtil.java:42,65-74,103-127 中 StringBuilder.append(null) 与 \"null\" 同产 \"null-\"，且 getKeyValues 不区分键缺失与显式 null，导致三者缓存键碰撞串读",
-                    "ENG-DEF-77 null 与字符串 null 及缺失键碰撞",
+                    "tapdata/tapdata-baseit#200/ENG-DEF-76",
+                    "CacheUtil.java:42,65-74,103-117 复合键短横线无转义拼接碰撞，且 StringBuilder.append(null) 与 \"null\" 及缺失键同产 \"null-\" 导致碰撞串读",
+                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞",
                     () -> assertAll(
                             () -> assertNotEquals(keyNull, keyLiteral,
-                                    "ENG-DEF-77 null 与字符串 null 及缺失键碰撞: 真实 null 与字面量 \"null\" 必须生成不同缓存键"),
-                            () -> assertFalse(Arrays.equals(valsNull, valsMissing) && keyNull.equals(keyMissing),
-                                    "ENG-DEF-77 null 与字符串 null 及缺失键碰撞: 显式 null 与字段缺失必须可区分隔离"),
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 真实 null 与字面量 \"null\" 必须生成不同缓存键"),
+                            () -> assertTrue(valsMissing == null || (!Arrays.equals(valsNull, valsMissing) && !keyNull.equals(keyMissing)),
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 显式 null 与字段缺失必须可区分隔离"),
                             () -> assertEquals(1, readNull.size(),
-                                    "ENG-DEF-77 null 与字符串 null 及缺失键碰撞: 查真实 null 只能命中 1 条 EXPLICIT_NULL，不得串读 \"null\""),
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 查真实 null 只能命中 1 条 EXPLICIT_NULL，不得串读 \"null\""),
+                            () -> assertEquals("EXPLICIT_NULL", readNull.get(0).get("tag"),
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 查真实 null 必须返回 EXPLICIT_NULL"),
                             () -> assertEquals(1, readLiteral.size(),
-                                    "ENG-DEF-77 null 与字符串 null 及缺失键碰撞: 查字符串 \"null\" 只能命中 1 条 LITERAL_STRING_NULL，不得串读 null")
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 查字符串 \"null\" 只能命中 1 条 LITERAL_STRING_NULL，不得串读 null"),
+                            () -> assertEquals("LITERAL_STRING_NULL", readLiteral.get(0).get("tag"),
+                                    "ENG-DEF-76 null 与字符串 null 及缺失键碰撞: 查字符串 \"null\" 必须返回 LITERAL_STRING_NULL")
                     ));
         } finally {
             cacheService.destroy(cacheName);

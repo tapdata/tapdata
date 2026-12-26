@@ -226,11 +226,9 @@ class OssCommunityGuardFakePdkIT {
 
             assertTrue(ensureTablesHits.get() >= 1,
                     "任务必须真正进入 HazelcastSourcePdkDataNode#doShareCdc 并调用 logcollector/ensureTables");
-            String errorText = String.valueOf(errorEvents);
-            assertTrue(errorText.contains(EngineExCode_33.UNABLE_SUPPORT_FUNCTION_EXCEPTION)
-                            || errorText.contains("TapOssNonsupportFunctionException")
-                            || errorText.contains("The current version does not support this feature"),
-                    "上报的 errorEvents 必须保留 33001 错误码或社区版不支持异常信息，实际=" + errorText);
+            assertTrue(errorEvents.stream()
+                            .anyMatch(ev -> EngineExCode_33.UNABLE_SUPPORT_FUNCTION_EXCEPTION.equals(String.valueOf(ev.get("code")))),
+                    "上报的 errorEvents 必须包含错误码精确为 33001 的记录，实际=" + errorEvents);
             assertEquals(0L, pair.source().streamReadInvocations(),
                     "OSS 装配触发 33001 后严禁被 tryNormalCdcIfNeed 静默降级调用普通 StreamReadFunction");
         } finally {
@@ -337,9 +335,14 @@ class OssCommunityGuardFakePdkIT {
             assertEquals(WebSocketEventResult.Type.EXECUTE_DATA_INSPECT_RESULT.getType(), startRes.getType());
             assertEquals("Data inspect occurs an error.", startRes.getError());
             assertNotNull(startRes.getStack(), "失败结果必须附带异常栈");
-            assertTrue(startRes.getStack().contains("The current version does not support this feature")
-                            && startRes.getStack().contains("InspectServiceImpl.init"),
-                    "异常栈必须包含 33001 默认消息与 InspectServiceImpl.init 调用栈，实际=" + startRes.getStack());
+            // WebSocketEventResult.handleFailed 经 Log4jUtil.getStackString(e) 仅输出 message + 调用栈行（不含异常类名）
+            String expectedOssMsg = new TapOssNonsupportFunctionException().getMessage();
+            assertTrue(startRes.getStack().startsWith(expectedOssMsg)
+                            && startRes.getStack().contains("io.tapdata.inspect.InspectServiceImpl.init(")
+                            && startRes.getStack().contains("io.tapdata.factory.InspectFactory.getInstance(")
+                            && startRes.getStack().contains("io.tapdata.websocket.handler.DataInspectEventHandler.handle("),
+                    "异常栈必须以 33001 默认消息开头并包含 InspectServiceImpl.init -> InspectFactory -> DataInspectEventHandler 完整调用链，实际="
+                            + startRes.getStack());
 
             // 3. status=stopping 触发 InspectFactory/doInspectStop 抛 33001 -> 返回失败结果（同时覆盖二次调用路径）
             Map<String, Object> stopEvent = new LinkedHashMap<>();
@@ -352,10 +355,12 @@ class OssCommunityGuardFakePdkIT {
             assertEquals(WebSocketEventResult.Type.EXECUTE_DATA_INSPECT_RESULT.getType(), stopRes.getType());
             assertEquals("Data inspect occurs an error.", stopRes.getError());
             assertNotNull(stopRes.getStack(), "stopping 失败结果必须附带异常栈");
-            assertTrue(stopRes.getStack().contains("The current version does not support this feature")
-                            && (stopRes.getStack().contains("InspectServiceImpl.doInspectStop")
-                            || stopRes.getStack().contains("InspectServiceImpl.init")),
-                    "stopping 异常栈必须包含 33001 默认消息与 InspectServiceImpl 调用栈，实际=" + stopRes.getStack());
+            assertTrue(stopRes.getStack().startsWith(expectedOssMsg)
+                            && (stopRes.getStack().contains("io.tapdata.inspect.InspectServiceImpl.doInspectStop(")
+                            || stopRes.getStack().contains("io.tapdata.inspect.InspectServiceImpl.init("))
+                            && stopRes.getStack().contains("io.tapdata.websocket.handler.DataInspectEventHandler.handle("),
+                    "stopping 异常栈必须以 33001 默认消息开头并包含 InspectServiceImpl -> DataInspectEventHandler 调用栈，实际="
+                            + stopRes.getStack());
         } finally {
             resetInspectFactorySingletons();
         }

@@ -99,18 +99,26 @@ public final class EngineFeatureHarness implements AutoCloseable {
     public static EngineFeatureHarness openWithMongoExternalStorageWithGate() throws Exception {
         RealConnectorGate.require("mongodb");
         MongoTestGate.IsolatedMongoDatabase extDb = MongoTestGate.openReplicaSetDatabase("ext_sc");
+        EngineRuntime rt = null;
         try {
             String mongoUri = MongoTestGate.withDatabase(extDb.uri(), extDb.databaseName());
             EngineRuntime.EngineRuntimeConfig cfg = new EngineRuntime.EngineRuntimeConfig();
             cfg.connectorJarDir = resolveConnectorDir();
             cfg.externalStorageType = "mongodb";
             cfg.externalStorageUri = mongoUri;
-            EngineRuntime rt = EngineRuntime.start(cfg);
+            rt = EngineRuntime.start(cfg);
             rt.tm().registerSyntheticJar(FakePdkHub.JAR_FILE_NAME, FakePdkHub.fakePdkJarBytes());
             rt.tm().registerExternalStorage("507f1f77bcf86cd799439011", mongoUri);
             DirectDbVerifiers.DirectMongoVerifier extVerifier = DirectDbVerifiers.mongo(mongoUri, extDb.databaseName());
             return new EngineFeatureHarness(rt, extVerifier, extDb);
         } catch (Throwable t) {
+            if (rt != null) {
+                try {
+                    rt.close();
+                } catch (Throwable closeErr) {
+                    t.addSuppressed(closeErr);
+                }
+            }
             extDb.close();
             throw t;
         }
@@ -176,6 +184,10 @@ public final class EngineFeatureHarness implements AutoCloseable {
         onClose(srcDb::close);
         MongoTestGate.IsolatedMongoDatabase tgtDb = MongoTestGate.openReplicaSetDatabase("tgt_" + tablePrefix);
         onClose(tgtDb::close);
+        if (srcDb.databaseName().equals(tgtDb.databaseName())) {
+            throw new IllegalStateException("mongoToMongoWithGate 禁止同库同表自环同步：源库与目标库同为 '"
+                    + srcDb.databaseName() + "'，请使用物理隔离的独立源/目标数据库");
+        }
         String srcUri = MongoTestGate.withDatabase(srcDb.uri(), srcDb.databaseName());
         String tgtUri = MongoTestGate.withDatabase(tgtDb.uri(), tgtDb.databaseName());
         String table = uniqueTable(tablePrefix);

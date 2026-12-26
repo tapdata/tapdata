@@ -1,12 +1,15 @@
 package io.tapdata.engine.it;
 
 import com.hazelcast.core.HazelcastInstance;
-import com.hazelcast.jet.Job;
-import com.hazelcast.jet.core.JobStatus;
+import com.tapdata.cache.ICacheService;
+import com.tapdata.entity.JetDag;
+import com.tapdata.entity.task.config.TaskGlobalVariable;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.logCollector.HazelCastImdgNode;
 import com.tapdata.tm.commons.dag.logCollector.VirtualTargetNode;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.PreviewTargetNode;
 import com.tapdata.tm.commons.dag.process.MigrateDateProcessorNode;
 import com.tapdata.tm.commons.dag.process.MigrateFieldRenameProcessorNode;
@@ -17,18 +20,18 @@ import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.aspect.TaskStopAspect;
 import io.tapdata.engine.it.fakepdk.FakePdkHub;
-import io.tapdata.entity.aspect.AspectInterceptResult;
 import io.tapdata.entity.aspect.AspectManager;
 import io.tapdata.entity.aspect.AspectObserver;
+import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.exception.NodeException;
 import io.tapdata.flow.engine.V2.entity.PdkStateMap;
 import io.tapdata.flow.engine.V2.entity.TaskEnvMap;
+import io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderService;
 import io.tapdata.flow.engine.V2.task.TaskService;
 import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
 import io.tapdata.inspect.AutoRecovery;
-import com.tapdata.entity.JetDag;
-import io.tapdata.testsupport.annotation.EngineFakePdk;
+import io.tapdata.schema.TapTableMap;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
@@ -64,7 +67,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>覆盖 {@code tapdata/tapdata-baseit#111} 4 条零外库用例：
  * {@code ENG-01.1-03} ~ {@code ENG-01.1-06}。
  */
-@EngineFakePdk
+@Tag(ItTags.ENGINE_FAKE_PDK)
+@Tag(ItTags.CARRIER_FAKE_PDK)
 @Tag("engine-l1-lite")
 @Tag(ItTags.PR_ON_CHANGE)
 @DisplayName("ENG-01.1 空 Schema 强拦与白名单豁免、TaskEnvMap 隔离及历史任务加载（Fake-PDK）")
@@ -142,7 +146,7 @@ class TaskInitSchemaAndEnvFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-01.1-04 空 Schema 豁免白名单节点（TableRename/MigrateFieldRename/MigrateDate/VirtualTarget）放行建图")
+    @DisplayName("ENG-01.1-04 空 Schema 豁免全量 7 类白名单节点（含 HazelCastImdgNode 与 CacheNode）放行建图")
     void eng01_1_04_emptySchemaWhitelistNodesAllowedToBuildDag() throws Exception {
         HazelcastTaskService taskService = (HazelcastTaskService) harness.runtime().getBean(TaskService.class);
         Method buildDagMethod = HazelcastTaskService.class.getDeclaredMethod(
@@ -159,7 +163,7 @@ class TaskInitSchemaAndEnvFakePdkIT {
         assertTrue(nodeEx.getMessage().contains("schema cannot be empty"),
                 "非白名单节点空 Schema 必须被强拦，实际=" + nodeEx.getMessage());
 
-        // 2. 正向验证：白名单节点在 deduce=false（tapTableMap 为空）时全部豁免 L452 强拦并成功建图
+        // 2. 正向验证（6/7）：6 类独立白名单节点在 deduce=false（tapTableMap 均为空）时全部豁免 L452 强拦并成功建图
         TableRenameProcessNode tableRename = new TableRenameProcessNode();
         tableRename.setId("wl-table-rename");
         tableRename.setName("wl-table-rename");
@@ -184,23 +188,74 @@ class TaskInitSchemaAndEnvFakePdkIT {
         previewTarget.setId("wl-preview-target");
         previewTarget.setName("wl-preview-target");
 
-        TaskDto whitelistDagTask = normalTaskWithSingleNodes("it-eng011-04-whitelist-all",
-                List.of(tableRename, fieldRename, migrateDate, virtualTarget, previewTarget),
+        HazelCastImdgNode imdgNode = new HazelCastImdgNode();
+        imdgNode.setId("wl-hazelcast-imdg");
+        imdgNode.setName("wl-hazelcast-imdg");
+
+        TaskDto whitelistDagTask = normalTaskWithSingleNodes("it-eng011-04-whitelist-6",
+                List.of(tableRename, fieldRename, migrateDate, virtualTarget, previewTarget, imdgNode),
                 List.of(
                         new Edge(tableRename.getId(), fieldRename.getId()),
                         new Edge(fieldRename.getId(), migrateDate.getId()),
                         new Edge(migrateDate.getId(), virtualTarget.getId())
                 ));
-        JetDag built = (JetDag) buildDagMethod.invoke(taskService, whitelistDagTask, Boolean.FALSE, false);
-        assertNotNull(built);
-        assertNotNull(built.getDag());
-        int vertexCount = 0;
-        for (com.hazelcast.jet.core.Vertex ignored : built.getDag()) {
-            vertexCount++;
+        try {
+            JetDag built = (JetDag) buildDagMethod.invoke(taskService, whitelistDagTask, Boolean.FALSE, false);
+            assertNotNull(built);
+            assertNotNull(built.getDag());
+            int vertexCount = 0;
+            for (com.hazelcast.jet.core.Vertex ignored : built.getDag()) {
+                vertexCount++;
+            }
+            assertEquals(6, vertexCount,
+                    "6 类空 Schema 白名单节点（含 HazelCastImdgNode）必须全部放行建图并生成对应 Jet Vertex");
+        } finally {
+            String wlId = whitelistDagTask.getId().toHexString();
+            TaskGlobalVariable.INSTANCE.removeTask(wlId);
+            SnapshotOrderService.getInstance().removeController(wlId);
         }
-        assertEquals(5, vertexCount, "全部 5 个空 Schema 白名单节点必须放行建图并生成对应 Jet Vertex");
 
-        // 3. 端到端 Fake-PDK 管线验证：含白名单加工节点正常完成全量同步并收口
+        // 3. 正向验证（7/7）：CacheNode 在真实 mem_cache 任务推演下自身 tapTableMap 为空，仍豁免 L452 强拦并成功建图
+        EngineFeatureHarness.FakePdkPair cachePair = harness.fakePdkToFakePdk("wl_cache_node");
+        String cacheTable = cachePair.table();
+        String cacheName = "wl_cache_" + cacheTable;
+        String cacheTaskId = harness.newObjectIdHex();
+        TaskDto cacheTask = TaskDtoBuilder.buildMemCacheTask(
+                cacheTaskId, "it-eng011-04-whitelist-cache",
+                cachePair.sourceSpec().id, cacheTable, cacheName, "id", List.of("id", "name"));
+        assertTrue(cacheTask.isNormalTask(), "mem_cache 任务必须走 normalTask 校验分支");
+        TaskFixture.prepareCustom(harness.runtime(), cacheTask,
+                List.of(cachePair.sourceSpec()),
+                Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(
+                        TaskFixture.TableModelSpec.table(cacheTable, TaskFixture.defaultTableFields(FakePdkHub.DATABASE_TYPE)))));
+        Method transformMethod = HazelcastTaskService.class.getDeclaredMethod("engineTransformSchema", TaskDto.class);
+        transformMethod.setAccessible(true);
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, TapTableMap<String, TapTable>> deduced =
+                    (Map<String, TapTableMap<String, TapTable>>) transformMethod.invoke(taskService, cacheTask);
+            TapTableMap<String, TapTable> cacheNodeSchema = deduced.get(TaskDtoBuilder.TARGET_NODE_ID);
+            assertTrue(cacheNodeSchema == null || cacheNodeSchema.keySet().isEmpty(),
+                    "前置确认 CacheNode 在真实推演下 tapTableMap 为空，方能实证命中 L453 白名单豁免");
+
+            JetDag cacheDag = (JetDag) buildDagMethod.invoke(taskService, cacheTask, Boolean.TRUE, false);
+            assertNotNull(cacheDag);
+            assertNotNull(cacheDag.getDag());
+            int cacheVertices = 0;
+            for (com.hazelcast.jet.core.Vertex ignored : cacheDag.getDag()) {
+                cacheVertices++;
+            }
+            assertEquals(2, cacheVertices, "第 7 类白名单节点 CacheNode 空 Schema 必须放行建图（源表 + CacheNode = 2 Vertex）");
+        } finally {
+            ICacheService cacheService = (ICacheService) ReflectionTestUtils.getField(taskService, "cacheService");
+            if (cacheService != null) {
+                cacheService.destroy(cacheName);
+            }
+            TaskGlobalVariable.INSTANCE.removeTask(cacheTaskId);
+            SnapshotOrderService.getInstance().removeController(cacheTaskId);
+        }
+
+        // 4. 端到端 Fake-PDK 管线验证：含白名单加工节点正常完成全量同步并收口
         EngineFeatureHarness.FakePdkPair pair = harness.fakePdkToFakePdk("wl_e2e");
         String table = pair.table();
         pair.source().seedBatchRow(table, Map.of("id", 1, "name", "alice"));

@@ -5,8 +5,8 @@
 #      一次性编译并暖齐全部 Maven 依赖与 Failsafe/JaCoCo 插件 → 下载 postgres/mongodb 两个连接器 Fat JAR →
 #      动静分离持久化（静态三方 ~/.m2 进 Cache；本次 com/io.tapdata 快照 + 连接器打单 tar 进 1 天 Artifact）；
 #   2. tm-it（2 台并行，各 40 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker mongo:6(rs0)；
-#   3. engine-it-lite（1 台，4 类）：恢复缓存 + 离线 mvn -B -o，纯 Fake-PDK 零外库；
-#   4. engine-it-realdb（1 台，2 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker postgres:15(logical) & mongo:6(rs0)；
+#   3. engine-it-lite（1 台）：恢复缓存 + 离线 mvn -B -o，仅运行 pr-required 且 requires_mongo=false 的零外库用例；
+#   4. engine-it-realdb（1 台）：恢复缓存 + 离线 mvn -B -o + 本机 Docker postgres:15(logical) & mongo:6(rs0)，运行 ENGINE_ALL 减去 ENGINE_LITE 的全部其余用例；
 #   5. it-gate-summary（1 台）：汇集全部 4 份报告，对 manager/tm (80) 与 iengine/iengine-app (6) 做 86/86 终极对账。
 name: Engine Integration Tests
 
@@ -79,16 +79,27 @@ jobs:
             --policies pr-required,pr-on-change \
             --edition oss \
             --shard-index 2 --shard-total 2)"
+          ENGINE_ALL="$(python3 .github/scripts/verify-it-reports.py list-classes \
+            --classification .github/it-classification.json \
+            --module iengine/iengine-app \
+            --policies pr-required,pr-on-change \
+            --edition oss)"
           ENGINE_LITE="$(python3 .github/scripts/verify-it-reports.py list-classes \
             --classification .github/it-classification.json \
             --module iengine/iengine-app \
             --policies pr-required \
-            --edition oss)"
-          ENGINE_REALDB="$(python3 .github/scripts/verify-it-reports.py list-classes \
-            --classification .github/it-classification.json \
-            --module iengine/iengine-app \
-            --policies pr-on-change \
-            --edition oss)"
+            --edition oss \
+            --allow-skipped-mongo)"
+          ENGINE_REALDB="$(python3 - "$ENGINE_ALL" "$ENGINE_LITE" <<'PYEOF'
+          import sys
+          all_classes = [c.strip() for c in sys.argv[1].split(',') if c.strip()]
+          lite_set = {c.strip() for c in sys.argv[2].split(',') if c.strip()}
+          realdb = [c for c in all_classes if c not in lite_set]
+          if not realdb:
+              raise SystemExit('ERROR: ENGINE_REALDB partition is empty')
+          print(','.join(realdb))
+          PYEOF
+          )"
 
           echo "m2_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
           echo "tm_shard_1=${TM_SHARD_1}" >> "$GITHUB_OUTPUT"
@@ -505,7 +516,7 @@ jobs:
             --classification .github/it-classification.json \
             --reports iengine/iengine-app/target/failsafe-reports \
             --module iengine/iengine-app \
-            --policies pr-required \
+            --policies pr-required,pr-on-change \
             --edition oss \
             --expected-classes "$IT_CLASSES" \
             --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \
@@ -632,7 +643,7 @@ jobs:
             --classification .github/it-classification.json \
             --reports iengine/iengine-app/target/failsafe-reports \
             --module iengine/iengine-app \
-            --policies pr-on-change \
+            --policies pr-required,pr-on-change \
             --edition oss \
             --expected-classes "$IT_CLASSES" \
             --jacoco-xml iengine/iengine-app/target/site/jacoco/jacoco.xml \

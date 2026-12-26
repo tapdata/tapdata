@@ -106,26 +106,36 @@ class TaskSchedulerLifecycleControlMongoIT {
                         "if (record._id == 999 || record._id === '999') { throw new Error('eng01_10_forced_node_error'); } return record;")
                 .build();
 
-        String taskId = harness.prepareAndStartCdc(pair, task, mongoIntPkFields());
-        try (LogCapture logs = LogCapture.startByNames("io.tapdata.flow.engine", "job-file-log-" + taskId)) {
+        String taskId = null;
+        try (LogCapture logs = LogCapture.startByNames("io.tapdata.flow.engine", "job-file-log-" + taskIdHex)) {
+            taskId = harness.prepareAndStartCdc(pair, task, mongoIntPkFields());
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
 
             // 写入毒丸文档触发 JS 节点真实报错，并在报错上报后立即叠加优雅停机 STOP_GRACEFUL
             pair.sourceMongo().collection(coll).insertOne(new Document("_id", 999).append("name", "poison"));
-            List<Map<String, Object>> errorEvents = harness.awaitErrorEvents(taskId, Duration.ofSeconds(45));
+            harness.awaitErrorEvents(taskId, Duration.ofSeconds(45));
 
             // 紧随触发优雅停止
             harness.runtime().requestStopTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, "runError");
 
-            // 红线 #8：无论终态是否被 STOP_GRACEFUL 覆盖，真实异常事件与异常日志绝不可被吞没
-            String errorEventsText = String.valueOf(errorEvents);
+            // 红线 #8：同时硬断言（无 || 短路）：
+            // (1) 优雅停止后 MockTM 中的 Task.errorEvents 仍非空且保留真实节点异常消息；
+            // (2) 引擎日志中实际捕获到 ERROR 级别日志且 message 或 throwableMessage 包含强制错误标记。
+            List<Map<String, Object>> afterStopErrorEvents = harness.tm().getErrorEvents(taskId);
+            assertFalse(afterStopErrorEvents.isEmpty(),
+                    "优雅停止后 Task.errorEvents 仍必须非空，不得被 STOP_GRACEFUL 清空或掩盖");
+            String errorEventsText = String.valueOf(afterStopErrorEvents);
             assertTrue(errorEventsText.contains("eng01_10_forced_node_error"),
-                    "Task.errorEvents 必须保留真实节点异常消息，实际=" + errorEventsText);
-            boolean loggedInEngine = logs.events().stream()
-                    .anyMatch(e -> e.message() != null && e.message().contains("eng01_10_forced_node_error"));
-            assertTrue(loggedInEngine || !harness.tm().getErrorEvents(taskId).isEmpty(),
-                    "优雅停止后真实节点异常必须仍在引擎日志或 Task.errorEvents 中可见");
+                    "优雅停止后 Task.errorEvents 必须保留真实节点异常消息，实际=" + errorEventsText);
+
+            boolean errorLogged = logs.events().stream().anyMatch(e ->
+                    "ERROR".equalsIgnoreCase(e.level())
+                            && ((e.message() != null && e.message().contains("eng01_10_forced_node_error"))
+                            || (e.throwableMessage() != null && e.throwableMessage().contains("eng01_10_forced_node_error"))));
+            assertTrue(errorLogged,
+                    "优雅停止后引擎日志必须实际捕获到包含 eng01_10_forced_node_error 的 ERROR 级别日志，已捕获 ERROR="
+                            + logs.errors());
         } finally {
             harness.stopIfRunning(taskId);
         }
@@ -254,22 +264,65 @@ class TaskSchedulerLifecycleControlMongoIT {
         statusRef.set(JobStatus.FAILED);
         assertTrue(asyncClient.stop(), "进入终态 FAILED 后 stop() 应执行 close() 并返回 true");
 
-        // 3. 真 MongoDB 迁移任务在启动/运行期连续下发停机请求，干净收口且无非预期 ERROR 日志（红线 #8）
+        // 3. 真 MongoDB 迁移任务在运行中持续实时流写期间并发连续下发 sendStopTask，真实打断流写并干净收口（红线 #8）
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("slow_stop");
         String coll = pair.table();
-        pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "live"));
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng012-06-clean-stop",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
-        try (LogCapture logs = LogCapture.start(HazelcastTaskClient.class, TapdataTaskScheduler.class)) {
-            String taskId = harness.prepareAndStartCdc(pair, task, mongoIntPkFields());
+        pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "seed_live"));
+        TaskDto task = TaskDtoBuilder.syncPipeline(
+                        harness.newObjectIdHex(), "it-eng012-06-clean-stop",
+                        pair.sourceSpec().id, coll,
+                        pair.targetSpec().id, coll)
+                .addStandardJs("js-live-stream",
+                        "record.name = String(record.name) + '_ok'; return record;")
+                .build();
+        String taskId = null;
+        java.util.concurrent.CountDownLatch stopWriter = new java.util.concurrent.CountDownLatch(1);
+        CompletableFuture<Void> liveWriter = null;
+        try (LogCapture logs = LogCapture.startByNames("io.tapdata.flow.engine")) {
+            taskId = harness.prepareAndStartCdc(pair, task, mongoIntPkFields());
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
+
+            // 后台持续向源集合流式写入 CDC 文档，模拟真实运行中活跃流写负载
+            liveWriter = CompletableFuture.runAsync(() -> {
+                for (int i = 2; i <= 200; i++) {
+                    if (stopWriter.getCount() == 0) {
+                        break;
+                    }
+                    try {
+                        pair.sourceMongo().collection(coll).insertOne(new Document("_id", i).append("name", "stream_" + i));
+                        if (stopWriter.await(15, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    } catch (Exception ignored) {
+                        break;
+                    }
+                }
+            });
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(50),
+                    () -> pair.targetMongo().count(coll) >= 3L,
+                    "实时 CDC 流写管线应已开始向目标持续落入增量记录");
+
+            // 在真实持续流写进行中并发触发双 sendStopTask
             TapdataTaskScheduler scheduler = harness.runtime().getBean(TapdataTaskScheduler.class);
-            scheduler.sendStopTask(taskId);
-            scheduler.sendStopTask(taskId);
+            String runningTaskId = taskId;
+            CompletableFuture<Void> stop1 = CompletableFuture.runAsync(() -> scheduler.sendStopTask(runningTaskId));
+            CompletableFuture<Void> stop2 = CompletableFuture.runAsync(() -> scheduler.sendStopTask(runningTaskId));
+            CompletableFuture.allOf(stop1, stop2).get(15, java.util.concurrent.TimeUnit.SECONDS);
+
             harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
             harness.stopCleanly(taskId);
             EngineRedLineAssertions.assertNoUnexpectedErrors(logs);
+        } catch (Exception e) {
+            throw new RuntimeException("ENG-01.2-06 实时流写并发停机失败", e);
+        } finally {
+            stopWriter.countDown();
+            if (liveWriter != null) {
+                liveWriter.join();
+            }
+            harness.stopIfRunning(taskId);
         }
     }
 
@@ -394,49 +447,83 @@ class TaskSchedulerLifecycleControlMongoIT {
             harness.tm().clearCustomEndpoints();
         }
 
-        // 2. 真 MongoDB 正常任务启动后，验证 stopJetJobIfStatusIsRunning 仅在 JobStatus.RUNNING 时置 ERROR 并 suspend()
+        // 2A. 在独立隔离的 TaskClient 上验证 stopJetJobIfStatusIsRunning 仅在 JobStatus.RUNNING 时置 ERROR 并 suspend()
+        // （使用 SYNC_TYPE_TEST_RUN 避免启动 TaskPingTimeMonitor 误触发 INTERNAL_STOP，绝不反射污染运行中真实任务的 TaskClient）
+        String isolatedTaskId = harness.newObjectIdHex();
+        TaskDto isolatedTask = TaskDtoBuilder.buildMigrateTask(
+                isolatedTaskId, "it-eng012-08-isolated-suspend-guard",
+                harness.newObjectIdHex(), harness.newObjectIdHex(), List.of("t_isolated"));
+        isolatedTask.setSyncType(TaskDto.SYNC_TYPE_TEST_RUN);
+        Job spyJob = mock(Job.class);
+        when(spyJob.isLightJob()).thenReturn(false);
+        when(spyJob.getStatus()).thenReturn(JobStatus.RUNNING);
+        HazelcastTaskClient isolatedClient = new HazelcastTaskClient(
+                spyJob, isolatedTask,
+                harness.runtime().getBean(ClientMongoOperator.class),
+                harness.runtime().getBean(ConfigurationCenter.class),
+                mock(HazelcastInstance.class));
+        scheduler.getTaskClientMap().put(isolatedTaskId, isolatedClient);
+        try {
+            StopJetProbeNode probeNode = new StopJetProbeNode(isolatedTask);
+            TapCodeException simulatedErr = new TapCodeException("11999", "simulated-running-error");
+            probeNode.setError(simulatedErr);
+
+            // 非 RUNNING 三态（STARTING / SUSPENDED / COMPLETED）：严禁置 TerminalMode.ERROR 或调 suspend()
+            for (JobStatus nonRunning : List.of(JobStatus.STARTING, JobStatus.SUSPENDED, JobStatus.COMPLETED)) {
+                probeNode.callStopJetJob(nonRunning, isolatedTask, spyJob);
+                assertNull(isolatedClient.getTerminalMode(), "非 RUNNING 状态 " + nonRunning + " 不得置 TerminalMode.ERROR");
+                verify(spyJob, times(0)).suspend();
+            }
+
+            // 仅 JobStatus.RUNNING 才置 TerminalMode.ERROR、绑定 error 并调 suspend()
+            probeNode.callStopJetJob(JobStatus.RUNNING, isolatedTask, spyJob);
+            assertEquals(TerminalMode.ERROR, isolatedClient.getTerminalMode(),
+                    "JobStatus.RUNNING 必须将 TaskClient 置为 TerminalMode.ERROR");
+            assertEquals(simulatedErr, isolatedClient.getError(), "JobStatus.RUNNING 必须将首错挂到 TaskClient");
+            verify(spyJob, times(1)).suspend();
+        } finally {
+            scheduler.getTaskClientMap().remove(isolatedTaskId, isolatedClient);
+            isolatedClient.close();
+        }
+
+        // 2B. 真 MongoDB 运行任务触发真实节点异常 -> 端到端验证 ERROR 终态、Jet suspend 收口与启动许可完整归还
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("suspend_only_running");
         String coll = pair.table();
         pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "ok"));
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng012-08-suspend-guard",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
+        TaskDto realErrTask = TaskDtoBuilder.syncPipeline(
+                        harness.newObjectIdHex(), "it-eng012-08-e2e-running-error",
+                        pair.sourceSpec().id, coll,
+                        pair.targetSpec().id, coll)
+                .addStandardJs("js-real-err",
+                        "if (record._id == 999 || record._id === '999') { throw new Error('eng012_08_real_running_error'); } return record;")
+                .build();
 
-        String taskId = harness.prepareAndStartCdc(pair, task, mongoIntPkFields());
+        String taskId = harness.prepareAndStartCdc(pair, realErrTask, mongoIntPkFields());
         try {
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
             TaskClient<TaskDto> realClient = scheduler.getTaskClientMap().get(taskId);
             assertNotNull(realClient);
             assertNull(realClient.getTerminalMode());
 
-            StopJetProbeNode probeNode = new StopJetProbeNode(task);
-            TapCodeException simulatedErr = new TapCodeException("11999", "simulated-running-error");
-            probeNode.setError(simulatedErr);
+            // 注入毒丸触发运行中节点真实报错 -> 经 errorHandle -> stopJetJobIfStatusIsRunning(RUNNING) 置 ERROR 并 suspend
+            pair.sourceMongo().collection(coll).insertOne(new Document("_id", 999).append("name", "boom"));
+            harness.awaitTaskError(taskId, 60);
 
-            Job spyJob = mock(Job.class);
-            when(spyJob.isLightJob()).thenReturn(false);
-
-            // 非 RUNNING 状态（STARTING / SUSPENDED / COMPLETED）：严禁置 TerminalMode.ERROR 或调 suspend()
-            for (JobStatus nonRunning : List.of(JobStatus.STARTING, JobStatus.SUSPENDED, JobStatus.COMPLETED)) {
-                probeNode.callStopJetJob(nonRunning, task, spyJob);
-                assertNull(realClient.getTerminalMode(), "非 RUNNING 状态 " + nonRunning + " 不得置 TerminalMode.ERROR");
-                verify(spyJob, times(0)).suspend();
-            }
-
-            // 仅 JobStatus.RUNNING 才置 TerminalMode.ERROR、绑定 error 并调 suspend()
-            probeNode.callStopJetJob(JobStatus.RUNNING, task, spyJob);
             assertEquals(TerminalMode.ERROR, realClient.getTerminalMode(),
-                    "JobStatus.RUNNING 必须将 TaskClient 置为 TerminalMode.ERROR");
-            assertEquals(simulatedErr, realClient.getError(), "JobStatus.RUNNING 必须将首错挂到 TaskClient");
-            verify(spyJob, times(1)).suspend();
-
-            // 恢复真任务 client 的 terminalMode 以便干净停机，最后校验许可归还初值
-            ReflectionTestUtils.setField(realClient, "terminalMode", null);
-            ReflectionTestUtils.setField(realClient, "error", null);
+                    "运行中真实节点异常必须将真实 TaskClient 置为 TerminalMode.ERROR");
+            assertNotNull(realClient.getError(), "真实节点异常必须挂到 TaskClient.error");
+            List<Map<String, Object>> errEvents = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
+            assertTrue(String.valueOf(errEvents).contains("eng012_08_real_running_error"),
+                    "真实运行异常必须上报 errorEvents，实际=" + errEvents);
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
+                    () -> !scheduler.getTaskClientMap().containsKey(taskId),
+                    "异常收口后 taskClientMap 必须清理完毕");
         } finally {
-            harness.stopCleanly(taskId);
+            harness.stopIfRunning(taskId);
         }
-        assertEquals(initialPermits, semaphore.availablePermits(), "正常任务启动与收口后许可必须归还初值");
+        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                () -> semaphore.availablePermits() == initialPermits,
+                "真实任务异常收口后 startTaskSemaphore 许可必须完整归还初值 " + initialPermits);
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.tapdata.engine.it;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.map.IMap;
 import com.tapdata.cache.AbstractCacheGetter;
 import com.tapdata.cache.AbstractCacheService;
 import com.tapdata.cache.CacheUtil;
@@ -37,6 +38,7 @@ import io.tapdata.exception.DataFlowException;
 import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
 import io.tapdata.pdk.core.api.PDKIntegration;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
@@ -137,6 +139,9 @@ class ShareCacheLookupAndEvictionMongoIT {
         ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
         AtomicLong virtualClock = new AtomicLong(System.currentTimeMillis());
         AtomicInteger releasedOldGetters = new AtomicInteger(0);
+        CountDownLatch cacheALookupEntered = new CountDownLatch(1);
+        CountDownLatch releaseCacheALookup = new CountDownLatch(1);
+        AtomicBoolean blockFirstLookupA = new AtomicBoolean(true);
 
         ExternalStorageCacheService service = new ExternalStorageCacheService(hz, operator) {
             @Override
@@ -147,6 +152,19 @@ class ShareCacheLookupAndEvictionMongoIT {
             @Override
             protected ICacheGetter getCacheGetterInstance(String cacheName, DataFlowCacheConfig cacheConfig, ICacheStore cacheStore) {
                 return new ExternalStorageCacheGetter(cacheStore, cacheConfig, operator, hz) {
+                    @Override
+                    protected List<Map<String, Object>> getSourceRows(Object[] cacheKeys) {
+                        if (cacheA.equals(cacheName) && blockFirstLookupA.compareAndSet(true, false)) {
+                            cacheALookupEntered.countDown();
+                            try {
+                                releaseCacheALookup.await(15, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        return super.getSourceRows(cacheKeys);
+                    }
+
                     @Override
                     public synchronized void releaseDataSource() {
                         releasedOldGetters.incrementAndGet();
@@ -159,19 +177,29 @@ class ShareCacheLookupAndEvictionMongoIT {
         service.registerCache(cfgA);
         service.registerCache(cfgB);
         try {
-            // 1. 并发回源回写（跨缓存 A/B 互不阻塞）
+            // 1. 实证跨缓存并发回源互不阻塞：缓存 A 回源被 Latch 阻塞期间，缓存 B 并发回源不受阻塞立即返回
             ExecutorService pool = Executors.newFixedThreadPool(4);
             try {
                 Future<Map<String, Object>> fA1 = pool.submit(() -> callQuietly(() -> service.getCache(cacheA, true, "KA")));
-                Future<Map<String, Object>> fA2 = pool.submit(() -> callQuietly(() -> service.getCache(cacheA, true, "KA")));
+                assertTrue(cacheALookupEntered.await(15, TimeUnit.SECONDS), "缓存 A 应已进入回源查询并被门闸阻塞");
+
+                long startB = System.nanoTime();
                 Future<Map<String, Object>> fB1 = pool.submit(() -> callQuietly(() -> service.getCache(cacheB, true, "KB")));
                 Future<Map<String, Object>> fB2 = pool.submit(() -> callQuietly(() -> service.getCache(cacheB, true, "KB")));
+                assertEquals("VB", fB1.get(15, TimeUnit.SECONDS).get("val"),
+                        "缓存 A 回源阻塞期间，缓存 B 并发回源必须立即完成不受阻塞");
+                assertEquals("VB", fB2.get(15, TimeUnit.SECONDS).get("val"));
+                long elapsedB = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startB);
+                assertTrue(elapsedB < 10_000L, "缓存 B 回源耗时应显著短于缓存 A 阻塞超时，实际=" + elapsedB + "ms");
+                assertFalse(fA1.isDone(), "验证缓存 B 完成时缓存 A 仍处于阻塞状态，实证跨缓存零串行阻塞");
 
+                // 同时投递缓存 A 的第 2 并发读者，随后放行缓存 A 回源
+                Future<Map<String, Object>> fA2 = pool.submit(() -> callQuietly(() -> service.getCache(cacheA, true, "KA")));
+                releaseCacheALookup.countDown();
                 assertEquals("VA", fA1.get(45, TimeUnit.SECONDS).get("val"));
                 assertEquals("VA", fA2.get(45, TimeUnit.SECONDS).get("val"));
-                assertEquals("VB", fB1.get(45, TimeUnit.SECONDS).get("val"));
-                assertEquals("VB", fB2.get(45, TimeUnit.SECONDS).get("val"));
             } finally {
+                releaseCacheALookup.countDown();
                 pool.shutdownNow();
             }
 
@@ -191,10 +219,25 @@ class ShareCacheLookupAndEvictionMongoIT {
                     () -> releasedOldGetters.get() >= 1,
                     "TAP-13150: getter 满 300s 重建后必须异步释放旧 getter 的回源连接器");
 
-            // 3. 查不存在缓存时 30s 负缓存退避不打穿 TM
+            // 3. 查不存在缓存时 30s 负缓存退避计数实证：第 2 次直接命中 30s 负缓存不再穿透 TM
             String absent = "sc_absent_1012_" + shortId();
-            assertThrows(RuntimeException.class, () -> service.getCache(absent, false, "X"));
-            assertThrows(RuntimeException.class, () -> service.getCache(absent, false, "X"));
+            AtomicInteger absentTmHits = new AtomicInteger(0);
+            try {
+                harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/" + absent, (m, r, q, body) -> {
+                    absentTmHits.incrementAndGet();
+                    return "{\"code\":\"ok\",\"data\":null}".getBytes(StandardCharsets.UTF_8);
+                });
+                assertThrows(RuntimeException.class, () -> service.getCache(absent, false, "X"));
+                int hitsAfterFirst = absentTmHits.get();
+                assertTrue(hitsAfterFirst >= 1, "首次查不存在缓存必须穿透查询 TM");
+
+                virtualClock.addAndGet(TimeUnit.SECONDS.toMillis(10));
+                assertThrows(RuntimeException.class, () -> service.getCache(absent, false, "X"));
+                assertEquals(hitsAfterFirst, absentTmHits.get(),
+                        "30s 负缓存期内第 2 次查不存在缓存必须直接命中负缓存，不得再次穿透 TM");
+            } finally {
+                harness.tm().clearCustomEndpoints();
+            }
         } finally {
             service.destroy(cacheA);
             service.destroy(cacheB);
@@ -233,22 +276,24 @@ class ShareCacheLookupAndEvictionMongoIT {
             hz.getMap(CacheUtil.CACHE_NAME_PREFIX + cacheName).evictAll();
             List<Map<String, Object>> secondRead = service.getAndSetCacheArray(cacheName, false, "grp");
             Document extDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "grp-")).first();
+                    .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
             Document payload = extDoc != null ? extractDocumentIMapPayload(extDoc) : null;
 
-            // v3.3 P0 缺陷锁定（ENG-DEF-78）：修复后先用未投影行取主键再投影写入，二次冷读返回完整 2 行且外存无 "null-" 覆盖
+            // v3.3 P0 缺陷锁定（ENG-DEF-77）：修复后先用未投影行取主键再投影写入，二次冷读返回完整 2 行、外存无 "null-" 覆盖且严格执行投影不泄露 id
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-78",
-                    "AbstractCacheGetter.java:90 先调 projectFields 裁掉主键列，再由 ExternalStorageCacheStore.java:54 调 CacheUtil.getPk 全得 \"null-\" 互相覆盖，导致同查找键多行在二次读丢失仅剩 1 行",
-                    "ENG-DEF-78 先投影再取主键多行覆盖",
+                    "tapdata/tapdata-baseit#200/ENG-DEF-77",
+                    "AbstractCacheGetter.java:73,90 先调 projectFields 裁掉主键列，再由 ExternalStorageCacheStore.java:54 调 CacheUtil.getPk 全得 \"null-\" 互相覆盖，导致同查找键多行在二次读丢失仅剩 1 行",
+                    "ENG-DEF-77 先投影再取主键多行覆盖",
                     () -> assertAll(
                             () -> assertEquals(2, secondRead.size(),
-                                    "ENG-DEF-78 先投影再取主键多行覆盖: 二次冷读必须保留完整 2 行，实际=" + secondRead),
-                            () -> assertNotNull(payload, "ENG-DEF-78 先投影再取主键多行覆盖: 外存文档载荷不可为空"),
+                                    "ENG-DEF-77 先投影再取主键多行覆盖: 二次冷读必须保留完整 2 行，实际=" + secondRead),
+                            () -> assertFalse(secondRead.get(0).containsKey("id"),
+                                    "ENG-DEF-77 先投影再取主键多行覆盖: 二次冷读仍须严格执行字段投影不得泄露未选主键列 id，实际=" + secondRead.get(0)),
+                            () -> assertNotNull(payload, "ENG-DEF-77 先投影再取主键多行覆盖: 外存文档载荷不可为空"),
                             () -> assertEquals(2, payload.size(),
-                                    "ENG-DEF-78 先投影再取主键多行覆盖: 外存文档必须按真实主键存储 2 条独立记录，实际 keys=" + payload.keySet()),
+                                    "ENG-DEF-77 先投影再取主键多行覆盖: 外存文档必须按真实主键存储 2 条独立记录，实际 keys=" + payload.keySet()),
                             () -> assertFalse(payload.containsKey("null-"),
-                                    "ENG-DEF-78 先投影再取主键多行覆盖: 外存不得出现 \"null-\" 污染键，实际 keys=" + payload.keySet())
+                                    "ENG-DEF-77 先投影再取主键多行覆盖: 外存不得出现 \"null-\" 污染键，实际 keys=" + payload.keySet())
                     ));
         } finally {
             service.destroy(cacheName);
@@ -286,10 +331,27 @@ class ShareCacheLookupAndEvictionMongoIT {
             hz.getMap(CacheUtil.CACHE_NAME_PREFIX + cacheName).evictAll();
             List<Map<String, Object>> secondArray = service.getAndSetCacheArray(cacheName, false, "grp");
             Document extDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "grp-")).first();
+                    .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
             Document payload = extDoc != null ? extractDocumentIMapPayload(extDoc) : null;
 
-            // 同时在完整主键场景下观察 getAndSetCache:77 (rows.get(size-1)) vs ExternalStorageCacheGetter:68 (findFirst()) 一致性
+            // 块 1：复合主键 (p1, p2) 仅投影 p1 不退化 "A-null-" 覆盖（复用同源 P0 缺陷 ENG-DEF-77，解绑 XPASS 死锁）
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#200/ENG-DEF-77",
+                    "AbstractCacheGetter.java:73,90 与 ExternalStorageCacheStore.java:54 先投影裁掉复合主键列 p2 再取主键，退化为 \"A-null-\" 互相覆盖仅剩 1 行",
+                    "ENG-DEF-77 复合主键部分投影多行覆盖",
+                    () -> assertAll(
+                            () -> assertEquals(2, secondArray.size(),
+                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 二次读必须保留完整 2 行，实际=" + secondArray),
+                            () -> assertFalse(secondArray.get(0).containsKey("p2"),
+                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 二次读仍须严格执行投影不得泄露未选主键列 p2，实际=" + secondArray.get(0)),
+                            () -> assertNotNull(payload, "ENG-DEF-77 复合主键部分投影多行覆盖: 外存载荷不可为空"),
+                            () -> assertEquals(2, payload.size(),
+                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 外存必须按完整复合主键保留 2 行，实际 keys=" + payload.keySet()),
+                            () -> assertFalse(payload.containsKey("A-null-"),
+                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 外存不得退化为 A-null- 覆盖键，实际 keys=" + payload.keySet())
+                    ));
+
+            // 块 2：完整主键场景下首次 getAndSetCache(rows.get(size-1)) 与二次冷读(findFirst()) 返回行一致性（独立锁定 P2 缺陷 ENG-DEF-78）
             String fullPkCache = "sc_p0_order_" + shortId();
             String fullPkExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + fullPkCache;
             DataFlowCacheConfig fullPkCfg = registerSourceAndBuildConfig(
@@ -306,21 +368,13 @@ class ShareCacheLookupAndEvictionMongoIT {
                 harness.externalStorageMongo().dropCollection(fullPkExtColl);
             }
 
-            // v3.3 P0 缺陷锁定（ENG-DEF-79）
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-79",
-                    "复合主键 (p1,p2) 仅投影 p1 时，先投影再取主键退化为 \"A-null-\" 互相覆盖仅剩 1 行；且 getAndSetCache:77 取末行与二次读 findFirst() 语义不一致",
-                    "ENG-DEF-79 复合主键部分投影覆盖与首二次读不一致",
-                    () -> assertAll(
-                            () -> assertEquals(2, secondArray.size(),
-                                    "ENG-DEF-79 复合主键部分投影覆盖与首二次读不一致: 二次读必须保留完整 2 行，实际=" + secondArray),
-                            () -> assertNotNull(payload),
-                            () -> assertFalse(payload.containsKey("A-null-"),
-                                    "ENG-DEF-79 复合主键部分投影覆盖与首二次读不一致: 外存不得退化为 A-null- 覆盖键，实际 keys=" + payload.keySet()),
-                            () -> assertEquals(fullFirst.get("val"), fullSecond.get("val"),
-                                    "ENG-DEF-79 复合主键部分投影覆盖与首二次读不一致: 完整主键场景下首次 getAndSetCache 与二次读返回行必须一致，first="
-                                            + fullFirst + ", second=" + fullSecond)
-                    ));
+                    "tapdata/tapdata-baseit#200/ENG-DEF-78",
+                    "AbstractCacheGetter.java:77 首次 getAndSetCache 取末行 rows.get(size-1)，而 ExternalStorageCacheGetter.java:68 二次冷读取 recordMap.values().stream().findFirst()，导致首/二次读返回行语义不一致",
+                    "ENG-DEF-78 首二次读返回行语义不一致",
+                    () -> assertEquals(fullFirst.get("val"), fullSecond.get("val"),
+                            "ENG-DEF-78 首二次读返回行语义不一致: 完整主键场景下首次 getAndSetCache 与二次读返回行必须一致，first="
+                                    + fullFirst + ", second=" + fullSecond));
         } finally {
             service.destroy(cacheName);
             harness.externalStorageMongo().dropCollection(extColl);
@@ -362,11 +416,11 @@ class ShareCacheLookupAndEvictionMongoIT {
             assertEquals(Set.of("row_one", "row_two"), vals);
 
             Document extDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "grp-")).first();
+                    .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
             assertNotNull(extDoc);
             Document payload = extractDocumentIMapPayload(extDoc);
-            assertEquals(Set.of("p1-", "p2-"), payload.keySet(),
-                    "旁路查外存必须分别以真实主键 p1-、p2- 分键存储，零 null- 污染键");
+            assertEquals(Set.of(CacheUtil.cacheKey("p1"), CacheUtil.cacheKey("p2")), payload.keySet(),
+                    "旁路查外存必须分别以真实主键分键存储，零 null- 污染键");
         } finally {
             service.destroy(cacheName);
             harness.externalStorageMongo().dropCollection(extColl);
@@ -419,13 +473,13 @@ class ShareCacheLookupAndEvictionMongoIT {
             assertEquals("DEF_ROW", getter.getCacheItem(cacheName, "val", "DEF_ROW", "NO_SUCH_KEY"),
                     "getCacheItem 查无行时必须严格返回 defaultValue");
 
-            // 源码实证缺陷（ENG-DEF-80）：AbstractCacheGetter:55 与 getAndSetCache:78 各调一次 hitRateStats(name, false) 致单次 miss 被双计
+            // 源码实证缺陷（ENG-DEF-79）：AbstractCacheGetter:55 与 getAndSetCache:78 各调一次 hitRateStats(name, false) 致单次 miss 被双计
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-80",
+                    "tapdata/tapdata-baseit#200/ENG-DEF-79",
                     "AbstractCacheGetter.java:54-55 调用 getAndSetCache(内部 L78 已计 1 次 miss)后又在 L55 再次调用 hitRateStats(cacheName, false)，导致单次未命中回源被双计 miss",
-                    "ENG-DEF-80 getCache 单次未命中双计 miss",
+                    "ENG-DEF-79 getCache 单次未命中双计 miss",
                     () -> assertEquals(1, observedMissAfterSingleLookup,
-                            "ENG-DEF-80 getCache 单次未命中双计 miss: 单次未命中回源应精确计数 1 次 miss，实际="
+                            "ENG-DEF-79 getCache 单次未命中双计 miss: 单次未命中回源应精确计数 1 次 miss，实际="
                                     + observedMissAfterSingleLookup));
         } finally {
             getter.close();
@@ -446,16 +500,15 @@ class ShareCacheLookupAndEvictionMongoIT {
         CountDownLatch twoEntered = new CountDownLatch(2);
         CountDownLatch releaseFirst = new CountDownLatch(1);
         CountDownLatch releaseSecond = new CountDownLatch(1);
-        AtomicInteger callSeq = new AtomicInteger(0);
         AtomicInteger closeCount = new AtomicInteger(0);
 
         IDataSourceRowsGetter controlledRowsGetter = new IDataSourceRowsGetter() {
             @Override
             public List<Map<String, Object>> getRows(Object[] cacheKeys) {
-                int idx = callSeq.incrementAndGet();
+                boolean isFirst = cacheKeys != null && cacheKeys.length > 0 && "K1".equals(cacheKeys[0]);
                 twoEntered.countDown();
                 try {
-                    if (idx == 1) {
+                    if (isFirst) {
                         releaseFirst.await(15, TimeUnit.SECONDS);
                     } else {
                         releaseSecond.await(15, TimeUnit.SECONDS);
@@ -463,7 +516,7 @@ class ShareCacheLookupAndEvictionMongoIT {
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
-                return List.of(Map.of("_id", "r" + idx, "k", "K"));
+                return List.of(Map.of("_id", isFirst ? "r1" : "r2", "k", isFirst ? "K1" : "K2"));
             }
 
             @Override
@@ -523,6 +576,7 @@ class ShareCacheLookupAndEvictionMongoIT {
         AtomicInteger releaseDsCalls = new AtomicInteger(0);
         AtomicInteger closeCalls = new AtomicInteger(0);
         AtomicBoolean rejectReleaseExecutor = new AtomicBoolean(false);
+        AtomicInteger rejectedCount = new AtomicInteger(0);
         ExecutorService releasePool = Executors.newSingleThreadExecutor();
 
         ExternalStorageCacheService service = new ExternalStorageCacheService(hz, operator) {
@@ -540,6 +594,7 @@ class ShareCacheLookupAndEvictionMongoIT {
             protected Executor getCacheGetterReleaseExecutor() {
                 return cmd -> {
                     if (rejectReleaseExecutor.get()) {
+                        rejectedCount.incrementAndGet();
                         throw new RejectedExecutionException("simulated release pool saturation");
                     }
                     releasePool.execute(cmd);
@@ -587,6 +642,8 @@ class ShareCacheLookupAndEvictionMongoIT {
             assertNotNull(underRejection);
             assertEquals("preserved", underRejection.get("val"),
                     "释放线程池拒绝提交时不得影响业务读请求正常返回");
+            assertTrue(rejectedCount.get() >= 1,
+                    "必须实证触发自定义释放线程池 RejectedExecutionException，实际 rejectedCount=" + rejectedCount.get());
         } finally {
             releasePool.shutdownNow();
             service.destroy(cacheName);
@@ -665,9 +722,12 @@ class ShareCacheLookupAndEvictionMongoIT {
         EngineFeatureHarness.MongoSourceHandle src = harness.mongoSourceWithGate("sc_neg30");
         src.sourceMongo().collection(src.table()).insertOne(new Document("_id", "n1").append("k", "K1").append("val", "recovered_v1"));
         String cacheName = "sc_neg30_" + shortId();
+        String cacheInitMiss = "sc_init_miss_" + shortId();
+        String cacheInitOk = "sc_init_ok_" + shortId();
 
         HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
         ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
+        IMap<String, String> generations = hz.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
         AtomicLong virtualClock = new AtomicLong(System.currentTimeMillis());
         ExternalStorageCacheService service = new ExternalStorageCacheService(hz, operator) {
             @Override
@@ -683,8 +743,43 @@ class ShareCacheLookupAndEvictionMongoIT {
                 buildMongoTapTable(src.table(), List.of("_id"), List.of("_id", "k", "val")));
         String taskJson = JSON.writeValueAsString(Map.of("code", "ok", "data", harness.runtime().toMap(recoverableTask)));
 
+        TaskDto initOkTask = buildMemCacheTaskDtoForTm(src, cacheInitOk, "k", List.of("_id", "k", "val"));
+        registerSourceAndBuildConfig(src, cacheInitOk, "k", List.of("_id", "k", "val"), List.of("_id"),
+                buildMongoTapTable(src.table(), List.of("_id"), List.of("_id", "k", "val")));
+        String initOkTaskJson = JSON.writeValueAsString(Map.of("code", "ok", "data", harness.runtime().toMap(initOkTask)));
+
         CountDownLatch firstHitEntered = new CountDownLatch(1);
         CountDownLatch releaseFirstHit = new CountDownLatch(1);
+        AtomicInteger initMissTmHits = new AtomicInteger(0);
+        CountDownLatch initMissEntered = new CountDownLatch(1);
+        CountDownLatch releaseInitMiss = new CountDownLatch(1);
+        AtomicInteger initOkTmHits = new AtomicInteger(0);
+        CountDownLatch initOkEntered = new CountDownLatch(1);
+        CountDownLatch releaseInitOk = new CountDownLatch(1);
+
+        // 专用于覆盖 getConfig 返回 null 且无 cacheConfigMap miss 缓存时，
+        // 真实进入 waitCacheNodeCompletedInitialIfNeed 的 cacheInitializations 单飞与 rememberConfigMiss 分支
+        AtomicBoolean bypassGetConfigForInit = new AtomicBoolean(true);
+        ExternalStorageCacheService initService = new ExternalStorageCacheService(hz, operator) {
+            @Override
+            protected long currentTimeMillis() {
+                return virtualClock.get();
+            }
+
+            @Override
+            public DataFlowCacheConfig getConfig(String name) {
+                if (bypassGetConfigForInit.get() && (cacheInitMiss.equals(name) || cacheInitOk.equals(name))) {
+                    @SuppressWarnings("unchecked")
+                    com.google.common.cache.Cache<String, ?> cfgMap =
+                            (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(this, "cacheConfigMap");
+                    if (cfgMap == null || cfgMap.getIfPresent(name) == null) {
+                        return null;
+                    }
+                }
+                return super.getConfig(name);
+            }
+        };
+
         try {
             harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/" + cacheName, (m, r, q, body) -> {
                 int hit = tmByCacheNameHits.incrementAndGet();
@@ -692,7 +787,7 @@ class ShareCacheLookupAndEvictionMongoIT {
                     if (hit == 1) {
                         firstHitEntered.countDown();
                         try {
-                            releaseFirstHit.await(5, TimeUnit.SECONDS);
+                            releaseFirstHit.await(10, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
@@ -701,14 +796,44 @@ class ShareCacheLookupAndEvictionMongoIT {
                 }
                 return taskJson.getBytes(StandardCharsets.UTF_8);
             });
+            harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/" + cacheInitMiss, (m, r, q, body) -> {
+                int hit = initMissTmHits.incrementAndGet();
+                if (hit == 1) {
+                    initMissEntered.countDown();
+                    try {
+                        releaseInitMiss.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return "{\"code\":\"ok\",\"data\":null}".getBytes(StandardCharsets.UTF_8);
+            });
+            harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/" + cacheInitOk, (m, r, q, body) -> {
+                int hit = initOkTmHits.incrementAndGet();
+                if (hit == 1) {
+                    initOkEntered.countDown();
+                    try {
+                        releaseInitOk.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return initOkTaskJson.getBytes(StandardCharsets.UTF_8);
+            });
 
-            // 1. 4 线程并发查不存在的缓存 -> cacheInitializations 单飞防惊群，并抛 "cache not exist"
+            // 1. 4 线程通过并发起跑门闸同步竞争查不存在的缓存 -> cacheConfigLoads 单飞折叠防惊群，并抛 "cache not exist"
             ExecutorService pool = Executors.newFixedThreadPool(4);
             try {
+                CountDownLatch readyA = new CountDownLatch(4);
+                CountDownLatch goA = new CountDownLatch(1);
+                List<Thread> workersA = Collections.synchronizedList(new ArrayList<>());
                 List<Future<Throwable>> futures = new ArrayList<>();
                 for (int i = 0; i < 4; i++) {
                     futures.add(pool.submit(() -> {
+                        workersA.add(Thread.currentThread());
+                        readyA.countDown();
                         try {
+                            goA.await(10, TimeUnit.SECONDS);
                             service.getCache(cacheName, false, "K1");
                             return null;
                         } catch (Throwable t) {
@@ -716,7 +841,13 @@ class ShareCacheLookupAndEvictionMongoIT {
                         }
                     }));
                 }
+                assertTrue(readyA.await(10, TimeUnit.SECONDS));
+                goA.countDown();
                 assertTrue(firstHitEntered.await(10, TimeUnit.SECONDS));
+                // 等待其余 3 线程全部真正在途阻塞竞争
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(20),
+                        () -> workersA.stream().filter(t -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING || t.getState() == Thread.State.BLOCKED).count() >= 3,
+                        "其余 3 并发读者应已进入在途等待竞争");
                 releaseFirstHit.countDown();
                 for (Future<Throwable> f : futures) {
                     Throwable t = f.get(15, TimeUnit.SECONDS);
@@ -729,8 +860,8 @@ class ShareCacheLookupAndEvictionMongoIT {
                 pool.shutdownNow();
             }
             int hitsAfterMissBurst = tmByCacheNameHits.get();
-            assertTrue(hitsAfterMissBurst <= 2,
-                    "单飞机制下 4 并发读不存在缓存对 TM /byCacheName/ 请求必须被折叠（getConfig 1 次 + cacheInitializations 单飞），实际=" + hitsAfterMissBurst);
+            assertEquals(1, hitsAfterMissBurst,
+                    "并发起跑门闸下 4 线程查不存在缓存对 TM /byCacheName/ 请求必须被单飞折叠为精确 1 次，实际=" + hitsAfterMissBurst);
 
             // 2. 30s 负缓存期内再次读取直接抛 "cache not exist" 不再穿透 TM
             virtualClock.addAndGet(TimeUnit.SECONDS.toMillis(15));
@@ -746,83 +877,272 @@ class ShareCacheLookupAndEvictionMongoIT {
             Map<String, Object> recovered = service.getCache(cacheName, true, "K1");
             assertNotNull(recovered, "30s 负缓存期满且 TM 恢复后必须重新加载成功并命中源表数据");
             assertEquals("recovered_v1", recovered.get("val"));
+
+            // 4. 覆盖 waitCacheNodeCompletedInitialIfNeed / cacheInitializations 单飞失败 + rememberConfigMiss 30s 负缓存
+            ExecutorService poolMiss = Executors.newFixedThreadPool(4);
+            try {
+                CountDownLatch readyB = new CountDownLatch(4);
+                CountDownLatch goB = new CountDownLatch(1);
+                List<Thread> workersB = Collections.synchronizedList(new ArrayList<>());
+                List<Future<Throwable>> futuresB = new ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    futuresB.add(poolMiss.submit(() -> {
+                        workersB.add(Thread.currentThread());
+                        readyB.countDown();
+                        try {
+                            goB.await(10, TimeUnit.SECONDS);
+                            initService.getCache(cacheInitMiss, false, "K1");
+                            return null;
+                        } catch (Throwable t) {
+                            return t;
+                        }
+                    }));
+                }
+                assertTrue(readyB.await(10, TimeUnit.SECONDS));
+                goB.countDown();
+                assertTrue(initMissEntered.await(10, TimeUnit.SECONDS),
+                        "getConfig 返回 null 且无 miss 缓存时必须进入 cacheInitializations.get 单飞回补");
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(20),
+                        () -> workersB.stream().filter(t -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING || t.getState() == Thread.State.BLOCKED).count() >= 3,
+                        "其余 3 线程应在 cacheInitializations.get 上在途排队");
+                releaseInitMiss.countDown();
+                for (Future<Throwable> f : futuresB) {
+                    Throwable t = f.get(15, TimeUnit.SECONDS);
+                    assertNotNull(t);
+                    assertTrue(t.getMessage() != null && t.getMessage().contains("cache not exist"),
+                            "cacheInitializations 单飞失败应抛 cache not exist，实际=" + t.getMessage());
+                }
+            } finally {
+                releaseInitMiss.countDown();
+                poolMiss.shutdownNow();
+            }
+            assertEquals(1, initMissTmHits.get(),
+                    "cacheInitializations 单飞必须将 4 并发在途请求折叠为精确 1 次 TM 查询");
+            @SuppressWarnings("unchecked")
+            com.google.common.cache.Cache<String, ?> initCfgMap =
+                    (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(initService, "cacheConfigMap");
+            assertNotNull(initCfgMap.getIfPresent(cacheInitMiss),
+                    "cacheInitializations 失败后 rememberConfigMiss 必须写入 30s 负缓存条目");
+            virtualClock.addAndGet(TimeUnit.SECONDS.toMillis(10));
+            assertThrows(RuntimeException.class, () -> initService.getCache(cacheInitMiss, false, "K1"));
+            assertEquals(1, initMissTmHits.get(),
+                    "rememberConfigMiss 写入 30s 负缓存后再次查询不得再穿透 TM");
+
+            // 5. 覆盖 cacheInitializations 单飞回补成功分支：4 线程同步竞争触发单次 TM 回补并全部读到数据
+            ExecutorService poolOk = Executors.newFixedThreadPool(4);
+            try {
+                CountDownLatch readyC = new CountDownLatch(4);
+                CountDownLatch goC = new CountDownLatch(1);
+                List<Thread> workersC = Collections.synchronizedList(new ArrayList<>());
+                List<Future<Map<String, Object>>> futuresC = new ArrayList<>();
+                for (int i = 0; i < 4; i++) {
+                    futuresC.add(poolOk.submit(() -> {
+                        workersC.add(Thread.currentThread());
+                        readyC.countDown();
+                        try {
+                            goC.await(10, TimeUnit.SECONDS);
+                            return initService.getCache(cacheInitOk, true, "K1");
+                        } catch (Throwable t) {
+                            throw new RuntimeException(t);
+                        }
+                    }));
+                }
+                assertTrue(readyC.await(10, TimeUnit.SECONDS));
+                goC.countDown();
+                assertTrue(initOkEntered.await(10, TimeUnit.SECONDS));
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(20),
+                        () -> workersC.stream().filter(t -> t.getState() == Thread.State.WAITING || t.getState() == Thread.State.TIMED_WAITING || t.getState() == Thread.State.BLOCKED).count() >= 3,
+                        "其余 3 线程应在 cacheInitializations 回补期间等待单飞结果");
+                releaseInitOk.countDown();
+                for (Future<Map<String, Object>> f : futuresC) {
+                    Map<String, Object> row = f.get(45, TimeUnit.SECONDS);
+                    assertNotNull(row);
+                    assertEquals("recovered_v1", row.get("val"));
+                }
+            } finally {
+                releaseInitOk.countDown();
+                poolOk.shutdownNow();
+            }
+            assertEquals(1, initOkTmHits.get(),
+                    "cacheInitializations 单飞回补成功分支 4 并发在途请求必须折叠为精确 1 次 TM 查询");
         } finally {
             harness.tm().clearCustomEndpoints();
             service.destroy(cacheName);
+            initService.destroy(cacheInitMiss);
+            initService.destroy(cacheInitOk);
+            generations.remove(cacheName);
+            generations.remove(cacheInitMiss);
+            generations.remove(cacheInitOk);
         }
     }
 
     @Test
-    @DisplayName("ENG-12.5-11 withCacheGetter / withCacheStore 代次连续变更 5 次快速失败")
+    @DisplayName("ENG-12.5-11 getOrCreateCacheStore / getGenerationAwareCacheGetter / withCacheGetter / withCacheStore 四条代次变更 5 次快速失败精准覆盖")
     void eng12_5_11_repeatedGenerationChangesFailFastAfter5Attempts() {
         HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
         ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
+        IMap<String, String> generations = hz.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
 
-        // 1. getGenerationAwareCacheGetter 连续 5 次代次变更快速失败
-        String cacheA = "sc_gen_getter_" + shortId();
-        DataFlowCacheConfig cfgA = buildSimpleDirectConfig(cacheA, "k", List.of("_id", "k"), List.of("_id"));
-        AtomicInteger genA = new AtomicInteger(0);
-        AtomicBoolean oscillateA = new AtomicBoolean(false);
+        String cacheStoreOsc = "sc_gen_store_" + shortId();
+        String cacheGetterOsc = "sc_gen_getter_" + shortId();
+        String cacheReadOsc = "sc_gen_read_" + shortId();
+        String cacheWriteOsc = "sc_gen_write_" + shortId();
+
+        DataFlowCacheConfig cfgStore = buildSimpleDirectConfig(cacheStoreOsc, "k", List.of("_id", "k"), List.of("_id"));
+        DataFlowCacheConfig cfgGetter = buildSimpleDirectConfig(cacheGetterOsc, "k", List.of("_id", "k"), List.of("_id"));
+        DataFlowCacheConfig cfgRead = buildSimpleDirectConfig(cacheReadOsc, "k", List.of("_id", "k"), List.of("_id"));
+        DataFlowCacheConfig cfgWrite = buildSimpleDirectConfig(cacheWriteOsc, "k", List.of("_id", "k"), List.of("_id"));
+
+        // 1. getOrCreateCacheStore:453 -> "Cache configuration changed repeatedly while creating its store:"
+        AtomicInteger genStoreSeq = new AtomicInteger(0);
+        AtomicBoolean oscillateStore = new AtomicBoolean(false);
+        ExternalStorageCacheService svcStoreOsc = new ExternalStorageCacheService(hz, operator) {
+            @Override
+            protected DataFlowCacheConfig loadConfigFromTm(String name) {
+                return cacheStoreOsc.equals(name) ? cfgStore : super.loadConfigFromTm(name);
+            }
+
+            @Override
+            protected String sharedCacheGeneration(String cacheName) {
+                if (oscillateStore.get() && cacheStoreOsc.equals(cacheName)) {
+                    return "active:store-" + genStoreSeq.incrementAndGet();
+                }
+                return super.sharedCacheGeneration(cacheName);
+            }
+        };
+
+        // 2. getGenerationAwareCacheGetter:212 -> "Cache generation changed repeatedly while creating its getter:"
+        // 先稳定完成 getOrCreateCacheStore 创建 store，在 getCacheStore 返回前切变代次，确保精准命中 L192 重试 5 次耗尽
+        AtomicInteger genGetterSeq = new AtomicInteger(0);
+        AtomicBoolean armGetterDrift = new AtomicBoolean(false);
+        AtomicReference<String> getterGenRef = new AtomicReference<>("active:getter-init");
         ExternalStorageCacheService svcGetterOsc = new ExternalStorageCacheService(hz, operator) {
             @Override
+            protected DataFlowCacheConfig loadConfigFromTm(String name) {
+                return cacheGetterOsc.equals(name) ? cfgGetter : super.loadConfigFromTm(name);
+            }
+
+            @Override
             protected String sharedCacheGeneration(String cacheName) {
-                if (oscillateA.get() && cacheA.equals(cacheName)) {
-                    return "active:gen-" + genA.incrementAndGet();
+                if (armGetterDrift.get() && cacheGetterOsc.equals(cacheName)) {
+                    return getterGenRef.get();
                 }
                 return super.sharedCacheGeneration(cacheName);
             }
-        };
-        svcGetterOsc.registerCache(cfgA);
-        oscillateA.set(true);
-        IllegalStateException exGetterCreate = assertThrows(IllegalStateException.class,
-                () -> svcGetterOsc.getCache(cacheA, false, "k1"));
-        assertTrue(exGetterCreate.getMessage().contains("changed repeatedly"),
-                "连续 5 次代次变更必须快速失败不死循环，实际=" + exGetterCreate.getMessage());
 
-        // 2. withCacheGetter 在读取锁内发现代次连续变化 5 次快速失败
-        String cacheB = "sc_gen_read_" + shortId();
-        DataFlowCacheConfig cfgB = buildSimpleDirectConfig(cacheB, "k", List.of("_id", "k"), List.of("_id"));
-        AtomicInteger readCheckSeq = new AtomicInteger(0);
+            @Override
+            protected ICacheStore getCacheStore(String cacheName) {
+                ICacheStore store = super.getCacheStore(cacheName);
+                if (armGetterDrift.get() && cacheGetterOsc.equals(cacheName)) {
+                    getterGenRef.set("active:getter-drift-" + genGetterSeq.incrementAndGet());
+                }
+                return store;
+            }
+        };
+
+        // 3. withCacheGetter:269 -> "Cache generation changed repeatedly while reading:"
+        // 先稳定建好 store 并通过 L192，在 getCacheGetterInstance 建好 getter 后切变代次，确保精准命中 withCacheGetter L263 重试 5 次耗尽
+        AtomicInteger genReadSeq = new AtomicInteger(0);
+        AtomicBoolean armReadDrift = new AtomicBoolean(false);
+        AtomicReference<String> readGenRef = new AtomicReference<>("active:read-init");
         ExternalStorageCacheService svcReadOsc = new ExternalStorageCacheService(hz, operator) {
             @Override
-            protected String sharedCacheGeneration(String cacheName) {
-                if (cacheB.equals(cacheName)) {
-                    int n = readCheckSeq.incrementAndGet();
-                    // 仅在 readLock 校验（withCacheGetter）时切变代次
-                    if (n > 2 && n % 2 == 0) {
-                        return "active:drift-" + n;
-                    }
-                    return "active:base";
-                }
-                return super.sharedCacheGeneration(cacheName);
+            protected DataFlowCacheConfig loadConfigFromTm(String name) {
+                return cacheReadOsc.equals(name) ? cfgRead : super.loadConfigFromTm(name);
             }
-        };
-        svcReadOsc.registerCache(cfgB);
-        IllegalStateException exRead = assertThrows(IllegalStateException.class,
-                () -> svcReadOsc.getCache(cacheB, false, "k1"));
-        assertTrue(exRead.getMessage().contains("changed repeatedly"),
-                "withCacheGetter 代次连续抖动 5 次必须快速失败，实际=" + exRead.getMessage());
 
-        // 3. withCacheStore 写入时连续 5 次代次变更快速失败
-        String cacheC = "sc_gen_write_" + shortId();
-        DataFlowCacheConfig cfgC = buildSimpleDirectConfig(cacheC, "k", List.of("_id", "k"), List.of("_id"));
-        AtomicInteger genC = new AtomicInteger(0);
-        AtomicBoolean oscillateC = new AtomicBoolean(false);
-        ExternalStorageCacheService svcWriteOsc = new ExternalStorageCacheService(hz, operator) {
             @Override
             protected String sharedCacheGeneration(String cacheName) {
-                if (oscillateC.get() && cacheC.equals(cacheName)) {
-                    return "active:write-" + genC.incrementAndGet();
+                if (armReadDrift.get() && cacheReadOsc.equals(cacheName)) {
+                    return readGenRef.get();
                 }
                 return super.sharedCacheGeneration(cacheName);
             }
+
+            @Override
+            protected ICacheGetter getCacheGetterInstance(String cacheName, DataFlowCacheConfig cacheConfig, ICacheStore cacheStore) {
+                ICacheGetter getter = super.getCacheGetterInstance(cacheName, cacheConfig, cacheStore);
+                if (armReadDrift.get() && cacheReadOsc.equals(cacheName)) {
+                    readGenRef.set("active:read-drift-" + genReadSeq.incrementAndGet());
+                }
+                return getter;
+            }
         };
-        svcWriteOsc.registerCache(cfgC);
-        oscillateC.set(true);
-        IllegalStateException exWrite = assertThrows(IllegalStateException.class,
-                () -> svcWriteOsc.cacheRow(cacheC, "k1-", List.of(Map.of("_id", "1", "k", "k1"))));
-        assertTrue(exWrite.getMessage().contains("changed repeatedly"),
-                "withCacheStore 代次连续变更 5 次必须快速失败，实际=" + exWrite.getMessage());
+
+        // 4. withCacheStore:287 -> "Cache generation changed repeatedly while writing:"
+        // 先稳定完成 getOrCreateCacheStore 创建 store，在 getCacheStore 返回前切变代次，确保精准命中 withCacheStore L281 重试 5 次耗尽
+        AtomicInteger genWriteSeq = new AtomicInteger(0);
+        AtomicBoolean armWriteDrift = new AtomicBoolean(false);
+        AtomicReference<String> writeGenRef = new AtomicReference<>("active:write-init");
+        ExternalStorageCacheService svcWriteOsc = new ExternalStorageCacheService(hz, operator) {
+            @Override
+            protected DataFlowCacheConfig loadConfigFromTm(String name) {
+                return cacheWriteOsc.equals(name) ? cfgWrite : super.loadConfigFromTm(name);
+            }
+
+            @Override
+            protected String sharedCacheGeneration(String cacheName) {
+                if (armWriteDrift.get() && cacheWriteOsc.equals(cacheName)) {
+                    return writeGenRef.get();
+                }
+                return super.sharedCacheGeneration(cacheName);
+            }
+
+            @Override
+            protected ICacheStore getCacheStore(String cacheName) {
+                ICacheStore store = super.getCacheStore(cacheName);
+                if (armWriteDrift.get() && cacheWriteOsc.equals(cacheName)) {
+                    writeGenRef.set("active:write-drift-" + genWriteSeq.incrementAndGet());
+                }
+                return store;
+            }
+        };
+
+        try {
+            svcStoreOsc.registerCache(cfgStore);
+            oscillateStore.set(true);
+            IllegalStateException exStoreCreate = assertThrows(IllegalStateException.class,
+                    () -> svcStoreOsc.getCache(cacheStoreOsc, false, "k1"));
+            assertTrue(exStoreCreate.getMessage().startsWith("Cache configuration changed repeatedly while creating its store:"),
+                    "getOrCreateCacheStore 5 次耗尽必须抛出专属消息，实际=" + exStoreCreate.getMessage());
+
+            svcGetterOsc.registerCache(cfgGetter);
+            armGetterDrift.set(true);
+            IllegalStateException exGetterCreate = assertThrows(IllegalStateException.class,
+                    () -> svcGetterOsc.getCache(cacheGetterOsc, false, "k1"));
+            assertTrue(exGetterCreate.getMessage().startsWith("Cache generation changed repeatedly while creating its getter:"),
+                    "getGenerationAwareCacheGetter 5 次耗尽必须抛出专属消息，实际=" + exGetterCreate.getMessage());
+            assertEquals(5, genGetterSeq.get(), "getGenerationAwareCacheGetter 必须精确经历 5 次重试耗尽");
+
+            svcReadOsc.registerCache(cfgRead);
+            armReadDrift.set(true);
+            IllegalStateException exRead = assertThrows(IllegalStateException.class,
+                    () -> svcReadOsc.getCache(cacheReadOsc, false, "k1"));
+            assertTrue(exRead.getMessage().startsWith("Cache generation changed repeatedly while reading:"),
+                    "withCacheGetter 5 次耗尽必须抛出专属消息，实际=" + exRead.getMessage());
+            assertEquals(5, genReadSeq.get(), "withCacheGetter 必须精确经历 5 次重试耗尽");
+
+            svcWriteOsc.registerCache(cfgWrite);
+            armWriteDrift.set(true);
+            IllegalStateException exWrite = assertThrows(IllegalStateException.class,
+                    () -> svcWriteOsc.cacheRow(cacheWriteOsc, CacheUtil.cacheKey("k1"), List.of(Map.of("_id", "1", "k", "k1"))));
+            assertTrue(exWrite.getMessage().startsWith("Cache generation changed repeatedly while writing:"),
+                    "withCacheStore 5 次耗尽必须抛出专属消息，实际=" + exWrite.getMessage());
+            assertEquals(5, genWriteSeq.get(), "withCacheStore 必须精确经历 5 次重试耗尽");
+        } finally {
+            oscillateStore.set(false);
+            armGetterDrift.set(false);
+            armReadDrift.set(false);
+            armWriteDrift.set(false);
+            svcStoreOsc.destroy(cacheStoreOsc);
+            svcGetterOsc.destroy(cacheGetterOsc);
+            svcReadOsc.destroy(cacheReadOsc);
+            svcWriteOsc.destroy(cacheWriteOsc);
+            generations.remove(cacheStoreOsc);
+            generations.remove(cacheGetterOsc);
+            generations.remove(cacheReadOsc);
+            generations.remove(cacheWriteOsc);
+        }
     }
 
     @Test
@@ -908,25 +1228,29 @@ class ShareCacheLookupAndEvictionMongoIT {
             }
         };
 
-        IDataSourceRowsGetter returnedRowsGetter = baseGetter.getDataSourceRowsGetter();
         Throwable lookupThrowable = null;
+        List<Map<String, Object>> lookupResult = null;
         try {
-            baseGetter.getAndSetCacheArray(mysqlCfg.getCacheName(), true, "K1");
+            lookupResult = baseGetter.getAndSetCacheArray(mysqlCfg.getCacheName(), true, "K1");
         } catch (Throwable t) {
             lookupThrowable = t;
         }
         Throwable finalLookupThrowable = lookupThrowable;
+        List<Map<String, Object>> finalLookupResult = lookupResult;
 
-        // 源码实证缺陷（ENG-DEF-81）：非 MongoDB 源被吞异常返回 null 导致裸 NullPointerException
+        // 源码实证缺陷（ENG-DEF-80）：非 MongoDB 源被吞异常返回 null 导致裸 NullPointerException
+        // 不在 XFAIL 外裸调 getDataSourceRowsGetter()，避免修复为重新抛出 DataFlowException 时阻塞 XPASS
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#200/ENG-DEF-81",
-                "AbstractCacheGetter.java:150-161 对非 MongoDB 源抛 DataFlowException 后被 catch 吞掉返回 null，导致 getSourceRows:131 直接触发 NullPointerException",
-                "ENG-DEF-81 非 MongoDB 源吞异常致 NPE",
+                "tapdata/tapdata-baseit#200/ENG-DEF-80",
+                "AbstractCacheGetter.java:124-163 对非 MongoDB 源抛 DataFlowException 后被 catch 吞掉返回 null，导致 getSourceRows:131 直接触发 NullPointerException",
+                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE",
                 () -> assertAll(
                         () -> assertFalse(finalLookupThrowable instanceof NullPointerException,
-                                "ENG-DEF-81 非 MongoDB 源吞异常致 NPE: 不应抛出裸 NullPointerException，实际=" + finalLookupThrowable),
-                        () -> assertTrue(returnedRowsGetter != null || finalLookupThrowable instanceof DataFlowException || finalLookupThrowable == null,
-                                "ENG-DEF-81 非 MongoDB 源吞异常致 NPE: 应显式抛 DataFlowException 或安全关闭 lookup")
+                                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE: 不应抛出裸 NullPointerException，实际=" + finalLookupThrowable),
+                        () -> assertTrue(finalLookupThrowable instanceof DataFlowException
+                                        || (finalLookupThrowable == null && (finalLookupResult == null || finalLookupResult.isEmpty())),
+                                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE: 应显式抛 DataFlowException 或安全返回空列表关闭 lookup，实际 throwable="
+                                        + finalLookupThrowable + ", result=" + finalLookupResult)
                 ));
 
         // 2. 对照：ExternalStorageCacheGetter 重写 getDataSourceRowsGetter 走 PdkDataSourceRowsGetter 正常回源
@@ -1065,74 +1389,90 @@ class ShareCacheLookupAndEvictionMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-12.5-15 cacheConfigMap 上限 100 驱逐重载与特殊字符缓存名 UTF-8 编码路由")
+    @DisplayName("ENG-12.5-15 cacheConfigMap 上限 100 自然驱逐重载与特殊字符缓存名 UTF-8 编码路由")
     void eng12_5_15_cacheConfigMapMaximumSize100EvictionReloadAndUtf8EncodedCacheNameRouting() throws Exception {
         HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
         ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
+        IMap<String, String> generations = hz.getMap(CacheUtil.CACHE_NAME_PREFIX + "generation");
         ExternalStorageCacheService service = new ExternalStorageCacheService(hz, operator);
 
         EngineFeatureHarness.MongoSourceHandle src = harness.mongoSourceWithGate("sc_100");
-        String firstCacheName = "sc_evict_0_" + shortId();
-        registerSourceAndBuildConfig(src, firstCacheName, "k", List.of("_id", "k"), List.of("_id"),
-                buildMongoTapTable(src.table(), List.of("_id"), List.of("_id", "k")));
-        TaskDto firstTask = buildMemCacheTaskDtoForTm(src, firstCacheName, "k", List.of("_id", "k"));
-        Map<String, Object> firstTaskDoc = harness.runtime().toMap(firstTask);
-        firstTaskDoc.put("_id", firstTask.getId().toHexString());
-        harness.tm().upsert(EngineRuntime.TASK_COLLECTION, firstTaskDoc);
-
-        // 1. 注册 105 个不同缓存名，触发 Guava maximumSize(100) 驱逐
-        service.registerCache(buildSimpleDirectConfig(firstCacheName, "k", List.of("_id", "k"), List.of("_id")));
-        for (int i = 1; i <= 105; i++) {
-            String name = "sc_fill_" + i + "_" + shortId();
-            service.registerCache(buildSimpleDirectConfig(name, "k", List.of("_id", "k"), List.of("_id")));
-        }
-
-        @SuppressWarnings("unchecked")
-        com.google.common.cache.Cache<String, ?> cacheConfigMap =
-                (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(service, "cacheConfigMap");
-        assertNotNull(cacheConfigMap);
-        cacheConfigMap.cleanUp();
-        assertTrue(cacheConfigMap.size() <= 100L,
-                "cacheConfigMap 上限必须受 Guava maximumSize(100) 约束，实际=" + cacheConfigMap.size());
-
-        // 显式驱逐 firstCacheName（模拟或确认已被容量驱逐）后，再次 getConfig 按需从 TM 重载成功
-        cacheConfigMap.invalidate(firstCacheName);
-        assertNull(cacheConfigMap.getIfPresent(firstCacheName));
-        DataFlowCacheConfig reloaded = service.getConfig(firstCacheName);
-        assertNotNull(reloaded, "被驱逐的缓存再次读取必须能按需从 TM 重载成功");
-        assertEquals(firstCacheName, reloaded.getCacheName());
-
-        // 2. 特殊字符缓存名（含中文、空格、斜杠）经 URLEncoder.encode(cacheName, "UTF-8") 路由 /byCacheName/{encodedName}
-        String specialName = "共享缓存 test/item_" + shortId();
-        TaskDto specialTask = buildMemCacheTaskDtoForTm(src, specialName, "k", List.of("_id", "k"));
-        String specialTaskJson = JSON.writeValueAsString(Map.of("code", "ok", "data", harness.runtime().toMap(specialTask)));
-        AtomicReference<String> capturedResource = new AtomicReference<>();
+        TaskFixture.registerConnection(harness.runtime(), src.sourceSpec());
+        String batchPrefix = "sc_evict_" + shortId() + "_";
+        List<String> registeredNames = new ArrayList<>();
         try {
-            harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/", (m, resource, q, body) -> {
-                String suffix = resource.substring("Task/byCacheName/".length());
-                String decoded = java.net.URLDecoder.decode(suffix, StandardCharsets.UTF_8);
-                if (specialName.equals(decoded)) {
-                    capturedResource.set(resource);
-                    return specialTaskJson.getBytes(StandardCharsets.UTF_8);
-                }
-                return null;
-            });
+            // 1. 注册 120 个不同缓存名，真实触发 Guava Cache maximumSize(100) 自然驱逐（不手调 invalidate）
+            for (int i = 0; i < 120; i++) {
+                String name = batchPrefix + i;
+                registeredNames.add(name);
+                service.registerCache(buildSimpleDirectConfig(name, "k", List.of("_id", "k"), List.of("_id")));
+            }
 
-            DataFlowCacheConfig loadedSpecial = service.getConfig(specialName);
-            assertNotNull(loadedSpecial, "含中文/空格/斜杠的特殊字符缓存名必须能通过 UTF-8 编码路由加载成功");
-            assertEquals(specialName, loadedSpecial.getCacheName());
-            assertNotNull(capturedResource.get());
-            assertTrue(capturedResource.get().contains("+test%2Fitem_"),
-                    "URLEncoder.encode(UTF-8) 必须将空格编为 '+'、斜杠编为 '%2F'，实际路径=" + capturedResource.get());
+            @SuppressWarnings("unchecked")
+            com.google.common.cache.Cache<String, ?> cacheConfigMap =
+                    (com.google.common.cache.Cache<String, ?>) ReflectionTestUtils.getField(service, "cacheConfigMap");
+            assertNotNull(cacheConfigMap);
+            cacheConfigMap.cleanUp();
+            assertTrue(cacheConfigMap.size() <= 100L,
+                    "cacheConfigMap 上限必须受 Guava maximumSize(100) 约束，实际=" + cacheConfigMap.size());
+
+            // 从已注册的 120 个缓存中筛选真实已被 Guava 自然驱逐（getIfPresent == null）的缓存项
+            String naturallyEvictedName = registeredNames.stream()
+                    .filter(name -> cacheConfigMap.getIfPresent(name) == null)
+                    .findFirst()
+                    .orElse(null);
+            assertNotNull(naturallyEvictedName,
+                    "注册 120 个缓存超过 maximumSize(100) 后必须至少存在 1 个被 Guava 自然驱逐的条目");
+
+            // 预置该被自然驱逐缓存的 TM 任务文档，验证再次 getConfig 按需从 TM 重载成功
+            TaskDto evictedTask = buildMemCacheTaskDtoForTm(src, naturallyEvictedName, "k", List.of("_id", "k"));
+            Map<String, Object> evictedTaskDoc = harness.runtime().toMap(evictedTask);
+            evictedTaskDoc.put("_id", evictedTask.getId().toHexString());
+            harness.tm().upsert(EngineRuntime.TASK_COLLECTION, evictedTaskDoc);
+
+            DataFlowCacheConfig reloaded = service.getConfig(naturallyEvictedName);
+            assertNotNull(reloaded, "被 Guava 自然驱逐的缓存再次读取必须能按需从 TM 重载成功");
+            assertEquals(naturallyEvictedName, reloaded.getCacheName());
+            assertNotNull(cacheConfigMap.getIfPresent(naturallyEvictedName),
+                    "从 TM 重载后应重新写入本地 cacheConfigMap");
+
+            // 2. 特殊字符缓存名（含中文、空格、斜杠）经 URLEncoder.encode(cacheName, "UTF-8") 路由 /byCacheName/{encodedName}
+            String specialName = "共享缓存 test/item_" + shortId();
+            TaskDto specialTask = buildMemCacheTaskDtoForTm(src, specialName, "k", List.of("_id", "k"));
+            String specialTaskJson = JSON.writeValueAsString(Map.of("code", "ok", "data", harness.runtime().toMap(specialTask)));
+            AtomicReference<String> capturedResource = new AtomicReference<>();
+            try {
+                harness.tm().registerCustomEndpoint("GET", "Task/byCacheName/", (m, resource, q, body) -> {
+                    String suffix = resource.substring("Task/byCacheName/".length());
+                    String decoded = java.net.URLDecoder.decode(suffix, StandardCharsets.UTF_8);
+                    if (specialName.equals(decoded)) {
+                        capturedResource.set(resource);
+                        return specialTaskJson.getBytes(StandardCharsets.UTF_8);
+                    }
+                    return null;
+                });
+
+                DataFlowCacheConfig loadedSpecial = service.getConfig(specialName);
+                assertNotNull(loadedSpecial, "含中文/空格/斜杠的特殊字符缓存名必须能通过 UTF-8 编码路由加载成功");
+                assertEquals(specialName, loadedSpecial.getCacheName());
+                assertNotNull(capturedResource.get());
+                assertTrue(capturedResource.get().contains("+test%2Fitem_"),
+                        "URLEncoder.encode(UTF-8) 必须将空格编为 '+'、斜杠编为 '%2F'，实际路径=" + capturedResource.get());
+            } finally {
+                harness.tm().clearCustomEndpoints();
+                generations.remove(specialName);
+            }
+
+            // 核实 20002 / ENCODE_CACHE_NAME 错误码契约
+            assertEquals("20002", ShareCacheExCode_20.ENCODE_CACHE_NAME);
+            com.tapdata.cache.exception.ShareCacheException encEx = new EncoderCacheNameException(
+                    ShareCacheExCode_20.ENCODE_CACHE_NAME, new RuntimeException("encode fail")).cacheName(specialName);
+            assertEquals("20002", encEx.getCode());
         } finally {
-            harness.tm().clearCustomEndpoints();
+            for (String name : registeredNames) {
+                generations.remove(name);
+            }
         }
-
-        // 核实 20002 / ENCODE_CACHE_NAME 错误码契约
-        assertEquals("20002", ShareCacheExCode_20.ENCODE_CACHE_NAME);
-        com.tapdata.cache.exception.ShareCacheException encEx = new EncoderCacheNameException(
-                ShareCacheExCode_20.ENCODE_CACHE_NAME, new RuntimeException("encode fail")).cacheName(specialName);
-        assertEquals("20002", encEx.getCode());
     }
 
     @Test
@@ -1159,20 +1499,51 @@ class ShareCacheLookupAndEvictionMongoIT {
         assertEquals(Collections.singletonList("_id"), cfgNoPk.getPrimaryKeys(),
                 "无主键表 resolvePrimaryKeys 必须回退 [\"_id\"]");
 
-        // 2. 元数据接口抛 HTTP 500 异常 -> resolvePrimaryKeys 告警并回退 ["_id"]
+        // 2. 元数据接口异常回退防假绿对照：使用带显式真实主键 ["custom_pk"] 的独立源表
+        // (2a) 无故障前置对照：确认正常元数据下必返 ["custom_pk"] 而非 ["_id"]
+        EngineFeatureHarness.MongoSourceHandle customPkSrc = harness.mongoSourceWithGate("sc_pk_err");
+        String customPkTable = customPkSrc.table();
+        TaskFixture.registerConnection(harness.runtime(), customPkSrc.sourceSpec());
+        TapTable explicitPkTapTable = buildMongoTapTable(customPkTable, List.of("custom_pk"), List.of("custom_pk", "k", "val"));
         String cacheErrMeta = "sc_errmeta_" + shortId();
         String extColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + cacheErrMeta;
-        TaskDto errMetaTask = buildMemCacheTaskDtoForTm(src, cacheErrMeta, "k", List.of("_id", "k", "val"));
-        harness.tm().injectHttpFault("MetadataInstances/tapTables", 500, 1);
+        registerTapTableInMockTm("src-" + cacheErrMeta, customPkSrc.sourceSpec().id, customPkTable, explicitPkTapTable);
+        TaskDto errMetaTask = buildMemCacheTaskDtoForTm(customPkSrc, cacheErrMeta, "k", List.of("_id", "k", "val"));
+
+        DataFlowCacheConfig baselineCfg = CacheUtil.getCacheConfigOrThrow(errMetaTask, operator);
+        assertNotNull(baselineCfg);
+        assertEquals(Collections.singletonList("custom_pk"), baselineCfg.getPrimaryKeys(),
+                "防假绿对照：正常元数据查询必须返回显式主键 [\"custom_pk\"]，证明后续 [\"_id\"] 来自真实异常回退");
+
+        // (2b) 经 registerCustomEndpoint 返回立即不可重试失败（SystemError 触发 RestDoNotRetryException），
+        // 避免干等 48s 重试，并通过 LogCapture 实证 CacheUtil.resolvePrimaryKeys 真正进入 catch 分支输出 WARN 日志
         DataFlowCacheConfig cfgErrMeta;
-        try {
-            cfgErrMeta = CacheUtil.getCacheConfigOrThrow(errMetaTask, operator);
-        } finally {
-            harness.tm().clearHttpFaults();
+        try (LogCapture logs = LogCapture.start(CacheUtil.class)) {
+            AtomicInteger metaFailHits = new AtomicInteger(0);
+            harness.tm().registerCustomEndpoint("GET", "MetadataInstances/tapTables", (m, r, q, body) -> {
+                String qStr = String.valueOf(q);
+                if (qStr.contains(customPkTable)) {
+                    metaFailHits.incrementAndGet();
+                    return "{\"code\":\"SystemError\",\"message\":\"simulated non-retryable metadata failure\"}"
+                            .getBytes(StandardCharsets.UTF_8);
+                }
+                return null;
+            });
+            long t0 = System.nanoTime();
+            try {
+                cfgErrMeta = CacheUtil.getCacheConfigOrThrow(errMetaTask, operator);
+            } finally {
+                harness.tm().clearCustomEndpoints();
+            }
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
+            assertEquals(1, metaFailHits.get(), "MetadataInstances/tapTables 非重试异常应立即命中并快速失败");
+            assertTrue(elapsedMs < 5_000L, "非重试异常不应触发长时退避重试，实际耗时=" + elapsedMs + "ms");
+            assertNotNull(cfgErrMeta);
+            assertEquals(Collections.singletonList("_id"), cfgErrMeta.getPrimaryKeys(),
+                    "元数据查询抛异常时 resolvePrimaryKeys 必须回退 [\"_id\"]");
+            assertTrue(logs.contains("WARN", "Resolve share cache primary keys failed, table: " + customPkTable),
+                    "必须实证 CacheUtil.resolvePrimaryKeys 进入 catch 分支并输出 WARN 日志，已捕获=" + logs.events());
         }
-        assertNotNull(cfgErrMeta);
-        assertEquals(Collections.singletonList("_id"), cfgErrMeta.getPrimaryKeys(),
-                "元数据查询抛异常时 resolvePrimaryKeys 必须告警并回退 [\"_id\"]");
 
         // 3. 回退 ["_id"] 后写外存仍能按 _id 分键存储不崩退
         service.registerCache(cfgErrMeta);
@@ -1182,10 +1553,10 @@ class ShareCacheLookupAndEvictionMongoIT {
                     Map.of("_id", "oid-2", "k", "G1", "val", "v2")
             ));
             Document extDoc = harness.externalStorageMongo().collection(extColl)
-                    .find(new Document("key", "G1-")).first();
+                    .find(new Document("key", CacheUtil.cacheKey("G1"))).first();
             assertNotNull(extDoc);
             Document payload = extractDocumentIMapPayload(extDoc);
-            assertEquals(Set.of("oid-1-", "oid-2-"), payload.keySet(),
+            assertEquals(Set.of(CacheUtil.cacheKey("oid-1"), CacheUtil.cacheKey("oid-2")), payload.keySet(),
                     "回退 [\"_id\"] 后写外存必须按 _id 分键存储两条独立记录");
         } finally {
             service.destroy(cacheErrMeta);
