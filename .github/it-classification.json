@@ -1321,6 +1321,44 @@
       "requires_mongo": false,
       "requires_dbforge": false,
       "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.DagModelAndSerializationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/base/convert/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/base/convert/**",
+        "manager/tm/src/main/java/com/tapdata/tm/dag/convert/**",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/DagModelAndSerializationIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.DagUnknownNodeAndUpdateMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/base/convert/**",
+        "manager/tm/src/main/java/com/tapdata/tm/dag/convert/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/**",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/DagUnknownNodeAndUpdateMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
