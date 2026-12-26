@@ -1396,6 +1396,41 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.ProcessorFieldAndStructuralSchemaIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/PartitionTableFieldRenameOperator.java",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/ProcessorFieldAndStructuralSchemaIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.dag.ProcessorScriptAndSampleSchemaIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/HuaweiDrsKafkaConvertorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/script/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/utils/JsFieldMapper.java",
+        "manager/tm/src/it/java/com/tapdata/tm/dag/ProcessorScriptAndSampleSchemaIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
     }
   ]
 }
