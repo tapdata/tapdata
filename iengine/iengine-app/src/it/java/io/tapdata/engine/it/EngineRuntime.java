@@ -81,6 +81,7 @@ public class EngineRuntime implements AutoCloseable {
 	private final boolean startedByThis;
 	private final boolean ownsMockTM;
 	private final EngineRuntimeConfig configSnapshot;
+	private final File ownedRocksDbDir;
 
 	private EngineRuntime(
 			MockTM mockTM,
@@ -88,7 +89,8 @@ public class EngineRuntime implements AutoCloseable {
 			String instanceNo,
 			boolean startedByThis,
 			boolean ownsMockTM,
-			EngineRuntimeConfig configSnapshot) {
+			EngineRuntimeConfig configSnapshot,
+			File ownedRocksDbDir) {
 		this.mockTM = mockTM;
 		this.context = context;
 		this.instanceNo = instanceNo;
@@ -96,6 +98,7 @@ public class EngineRuntime implements AutoCloseable {
 		this.startedByThis = startedByThis;
 		this.ownsMockTM = ownsMockTM;
 		this.configSnapshot = configSnapshot;
+		this.ownedRocksDbDir = ownedRocksDbDir;
 	}
 
 	/** 启动一个完整引擎实例（MockTM + Spring 上下文） */
@@ -105,12 +108,14 @@ public class EngineRuntime implements AutoCloseable {
 
 	public static EngineRuntime start(EngineRuntimeConfig config) throws Exception {
 		EngineRuntimeConfig effective = config.copy();
+		File ownedRocksDbDir = null;
 		if (effective.existingMockTM == null
 				&& "rocksdb".equalsIgnoreCase(effective.externalStorageType)
 				&& EngineRuntimeConfig.DEFAULT_ROCKSDB_URI.equals(effective.externalStorageUri)) {
 			effective.externalStorageUri = EngineRuntimeConfig.DEFAULT_ROCKSDB_URI
 					+ "-" + ProcessHandle.current().pid()
 					+ "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+			ownedRocksDbDir = resolveRocksDbWorkDir(effective.externalStorageUri);
 		}
 		int port = effective.port > 0 ? effective.port : Integer.parseInt(System.getProperty(DEFAULT_TM_PORT_PROP, String.valueOf(DEFAULT_TM_PORT)));
 		String instanceNo = StringUtils.isNotBlank(effective.instanceNo) ? effective.instanceNo : DEFAULT_INSTANCE_NO;
@@ -183,7 +188,7 @@ public class EngineRuntime implements AutoCloseable {
 		taskScheduler.startScheduleTask(TapdataTaskScheduler.SCHEDULE_STOP_TASK_NAME);
 		logger.info("Engine IT: engine started, instanceNo={}, backend={}", instanceNo, mockTM.getBaseUrl());
 
-		return new EngineRuntime(mockTM, context, instanceNo, true, ownsMockTM, effective.copy());
+		return new EngineRuntime(mockTM, context, instanceNo, true, ownsMockTM, effective.copy(), ownedRocksDbDir);
 	}
 
 	/**
@@ -281,7 +286,7 @@ public class EngineRuntime implements AutoCloseable {
 		restartConfig.port = this.mockTM.getPort();
 		restartConfig.cleanDownloadedJars = false;
 		EngineRuntime restarted = start(restartConfig);
-		return new EngineRuntime(this.mockTM, restarted.context, restarted.instanceNo, true, this.ownsMockTM, restartConfig);
+		return new EngineRuntime(this.mockTM, restarted.context, restarted.instanceNo, true, this.ownsMockTM, restartConfig, this.ownedRocksDbDir);
 	}
 
 	/** 清理上次运行下载残留的 connector jar（PdkUtil 固定落盘 {user.dir}/dist/{fileName}__{jarRid}__.jar），
@@ -631,7 +636,30 @@ public class EngineRuntime implements AutoCloseable {
 		if (ownsMockTM && mockTM != null) {
 			mockTM.stop();
 		}
+		deleteDirectoryQuietly(ownedRocksDbDir);
 		logger.info("Engine IT: engine runtime closed");
+	}
+
+	private static File resolveRocksDbWorkDir(String relativeUri) {
+		String clean = relativeUri.startsWith("/") ? relativeUri.substring(1) : relativeUri;
+		return new File(System.getProperty("user.dir", "."), clean);
+	}
+
+	private static void deleteDirectoryQuietly(File dir) {
+		if (dir == null || !dir.exists()) {
+			return;
+		}
+		try (java.util.stream.Stream<java.nio.file.Path> walk = java.nio.file.Files.walk(dir.toPath())) {
+			walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+				try {
+					java.nio.file.Files.deleteIfExists(path);
+				} catch (Exception ignored) {
+					// 清理测试隔离目录尽力而为
+				}
+			});
+		} catch (Exception e) {
+			logger.warn("Engine IT: cleanup isolated RocksDB dir {} failed: {}", dir, e.getMessage());
+		}
 	}
 
 	// ==================== 工具 ====================

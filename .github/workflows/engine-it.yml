@@ -32,7 +32,7 @@ permissions:
 
 concurrency:
   group: engine-it-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   prepare:
@@ -41,6 +41,7 @@ jobs:
     timeout-minutes: 35
     outputs:
       m2_cache_key: ${{ steps.plan.outputs.m2_cache_key }}
+      bundle_name: ${{ steps.plan.outputs.bundle_name }}
       tm_shard_1: ${{ steps.plan.outputs.tm_shard_1 }}
       tm_shard_2: ${{ steps.plan.outputs.tm_shard_2 }}
       engine_lite_classes: ${{ steps.plan.outputs.engine_lite_classes }}
@@ -66,6 +67,7 @@ jobs:
 
           POM_HASH="$(find . -name 'pom.xml' -not -path './.git/*' | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
           CACHE_KEY="oss-m2-thirdparty-v1-${RUNNER_OS}-${POM_HASH}"
+          BUNDLE_NAME="oss-it-bundle-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
           TM_SHARD_1="$(python3 .github/scripts/verify-it-reports.py list-classes \
             --classification .github/it-classification.json \
@@ -91,6 +93,7 @@ jobs:
             --edition oss)"
 
           echo "m2_cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "bundle_name=${BUNDLE_NAME}" >> "$GITHUB_OUTPUT"
           echo "tm_shard_1=${TM_SHARD_1}" >> "$GITHUB_OUTPUT"
           echo "tm_shard_2=${TM_SHARD_2}" >> "$GITHUB_OUTPUT"
           echo "engine_lite_classes=${ENGINE_LITE}" >> "$GITHUB_OUTPUT"
@@ -110,6 +113,13 @@ jobs:
           key: ${{ steps.plan.outputs.m2_cache_key }}
           restore-keys: |
             oss-m2-thirdparty-v1-${{ runner.os }}-
+
+      - name: Snapshot cached ~/.m2 paths before build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.m2/repository"
+          (cd "$HOME/.m2/repository" && find . -type f | LC_ALL=C sort) > "${RUNNER_TEMP}/m2-before.txt"
 
       - name: Configure Central-first Maven settings (US CDN first, Nexus fallback)
         shell: bash
@@ -262,13 +272,6 @@ jobs:
           done <<< "$VERSIONS"
           rm -f "$BOM_POM"
 
-      - name: Save benchmark connectors cache
-        if: steps.conn-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/it-bundle/connectors
-          key: ${{ steps.conn_meta.outputs.cache_key }}
-
       - name: Verify benchmark connectors integrity
         shell: bash
         env:
@@ -290,14 +293,28 @@ jobs:
               echo "::error::连接器 ${jar_file} 体积仅 ${size_bytes} bytes（< 1MB），疑似未 shade 薄包"
               exit 1
             fi
+            if ! unzip -tq "$jar_file" >/dev/null 2>&1; then
+              echo "::error::连接器 ${jar_file} ZIP CRC 校验失败"
+              exit 1
+            fi
             if ! jar tf "$jar_file" | grep -iqE '^[^/]*spec[^/]*\.json$'; then
               echo "::error::连接器 ${jar_file} 缺少根目录 *spec*.json"
               exit 1
             fi
             echo "[OK] $(basename "$jar_file") (${size_bytes} bytes)"
           done
+
+      - name: Save benchmark connectors cache
+        if: steps.conn-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/it-bundle/connectors
+          key: ${{ steps.conn_meta.outputs.cache_key }}
+
       - name: Package dynamic Tapdata SNAPSHOT bundle & strip from static cache
         shell: bash
+        env:
+          M2_CACHE_HIT: ${{ steps.m2-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           # 清理 _remote.repositories 确保下游 mvn -o 离线模式无条件信任本地缓存
@@ -317,6 +334,17 @@ jobs:
             exit 1
           fi
           tar -C "$HOME/.m2/repository" -cf "$BUNDLE_DIR/tapdata-m2-delta.tar" "${TAP_DIRS[@]}"
+          # 命中静态三方缓存时不会重存 ~/.m2，用前后路径集合差集补齐本次新拉取的三方包，保住下游严格 -o
+          if [[ "${M2_CACHE_HIT:-}" == "true" ]]; then
+            (cd "$HOME/.m2/repository" && find . -type f | LC_ALL=C sort) > "${RUNNER_TEMP}/m2-after.txt"
+            comm -13 "${RUNNER_TEMP}/m2-before.txt" "${RUNNER_TEMP}/m2-after.txt" \
+              | sed 's|^\./||' \
+              | grep -vE '^(com|io|org)/tapdata/' > "${RUNNER_TEMP}/m2-extra-thirdparty.txt" || true
+            if [[ -s "${RUNNER_TEMP}/m2-extra-thirdparty.txt" ]]; then
+              echo "Appending $(wc -l < "${RUNNER_TEMP}/m2-extra-thirdparty.txt" | tr -d ' ') newly fetched third-party files to tapdata-m2-delta.tar"
+              tar -C "$HOME/.m2/repository" -rf "$BUNDLE_DIR/tapdata-m2-delta.tar" -T "${RUNNER_TEMP}/m2-extra-thirdparty.txt"
+            fi
+          fi
           ls -lh "$BUNDLE_DIR/tapdata-m2-delta.tar"
 
           # 从持久三方缓存中剥离动态自产快照，避免跨 PR 缓存膨胀与陈旧污染
@@ -334,9 +362,10 @@ jobs:
       - name: Upload dynamic run bundle (SNAPSHOTs + PG/Mongo connectors)
         uses: actions/upload-artifact@v4
         with:
-          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.plan.outputs.bundle_name }}
           path: ${{ runner.temp }}/it-bundle
           retention-days: 1
+          compression-level: 0
 
   tm-it:
     name: TM IT (shard ${{ matrix.shard }}/2)
@@ -369,7 +398,7 @@ jobs:
       - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
         uses: actions/download-artifact@v4
         with:
-          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.prepare.outputs.bundle_name }}
           path: ${{ runner.temp }}/it-bundle
 
       - name: Overlay Tapdata SNAPSHOTs into ~/.m2
@@ -472,7 +501,7 @@ jobs:
       - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
         uses: actions/download-artifact@v4
         with:
-          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.prepare.outputs.bundle_name }}
           path: ${{ runner.temp }}/it-bundle
 
       - name: Overlay Tapdata SNAPSHOTs into ~/.m2
@@ -549,7 +578,7 @@ jobs:
       - name: Download & unpack dynamic Tapdata SNAPSHOT bundle
         uses: actions/download-artifact@v4
         with:
-          name: oss-it-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.prepare.outputs.bundle_name }}
           path: ${{ runner.temp }}/it-bundle
 
       - name: Overlay Tapdata SNAPSHOTs into ~/.m2
@@ -664,7 +693,7 @@ jobs:
       - name: Download all shard reports
         uses: actions/download-artifact@v4
         with:
-          pattern: oss-it-reports-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: oss-it-reports-*-${{ github.run_id }}-*
           path: ${{ runner.temp }}/all-reports
 
       - name: Reconcile 100% OSS TM & Engine IT coverage
@@ -684,8 +713,22 @@ jobs:
           ENG_MERGED="${RUNNER_TEMP}/merged/engine"
           mkdir -p "$TM_MERGED" "$ENG_MERGED"
 
-          find "${RUNNER_TEMP}/all-reports" -path '*tm-shard*' -name 'TEST-*.xml' -exec cp {} "$TM_MERGED/" \; || true
-          find "${RUNNER_TEMP}/all-reports" -path '*engine-*' -name 'TEST-*.xml' -exec cp {} "$ENG_MERGED/" \; || true
+          python3 - "${RUNNER_TEMP}/all-reports" "$TM_MERGED" "$ENG_MERGED" <<'PY'
+          import pathlib, re, shutil, sys
+
+          base, tm_dst, eng_dst = map(pathlib.Path, sys.argv[1:4])
+          if base.is_dir():
+              def attempt_key(p: pathlib.Path):
+                  m = re.search(r'-(\d+)$', p.name)
+                  return (int(m.group(1)) if m else 0, p.name)
+
+              for d in sorted((p for p in base.iterdir() if p.is_dir()), key=attempt_key):
+                  dst = tm_dst if 'tm-shard' in d.name else (eng_dst if 'engine-' in d.name else None)
+                  if dst is None:
+                      continue
+                  for xml in d.rglob('TEST-*.xml'):
+                      shutil.copy2(xml, dst / xml.name)
+          PY
 
           python3 .github/scripts/verify-it-reports.py check-classification --root .
           python3 .github/scripts/verify-it-reports.py verify-reports \

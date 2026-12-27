@@ -85,6 +85,19 @@ def _scan_quoted(source: str, pos: int, quote: str) -> int:
     return n
 
 
+def _scan_text_block(source: str, pos: int) -> int:
+    n = len(source)
+    i = pos + 3
+    while i < n:
+        if source[i] == '\\':
+            i += 2
+        elif source.startswith('"""', i):
+            return i + 3
+        else:
+            i += 1
+    return n
+
+
 def _scan_ident_end(source: str, pos: int) -> int:
     n = len(source)
     i = pos + 1
@@ -100,7 +113,7 @@ def _scan_java_token(source: str, pos: int) -> tuple[str, int]:
     if source.startswith('/*', pos):
         return 'COMMENT', _scan_closed(source, pos + 2, '*/')
     if source.startswith('"""', pos):
-        return 'TEXTBLOCK', _scan_closed(source, pos + 3, '"""')
+        return 'TEXTBLOCK', _scan_text_block(source, pos)
     ch = source[pos]
     if ch == '"':
         return 'STRING', _scan_quoted(source, pos, '"')

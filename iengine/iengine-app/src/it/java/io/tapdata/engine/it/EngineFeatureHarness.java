@@ -147,9 +147,14 @@ public final class EngineFeatureHarness implements AutoCloseable {
 
     /** 申请三载体标准组合：DBForge PostgreSQL 源 + PostgreSQL 目标（Engine 唯一关系型基准载体）。 */
     public DbPair postgresToPostgres(String tablePrefix) {
+        return postgresToPostgres("pg_src", "pg_tgt", tablePrefix);
+    }
+
+    /** 申请指定槽位名的独立 PostgreSQL 源 + 目标对（用于同用例并发隔离）。 */
+    public DbPair postgresToPostgres(String srcSlot, String tgtSlot, String tablePrefix) {
         RealConnectorGate.require("postgresql");
-        DbForgeLeasePool.LeaseEndpoint src = DbForgeProvisioner.acquireSlot("pg_src", DbType.POSTGRESQL);
-        DbForgeLeasePool.LeaseEndpoint tgt = DbForgeProvisioner.acquireSlot("pg_tgt", DbType.POSTGRESQL);
+        DbForgeLeasePool.LeaseEndpoint src = DbForgeProvisioner.acquireSlot(srcSlot, DbType.POSTGRESQL);
+        DbForgeLeasePool.LeaseEndpoint tgt = DbForgeProvisioner.acquireSlot(tgtSlot, DbType.POSTGRESQL);
         String table = uniqueTable(tablePrefix);
         TaskFixture.ConnSpec srcSpec = toPostgresSpec(newObjectIdHex(), "pg-src-" + table, src);
         TaskFixture.ConnSpec tgtSpec = toPostgresSpec(newObjectIdHex(), "pg-tgt-" + table, tgt);

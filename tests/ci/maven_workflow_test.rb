@@ -86,7 +86,7 @@ class MavenWorkflowTest < Minitest::Test
           }
           #{script}
         SH
-      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas'
+      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas'
       scanner = '-B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
       if build_status.nonzero?
         assert_equal build_status, status.exitstatus
@@ -97,7 +97,7 @@ class MavenWorkflowTest < Minitest::Test
       end
     end
 
-    # PR partial mode runs full reactor compile (-DskipTests) then targeted verify -pl ... -amd + incremental sonar
+    # PR partial mode runs full reactor compile (-DskipTests) then targeted verify -pl ... -amd + PR sonar
     out_p, err_p, st_p = Open3.capture3(
       {
         'SONAR_EVENT_NAME' => 'pull_request',
@@ -106,7 +106,6 @@ class MavenWorkflowTest < Minitest::Test
         'SONAR_PR_BASE' => 'develop',
         'SONAR_BUILD_SCOPE' => 'partial',
         'SONAR_CHANGED_MODULES' => 'iengine/iengine-app',
-        'SONAR_PR_INCLUSIONS' => 'src/main/java/Foo.java',
       },
       'bash', '-c', <<~SH)
         set -eo pipefail
@@ -118,7 +117,8 @@ class MavenWorkflowTest < Minitest::Test
     assert st_p.success?, err_p
     assert_includes out_p, '-U install -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas'
     assert_includes out_p, '-B verify -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas -pl iengine/iengine-app -amd'
-    assert_includes out_p, '-Dsonar.inclusions=src/main/java/Foo.java'
+    assert_includes out_p, '-Dsonar.java.skipUnchanged=true'
+    refute_includes out_p, '-Dsonar.inclusions='
     assert_equal 120, job.fetch('timeout-minutes')
   end
 
@@ -134,14 +134,16 @@ class MavenWorkflowTest < Minitest::Test
       git.call('config', 'user.name', 'ci')
       File.write(File.join(dir, 'pom.xml'), '<project><modules><module>manager</module><module>iengine</module></modules></project>')
       FileUtils.mkdir_p(File.join(dir, 'iengine/iengine-app/src/main/java'))
+      FileUtils.mkdir_p(File.join(dir, 'iengine/iengine-app/src/it/java'))
+      FileUtils.mkdir_p(File.join(dir, 'iengine/hazelcast-lib/src/main/java'))
       FileUtils.mkdir_p(File.join(dir, 'manager/tm/src/main/java'))
       FileUtils.mkdir_p(File.join(dir, '.github/scripts'))
       File.write(File.join(dir, 'iengine/pom.xml'), '<project><modules><module>iengine-app</module></modules></project>')
       File.write(File.join(dir, 'iengine/iengine-app/pom.xml'), '<project><artifactId>iengine-app</artifactId></project>')
+      File.write(File.join(dir, 'iengine/hazelcast-lib/pom.xml'), '<project><artifactId>hazelcast-lib</artifactId></project>')
       File.write(File.join(dir, 'manager/pom.xml'), '<project><modules><module>tm</module></modules></project>')
       File.write(File.join(dir, 'manager/tm/pom.xml'), '<project><artifactId>tm</artifactId></project>')
       File.write(File.join(dir, 'iengine/iengine-app/src/main/java/A.java'), 'class A {}')
-      File.write(File.join(dir, 'iengine/iengine-app/src/main/java/Deleted.java'), 'class Deleted {}')
       git.call('add', '.')
       git.call('commit', '-m', 'base')
       base_sha = git.call('rev-parse', 'HEAD').first.strip
@@ -155,56 +157,76 @@ class MavenWorkflowTest < Minitest::Test
         File.readlines(env_file, chomp: true).each_with_object({}) { |l, h| k, v = l.split('=', 2); h[k] = v }
       end
 
-      # 1. Single leaf module + deleted file (deleted file excluded from sonar.inclusions)
+      # 1. Single reactor leaf module
       File.write(File.join(dir, 'iengine/iengine-app/src/main/java/A.java'), 'class A { int x; }')
-      File.delete(File.join(dir, 'iengine/iengine-app/src/main/java/Deleted.java'))
       git.call('add', '-A')
       git.call('commit', '-m', 'modify iengine-app')
       res_partial = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
       assert_equal 'partial', res_partial['SONAR_BUILD_SCOPE']
       assert_equal 'iengine/iengine-app', res_partial['SONAR_CHANGED_MODULES']
-      assert_equal 'src/main/java/A.java', res_partial['SONAR_PR_INCLUSIONS']
 
-      # 2. Push branch mode NEVER restricts modules or sonar.inclusions
+      # 2. Push branch mode NEVER restricts modules
       res_push = run_scope.call('SONAR_EVENT_NAME' => 'push')
       assert_equal 'full', res_push['SONAR_BUILD_SCOPE']
-      assert_equal '', res_push['SONAR_PR_INCLUSIONS']
+      assert_equal '', res_push['SONAR_CHANGED_MODULES']
 
-      # 3. Root pom.xml change safely falls back to full build & no inclusions override
+      # 3. Root pom.xml change safely falls back to full build
       File.write(File.join(dir, 'pom.xml'), '<project><modules><module>manager</module><module>iengine</module></modules><!-- touch --></project>')
       git.call('add', 'pom.xml')
       git.call('commit', '-m', 'touch root pom')
       res_root = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
       assert_equal 'full', res_root['SONAR_BUILD_SCOPE']
-      assert_equal '', res_root['SONAR_PR_INCLUSIONS']
 
-      # 4. Non-Maven script-only PR skips Java UT (scope=none) and scans only the script
+      # 4. Non-reactor POM directory (e.g. iengine/hazelcast-lib) is NOT passed to -pl
       git.call('reset', '--hard', base_sha)
-      File.write(File.join(dir, '.github/scripts/check.py'), 'print(1)\n')
-      git.call('add', '.github/scripts/check.py')
-      git.call('commit', '-m', 'script only')
-      res_none = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
-      assert_equal 'none', res_none['SONAR_BUILD_SCOPE']
-      assert_equal '', res_none['SONAR_CHANGED_MODULES']
-      assert_equal '.github/scripts/check.py', res_none['SONAR_PR_INCLUSIONS']
+      File.write(File.join(dir, 'iengine/hazelcast-lib/src/main/java/H.java'), 'class H {}')
+      git.call('add', 'iengine/hazelcast-lib/src/main/java/H.java')
+      git.call('commit', '-m', 'touch non-reactor module')
+      res_non_reactor = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
+      assert_equal 'none', res_non_reactor['SONAR_BUILD_SCOPE']
+      assert_equal '', res_non_reactor['SONAR_CHANGED_MODULES']
+
+      # 5. Pure src/it/ change skips redundant unit tests (IT runs on official runner)
+      git.call('reset', '--hard', base_sha)
+      File.write(File.join(dir, 'iengine/iengine-app/src/it/java/SampleIT.java'), 'class SampleIT {}')
+      git.call('add', 'iengine/iengine-app/src/it/java/SampleIT.java')
+      git.call('commit', '-m', 'it only')
+      res_it_only = run_scope.call('SONAR_EVENT_NAME' => 'pull_request')
+      assert_equal 'none', res_it_only['SONAR_BUILD_SCOPE']
+      assert_equal '', res_it_only['SONAR_CHANGED_MODULES']
     end
   end
 
   def test_official_runner_it_workflow_uses_prepare_and_offline_parallel_shards
     wf = workflow('engine-it.yml')
+    assert_equal "${{ github.event_name == 'pull_request' }}", wf.fetch('concurrency').fetch('cancel-in-progress')
     jobs = wf.fetch('jobs')
     assert_equal %w[prepare tm-it engine-it-lite engine-it-realdb it-gate-summary], jobs.keys
     jobs.each do |name, job|
       assert_equal 'ubuntu-latest', job.fetch('runs-on'), "job #{name} must run on GitHub-hosted ubuntu-latest"
     end
-    prep_run = jobs.fetch('prepare').fetch('steps').map { |s| s['run'].to_s }.join("\n")
+    prep_steps = jobs.fetch('prepare').fetch('steps')
+    step_names = prep_steps.map { |s| s['name'] }
+    assert_operator step_names.index('Verify benchmark connectors integrity'), :<,
+                    step_names.index('Save benchmark connectors cache'),
+                    'connectors must be verified before saving to immutable GitHub cache'
+    upload_step = prep_steps.find { |s| s['name'].start_with?('Upload dynamic run bundle') }
+    assert_equal 0, upload_step.fetch('with').fetch('compression-level')
+    assert_equal '${{ steps.plan.outputs.bundle_name }}', upload_step.fetch('with').fetch('name')
+
+    prep_run = prep_steps.map { |s| s['run'].to_s }.join("\n")
     assert_includes prep_run, '--shard-index 1 --shard-total 2'
     assert_includes prep_run, '--shard-index 2 --shard-total 2'
     assert_includes prep_run, 'tapdata-m2-delta.tar'
+    assert_includes prep_run, 'comm -13'
     refute_includes prep_run, 'mysql-connector'
 
     %w[tm-it engine-it-lite engine-it-realdb].each do |name|
-      run_text = jobs.fetch(name).fetch('steps').map { |s| s['run'].to_s }.join("\n")
+      job_steps = jobs.fetch(name).fetch('steps')
+      dl = job_steps.find { |s| s['uses'] == 'actions/download-artifact@v4' }
+      assert_equal '${{ needs.prepare.outputs.bundle_name }}', dl.fetch('with').fetch('name'),
+                   "job #{name} must reference prepare bundle_name output for re-run failed jobs safety"
+      run_text = job_steps.map { |s| s['run'].to_s }.join("\n")
       assert_includes run_text, 'mvn -B -o -Pit', "job #{name} must execute Maven strictly offline (-o)"
     end
     realdb_run = jobs.fetch('engine-it-realdb').fetch('steps').map { |s| s['run'].to_s }.join("\n")

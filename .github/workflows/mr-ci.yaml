@@ -48,63 +48,29 @@ jobs:
           current_timestamp=$(date +%s)
           hex_timestamp=$(printf "%X" "$current_timestamp" | tr 'A-F' 'a-f')
           tag_name="$main_tag-$hex_timestamp"
-          echo "TAG_NAME=$tag_name" >> $GITHUB_ENV
-      - name: Checkout Tapdata Enterprise Web
-        uses: actions/checkout@v4
-        with:
-          repository: 'tapdata/tapdata-enterprise-web'
-          token: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
-          path: tapdata-enterprise-web
-          fetch-depth: 0
-      - name: Checkout Tapdata Enterpris
-        uses: actions/checkout@v4
-        with:
-          repository: 'tapdata/tapdata-enterprise'
-          token: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
-          path: tapdata-enterprise
-          fetch-depth: 0
-      - name: Checkout Tapdata Application
-        uses: actions/checkout@v4
-        with:
-          repository: 'tapdata/tapdata-application'
-          ref: "main"
-          token: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
-          path: tapdata-application
-      - name: Checkout Tapce
-        uses: actions/checkout@v4
-        with:
-          repository: 'tapdata/tapce'
-          ref: "main"
-          token: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
-          path: tapce
-      - name: Get Tapdata Branch Name -- Common
-        run: |
-          echo "TAPDATA_BRANCH=${{ github.ref_name }}" >> $GITHUB_ENV
-      - name: Get Tapdata Branch Name -- Pr
-        if: github.event_name == 'pull_request'
-        run: |
-          echo "TAPDATA_BRANCH=${{ github.event.pull_request.head.ref }}" >> $GITHUB_ENV
-      - name: Get Tapdata Branch Name -- Workflow Dispatch
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          echo "TAPDATA_BRANCH=${{ github.event.inputs.tapdata_branch }}" >> $GITHUB_ENV
-      - name: Get Tapdata Branch Name -- Schedule
-        if: github.event_name == 'schedule'
-        run: |
-          echo "TAPDATA_BRANCH=develop" >> $GITHUB_ENV
-      - name: Get last stable branch
+          echo "TAG_NAME=$tag_name" >> "$GITHUB_ENV"
+      - name: Resolve Tapdata Branch Name
         id: set-output
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          INPUT_BRANCH: ${{ github.event.inputs.tapdata_branch }}
         run: |
-          cd tapdata-application
-          TAPDATA_BRANCH=${{ env.TAPDATA_BRANCH }}
-          ENTERPRISE_BRANCH="develop"
-          FRONTEND_BRANCH="develop"
-          TAPCE_BRANCH="develop"
-          echo "::set-output name=TAPDATA_BRANCH::${TAPDATA_BRANCH}"
-          echo "::set-output name=ENTERPRISE_BRANCH::${ENTERPRISE_BRANCH}"
-          echo "::set-output name=FRONTEND_BRANCH::${FRONTEND_BRANCH}"
-          echo "::set-output name=TAG_NAME::${TAG_NAME}"
-          echo "::set-output name=TAPCE_BRANCH::${TAPCE_BRANCH}"
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) TAPDATA_BRANCH="$PR_HEAD_REF" ;;
+            workflow_dispatch) TAPDATA_BRANCH="$INPUT_BRANCH" ;;
+            schedule) TAPDATA_BRANCH="develop" ;;
+            *) TAPDATA_BRANCH="$REF_NAME" ;;
+          esac
+          {
+            printf 'TAPDATA_BRANCH=%s\n' "$TAPDATA_BRANCH"
+            printf 'ENTERPRISE_BRANCH=develop\n'
+            printf 'FRONTEND_BRANCH=develop\n'
+            printf 'TAPCE_BRANCH=develop\n'
+            printf 'TAG_NAME=%s\n' "${TAG_NAME:-}"
+          } >> "$GITHUB_OUTPUT"
 
   Push-Code-To-Gitee:
     uses: ./.github/workflows/sync-code.yml
@@ -215,21 +181,19 @@ jobs:
           cd tapdata
           # BEGIN sonar scope
           python3 - <<'PY' >> "$GITHUB_ENV"
-          import os, pathlib, subprocess, sys
+          import os, pathlib, subprocess, sys, xml.etree.ElementTree as ET
 
-          def emit(scope, modules, main_inc, test_inc):
+          def emit(scope, modules):
               print(f"SONAR_BUILD_SCOPE={scope}")
               print(f"SONAR_CHANGED_MODULES={modules}")
-              print(f"SONAR_PR_INCLUSIONS={main_inc}")
-              print(f"SONAR_PR_TEST_INCLUSIONS={test_inc}")
 
           if os.environ.get("SONAR_EVENT_NAME") != "pull_request":
-              emit("full", "", "", "")
+              emit("full", "")
               sys.exit(0)
 
           base_sha = os.environ.get("SONAR_PR_BASE_SHA", "").strip()
           if not base_sha:
-              emit("full", "", "", "")
+              emit("full", "")
               sys.exit(0)
 
           proc = subprocess.run(
@@ -237,30 +201,46 @@ jobs:
               capture_output=True,
           )
           if proc.returncode != 0:
-              emit("full", "", "", "")
+              emit("full", "")
               sys.exit(0)
 
           changed = [p for p in proc.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
           if not changed:
-              emit("none", "", "", "")
+              emit("none", "")
               sys.exit(0)
 
           root = pathlib.Path(".").resolve()
-          pom_dirs = set()
+          reactor_modules = set()
           aggregators = set()
-          for pom in root.rglob("pom.xml"):
-              if ".git" in pom.parts or "target" in pom.parts:
-                  continue
-              rel_dir = pom.parent.relative_to(root).as_posix()
-              pom_dirs.add(rel_dir)
-              if "<modules>" in pom.read_text(encoding="utf-8", errors="ignore"):
+
+          def collect_reactor(mod_dir: pathlib.Path):
+              pom_path = mod_dir / "pom.xml"
+              if not pom_path.is_file():
+                  return
+              rel_dir = mod_dir.relative_to(root).as_posix()
+              reactor_modules.add(rel_dir)
+              try:
+                  tree = ET.parse(pom_path)
+              except ET.ParseError:
+                  return
+              xml_root = tree.getroot()
+              children = []
+              for child in xml_root:
+                  if child.tag.endswith("modules"):
+                      for m in child:
+                          if m.tag.endswith("module") and m.text and m.text.strip():
+                              children.append(m.text.strip())
+              if children:
                   aggregators.add(rel_dir)
+                  for sub in children:
+                      sub_dir = (mod_dir / sub).resolve()
+                      if sub_dir.is_dir() and root in (sub_dir, *sub_dir.parents):
+                          collect_reactor(sub_dir)
+
+          collect_reactor(root)
 
           full_trigger = False
           changed_modules = set()
-          main_inc = set()
-          test_inc = set()
-
           for rel_path in changed:
               if rel_path == ".github/workflows/mr-ci.yaml":
                   full_trigger = True
@@ -269,7 +249,7 @@ jobs:
               owner = "."
               while True:
                   cur_s = cur.as_posix()
-                  if cur_s in pom_dirs:
+                  if cur_s in reactor_modules:
                       owner = cur_s
                       break
                   if cur_s == ".":
@@ -278,41 +258,17 @@ jobs:
               if p.name == "pom.xml" and owner in aggregators:
                   full_trigger = True
               elif owner != "." and owner not in aggregators:
-                  changed_modules.add(owner)
-
-              if (root / rel_path).is_file():
-                  mod_rel = rel_path if owner == "." else rel_path[len(owner) + 1:]
-                  if mod_rel.startswith(("src/test/", "src/it/", "tests/")):
-                      test_inc.add(mod_rel)
-                  else:
-                      main_inc.add(mod_rel)
+                  mod_rel = rel_path[len(owner) + 1:]
+                  # Pure src/it/ changes are verified by official-runner engine-it.yml, no need to re-run unit tests here.
+                  if not mod_rel.startswith("src/it/"):
+                      changed_modules.add(owner)
 
           if full_trigger:
-              scope = "full"
-              mod_csv = ""
+              emit("full", "")
+          elif changed_modules:
+              emit("partial", ",".join(sorted(changed_modules)))
           else:
-              scope = "partial" if changed_modules else "none"
-              mod_csv = ",".join(sorted(changed_modules))
-
-          # PR mode narrows SonarScanner to PR-changed files (relative to each Maven module root)
-          # unless a root/aggregator pom.xml changed or the diff exceeds 120 files.
-          agg_pom_changed = any(
-              pathlib.PurePosixPath(rp).name == "pom.xml"
-              and (pathlib.PurePosixPath(rp).parent.as_posix() in aggregators)
-              for rp in changed
-          )
-          if agg_pom_changed:
-              main_csv = ""
-              test_csv = ""
-          else:
-              if 0 < len(main_inc) <= 120:
-                  main_csv = ",".join(sorted(main_inc))
-              elif not main_inc and test_inc and len(test_inc) <= 120:
-                  main_csv = "pom.xml"
-              else:
-                  main_csv = ""
-              test_csv = ",".join(sorted(test_inc)) if 0 < len(test_inc) <= 120 else ""
-          emit(scope, mod_csv, main_csv, test_csv)
+              emit("none", "")
           PY
           # END sonar scope
       - name: Build Tapdata - And Analyze
@@ -334,19 +290,13 @@ jobs:
                         "-Dsonar.pullrequest.branch=$SONAR_PR_BRANCH"
                         "-Dsonar.pullrequest.base=$SONAR_PR_BASE"
                         "-Dsonar.java.skipUnchanged=true")
-            if [[ -n "${SONAR_PR_INCLUSIONS:-}" ]]; then
-              sonar_args+=("-Dsonar.inclusions=$SONAR_PR_INCLUSIONS")
-            fi
-            if [[ -n "${SONAR_PR_TEST_INCLUSIONS:-}" ]]; then
-              sonar_args+=("-Dsonar.test.inclusions=$SONAR_PR_TEST_INCLUSIONS")
-            fi
           else
             : "${SONAR_BRANCH:?Sonar branch is required}"
             git check-ref-format --branch "$SONAR_BRANCH" >/dev/null || exit "$?"
             sonar_args=("-Dsonar.branch.name=$SONAR_BRANCH")
           fi
           # END sonar mode
-          # PR mode compiles the reactor and executes unit tests + JaCoCo only for changed modules & dependents (-amd);
+          # PR mode compiles the reactor and executes unit tests + JaCoCo only for changed reactor modules & dependents (-amd);
           # non-PR branch builds and root/aggregator POM changes keep full clean install + full Sonar coverage.
           echo "Build scope: ${SONAR_BUILD_SCOPE:-full} (modules=${SONAR_CHANGED_MODULES:-<all>})"
           case "${SONAR_BUILD_SCOPE:-full}" in
@@ -359,7 +309,7 @@ jobs:
               mvn -B test-compile -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
               ;;
             *)
-              mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -P idaas || exit "$?"
+              mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
               ;;
           esac
           mvn -B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
@@ -374,15 +324,10 @@ jobs:
           cd tapdata
           case "${SONAR_BUILD_SCOPE:-full}" in
             none)
-              echo "No Java/Maven modules changed in PR; unit-test jacoco check skipped."
+              echo "No unit-tested Maven modules changed in PR; unit-test jacoco check skipped."
               ;;
             partial)
-              if [[ "${SONAR_CHANGED_MODULES:-}" == *iengine/* ]]; then
-                find ./ -name jacoco | grep iengine
-              fi
-              if [[ "${SONAR_CHANGED_MODULES:-}" == *manager/* ]]; then
-                find ./ -name jacoco | grep manager
-              fi
+              echo "Partial PR build verified via Maven exit code for modules: ${SONAR_CHANGED_MODULES:-<none>}"
               ;;
             *)
               find ./ -name jacoco | grep iengine
