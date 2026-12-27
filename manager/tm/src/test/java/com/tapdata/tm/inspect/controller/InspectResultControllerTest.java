@@ -225,7 +225,7 @@ class InspectResultControllerTest {
         InspectResultDto victimDoc = new InspectResultDto();
         victimDoc.setId(new ObjectId());
         victimDoc.setInspect_id(victimInspectId);
-        when(inspectResultService.findAll(any(Filter.class))).thenReturn(List.of(victimDoc));
+        when(inspectResultService.findAll(any(Where.class), same(userDetail))).thenReturn(List.of(victimDoc));
 
         UpdateInspectResultParam param = new UpdateInspectResultParam();
         param.setInspect_id(attackerInspectId);
@@ -285,7 +285,7 @@ class InspectResultControllerTest {
 
     @Test
     void testUpdateByWhereReturnsZeroWhenNoTargetsMatched() {
-        when(inspectResultService.findAll(any(Filter.class))).thenReturn(List.of());
+        when(inspectResultService.findAll(any(Where.class), same(userDetail))).thenReturn(List.of());
         UpdateInspectResultParam param = new UpdateInspectResultParam();
         param.setInspect_id(new ObjectId().toHexString());
         param.setStatus("done");
@@ -302,7 +302,7 @@ class InspectResultControllerTest {
         InspectResultDto ownDoc = new InspectResultDto();
         ownDoc.setId(new ObjectId());
         ownDoc.setInspect_id(ownInspectId);
-        when(inspectResultService.findAll(any(Filter.class))).thenReturn(List.of(ownDoc));
+        when(inspectResultService.findAll(any(Where.class), same(userDetail))).thenReturn(List.of(ownDoc));
 
         UpdateInspectResultParam param = new UpdateInspectResultParam();
         param.setInspect_id(otherInspectId);
@@ -318,6 +318,72 @@ class InspectResultControllerTest {
                     () -> controller.updateByWhere("{\"id\":\"" + ownDoc.getId().toHexString() + "\"}", param));
             Assertions.assertEquals("insufficient.permissions", ex.getErrorCode());
             verify(inspectResultService, never()).updateByWhere(any(Where.class), any(InspectResultDto.class), any());
+        }
+    }
+
+    @Test
+    void testUpdateByWhereUsesBuildCriteriaFindAllWithOperatorsAndUserDetail() {
+        String ownInspectId = new ObjectId().toHexString();
+        ObjectId resultId = new ObjectId();
+        InspectResultDto ownDoc = new InspectResultDto();
+        ownDoc.setId(resultId);
+        ownDoc.setInspect_id(ownInspectId);
+        when(inspectResultService.findAll(any(Where.class), same(userDetail))).thenReturn(List.of(ownDoc));
+        when(inspectResultService.updateByWhere(any(Where.class), any(InspectResultDto.class), same(userDetail))).thenReturn(1L);
+
+        UpdateInspectResultParam param = new UpdateInspectResultParam();
+        param.setStatus("done");
+        String operatorWhere = "{\"_id\":{\"$oid\":\"" + resultId.toHexString() + "\"},\"status\":{\"$ne\":\"done\"}}";
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(
+                    same(userDetail), eq(DataPermissionMenuEnums.INSPECT_TACK), eq(DataPermissionActionEnums.Edit),
+                    eq(DataPermissionDataTypeEnums.INSPECT), eq(ownInspectId), any(Supplier.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(5)).get());
+
+            Map<String, Long> data = controller.updateByWhere(operatorWhere, param).getData();
+            Assertions.assertEquals(1L, data.get("count"));
+            verify(inspectResultService, never()).findAll(any(Filter.class));
+            ArgumentCaptor<Where> whereCaptor = ArgumentCaptor.forClass(Where.class);
+            verify(inspectResultService).findAll(whereCaptor.capture(), same(userDetail));
+            Assertions.assertInstanceOf(Map.class, whereCaptor.getValue().get("status"));
+            Assertions.assertEquals("done", ((Map<?, ?>) whereCaptor.getValue().get("status")).get("$ne"));
+            verify(inspectResultService).updateByWhere(any(Where.class), any(InspectResultDto.class), same(userDetail));
+        }
+    }
+
+    @Test
+    void testFindPreservesSiblingOperatorsOnInspectIdMap() {
+        String inspectA = new ObjectId().toHexString();
+        InspectResultDto resA = new InspectResultDto();
+        resA.setId(new ObjectId());
+        resA.setInspect_id(inspectA);
+        when(inspectResultService.findAll(any(Query.class))).thenReturn(List.of(resA));
+        when(inspectResultService.find(any(), same(userDetail), eq(false)))
+                .thenReturn(new com.tapdata.tm.base.dto.Page<>(0, List.of()));
+
+        try (MockedStatic<DataPermissionHelper> helper = mockStatic(DataPermissionHelper.class)) {
+            helper.when(() -> DataPermissionHelper.check(
+                    same(userDetail), eq(DataPermissionMenuEnums.INSPECT_TACK), eq(DataPermissionActionEnums.View),
+                    eq(DataPermissionDataTypeEnums.INSPECT), eq(inspectA), any(Supplier.class), any(Supplier.class)))
+                .thenAnswer(inv -> ((Supplier<?>) inv.getArgument(5)).get());
+
+            String filterJson = "{\"where\":{\"inspect_id\":{\"$in\":[\"" + inspectA + "\"],\"$nin\":[\"" + inspectA + "\"]}}}";
+            controller.find(filterJson, false);
+
+            ArgumentCaptor<Query> candidateQueryCaptor = ArgumentCaptor.forClass(Query.class);
+            verify(inspectResultService).findAll(candidateQueryCaptor.capture());
+            String rawQuery = candidateQueryCaptor.getValue().getQueryObject().toJson();
+            Assertions.assertTrue(rawQuery.contains("$nin"), "候选查询必须保留 $nin 等兄弟操作符: " + rawQuery);
+
+            ArgumentCaptor<Filter> finalFilterCaptor = ArgumentCaptor.forClass(Filter.class);
+            verify(inspectResultService).find(finalFilterCaptor.capture(), same(userDetail), eq(false));
+            Where rewritten = finalFilterCaptor.getValue().getWhere();
+            Assertions.assertNull(rewritten.get("inspect_id"), "复合条件应合并至 $and 而非覆盖原 inspect_id Map");
+            Assertions.assertInstanceOf(List.class, rewritten.get("$and"));
+            String andJson = rewritten.get("$and").toString();
+            Assertions.assertTrue(andJson.contains("$nin") && andJson.contains("$in"),
+                    "$and 中必须同时保留原兄弟条件与权限 $in 列表: " + andJson);
         }
     }
 }

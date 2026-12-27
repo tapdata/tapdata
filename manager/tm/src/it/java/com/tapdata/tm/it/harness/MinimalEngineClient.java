@@ -41,6 +41,7 @@ public final class MinimalEngineClient implements AutoCloseable {
     private final WebSocket webSocket;
     private final BlockingQueue<String> inbox = new LinkedBlockingQueue<>();
     private final List<String> allMessages = new CopyOnWriteArrayList<>();
+    private final List<String> autoReplies = new CopyOnWriteArrayList<>();
     private final List<AutoResponder> responders = new CopyOnWriteArrayList<>();
     private final CompletableFuture<String> closedFuture = new CompletableFuture<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -231,6 +232,11 @@ public final class MinimalEngineClient implements AutoCloseable {
         return List.copyOf(allMessages);
     }
 
+    /** 返回自动应答器已生成并回推的报文快照（供断言预设确实被触发）。 */
+    public List<String> autoReplies() {
+        return List.copyOf(autoReplies);
+    }
+
     /**
      * 等待并拉取一条满足条件的文本消息（先查已缓存的历史消息，再阻塞等待新消息）。
      */
@@ -393,6 +399,7 @@ public final class MinimalEngineClient implements AutoCloseable {
                     if (r.matcher().test(complete)) {
                         String reply = r.replyBuilder().apply(complete);
                         if (reply != null) {
+                            owner.autoReplies.add(reply);
                             CompletableFuture.runAsync(() -> owner.sendText(reply));
                         }
                     }

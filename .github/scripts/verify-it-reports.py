@@ -41,7 +41,6 @@ VALID_LAYERS = {
 VALID_ENTERPRISE_TIERS = {'L1-lite', 'L1', 'L2'}
 VALID_POLICIES = {'pr-required', 'pr-on-change', 'release-only'}
 VALID_EDITIONS = {'oss', 'enterprise'}
-ABSTRACT_CLASS_RE = re.compile(r'\babstract\s+class\b')
 XFAIL_WRAPPERS = frozenset((
     'expectKnownDefectAssertion',
     'expectKnownDefectException',
@@ -228,11 +227,24 @@ def find_it_source_file(root: Path | None, module: str, fqcn: str) -> Path | Non
     return candidate if candidate.is_file() else None
 
 
+def _is_abstract_java_class(source: str) -> bool:
+    """Detect an actual `abstract class` declaration while ignoring comments and string literals."""
+    prev_ident = ''
+    for kind, text, _ in _lex_java_code_tokens(source):
+        if kind == 'IDENT':
+            if prev_ident == 'abstract' and text == 'class':
+                return True
+            prev_ident = text
+        else:
+            prev_ident = ''
+    return False
+
+
 def discover_it_classes(root: Path) -> dict[tuple[str, str], Path]:
     found: dict[tuple[str, str], Path] = {}
     for path in sorted(root.glob('**/src/it/java/**/*IT.java')):
         content = path.read_text(encoding='utf-8', errors='ignore')
-        if ABSTRACT_CLASS_RE.search(content):
+        if _is_abstract_java_class(content):
             continue
         rel = path.relative_to(root).as_posix()
         parts = rel.split('/src/it/java/', 1)

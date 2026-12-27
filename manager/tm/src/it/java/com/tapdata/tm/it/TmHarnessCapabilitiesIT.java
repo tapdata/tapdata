@@ -99,15 +99,17 @@ class TmHarnessCapabilitiesIT extends AbstractTmIntegrationTest {
         try (MinimalClusterClient cluster = MinimalClusterClient.connect(localPort)) {
             // 1. 篡改签名拒绝
             cluster.sendRaw("{\"type\":\"statusInfo\",\"timestamp\":" + now + ",\"sign\":\"bad-sign\"}");
-            String badResp = cluster.awaitMessage(m -> m.contains("Check sign failed"), Duration.ofSeconds(5));
+            String badResp = cluster.awaitMessageSince(0, m -> m.contains("Check sign failed"), Duration.ofSeconds(5));
             assertTrue(badResp.contains("Check sign failed"));
 
-            // 2. 过期超过 10 分钟拒绝
+            // 2. 过期超过 10 分钟拒绝（只等待索引 >= afterBadSign 的新消息，避免误命中第 1 步历史记录）
+            int afterBadSign = cluster.receivedMessages().size();
             Map<String, Object> expired = new LinkedHashMap<>();
             expired.put("data", Map.of("systemInfo", Map.of("uuid", uuid)));
             cluster.sendSigned("statusInfo", now - 11 * 60_000L, expired);
-            String expiredResp = cluster.awaitMessage(m -> m.contains("Check sign failed"), Duration.ofSeconds(5));
+            String expiredResp = cluster.awaitMessageSince(afterBadSign, m -> m.contains("Check sign failed"), Duration.ofSeconds(5));
             assertTrue(expiredResp.contains("Check sign failed"));
+            assertTrue(cluster.receivedMessages().size() > afterBadSign, "过期时间戳应独立触发一条新的拒收响应");
 
             // 3. 合法签名 statusInfo 落库 ClusterState
             Map<String, Object> sysInfo = new LinkedHashMap<>();
@@ -277,7 +279,28 @@ class TmHarnessCapabilitiesIT extends AbstractTmIntegrationTest {
             client.stubTestConnection(true, null)
                     .stubDiscoverSchema(List.of("orders", "items"))
                     .stubTaskReset(true, "reset-ok");
-            assertNotNull(client.receivedMessages());
+
+            awaitUntil(Duration.ofSeconds(10),
+                    () -> com.tapdata.tm.ws.endpoint.WebSocketManager.containsSession(agentId),
+                    "等待 /ws/agent 会话注册到 WebSocketManager");
+            try {
+                com.tapdata.tm.ws.endpoint.WebSocketManager.sendMessage(agentId, "{\"type\":\"testConnection\",\"id\":\"conn-preset-1\"}");
+                com.tapdata.tm.ws.endpoint.WebSocketManager.sendMessage(agentId, "{\"type\":\"discoverSchema\",\"id\":\"conn-preset-1\"}");
+                com.tapdata.tm.ws.endpoint.WebSocketManager.sendMessage(agentId, "{\"type\":\"resetTask\",\"taskId\":\"task-preset-1\"}");
+            } catch (java.io.IOException e) {
+                throw new AssertionError("通过 WebSocketManager 下发预设验证指令失败", e);
+            }
+
+            awaitUntil(Duration.ofSeconds(10),
+                    () -> client.autoReplies().size() >= 3,
+                    "等待 3 个 stub* 自动应答器全部触发并回推报文");
+            List<String> replies = client.autoReplies();
+            assertTrue(replies.stream().anyMatch(r -> r.contains("\"testConnectionResult\"") && r.contains("\"ready\"") && r.contains("conn-preset-1")),
+                    "应触发 testConnection 预设回执: " + replies);
+            assertTrue(replies.stream().anyMatch(r -> r.contains("\"discoverSchemaResult\"") && r.contains("\"orders\"") && r.contains("\"items\"")),
+                    "应触发 discoverSchema 预设回执: " + replies);
+            assertTrue(replies.stream().anyMatch(r -> r.contains("\"taskResetResult\"") && r.contains("TASK_SUCCEED") && r.contains("reset-ok")),
+                    "应触发 resetTask 预设回执: " + replies);
         }
     }
 }

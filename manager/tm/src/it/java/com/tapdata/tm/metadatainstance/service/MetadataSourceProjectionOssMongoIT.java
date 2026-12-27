@@ -56,6 +56,7 @@ class MetadataSourceProjectionOssMongoIT {
         client = MongoClients.create(uri);
         new DataPermissionHelper(new DataPermissionHelperImpl());
         mongo = new MongoTemplate(client, dbName);
+        mongo.getCollection("MetadataInstances").deleteMany(new Document());
         mongo.getCollection("MetadataInstances").insertMany(List.of(
                 model(SOURCE, "Orders.Special", "tenant-a", "reader", "a.reader"),
                 model(SOURCE, "Orders.Special", "tenant-a", "other", "a.other"),
@@ -69,7 +70,7 @@ class MetadataSourceProjectionOssMongoIT {
     void tearDown() {
         try {
             if (mongo != null) {
-                mongo.getDb().drop();
+                mongo.getCollection("MetadataInstances").deleteMany(new Document());
             }
         } finally {
             if (client != null) {

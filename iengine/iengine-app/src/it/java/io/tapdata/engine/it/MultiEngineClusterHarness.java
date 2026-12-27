@@ -309,7 +309,7 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
         user.put("userId", EngineRuntime.DEFAULT_USER_ID);
         user.put("accesscode", EngineRuntime.DEFAULT_ACCESS_CODE);
         user.put("username", "engine-cluster-it");
-        tm.put("User", Collections.singletonList(user));
+        tm.put("users", Collections.singletonList(user));
 
         tm.put("Workers", new ArrayList<>());
         for (String inst : instanceNos) {

@@ -968,8 +968,8 @@ public class MockTM {
 		JsonNode skipNode = filter != null ? filter.get("skip") : null;
 		int skip = skipNode != null ? skipNode.asInt() : 0;
 		int limit = limitNode != null ? limitNode.asInt() : Integer.MAX_VALUE;
-		if (skip > 0 && skip < docs.size()) {
-			docs = new ArrayList<>(docs.subList(skip, docs.size()));
+		if (skip > 0) {
+			docs = skip >= docs.size() ? new ArrayList<>() : new ArrayList<>(docs.subList(skip, docs.size()));
 		}
 		if (limit < docs.size()) {
 			docs = new ArrayList<>(docs.subList(0, limit));
@@ -1187,6 +1187,45 @@ public class MockTM {
 				history.add(new LinkedHashMap<>(progress));
 			}
 			return ok(progress);
+		}
+		// Task 专项子端点（errorEvents / saveMergeTableCacheInfo / mergeTablePropertiesRebuildStatus）
+		if ("Task".equals(collection) && sub != null) {
+			if (sub.startsWith("errorEvents/")) {
+				String taskId = sub.substring("errorEvents/".length());
+				if (!taskId.isEmpty() && !taskId.contains("/")) {
+					JsonNode bodyNode = parseJson(body);
+					List<Object> events = new ArrayList<>();
+					if (bodyNode != null && bodyNode.isArray()) {
+						for (JsonNode item : bodyNode) {
+							events.add(convertJsonNode(item));
+						}
+					} else if (bodyNode != null && bodyNode.isObject()) {
+						events.add(convertJsonNode(bodyNode));
+					}
+					synchronized (storeLock) {
+						Map<String, Object> taskDoc = findById("Task", taskId);
+						if (taskDoc != null) {
+							taskDoc.put("errorEvents", events);
+						}
+					}
+					return ok(events);
+				}
+			}
+			if (sub.startsWith("saveMergeTableCacheInfo/")) {
+				String taskId = sub.substring("saveMergeTableCacheInfo/".length());
+				if (!taskId.isEmpty() && !taskId.contains("/")) {
+					JsonNode update = parseJson(body);
+					return handleUpdateById(collection, taskId, update);
+				}
+			}
+			if ("mergeTablePropertiesRebuildStatus".equals(sub)) {
+				JsonNode bodyNode = parseJson(body);
+				JsonNode where = parseWhere(query);
+				if (where != null && where.size() > 0) {
+					return handleUpdate(collection, where, bodyNode, false);
+				}
+				return ok(Collections.emptyMap());
+			}
 		}
 		// Task 状态回调端点（按 agentId / taskRecordId / 状态机精确 Fencing，彻底移除 3000ms 时间窗口猜测）
 		if ("Task".equals(collection) && sub != null && sub.contains("/")) {
@@ -1585,17 +1624,17 @@ public class MockTM {
 				&& !callerRecordId.equals(ownerRecord)) {
 			return true;
 		}
-		// 尚未被认领启动的 wait_run 任务，拒绝被上一轮尾部 stopped 回调覆写为停机态
-		return "stopped".equals(targetStatus) && "wait_run".equals(String.valueOf(doc.get("status")));
+		// 尚未被认领启动的 wait_run 任务，拒绝被上一轮尾部 stop/stopped 回调覆写为停机态
+		return ("stop".equals(targetStatus) || "stopped".equals(targetStatus)) && "wait_run".equals(String.valueOf(doc.get("status")));
 	}
 
-	/** Task 状态回调动作 → 任务状态值（与 TM TaskService.running/runError/... 语义一致） */
+	/** Task 状态回调动作 → 任务状态值（与 TM TaskService / TaskDto 常量语义一致） */
 	private static final Map<String, String> TASK_STATUS_ACTIONS = new HashMap<>();
 
 	static {
 		TASK_STATUS_ACTIONS.put("running", "running");
-		TASK_STATUS_ACTIONS.put("runError", "runError");
-		TASK_STATUS_ACTIONS.put("stopped", "stopped");
+		TASK_STATUS_ACTIONS.put("runError", "error");
+		TASK_STATUS_ACTIONS.put("stopped", "stop");
 		TASK_STATUS_ACTIONS.put("complete", "complete");
 		TASK_STATUS_ACTIONS.put("renew", "renewing");
 		TASK_STATUS_ACTIONS.put("systemStop", "stopping");

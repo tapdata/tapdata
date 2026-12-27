@@ -143,9 +143,7 @@ public class InspectResultController extends BaseController {
             List<String> idList = filterViewPermissionNotInspectId(filter.getWhere());
             if (idList.isEmpty()) return success(new Page<>(0, Lists.newArrayList()));
             Where w = filter.getWhere();
-            Map<String, Object> in = new HashMap<>();
-            w.put("inspect_id", in);
-            in.put("$in", idList);
+            applyPermittedInspectIdFilter(w, inspectIdObject, idList);
             filter.setWhere(w);
         } else {
             String inspectId = String.valueOf(inspectIdObject);
@@ -166,7 +164,10 @@ public class InspectResultController extends BaseController {
         Object inspectIdCond = where.get("inspect_id");
         if (null == inspectIdCond) return new ArrayList<>();
         Query query;
-        if (inspectIdCond instanceof Map<?, ?> condMap && condMap.containsKey("$in") && condMap.get("$in") instanceof Collection<?> inValues) {
+        if (inspectIdCond instanceof Map<?, ?> condMap
+                && condMap.size() == 1
+                && condMap.containsKey("$in")
+                && condMap.get("$in") instanceof Collection<?> inValues) {
             if (inValues.isEmpty()) return new ArrayList<>();
             query = Query.query(Criteria.where("inspect_id").in(inValues));
         } else if (inspectIdCond instanceof Map<?, ?>) {
@@ -194,6 +195,30 @@ public class InspectResultController extends BaseController {
             }
         }
         return new ArrayList<>(ids);
+    }
+
+    private void applyPermittedInspectIdFilter(Where where, Object originalInspectIdCond, List<String> permittedIds) {
+        Map<String, Object> permittedIn = new HashMap<>();
+        permittedIn.put("$in", permittedIds);
+        if (originalInspectIdCond instanceof Map<?, ?> origMap
+                && origMap.size() == 1
+                && origMap.containsKey("$in")) {
+            where.put("inspect_id", permittedIn);
+            return;
+        }
+        List<Object> andConditions = new ArrayList<>();
+        Object existingAnd = where.get("$and");
+        if (existingAnd instanceof Collection<?> existingList) {
+            andConditions.addAll(existingList);
+        }
+        Map<String, Object> origClause = new HashMap<>();
+        origClause.put("inspect_id", originalInspectIdCond);
+        Map<String, Object> permittedClause = new HashMap<>();
+        permittedClause.put("inspect_id", permittedIn);
+        andConditions.add(origClause);
+        andConditions.add(permittedClause);
+        where.remove("inspect_id");
+        where.put("$and", andConditions);
     }
 
 
@@ -307,9 +332,7 @@ public class InspectResultController extends BaseController {
         if (inspectIdObject instanceof Map) {
             List<String> idList = filterViewPermissionNotInspectId(where);
             if (idList.isEmpty()) return success(null);
-            Map<String, Object> in = new HashMap<>();
-            in.put("$in", idList);
-            where.put("inspect_id", in);
+            applyPermittedInspectIdFilter(where, inspectIdObject, idList);
             return success(inspectResultService.findOne(filter, getLoginUser()));
         }
         if (null != inspectIdObject) {
@@ -340,10 +363,7 @@ public class InspectResultController extends BaseController {
         if (null == where) {
             where = new Where();
         }
-        Filter queryFilter = new Filter(where);
-        queryFilter.setLimit(0);
-        queryFilter.setSkip(0);
-        List<InspectResultDto> targets = inspectResultService.findAll(queryFilter);
+        List<InspectResultDto> targets = inspectResultService.findAll(where, getLoginUser());
         HashMap<String, Long> countValue = new HashMap<>();
         if (null == targets || targets.isEmpty()) {
             countValue.put("count", 0L);

@@ -77,13 +77,21 @@ class FileSchemaRefreshStoreIT {
         String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "file_model_refresh");
         client = MongoClients.create(mongoUri);
         mongo = new MongoTemplate(client, dbName);
+        clearTestCollections();
         store = new FileSchemaRefreshStore(mongo);
     }
 
     @AfterEach
     void tearDown() {
-        mongo.getDb().drop();
+        clearTestCollections();
         client.close();
+    }
+
+    private void clearTestCollections() {
+        // 仅清理本用例写入的 3 个集合文档，避免在共享租约库下 drop 整库误删其它 IT 的 startup patches 集合与索引
+        mongo.getCollection("FileSchemaRefreshOperation").deleteMany(new Document());
+        mongo.getCollection(mongo.getCollectionName(TaskEntity.class)).deleteMany(new Document());
+        mongo.getCollection(mongo.getCollectionName(MetadataInstancesEntity.class)).deleteMany(new Document());
     }
 
     @ParameterizedTest

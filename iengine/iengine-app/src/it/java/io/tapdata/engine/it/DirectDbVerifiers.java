@@ -134,9 +134,14 @@ public final class DirectDbVerifiers {
 
         /** 按物理列序（{@code ORDINAL_POSITION}）返回表的完整列名列表（覆盖 TAP-11390 / TAP-13251）。 */
         public List<String> columnOrder(String table) throws SQLException {
-            String sql = postgres
-                    ? "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) ORDER BY ordinal_position"
-                    : "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY ORDINAL_POSITION";
+            String sql;
+            if (postgres) {
+                sql = "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) ORDER BY ordinal_position";
+            } else if (sqlserver) {
+                sql = "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE LOWER(TABLE_NAME) = LOWER(?) ORDER BY ORDINAL_POSITION";
+            } else {
+                sql = "SELECT COLUMN_NAME FROM information_schema.columns WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY ORDINAL_POSITION";
+            }
             List<Map<String, Object>> rows = queryRows(sql, table);
             List<String> cols = new ArrayList<>(rows.size());
             for (Map<String, Object> r : rows) {
@@ -145,12 +150,18 @@ public final class DirectDbVerifiers {
             return cols;
         }
 
-        /** 返回物理列名 → 完整数据类型定义映射（MySQL 用 {@code COLUMN_TYPE}，PG 用 {@code data_type/character_maximum_length}）。 */
+        /** 返回物理列名 → 完整数据类型定义映射（MySQL 用 {@code COLUMN_TYPE}，PG/SQL Server 用 {@code data_type/character_maximum_length}）。 */
         public Map<String, String> columnTypes(String table) throws SQLException {
-            String sql = postgres
-                    ? "SELECT column_name, CASE WHEN character_maximum_length IS NOT NULL THEN data_type || '(' || character_maximum_length || ')' ELSE data_type END AS col_type "
-                    + "FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) ORDER BY ordinal_position"
-                    : "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY ORDINAL_POSITION";
+            String sql;
+            if (postgres) {
+                sql = "SELECT column_name, CASE WHEN character_maximum_length IS NOT NULL THEN data_type || '(' || character_maximum_length || ')' ELSE data_type END AS col_type "
+                        + "FROM information_schema.columns WHERE table_schema = current_schema() AND lower(table_name) = lower(?) ORDER BY ordinal_position";
+            } else if (sqlserver) {
+                sql = "SELECT COLUMN_NAME, CASE WHEN CHARACTER_MAXIMUM_LENGTH IS NOT NULL THEN DATA_TYPE + '(' + CAST(CHARACTER_MAXIMUM_LENGTH AS VARCHAR(16)) + ')' ELSE DATA_TYPE END AS col_type "
+                        + "FROM INFORMATION_SCHEMA.COLUMNS WHERE LOWER(TABLE_NAME) = LOWER(?) ORDER BY ORDINAL_POSITION";
+            } else {
+                sql = "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY ORDINAL_POSITION";
+            }
             List<Map<String, Object>> rows = queryRows(sql, table);
             Map<String, String> result = new LinkedHashMap<>();
             for (Map<String, Object> r : rows) {
@@ -162,9 +173,14 @@ public final class DirectDbVerifiers {
 
         /** 返回指定物理表的全部索引名列表。 */
         public List<String> indexNames(String table) throws SQLException {
-            String sql = postgres
-                    ? "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND lower(tablename) = lower(?) ORDER BY indexname"
-                    : "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY INDEX_NAME";
+            String sql;
+            if (postgres) {
+                sql = "SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND lower(tablename) = lower(?) ORDER BY indexname";
+            } else if (sqlserver) {
+                sql = "SELECT i.name FROM sys.indexes i JOIN sys.tables t ON i.object_id = t.object_id WHERE LOWER(t.name) = LOWER(?) AND i.name IS NOT NULL ORDER BY i.name";
+            } else {
+                sql = "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics WHERE table_schema = DATABASE() AND lower(table_name) = lower(?) ORDER BY INDEX_NAME";
+            }
             List<Map<String, Object>> rows = queryRows(sql, table);
             List<String> names = new ArrayList<>(rows.size());
             for (Map<String, Object> r : rows) {

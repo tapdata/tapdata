@@ -45,14 +45,14 @@ class ConnectionConfigUpdateMongoIT {
         try (var client = MongoClients.create(mongoUri);
              var permissions = mockStatic(DataPermissionHelper.class)) {
             MongoTemplate mongo = new MongoTemplate(client, dbName);
+            var repository = new DataSourceRepository(mongo);
+            ObjectId id = new ObjectId();
             try {
-                var repository = new DataSourceRepository(mongo);
                 var user = new UserDetail(new ObjectId().toHexString(), "tenant", "admin", "fixture",
                         List.of(new SimpleGrantedAuthority("ADMIN")));
                 user.setAuthType(AuthType.ACCESS_CODE.getValue());
                 var service = serviceWithMetadataMocks(repository, user);
                 var connection = new DataSourceConnectionDto();
-                ObjectId id = new ObjectId();
                 connection.setId(id);
                 connection.setUserId(user.getUserId());
                 connection.setCustomId(user.getCustomerId());
@@ -87,7 +87,7 @@ class ConnectionConfigUpdateMongoIT {
                 var expected = Map.of("sslKey", "synthetic-key", "sslCert", "public");
                 assertEquals(Map.of("host", "db", "tls", list ? List.of(expected, added) : expected), saved.getConfig());
             } finally {
-                mongo.getDb().drop();
+                mongo.getCollection(repository.getCollectionName()).deleteOne(new Document("_id", id));
             }
         }
     }

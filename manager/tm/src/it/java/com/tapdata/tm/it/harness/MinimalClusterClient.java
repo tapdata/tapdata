@@ -85,29 +85,34 @@ public final class MinimalClusterClient implements AutoCloseable {
     }
 
     public String awaitMessage(Predicate<String> matcher, Duration timeout) {
-        for (String existing : allMessages) {
-            if (matcher.test(existing)) {
-                return existing;
-            }
-        }
+        return awaitMessageSince(0, matcher, timeout);
+    }
+
+    /** 仅等待索引 {@code >= fromIndex} 的新消息，避免误命中先前步骤的历史记录。 */
+    public String awaitMessageSince(int fromIndex, Predicate<String> matcher, Duration timeout) {
+        int cursor = Math.max(0, fromIndex);
         long deadline = System.nanoTime() + timeout.toNanos();
-        while (System.nanoTime() < deadline) {
+        while (true) {
+            int size = allMessages.size();
+            while (cursor < size) {
+                String candidate = allMessages.get(cursor++);
+                if (matcher.test(candidate)) {
+                    return candidate;
+                }
+            }
             long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             if (remainingMs <= 0) {
                 break;
             }
             try {
-                String msg = inbox.poll(Math.min(remainingMs, 100L), TimeUnit.MILLISECONDS);
-                if (msg != null && matcher.test(msg)) {
-                    return msg;
-                }
+                inbox.poll(Math.min(remainingMs, 100L), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new AssertionError("等待 /ws/cluster/ 消息被中断", e);
             }
         }
-        throw new AssertionError("在 " + timeout.toSeconds() + "s 内未收到预期 /ws/cluster/ 消息，已收到("
-                + allMessages.size() + "): " + allMessages);
+        throw new AssertionError("在 " + timeout.toSeconds() + "s 内未收到索引 >= " + fromIndex
+                + " 的预期 /ws/cluster/ 消息，已收到(" + allMessages.size() + "): " + allMessages);
     }
 
     @Override
