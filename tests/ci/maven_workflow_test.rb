@@ -285,13 +285,61 @@ class MavenWorkflowTest < Minitest::Test
 
   def test_checkout_validates_source_and_fetches_target_without_merging
     steps = workflow('mr-ci.yaml').fetch('jobs').fetch('Scan-Tapdata').fetch('steps')
-    script = steps.find { |step| step['name'] == 'Checkout Tapdata Code' }.fetch('run')
+    step = steps.find { |s| s['name'] == 'Checkout Tapdata Code' }
+    assert_equal '${{ secrets.GITEE_USER }}', step.fetch('env').fetch('GITEE_USER')
+    script = step.fetch('run')
     assert_includes script, 'SONAR_PR_HEAD_SHA'
     assert_includes script, 'refs/remotes/origin/$SONAR_PR_BASE'
     assert_includes script, 'SONAR_PR_BASE_SHA'
+    assert_includes script, '--reference-if-able'
+    assert_includes script, '--dissociate'
+    refute_includes script, 'git fetch --tags'
     refute_match(/git (merge |checkout .*merge)/, script)
-    comment = steps.find { |step| step['name'] == 'Send SonarQube Quality Gate to Pr Comment' }.fetch('run')
+    comment = steps.find { |s| s['name'] == 'Send SonarQube Quality Gate to Pr Comment' }.fetch('run')
     assert_includes comment, '--pull-request="$SONAR_PR_KEY"'
+
+    # Execute the real git-cache checkout block against a local bare origin (cold + warm)
+    checkout_block = script.split('# BEGIN git cache checkout', 2).last.split('# END git cache checkout', 2).first
+    Dir.mktmpdir do |dir|
+      origin = File.join(dir, 'origin.git')
+      seed = File.join(dir, 'seed')
+      cache_root = File.join(dir, 'cache')
+      work = File.join(dir, 'work')
+      FileUtils.mkdir_p(work)
+      assert system('git', 'init', '--bare', '-q', origin)
+      assert system('git', 'init', '-q', '-b', 'develop', seed)
+      assert system('git', '-C', seed, 'config', 'user.email', 'ci@tapdata.io')
+      assert system('git', '-C', seed, 'config', 'user.name', 'ci')
+      File.write(File.join(seed, 'README.md'), "base\n")
+      assert system('git', '-C', seed, 'add', '.')
+      assert system('git', '-C', seed, 'commit', '-q', '-m', 'base')
+      assert system('git', '-C', seed, 'remote', 'add', 'origin', origin)
+      assert system('git', '-C', seed, 'push', '-q', 'origin', 'develop')
+      assert system('git', '-C', seed, 'checkout', '-q', '-b', 'feat/demo')
+      File.write(File.join(seed, 'README.md'), "feat\n")
+      assert system('git', '-C', seed, 'commit', '-q', '-am', 'feat')
+      head_sha = `git -C #{seed} rev-parse HEAD`.strip
+      assert system('git', '-C', seed, 'push', '-q', 'origin', 'feat/demo')
+
+      2.times do |run_idx|
+        _out, err, status = Open3.capture3(
+          {
+            'TAPDATA_REPO_OVERRIDE' => origin,
+            'GIT_CACHE_ROOT' => cache_root,
+            'GITEE_USER' => 'unused',
+            'SONAR_BRANCH' => 'feat/demo',
+            'SONAR_EVENT_NAME' => 'pull_request',
+            'SONAR_PR_BASE' => 'develop',
+          },
+          'bash', '-c', "set -euo pipefail\n#{checkout_block}",
+          chdir: work
+        )
+        assert status.success?, "run #{run_idx} failed: #{err}"
+        assert_equal head_sha, `git -C #{File.join(work, 'tapdata')} rev-parse HEAD`.strip
+        refute File.exist?(File.join(work, 'tapdata/.git/objects/info/alternates')),
+               'clone must be dissociated from shared mirror cache'
+      end
+    end
   end
 
   def test_regression_suite_is_automatically_run_without_private_runner_or_secrets

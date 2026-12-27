@@ -490,12 +490,18 @@ public class UserServiceImplTest {
         // buildDirContext 的 SSL 分支会改写 JVM 全局默认 SSLSocketFactory，用例结束后必须恢复，避免污染后续真实 HTTPS 调用的测试
         private SSLSocketFactory originalSslSocketFactory;
 
+        private String unreachableLdapUrl;
+
         @BeforeEach
         @SneakyThrows
         void beforeEach() {
             originalSslSocketFactory = HttpsURLConnection.getDefaultSSLSocketFactory();
             dirContext = mock(InitialDirContext.class);
             doCallRealMethod().when(userService).buildDirContext(any(LdapLoginDto.class));
+            // 申请并立即释放回环空端口，使 InitialDirContext 毫秒级收到 ECONNREFUSED，避免连公网 example.com:389 触发 130s TCP SYN 超时
+            try (java.net.ServerSocket socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+                unreachableLdapUrl = "ldap://127.0.0.1:" + socket.getLocalPort();
+            }
         }
 
         @AfterEach
@@ -506,7 +512,7 @@ public class UserServiceImplTest {
         @Test
         public void testBuildDirContext_NoSSL() {
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .bindDN("cn=admin,dc=example,dc=com")
                     .password("password")
                     .sslEnable(false)
@@ -517,7 +523,7 @@ public class UserServiceImplTest {
         @Test
         public void testBuildDirContext_NamingExceptionThrown() {
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .bindDN("cn=admin,dc=example,dc=com")
                     .password("password")
                     .sslEnable(true)
@@ -529,7 +535,7 @@ public class UserServiceImplTest {
         @SneakyThrows
         public void testBuildDirContext_SSL() {
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .bindDN("cn=admin,dc=example,dc=com")
                     .password("password")
                     .sslEnable(true)
@@ -546,7 +552,7 @@ public class UserServiceImplTest {
         public void testBuildDirContext_BindDn_Contains() {
             String baseDN = "dc=example,dc=com";
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .baseDN(baseDN)
                     .bindDN("admin")
                     .password("password")
@@ -563,7 +569,7 @@ public class UserServiceImplTest {
         @Test
         public void testBuildDirContext_NPE() {
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .bindDN("cn=admin,dc=example,dc=com")
                     .password(null)
                     .sslEnable(false)
@@ -577,7 +583,7 @@ public class UserServiceImplTest {
         public void testBuildDirContext_WrongPassword() {
             String baseDN = "dc=example,dc=com";
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .baseDN(baseDN)
                     .bindDN("admin")
                     .password("password")
@@ -597,7 +603,7 @@ public class UserServiceImplTest {
         public void testBuildDirContext_InvalidCert() {
             String baseDN = "dc=example,dc=com";
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .baseDN(baseDN)
                     .bindDN("admin")
                     .password("password")
@@ -617,7 +623,7 @@ public class UserServiceImplTest {
         public void testBuildDirContext_Retryable() {
             String baseDN = "dc=example,dc=com";
             LdapLoginDto adLoginDto = LdapLoginDto.builder()
-                    .ldapUrl("ldap://example.com:389")
+                    .ldapUrl(unreachableLdapUrl)
                     .baseDN(baseDN)
                     .bindDN("admin")
                     .password("password")

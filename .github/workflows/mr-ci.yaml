@@ -131,12 +131,58 @@ jobs:
           printf 'GIT_SSH_COMMAND=ssh -F %s/config\n' "$gitee_ssh_dir" >> "$GITHUB_ENV"
           trap - ERR
       - name: Checkout Tapdata Code
+        env:
+          GITEE_USER: ${{ secrets.GITEE_USER }}
         run: |
           set -euo pipefail
           # Gitee mirrors same-repository PR branches only; fork PRs are not supported here.
           # Source/base SHA checks intentionally fail closed when the mirror is stale.
-          git clone -b "$SONAR_BRANCH" git@gitee.com:${{ secrets.GITEE_USER }}/tapdata.git
-          cd tapdata && git fetch --tags
+          # BEGIN git cache checkout
+          TAPDATA_REPO="${TAPDATA_REPO_OVERRIDE:-git@gitee.com:${GITEE_USER}/tapdata.git}"
+          CACHE_ROOT="${GIT_CACHE_ROOT:-${HOME}/.git-cache}"
+          CACHE_DIR="${CACHE_ROOT}/tapdata.git"
+          CACHE_LOCK="${CACHE_ROOT}/tapdata.lock"
+          mkdir -p "$CACHE_ROOT"
+          USE_CACHE=0
+          if command -v flock >/dev/null 2>&1; then
+            if (
+              exec 9>"$CACHE_LOCK"
+              flock -x -w 180 9
+              if ! git -C "$CACHE_DIR" rev-parse --is-bare-repository >/dev/null 2>&1; then
+                rm -rf "$CACHE_DIR"
+                git init --bare -q "$CACHE_DIR"
+                git -C "$CACHE_DIR" remote add origin "$TAPDATA_REPO"
+              else
+                git -C "$CACHE_DIR" remote set-url origin "$TAPDATA_REPO"
+              fi
+              git -C "$CACHE_DIR" config gc.auto 0
+              fetch_specs=("+refs/heads/${SONAR_BRANCH}:refs/heads/${SONAR_BRANCH}")
+              if [[ "$SONAR_EVENT_NAME" == pull_request && -n "${SONAR_PR_BASE:-}" && "$SONAR_PR_BASE" != "$SONAR_BRANCH" ]]; then
+                fetch_specs+=("+refs/heads/${SONAR_PR_BASE}:refs/heads/${SONAR_PR_BASE}")
+              fi
+              git -C "$CACHE_DIR" fetch --no-tags -q origin "${fetch_specs[@]}" \
+                || git -C "$CACHE_DIR" fetch --no-tags -q origin "+refs/heads/${SONAR_BRANCH}:refs/heads/${SONAR_BRANCH}"
+            ); then
+              USE_CACHE=1
+            else
+              echo "::warning::Git mirror cache refresh failed for tapdata; falling back to direct clone"
+            fi
+          fi
+          rm -rf tapdata
+          if [[ "$USE_CACHE" -eq 1 ]]; then
+            (
+              exec 9>"$CACHE_LOCK"
+              flock -s -w 180 9
+              git clone --reference-if-able "$CACHE_DIR" --dissociate --single-branch -b "$SONAR_BRANCH" "$TAPDATA_REPO" tapdata
+            ) || {
+              rm -rf tapdata
+              git clone --single-branch -b "$SONAR_BRANCH" "$TAPDATA_REPO" tapdata
+            }
+          else
+            git clone --single-branch -b "$SONAR_BRANCH" "$TAPDATA_REPO" tapdata
+          fi
+          # END git cache checkout
+          cd tapdata
           if [[ "$SONAR_EVENT_NAME" == pull_request ]]; then
             git check-ref-format --branch "$SONAR_PR_BASE" >/dev/null
             # Use the actual PR source, not a synthetic merge commit or a stale mirror.
