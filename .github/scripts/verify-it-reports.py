@@ -227,16 +227,15 @@ def find_it_source_file(root: Path | None, module: str, fqcn: str) -> Path | Non
     return candidate if candidate.is_file() else None
 
 
-def _is_abstract_java_class(source: str) -> bool:
-    """Detect an actual `abstract class` declaration while ignoring comments and string literals."""
-    prev_ident = ''
-    for kind, text, _ in _lex_java_code_tokens(source):
-        if kind == 'IDENT':
-            if prev_ident == 'abstract' and text == 'class':
-                return True
-            prev_ident = text
-        else:
-            prev_ident = ''
+def _is_abstract_java_class(source: str, expected_class_name: str) -> bool:
+    """Detect an actual top-level `abstract class <ExpectedName>` declaration while ignoring comments, strings, and inner classes."""
+    tokens = _lex_java_code_tokens(source)
+    for idx in range(len(tokens) - 2):
+        k0, t0, _ = tokens[idx]
+        k1, t1, _ = tokens[idx + 1]
+        k2, t2, _ = tokens[idx + 2]
+        if k0 == 'IDENT' and t0 == 'abstract' and k1 == 'IDENT' and t1 == 'class' and k2 == 'IDENT' and t2 == expected_class_name:
+            return True
     return False
 
 
@@ -244,7 +243,7 @@ def discover_it_classes(root: Path) -> dict[tuple[str, str], Path]:
     found: dict[tuple[str, str], Path] = {}
     for path in sorted(root.glob('**/src/it/java/**/*IT.java')):
         content = path.read_text(encoding='utf-8', errors='ignore')
-        if _is_abstract_java_class(content):
+        if _is_abstract_java_class(content, path.stem):
             continue
         rel = path.relative_to(root).as_posix()
         parts = rel.split('/src/it/java/', 1)
@@ -265,8 +264,7 @@ def _normalize_enterprise_modules(modules: dict[str, Any], path: Path) -> list[d
             meta = raw_meta or {}
             tier = str(meta.get('tier', '')).strip()
             triggers = [str(t).strip() for t in (meta.get('triggers') or []) if str(t).strip()]
-            raw_weight = meta.get('weight', 1)
-            weight = int(raw_weight) if isinstance(raw_weight, int) and not isinstance(raw_weight, bool) else 1
+            weight = meta['weight'] if 'weight' in meta else 1
             normalized.append({
                 'module': mod_name.strip(),
                 'class': fqcn.strip(),

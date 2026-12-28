@@ -146,8 +146,8 @@ jobs:
           USE_CACHE=0
           if command -v flock >/dev/null 2>&1; then
             if (
-              exec 9>"$CACHE_LOCK"
-              flock -x -w 180 9
+              exec 9>"$CACHE_LOCK" || exit 1
+              flock -x -w 180 9 || exit 1
               if ! git -C "$CACHE_DIR" rev-parse --is-bare-repository >/dev/null 2>&1; then
                 rm -rf "$CACHE_DIR"
                 git init --bare -q "$CACHE_DIR"
@@ -171,8 +171,8 @@ jobs:
           rm -rf tapdata
           if [[ "$USE_CACHE" -eq 1 ]]; then
             (
-              exec 9>"$CACHE_LOCK"
-              flock -s -w 180 9
+              exec 9>"$CACHE_LOCK" || exit 1
+              flock -s -w 180 9 || exit 1
               git clone --reference-if-able "$CACHE_DIR" --dissociate --single-branch -b "$SONAR_BRANCH" "$TAPDATA_REPO" tapdata
             ) || {
               rm -rf tapdata

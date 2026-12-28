@@ -337,9 +337,8 @@ jobs:
           # 命中静态三方缓存时不会重存 ~/.m2，用前后路径集合差集补齐本次新拉取的三方包，保住下游严格 -o
           if [[ "${M2_CACHE_HIT:-}" == "true" ]]; then
             (cd "$HOME/.m2/repository" && find . -type f | LC_ALL=C sort) > "${RUNNER_TEMP}/m2-after.txt"
-            comm -13 "${RUNNER_TEMP}/m2-before.txt" "${RUNNER_TEMP}/m2-after.txt" \
-              | sed 's|^\./||' \
-              | grep -vE '^(com|io|org)/tapdata/' > "${RUNNER_TEMP}/m2-extra-thirdparty.txt" || true
+            LC_ALL=C comm -13 "${RUNNER_TEMP}/m2-before.txt" "${RUNNER_TEMP}/m2-after.txt" \
+              | awk '!/^\.\/(com|io|org)\/tapdata\// { sub(/^\.\//, ""); print }' > "${RUNNER_TEMP}/m2-extra-thirdparty.txt"
             if [[ -s "${RUNNER_TEMP}/m2-extra-thirdparty.txt" ]]; then
               echo "Appending $(wc -l < "${RUNNER_TEMP}/m2-extra-thirdparty.txt" | tr -d ' ') newly fetched third-party files to tapdata-m2-delta.tar"
               tar -C "$HOME/.m2/repository" -rf "$BUNDLE_DIR/tapdata-m2-delta.tar" -T "${RUNNER_TEMP}/m2-extra-thirdparty.txt"

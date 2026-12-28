@@ -1202,12 +1202,7 @@ public class MockTM {
 					} else if (bodyNode != null && bodyNode.isObject()) {
 						events.add(convertJsonNode(bodyNode));
 					}
-					synchronized (storeLock) {
-						Map<String, Object> taskDoc = findById("Task", taskId);
-						if (taskDoc != null) {
-							taskDoc.put("errorEvents", events);
-						}
-					}
+					updateField("Task", taskId, "errorEvents", events);
 					return ok(events);
 				}
 			}
@@ -1624,8 +1619,9 @@ public class MockTM {
 				&& !callerRecordId.equals(ownerRecord)) {
 			return true;
 		}
-		// 尚未被认领启动的 wait_run 任务，拒绝被上一轮尾部 stop/stopped 回调覆写为停机态
-		return ("stop".equals(targetStatus) || "stopped".equals(targetStatus)) && "wait_run".equals(String.valueOf(doc.get("status")));
+		// 尚未被认领启动的 wait_run 任务，拒绝被上一轮尾部 stop/stopped/stopping 回调覆写为停机态
+		return ("stop".equals(targetStatus) || "stopped".equals(targetStatus) || "stopping".equals(targetStatus))
+				&& "wait_run".equals(String.valueOf(doc.get("status")));
 	}
 
 	/** Task 状态回调动作 → 任务状态值（与 TM TaskService / TaskDto 常量语义一致） */
@@ -1842,12 +1838,16 @@ public class MockTM {
 				}
 			}
 			if (orNode != null && orNode.isArray()) {
+				boolean anyMatched = false;
 				for (JsonNode cond : orNode) {
 					if (matches(cond, doc)) {
-						return true;
+						anyMatched = true;
+						break;
 					}
 				}
-				return false;
+				if (!anyMatched) {
+					return false;
+				}
 			}
 			if (andNode != null && andNode.isArray()) {
 				for (JsonNode cond : andNode) {
@@ -1855,8 +1855,8 @@ public class MockTM {
 						return false;
 					}
 				}
-				return true;
 			}
+			return true;
 		}
 		Iterator<Map.Entry<String, JsonNode>> it = where.fields();
 		while (it.hasNext()) {

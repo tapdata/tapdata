@@ -369,11 +369,15 @@ public class InspectResultController extends BaseController {
             countValue.put("count", 0L);
             return success(countValue);
         }
+        List<org.bson.types.ObjectId> authorizedResultIds = new ArrayList<>();
         Set<String> targetInspectIds = new LinkedHashSet<>();
         for (InspectResultDto target : targets) {
             if (null == target) continue;
             if (null == target.getInspect_id()) {
                 throw new BizException("insufficient.permissions", "", needAction(DataPermissionDataTypeEnums.INSPECT, DataPermissionActionEnums.Edit));
+            }
+            if (null != target.getId()) {
+                authorizedResultIds.add(target.getId());
             }
             targetInspectIds.add(target.getInspect_id());
         }
@@ -385,9 +389,32 @@ public class InspectResultController extends BaseController {
         if (null != bodyInspectId && !bodyInspectId.isEmpty() && !targetInspectIds.contains(bodyInspectId)) {
             checkInspect(bodyInspectId, DataPermissionActionEnums.Edit);
         }
-        long count = inspectResultService.updateByWhere(where, inspectResultDto, getLoginUser());
+        Where authorizedWhere = buildAuthorizedUpdateWhere(where, authorizedResultIds, new ArrayList<>(targetInspectIds));
+        long count = inspectResultService.updateByWhere(authorizedWhere, inspectResultDto, getLoginUser());
         countValue.put("count", count);
         return success(countValue);
+    }
+
+    private Where buildAuthorizedUpdateWhere(Where originalWhere, List<org.bson.types.ObjectId> authorizedIds, List<String> authorizedInspectIds) {
+        List<Object> andConditions = new ArrayList<>();
+        if (originalWhere != null && !originalWhere.isEmpty()) {
+            andConditions.add(new HashMap<>(originalWhere));
+        }
+        if (!authorizedIds.isEmpty()) {
+            Map<String, Object> idIn = new HashMap<>();
+            idIn.put("$in", authorizedIds);
+            Map<String, Object> idClause = new HashMap<>();
+            idClause.put("_id", idIn);
+            andConditions.add(idClause);
+        }
+        Map<String, Object> inspectIdIn = new HashMap<>();
+        inspectIdIn.put("$in", authorizedInspectIds);
+        Map<String, Object> inspectIdClause = new HashMap<>();
+        inspectIdClause.put("inspect_id", inspectIdIn);
+        andConditions.add(inspectIdClause);
+        Where scoped = new Where();
+        scoped.put("$and", andConditions);
+        return scoped;
     }
 
 

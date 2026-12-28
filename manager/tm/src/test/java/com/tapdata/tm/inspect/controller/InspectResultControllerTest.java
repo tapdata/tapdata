@@ -348,7 +348,12 @@ class InspectResultControllerTest {
             verify(inspectResultService).findAll(whereCaptor.capture(), same(userDetail));
             Assertions.assertInstanceOf(Map.class, whereCaptor.getValue().get("status"));
             Assertions.assertEquals("done", ((Map<?, ?>) whereCaptor.getValue().get("status")).get("$ne"));
-            verify(inspectResultService).updateByWhere(any(Where.class), any(InspectResultDto.class), same(userDetail));
+            ArgumentCaptor<Where> updateWhereCaptor = ArgumentCaptor.forClass(Where.class);
+            verify(inspectResultService).updateByWhere(updateWhereCaptor.capture(), any(InspectResultDto.class), same(userDetail));
+            Assertions.assertInstanceOf(List.class, updateWhereCaptor.getValue().get("$and"));
+            String scopedJson = updateWhereCaptor.getValue().get("$and").toString();
+            Assertions.assertTrue(scopedJson.contains(resultId.toHexString()) && scopedJson.contains(ownInspectId) && scopedJson.contains("$ne"),
+                    "最终写入条件必须绑定已授权结果 _id、inspect_id 以及原始条件: " + scopedJson);
         }
     }
 
