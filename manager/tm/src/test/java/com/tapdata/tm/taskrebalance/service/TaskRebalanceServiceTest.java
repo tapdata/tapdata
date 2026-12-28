@@ -214,6 +214,34 @@ class TaskRebalanceServiceTest {
     }
 
     @Test
+    @DisplayName("schedule queries only current or unowned running rebalance and ignores foreign owner")
+    void scheduleSkipsForeignOwnerRunningRebalance() {
+        TestContext context = new TestContext();
+        TaskRebalanceService service = spy(context.service);
+        TaskRebalanceDto foreign = new TaskRebalanceDto();
+        foreign.setId(new ObjectId());
+        foreign.setUserId("bad-user-id");
+        foreign.setStatus(TaskRebalanceStatus.RUNNING);
+        foreign.setExecuteOwner("other-tm-owner");
+        ArgumentCaptor<Query> findQueryCaptor = ArgumentCaptor.forClass(Query.class);
+        doReturn(List.of(foreign)).when(service).findAll(findQueryCaptor.capture());
+        doReturn(null).when(service).update(any(Query.class), any(Update.class), isNull());
+
+        service.scheduleOnce();
+
+        String findQueryJson = findQueryCaptor.getValue().getQueryObject().toJson();
+        assertTrue(findQueryJson.contains(context.executeOwner), findQueryJson);
+        assertTrue(findQueryJson.contains("$or"), findQueryJson);
+        verify(context.userService, never()).loadUserById(any(ObjectId.class));
+        verify(service, never()).execute(anyString(), any(UserDetail.class));
+        // Only expireCreatingRebalances update runs; foreign RUNNING rebalance must never be marked FAILED
+        ArgumentCaptor<Query> updateQueryCaptor = ArgumentCaptor.forClass(Query.class);
+        verify(service).update(updateQueryCaptor.capture(), any(Update.class), isNull());
+        assertEquals(TaskRebalanceStatus.CREATING,
+                updateQueryCaptor.getValue().getQueryObject().get(TaskRebalanceDto.FIELD_STATUS));
+    }
+
+    @Test
     @DisplayName("read APIs require task rebalance view permission")
     void readApisRequireViewPermission() {
         TestContext context = new TestContext();

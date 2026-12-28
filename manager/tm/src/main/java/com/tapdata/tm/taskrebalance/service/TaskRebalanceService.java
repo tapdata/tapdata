@@ -398,12 +398,17 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
             return;
         }
         expireCreatingRebalances();
-        Query query = Query.query(Criteria.where(TaskRebalanceDto.FIELD_STATUS).is(TaskRebalanceStatus.RUNNING))
+        String owner = currentExecuteOwner();
+        Query query = Query.query(Criteria.where(TaskRebalanceDto.FIELD_STATUS).is(TaskRebalanceStatus.RUNNING)
+                .orOperator(
+                        Criteria.where(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(owner),
+                        Criteria.where(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(null),
+                        Criteria.where(TaskRebalanceDto.FIELD_EXECUTE_OWNER).exists(false)))
                 .with(Sort.by(Sort.Direction.ASC, TaskRebalanceDto.FIELD_CREATE_TIME));
         TaskRebalanceDto rebalance = Optional.ofNullable(findAll(query))
                 .orElse(Collections.emptyList())
                 .stream()
-                .filter(Objects::nonNull)
+                .filter(r -> r != null && (r.getExecuteOwner() == null || Objects.equals(r.getExecuteOwner(), owner)))
                 .findFirst()
                 .orElse(null);
         if (rebalance == null || rebalance.getId() == null) {
@@ -415,7 +420,7 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
         } catch (Exception e) {
             String reason = "Load rebalance user failed: " + e.getMessage();
             log.warn("TaskRebalance load user failed, rebalanceId={}", rebalance.getId(), e);
-            failScheduledRebalance(rebalance, reason);
+            failScheduledRebalance(rebalance, reason, owner);
             return;
         }
         try {
@@ -447,13 +452,23 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
         return user;
     }
 
-    private void failScheduledRebalance(TaskRebalanceDto rebalance, String reason) {
+    private void failScheduledRebalance(TaskRebalanceDto rebalance, String reason, String owner) {
         if (rebalance == null || rebalance.getId() == null) {
             return;
         }
-        Query query = Query.query(Criteria.where("_id").is(rebalance.getId())
-                .and(TaskRebalanceDto.FIELD_STATUS).is(TaskRebalanceStatus.RUNNING)
-                .and(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(rebalance.getExecuteOwner()));
+        if (rebalance.getExecuteOwner() != null && !Objects.equals(rebalance.getExecuteOwner(), owner)) {
+            return;
+        }
+        Criteria criteria = Criteria.where("_id").is(rebalance.getId())
+                .and(TaskRebalanceDto.FIELD_STATUS).is(TaskRebalanceStatus.RUNNING);
+        if (rebalance.getExecuteOwner() != null) {
+            criteria.and(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(owner);
+        } else {
+            criteria.orOperator(
+                    Criteria.where(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(null),
+                    Criteria.where(TaskRebalanceDto.FIELD_EXECUTE_OWNER).exists(false));
+        }
+        Query query = Query.query(criteria);
         Update update = Update.update(TaskRebalanceDto.FIELD_STATUS, TaskRebalanceStatus.FAILED)
                 .set(TaskRebalanceDto.FIELD_FINISH_AT, new Date())
                 .set(TaskRebalanceDto.FIELD_ERROR_MESG, reason)

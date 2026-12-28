@@ -2,6 +2,7 @@ package com.tapdata.tm.task.service;
 
 import com.alibaba.fastjson.JSON;
 import com.google.common.collect.Lists;
+import com.mongodb.client.result.UpdateResult;
 import com.tapdata.manager.common.utils.StringUtils;
 import com.tapdata.tm.agent.service.AgentGroupService;
 import com.tapdata.tm.base.exception.BizException;
@@ -137,12 +138,24 @@ public class TransformSchemaService {
     private int transformBatchNum;
 
     public void transformSchema(DAG dag, UserDetail user, ObjectId taskId) {
+        transformSchema(dag, user, taskId, null);
+    }
+
+    public void transformSchema(DAG dag, UserDetail user, ObjectId taskId, String expectedEditVersion) {
         TaskDto taskDto = taskService.checkExistById(taskId);
+        if (expectedEditVersion != null && !Objects.equals(expectedEditVersion, taskDto.getEditVersion())) {
+            log.debug("Skipped stale database transform for task {}, expected editVersion={}, current={}",
+                    taskId, expectedEditVersion, taskDto.getEditVersion());
+            return;
+        }
         taskDto.setDag(dag);
         try {
-            transformSchema(taskDto, user);
+            transformSchema(taskDto, user, true, expectedEditVersion);
         } catch (Exception e) {
-            taskService.update(new Query(Criteria.where("_id").is(taskId)), Update.update("transformDagHash", 0));
+            Query query = expectedEditVersion != null
+                    ? new Query(Criteria.where("_id").is(taskId).and("editVersion").is(expectedEditVersion))
+                    : new Query(Criteria.where("_id").is(taskId));
+            taskService.update(query, Update.update("transformDagHash", 0));
         }
     }
 
@@ -861,6 +874,10 @@ public class TransformSchemaService {
      * @param checkJs 传true为需要检测js节点， false为补救措施，直接走tm推演。
      */
     public void transformSchema(TaskDto taskDto, UserDetail user, boolean checkJs) {
+        transformSchema(taskDto, user, checkJs, null);
+    }
+
+    private void transformSchema(TaskDto taskDto, UserDetail user, boolean checkJs, String expectedEditVersion) {
         log.debug("start transform schema, task = {}, user = {}", taskDto, user);
 
         String transformUuid = null;
@@ -905,7 +922,7 @@ public class TransformSchemaService {
 //        }
 
         TransformerWsMessageDto transformParam = getTransformParam(taskDto, user);
-        transformSchema(taskDto, transformParam, checkJs, user);
+        transformSchema(taskDto, transformParam, checkJs, user, expectedEditVersion);
     }
 
     public boolean transformRefreshedFileModel(TaskDto task, FileSchemaRefreshStore.Operation operation, UserDetail user) {
@@ -927,6 +944,11 @@ public class TransformSchemaService {
     }
 
     protected void transformSchema(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user) {
+        transformSchema(taskDto, transformParam, checkJs, user, null);
+    }
+
+    private void transformSchema(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user,
+                                 String expectedEditVersion) {
         String transformId = transformParam.getOptions().getUuid();
         if (fileSchemaRefreshStore != null && hasFileSource(taskDto.getDag())) {
             if (!startSavedFileTransform(taskDto, transformParam)) {
@@ -934,16 +956,25 @@ public class TransformSchemaService {
                 return;
             }
             try {
-                runTransform(taskDto, transformParam, checkJs, user);
+                runTransform(taskDto, transformParam, checkJs, user, expectedEditVersion);
             } catch (RuntimeException error) {
                 fileSchemaRefreshStore.finishOrdinaryTransform(taskDto.getId(), transformId);
                 throw error;
             }
             return;
         }
-        taskService.update(Query.query(Criteria.where("_id").is(taskDto.getId())),
+        Criteria claimCriteria = Criteria.where("_id").is(taskDto.getId());
+        if (expectedEditVersion != null) {
+            claimCriteria.and("editVersion").is(expectedEditVersion);
+        }
+        UpdateResult claimResult = taskService.update(Query.query(claimCriteria),
                 Update.update(TRANSFORM_UUID, transformId).set(TRANSFORMED, false));
-        runTransform(taskDto, transformParam, checkJs, user);
+        if (expectedEditVersion != null && (claimResult == null || claimResult.getMatchedCount() == 0)) {
+            log.debug("Skipped stale database transform claim {} for task {}, expected editVersion={}",
+                    transformId, taskDto.getId(), expectedEditVersion);
+            return;
+        }
+        runTransform(taskDto, transformParam, checkJs, user, expectedEditVersion);
     }
 
     private boolean startSavedFileTransform(TaskDto task, TransformerWsMessageDto parameters) {
@@ -951,6 +982,11 @@ public class TransformSchemaService {
     }
 
     private void runTransform(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user) {
+        runTransform(taskDto, transformParam, checkJs, user, null);
+    }
+
+    private void runTransform(TaskDto taskDto, TransformerWsMessageDto transformParam, boolean checkJs, UserDetail user,
+                              String expectedEditVersion) {
         boolean taskContainJs = checkTaskContainJs(taskDto);
 
         if (checkJs) {
@@ -960,10 +996,15 @@ public class TransformSchemaService {
             }
         }
 
-        transformerResult(user, transformLocally(taskDto, transformParam));
+        transformerResult(user, transformLocally(taskDto, transformParam, expectedEditVersion));
     }
 
     private TransformerWsMessageResult transformLocally(TaskDto taskDto, TransformerWsMessageDto transformParam) {
+        return transformLocally(taskDto, transformParam, null);
+    }
+
+    private TransformerWsMessageResult transformLocally(TaskDto taskDto, TransformerWsMessageDto transformParam,
+                                                        String expectedEditVersion) {
         DAGDataServiceImpl dagDataService1 = new DAGDataServiceImpl(transformParam);
 
         long startTime = System.currentTimeMillis();
@@ -978,6 +1019,7 @@ public class TransformSchemaService {
         transformerWsMessageResult.setBatchMetadataUpdateMap(dagDataService1.getBatchMetadataUpdateMap());
         transformerWsMessageResult.setTaskId(taskDto.getId().toHexString());
         transformerWsMessageResult.setTransformUuid(transformParam.getOptions().getUuid());
+        transformerWsMessageResult.setEditVersion(expectedEditVersion);
         transformerWsMessageResult.setFileRefreshOperationId(transformParam.getFileRefreshOperationId());
         transformerWsMessageResult.setTransformedFileNodes(dagDataService1.transformedFileNodes());
         transformerWsMessageResult.setDag(taskDto.getDag());
@@ -998,7 +1040,10 @@ public class TransformSchemaService {
     private boolean transformerResult(UserDetail user, TransformerWsMessageResult result, boolean saveHistory,
                                       Runnable saveLegacyDag) {
         ObjectId taskId = MongoUtils.toObjectId(result.getTaskId());
-        TaskDto task = taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
+        boolean checkEditVersion = StringUtils.isNotBlank(result.getEditVersion());
+        TaskDto task = checkEditVersion
+                ? taskService.checkExistById(taskId, TRANSFORM_UUID, "dag", "editVersion")
+                : taskService.checkExistById(taskId, TRANSFORM_UUID, "dag");
 
         if (task == null) {
             return false;
@@ -1039,6 +1084,11 @@ public class TransformSchemaService {
             }
         }
 
+        if (checkEditVersion && !Objects.equals(result.getEditVersion(), task.getEditVersion())) {
+            log.debug("Skipped stale transform result for task {}, expected editVersion={}, current={}",
+                    taskId, result.getEditVersion(), task.getEditVersion());
+            return false;
+        }
         if (!saveHistory) {
             String transformUuid = task.getTransformUuid();
             long tv = Long.parseLong(transformUuid);
@@ -1149,7 +1199,11 @@ public class TransformSchemaService {
             List<String> taskIds = Lists.newArrayList();
             taskIds.addAll(msgMap.keySet());
 
-            taskService.update(new Query(Criteria.where("_id").is(taskIds.get(0))), Update.update("transformDagHash", 0));
+            Criteria hashCriteria = Criteria.where("_id").is(taskIds.get(0));
+            if (StringUtils.isNotBlank(result.getEditVersion())) {
+                hashCriteria.and("editVersion").is(result.getEditVersion());
+            }
+            taskService.update(new Query(hashCriteria), Update.update("transformDagHash", 0));
         }
 
         stampFileModels(result);
@@ -1171,6 +1225,9 @@ public class TransformSchemaService {
 
         if (StringUtils.isNotBlank(result.getTaskId())) {
             Criteria criteria = Criteria.where("_id").is(MongoUtils.toObjectId(result.getTaskId()));
+            if (StringUtils.isNotBlank(result.getEditVersion())) {
+                criteria = criteria.and("editVersion").is(result.getEditVersion());
+            }
             Update set = null;
             if (result.getDag() != null) {
                 set = Update.update("dag", result.getDag());

@@ -18,6 +18,7 @@ import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.TableIndex;
 import com.tapdata.tm.commons.schema.TableIndexColumn;
+import com.tapdata.tm.commons.schema.TransformerWsMessageResult;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
 import com.tapdata.tm.commons.task.constant.AlarmKeyEnum;
 import com.tapdata.tm.commons.task.constant.NotifyEnum;
@@ -25,6 +26,7 @@ import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.AlarmSettingVO;
 import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
 import com.tapdata.tm.commons.util.MetaType;
 import com.tapdata.tm.commons.util.NoPrimaryKeyTableSelectType;
 import com.tapdata.tm.commons.util.NoPrimaryKeyVirtualField;
@@ -41,6 +43,7 @@ import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.service.TaskSaveService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.TransformSchemaAsyncService;
+import com.tapdata.tm.task.service.TransformSchemaService;
 import com.tapdata.tm.task.service.impl.TaskSaveServiceImpl;
 import com.tapdata.tm.utils.MetadataInstancesFilterUtil;
 import io.tapdata.entity.schema.partition.TapPartition;
@@ -91,6 +94,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
@@ -109,6 +113,9 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
 
     @Autowired
     private TaskServiceImpl taskService;
+
+    @Autowired
+    private TransformSchemaService transformSchemaService;
 
     @Autowired
     private TaskSaveService taskSaveService;
@@ -660,17 +667,20 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         sameReqB.put("dag", migrateDagMap("src-b", srcConnId.toHexString(), "tgt-b", tgtConnId.toHexString(), "custom", null, List.of("tbl_b")));
 
         List<List<String>> transformedTables = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<String> transformedEditVersions = java.util.Collections.synchronizedList(new ArrayList<>());
         Object origAsync = ReflectionTestUtils.getField(taskService, "transformSchemaAsyncService");
         TransformSchemaAsyncService realAsync = (TransformSchemaAsyncService) origAsync;
         TransformSchemaAsyncService observingAsync = mock(TransformSchemaAsyncService.class, delegatesTo(realAsync));
         doAnswer(inv -> {
             DAG argDag = inv.getArgument(0);
             ObjectId argTaskId = inv.getArgument(2);
+            String argEditVersion = inv.getArgument(3);
             if (Objects.equals(samePageId, argTaskId) && argDag != null && !argDag.getSourceNode().isEmpty()) {
                 transformedTables.add(new ArrayList<>(argDag.getSourceNode().getFirst().getTableNames()));
+                transformedEditVersions.add(argEditVersion);
             }
             return null;
-        }).when(observingAsync).transformSchema(any(DAG.class), any(UserDetail.class), any(ObjectId.class));
+        }).when(observingAsync).transformSchema(any(DAG.class), any(UserDetail.class), any(ObjectId.class), anyString());
 
         ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", observingAsync);
         List<String> samePageCodes;
@@ -686,8 +696,10 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertAll("同页并发写严格一胜一败且仅胜者触发一次数据库推演",
                 () -> assertEquals(1L, samePageCodes.stream().filter("ok"::equals).count(), "codes=" + samePageCodes),
                 () -> assertEquals(1L, samePageCodes.stream().filter("Task.OldVersion"::equals).count(), "codes=" + samePageCodes),
+                () -> assertEquals(Boolean.FALSE, afterSamePage.getBoolean("transformed"), "保存新 DAG 后推演完成前必须原子写入 transformed=false"),
                 () -> assertEquals(1, transformedTables.size(), "被 CAS 拒绝的请求绝不能触发推演: " + transformedTables),
-                () -> assertEquals(persistedTables, transformedTables.get(0), "仅胜者落库的 DAG 才应被推演")
+                () -> assertEquals(persistedTables, transformedTables.get(0), "仅胜者落库的 DAG 才应被推演"),
+                () -> assertEquals(afterSamePage.getString("editVersion"), transformedEditVersions.get(0), "推演必须绑定胜者提交的 editVersion")
         );
 
         // 场景 2: 请求缺 pageVersion（null）并发双写 -> 同样严格 CAS 一胜一败
@@ -715,6 +727,194 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
                 () -> assertEquals(1L, nullOldVerCodes.stream().filter("ok"::equals).count(), "codes=" + nullOldVerCodes),
                 () -> assertEquals(1L, nullOldVerCodes.stream().filter("Task.OldVersion"::equals).count(), "codes=" + nullOldVerCodes)
         );
+    }
+
+    @Test
+    @DisplayName("TM-01.2-06c 普通数据库保存原子置 transformed=false 且晚到达的旧 editVersion 推演不得覆写新版 DAG 与模型")
+    void tm01_2_06c_shouldPersistTransformedFalseAndRejectLateStaleEditVersionTransform() throws Exception {
+        String customDbType = "MysqlStaleGuard_" + shortTag();
+        String pdkId = "mysql-stale-" + shortTag();
+        String pdkHash = "pdk-stale-" + shortTag();
+        String expr = "{\"bigint\":{\"to\":\"TapNumber\"},\"varchar($byte)\":{\"byte\":65535,\"to\":\"TapString\"}}";
+        ObjectId dbTypeId = seed.seedDatabaseType(pdkId, pdkHash, customDbType, expr);
+        mongoTemplate.getCollection(TmTestData.COLL_DATABASE_TYPES).updateOne(
+                new Document("_id", dbTypeId), new Document("$set", new Document("scope", "public")));
+        seed.evictAllCaches();
+
+        ObjectId guardSrcConn = seed.seedConnection(seed.uniqueName("stale-src"), customDbType, pdkHash, Map.of("host", "127.0.0.1"), adminId.user());
+        ObjectId guardTgtConn = seed.seedConnection(seed.uniqueName("stale-tgt"), customDbType, pdkHash, Map.of("host", "127.0.0.1"), adminId.user());
+        seedDatabaseMeta(guardSrcConn, pdkId, customDbType);
+        seedDatabaseMeta(guardTgtConn, pdkId, customDbType);
+        seedTypedSourceTableMeta(guardSrcConn, pdkId, customDbType, "tbl_a");
+        seedTypedSourceTableMeta(guardSrcConn, pdkId, customDbType, "tbl_b");
+
+        String taskName = seed.uniqueName("tm01206c-stale-transform");
+        ObjectId taskId = seed.seedMigrateTask(taskName, TaskDto.STATUS_EDIT, guardSrcConn, guardTgtConn, List.of("tbl_init"), adminId.user());
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(taskId)),
+                new Update().set("editVersion", "v1").set("pageVersion", "p1").set("transformed", true),
+                TmTestData.COLL_TASK);
+
+        List<Object[]> capturedTransforms = java.util.Collections.synchronizedList(new ArrayList<>());
+        Object origAsync = ReflectionTestUtils.getField(taskService, "transformSchemaAsyncService");
+        TransformSchemaAsyncService realAsync = (TransformSchemaAsyncService) origAsync;
+        TransformSchemaAsyncService captureOnlyAsync = mock(TransformSchemaAsyncService.class, delegatesTo(realAsync));
+        doAnswer(inv -> {
+            capturedTransforms.add(new Object[]{inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), inv.getArgument(3)});
+            return null;
+        }).when(captureOnlyAsync).transformSchema(any(DAG.class), any(UserDetail.class), any(ObjectId.class), anyString());
+
+        ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", captureOnlyAsync);
+        String v2;
+        String v3;
+        try {
+            // A 基于 v1 保存新 DAG (tbl_a) 得 v2，在推演尚未运行前库中必须立即为 transformed=false
+            Map<String, Object> reqA = basePatchMap(taskId, taskName, "v1", "p1", "save-A");
+            reqA.put("dag", typedMigrateDagMap("src-a", guardSrcConn.toHexString(), "tgt-a", guardTgtConn.toHexString(), customDbType, List.of("tbl_a")));
+            JsonNode respA = patchTaskMvc(reqA);
+            assertEquals("ok", respA.path("code").asText(), "A 保存应成功: " + respA);
+
+            Document docAfterA = seed.findTaskDoc(taskId);
+            v2 = docAfterA.getString("editVersion");
+            assertAll("A 保存后推演运行前 transformed 必须已原子落库为 false",
+                    () -> assertNotEquals("v1", v2),
+                    () -> assertEquals(Boolean.FALSE, docAfterA.getBoolean("transformed")),
+                    () -> assertEquals(1, capturedTransforms.size()),
+                    () -> assertEquals(v2, capturedTransforms.get(0)[3])
+            );
+
+            // B 基于 v2 保存新 DAG (tbl_b) 得 v3
+            Map<String, Object> reqB = basePatchMap(taskId, taskName, v2, "p1", "save-B");
+            reqB.put("dag", typedMigrateDagMap("src-b", guardSrcConn.toHexString(), "tgt-b", guardTgtConn.toHexString(), customDbType, List.of("tbl_b")));
+            JsonNode respB = patchTaskMvc(reqB);
+            assertEquals("ok", respB.path("code").asText(), "B 保存应成功: " + respB);
+
+            Document docAfterB = seed.findTaskDoc(taskId);
+            v3 = docAfterB.getString("editVersion");
+            assertNotEquals(v2, v3);
+            assertEquals(Boolean.FALSE, docAfterB.getBoolean("transformed"));
+            assertEquals(2, capturedTransforms.size());
+            assertEquals(v3, capturedTransforms.get(1)[3]);
+        } finally {
+            ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", origAsync);
+        }
+
+        // B 的 v3 推演先执行并完成
+        DAG dagA = (DAG) capturedTransforms.get(0)[0];
+        DAG dagB = (DAG) capturedTransforms.get(1)[0];
+        transformSchemaService.transformSchema(dagB, adminId.user(), taskId, v3);
+
+        Document afterBTransform = seed.findTaskDoc(taskId);
+        String transformUuidB = afterBTransform.getString("transformUuid");
+        assertAll("B 的 v3 推演应完成落库",
+                () -> assertEquals(v3, afterBTransform.getString("editVersion")),
+                () -> assertEquals(Boolean.TRUE, afterBTransform.getBoolean("transformed")),
+                () -> assertEquals(List.of("tbl_b"), afterBTransform.get("dag", Document.class)
+                        .getList("nodes", Document.class).get(0).getList("tableNames", String.class)),
+                () -> assertTrue(mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                        .countDocuments(new Document("taskId", taskId.toHexString())
+                                .append("original_name", "tbl_b")
+                                .append("is_deleted", new Document("$ne", true))) > 0)
+        );
+
+        // A 携带 v2 的旧推演晚到达（入口校验 + 模拟更高 transformUuid 的晚到达结果落库校验）
+        transformSchemaService.transformSchema(dagA, adminId.user(), taskId, v2);
+
+        TransformerWsMessageResult lateResultA = new TransformerWsMessageResult();
+        lateResultA.setTaskId(taskId.toHexString());
+        lateResultA.setTransformUuid(String.valueOf(Long.parseLong(transformUuidB) + 1000L));
+        lateResultA.setEditVersion(v2);
+        lateResultA.setDag(dagA);
+        MetadataInstancesDto staleMetaA = new MetadataInstancesDto();
+        staleMetaA.setQualifiedName("VT_STALE_A_" + taskId.toHexString() + "_tbl_a");
+        staleMetaA.setOriginalName("tbl_a");
+        staleMetaA.setName("tbl_a");
+        staleMetaA.setTaskId(taskId.toHexString());
+        staleMetaA.setNodeId("tgt-a");
+        staleMetaA.setMetaType("table");
+        staleMetaA.setLastUpdate(System.currentTimeMillis());
+        lateResultA.setBatchInsertMetaDataList(new ArrayList<>(List.of(staleMetaA)));
+        transformSchemaService.transformerResult(adminId.user(), lateResultA, false);
+
+        Document finalDoc = seed.findTaskDoc(taskId);
+        List<String> finalTables = finalDoc.get("dag", Document.class)
+                .getList("nodes", Document.class).get(0).getList("tableNames", String.class);
+        long staleMetaACount = mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                .countDocuments(new Document("taskId", taskId.toHexString())
+                        .append("original_name", "tbl_a")
+                        .append("is_deleted", new Document("$ne", true)));
+        long freshMetaBCount = mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                .countDocuments(new Document("taskId", taskId.toHexString())
+                        .append("original_name", "tbl_b")
+                        .append("is_deleted", new Document("$ne", true)));
+
+        assertAll("A 的旧版 v2 推演不得覆写 B 的 v3 DAG、transformUuid 与虚拟模型",
+                () -> assertEquals(v3, finalDoc.getString("editVersion")),
+                () -> assertEquals(Boolean.TRUE, finalDoc.getBoolean("transformed")),
+                () -> assertEquals(transformUuidB, finalDoc.getString("transformUuid")),
+                () -> assertEquals(List.of("tbl_b"), finalTables),
+                () -> assertEquals(0L, staleMetaACount, "旧版推演不得发布旧表模型"),
+                () -> assertTrue(freshMetaBCount > 0, "新版推演模型必须完好保留")
+        );
+    }
+
+    private void seedDatabaseMeta(ObjectId connId, String pdkId, String dbType) {
+        String qualifiedName = MetaDataBuilderUtils.generatePdkQualifiedName(
+                "database", connId.toHexString(), "", pdkId, "tapdata", "1.0-SNAPSHOT", null);
+        seed.seedRawBson(TmTestData.COLL_METADATA_INSTANCES, new Document()
+                .append("qualified_name", qualifiedName)
+                .append("original_name", "db_" + connId.toHexString())
+                .append("name", "db_" + connId.toHexString())
+                .append("meta_type", "database")
+                .append("sourceType", "SOURCE")
+                .append("source", new Document("_id", connId.toHexString()).append("database_type", dbType))
+                .append("lastUpdate", System.currentTimeMillis())
+                .append("is_deleted", false)
+                .append("user_id", adminId.user().getUserId())
+                .append("customId", adminId.user().getCustomerId()));
+    }
+
+    private void seedTypedSourceTableMeta(ObjectId connId, String pdkId, String dbType, String tableName) {
+        String qualifiedName = MetaDataBuilderUtils.generatePdkQualifiedName(
+                "table", connId.toHexString(), tableName, pdkId, "tapdata", "1.0-SNAPSHOT", null);
+        seed.seedRawBson(TmTestData.COLL_METADATA_INSTANCES, new Document()
+                .append("qualified_name", qualifiedName)
+                .append("original_name", tableName)
+                .append("name", tableName)
+                .append("meta_type", "table")
+                .append("sourceType", "SOURCE")
+                .append("source", new Document("_id", connId.toHexString()).append("database_type", dbType))
+                .append("lastUpdate", System.currentTimeMillis())
+                .append("fields", List.of(
+                        new Document("field_name", "id").append("original_field_name", "id")
+                                .append("data_type", "bigint").append("primary_key_position", 1)
+                                .append("primaryKey", true).append("columnPosition", 1),
+                        new Document("field_name", "val").append("original_field_name", "val")
+                                .append("data_type", "varchar(64)").append("primaryKey", false)
+                                .append("columnPosition", 2)))
+                .append("is_deleted", false)
+                .append("user_id", adminId.user().getUserId())
+                .append("customId", adminId.user().getCustomerId()));
+    }
+
+    private static Map<String, Object> typedMigrateDagMap(
+            String srcId, String srcConn, String tgtId, String tgtConn, String dbType, List<String> tables) {
+        Map<String, Object> src = new LinkedHashMap<>();
+        src.put("id", srcId);
+        src.put("type", "database");
+        src.put("name", srcId);
+        src.put("connectionId", srcConn);
+        src.put("databaseType", dbType);
+        src.put("migrateTableSelectType", "custom");
+        src.put("tableNames", tables);
+        Map<String, Object> tgt = new LinkedHashMap<>();
+        tgt.put("id", tgtId);
+        tgt.put("type", "database");
+        tgt.put("name", tgtId);
+        tgt.put("connectionId", tgtConn);
+        tgt.put("databaseType", dbType);
+        return Map.of(
+                "nodes", List.of(src, tgt),
+                "edges", List.of(Map.of("source", srcId, "target", tgtId)));
     }
 
     private List<String> runConcurrentPatchPair(ObjectId taskId, Map<String, Object> reqA, Map<String, Object> reqB) throws Exception {

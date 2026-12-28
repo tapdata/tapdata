@@ -832,12 +832,12 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
         TaskRebalanceDto staleCancelledDto = new TaskRebalanceDto();
         staleCancelledDto.setId(cancelledRebId);
         staleCancelledDto.setExecuteOwner("stale-owner");
-        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleCancelledDto, "stale-thread");
+        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleCancelledDto, "stale-thread", "stale-owner");
 
         TaskRebalanceDto staleOwnerDto = new TaskRebalanceDto();
         staleOwnerDto.setId(takenOverRebId);
         staleOwnerDto.setExecuteOwner("stale-owner");
-        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleOwnerDto, "stale-thread");
+        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleOwnerDto, "stale-thread", "stale-owner");
 
         Document cancelledAfter = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", cancelledRebId)).first();
         assertThat(cancelledAfter.getString(TaskRebalanceDto.FIELD_STATUS)).isEqualTo(TaskRebalanceStatus.CANCELLED);
@@ -848,6 +848,15 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
         assertThat(takenOverAfter.getBoolean(TaskRebalanceDto.FIELD_IS_ACTIVED)).isTrue();
         assertThat(takenOverAfter.getString(TaskRebalanceDto.FIELD_EXECUTE_OWNER)).isEqualTo("new-owner");
         assertThat(takenOverAfter.getString(TaskRebalanceDto.FIELD_ERROR_MESG)).isNull();
+
+        // scheduleOnce 查询层必须限定当前 TM owner：库中属于另一 TM owner（即便 user_id 非法）的 RUNNING 记录绝不被捞起或错置 FAILED
+        rebalanceService.scheduleOnce();
+        Document foreignAfterSchedule = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", takenOverRebId)).first();
+        assertThat(foreignAfterSchedule).isNotNull();
+        assertThat(foreignAfterSchedule.getString(TaskRebalanceDto.FIELD_STATUS)).isEqualTo(TaskRebalanceStatus.RUNNING);
+        assertThat(foreignAfterSchedule.getBoolean(TaskRebalanceDto.FIELD_IS_ACTIVED)).isTrue();
+        assertThat(foreignAfterSchedule.getString(TaskRebalanceDto.FIELD_EXECUTE_OWNER)).isEqualTo("new-owner");
+        assertThat(foreignAfterSchedule.getString(TaskRebalanceDto.FIELD_ERROR_MESG)).isNull();
     }
 
     @Test
