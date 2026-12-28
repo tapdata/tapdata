@@ -33,7 +33,6 @@ import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
 import io.tapdata.inspect.AutoRecovery;
 import io.tapdata.schema.TapTableMap;
 import io.tapdata.testsupport.annotation.ItTags;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -331,7 +330,7 @@ class TaskInitSchemaAndEnvFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-01.1-06 历史版本任务加载（tmCurrentTime>0）路径验证与 /history 返回 null 前置 NPE 缺陷回归")
+    @DisplayName("ENG-01.1-06 历史版本任务加载（tmCurrentTime>0）路径验证与 /history 返回 null 抛业务异常")
     void eng01_1_06_historyTaskLoadingAndNullHistoryPreCheckNpeDefect() throws Exception {
         HazelcastTaskService taskService = (HazelcastTaskService) harness.runtime().getBean(TaskService.class);
         Method buildDagMethod = HazelcastTaskService.class.getDeclaredMethod(
@@ -382,7 +381,7 @@ class TaskInitSchemaAndEnvFakePdkIT {
             harness.tm().clearCustomEndpoints();
         }
 
-        // (2) 负向路径：Task/history 返回 null -> 锁定 HazelcastTaskService:407 在 L409 空检查前直接抛 NPE 的真实生产缺陷 (ENG-DEF-74)
+        // (2) 负向路径：Task/history 返回 null -> 空检查前置，抛出业务异常 RuntimeException("Get task history failed...") 而非 NPE
         EngineFeatureHarness.FakePdkPair nullPair = harness.fakePdkToFakePdk("hist_null");
         String nullTaskId = harness.newObjectIdHex();
         TaskDto nullHistoryTask = TaskDtoBuilder.buildFullSyncTask(
@@ -406,16 +405,10 @@ class TaskInitSchemaAndEnvFakePdkIT {
             Throwable actualCause = invEx.getCause();
             assertNotNull(actualCause);
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#111/ENG-DEF-74",
-                    "HazelcastTaskService#task2HazelcastDAG:407 在 L409 空检查前直接调用 taskDtoByMongoFind.setDag(...)，当 Task/history 返回 null 时抛 NullPointerException 而非预期的 RuntimeException(\"Get task history failed...\")",
-                    "ENG-DEF-74 历史任务返回 null 前置 NPE",
-                    () -> {
-                        assertFalse(actualCause instanceof NullPointerException,
-                                "ENG-DEF-74 历史任务返回 null 前置 NPE: 不应抛 NullPointerException，实际=" + actualCause);
-                        assertTrue(actualCause.getMessage() != null && actualCause.getMessage().contains("Get task history failed"),
-                                "ENG-DEF-74 历史任务返回 null 前置 NPE: 应抛含 'Get task history failed' 的业务异常，实际=" + actualCause);
-                    });
+            assertFalse(actualCause instanceof NullPointerException,
+                    "历史任务返回 null 不应抛 NullPointerException，实际=" + actualCause);
+            assertTrue(actualCause.getMessage() != null && actualCause.getMessage().contains("Get task history failed"),
+                    "历史任务返回 null 应抛含 'Get task history failed' 的业务异常，实际=" + actualCause);
 
             // 经由真引擎调度器提交同样快败落 error/runError 不挂死
             harness.runtime().submitTask(nullHistoryTask);

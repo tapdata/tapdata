@@ -591,6 +591,7 @@ class MilestoneAspectTaskTest {
 			@Test
 			void testPredecessorsIsNull() {
 				when(node.predecessors()).thenReturn(null);
+				when(milestoneAspectTask.hasSnapshot()).thenReturn(true);
 				Assertions.assertNull(milestoneAspectTask.handleDataNodeInit(aspect));
 				verify(aspect).getDataProcessorContext();
 				verify(milestoneAspectTask).nodeId(dataProcessorContext);
@@ -605,6 +606,7 @@ class MilestoneAspectTaskTest {
 			@Test
 			void testPredecessorsIsEmpty() {
 				when(predecessors.isEmpty()).thenReturn(true);
+				when(milestoneAspectTask.hasSnapshot()).thenReturn(true);
 				Assertions.assertNull(milestoneAspectTask.handleDataNodeInit(aspect));
 				verify(aspect).getDataProcessorContext();
 				verify(milestoneAspectTask).nodeId(dataProcessorContext);
@@ -614,6 +616,21 @@ class MilestoneAspectTaskTest {
 				verify(predecessors).isEmpty();
 				verify(milestoneAspectTask, times(2)).taskMilestone(anyString(), any(Consumer.class));
 				verify(tm, times(1)).setTotals(anyLong());
+			}
+
+			@Test
+			void testPredecessorsIsEmptyWithoutSnapshot() {
+				node = mock(TableNode.class);
+				when(node.predecessors()).thenReturn(predecessors);
+				when(node.disabledNode()).thenReturn(false);
+				when(dataProcessorContext.getNode()).thenReturn(node);
+				when(predecessors.isEmpty()).thenReturn(true);
+				when(milestoneAspectTask.hasSnapshot()).thenReturn(false);
+				Assertions.assertNull(milestoneAspectTask.handleDataNodeInit(aspect));
+				verify(milestoneAspectTask, times(1)).taskMilestone(anyString(), any(Consumer.class));
+				verify(milestoneAspectTask, never()).taskMilestone(eq(MilestoneAspectTask.KPI_SNAPSHOT), any(Consumer.class));
+				verify(tm, times(0)).setTotals(anyLong());
+				Assertions.assertEquals(0L, snapshotTableCounts.get());
 			}
 
 			@Test

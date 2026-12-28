@@ -21,7 +21,6 @@ import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -121,7 +120,7 @@ class TaskLifecycleAndMilestoneMongoIT {
             } finally {
                 harness.stopCleanly(taskId);
             }
-            assertEquals("stopped", harness.runtime().getTaskStatus(taskId));
+            assertEquals(TaskDto.STATUS_STOP, harness.runtime().getTaskStatus(taskId));
             EngineRedLineAssertions.assertNoUnexpectedErrors(logs);
         }
     }
@@ -374,16 +373,11 @@ class TaskLifecycleAndMilestoneMongoIT {
             // 红线 #10：审计全生命周期里程碑快照，绝不闪现 SNAPSHOT=RUNNING
             EngineRedLineAssertions.assertPureCdcNoSnapshotGhost(harness.tm(), taskId);
 
-            // 深度审计：检查纯增量任务（hasSnapshot()==false）里程碑快照中是否因 MilestoneAspectTask#handleDataNodeInit:413
-            // 缺少 if (hasSnapshot()) 保护而泄漏出 SNAPSHOT(WAITING) 幽灵条目（实证 ENG-DEF-75）
+            // 深度审计：纯增量任务（hasSnapshot()==false）全生命周期 attrs.milestone 不得包含 SNAPSHOT 幽灵条目
             List<Map<String, Object>> snapshots = harness.tm().getMilestoneSnapshots(taskId);
             boolean snapshotKeyLeaked = snapshots.stream().anyMatch(snap -> snap.containsKey("SNAPSHOT"));
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#111/ENG-DEF-75",
-                    "MilestoneAspectTask#handleDataNodeInit:413 未校验 hasSnapshot() 即无条件调用 taskMilestone(KPI_SNAPSHOT, tm -> tm.setTotals(...))，导致纯增量任务在 onStart:350 刻意跳过 SNAPSHOT 后仍被写入 WAITING 状态的 SNAPSHOT 幽灵里程碑",
-                    "ENG-DEF-75 纯增量里程碑泄漏 SNAPSHOT",
-                    () -> assertFalse(snapshotKeyLeaked,
-                            "ENG-DEF-75 纯增量里程碑泄漏 SNAPSHOT: 纯增量任务全生命周期 attrs.milestone 不得包含 SNAPSHOT 阶段，实际 snapshots=" + snapshots));
+            assertFalse(snapshotKeyLeaked,
+                    "纯增量任务全生命周期 attrs.milestone 不得包含 SNAPSHOT 阶段，实际 snapshots=" + snapshots);
         } finally {
             harness.stopCleanly(taskId);
         }
