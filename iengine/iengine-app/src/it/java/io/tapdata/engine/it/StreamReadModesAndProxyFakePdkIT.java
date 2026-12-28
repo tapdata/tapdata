@@ -268,11 +268,7 @@ class StreamReadModesAndProxyFakePdkIT {
         }
         int observedFlushes = flushCalls.get();
         assertTrue(observedFlushes >= 1, "低频小包在 5ms 超时窗口内必须至少刷批 1 次，实际=" + observedFlushes);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#124/ENG-DEF-61",
-                "BatchAcceptor:96-100 超时刷批后未清空 events 列表，导致低频小包被无限次重复刷出",
-                "重复刷批",
-                () -> assertFalse(observedFlushes > 1, "超时刷批漏清 events 导致同一小包被重复刷批，observedFlushes=" + observedFlushes));
+        assertEquals(1, observedFlushes, "低频小包超时刷批后应清空 events 仅刷出 1 次，observedFlushes=" + observedFlushes);
 
         // 4. 缺失任何流读函数时明确抛出 NodeException，禁止静默空转
         String prevDisabled = System.getProperty(FakePdkConnector.DISABLED_CAPS_PROP);

@@ -25,17 +25,29 @@ public abstract class AbstractSerializerCacheStore implements ICacheStore {
 
 	@Override
 	public void cacheRow(String cacheName, String cacheKeys, List<Map<String, Object>> rows) {
+		cacheRow(cacheName, cacheKeys, rows, null);
+	}
+
+	@Override
+	public void cacheRow(String cacheName, String cacheKeys, List<Map<String, Object>> rows, List<String> pkKeys) {
 
 		if (CollectionUtils.isEmpty(rows)) {
 			return;
 		}
 		List<String> primaryKeys = dataFlowCacheConfig.getPrimaryKeys();
-		for (Map<String, Object> row : rows) {
-			Object[] pkValues = new Object[primaryKeys.size()];
-			for (int i = 0; i < primaryKeys.size(); i++) {
-				pkValues[i] = MapUtil.getValueByKey(row, primaryKeys.get(i));
+		boolean hasPrecomputedPks = pkKeys != null && pkKeys.size() == rows.size();
+		for (int idx = 0; idx < rows.size(); idx++) {
+			Map<String, Object> row = rows.get(idx);
+			String pk;
+			if (hasPrecomputedPks && pkKeys.get(idx) != null) {
+				pk = cacheKeys + CacheUtil.CACHE_KEY_SEPERATE + pkKeys.get(idx);
+			} else {
+				Object[] pkValues = new Object[primaryKeys.size()];
+				for (int i = 0; i < primaryKeys.size(); i++) {
+					pkValues[i] = MapUtil.getValueByKey(row, primaryKeys.get(i));
+				}
+				pk = CacheUtil.cacheKey(cacheKeys, pkValues);
 			}
-			String pk = CacheUtil.cacheKey(cacheKeys, pkValues);
 			dataMap.put(pk, row);
 			Set<String> pkSet = indexMap.get(cacheKeys);
 			if (CollectionUtils.isEmpty(pkSet)) {

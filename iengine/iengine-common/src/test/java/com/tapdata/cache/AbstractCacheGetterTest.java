@@ -97,8 +97,15 @@ public class AbstractCacheGetterTest {
 	@SuppressWarnings("unchecked")
 	private List<Map<String, Object>> captureCachedRows() throws Throwable {
 		ArgumentCaptor<List<Map<String, Object>>> captor = ArgumentCaptor.forClass(List.class);
-		verify(cacheStore).cacheRow(anyString(), anyString(), captor.capture());
-		return captor.getValue();
+		ArgumentCaptor<List<String>> pkCaptor = ArgumentCaptor.forClass(List.class);
+		verify(cacheStore).cacheRow(anyString(), anyString(), captor.capture(), pkCaptor.capture());
+		List<Map<String, Object>> rows = captor.getValue();
+		List<String> pkKeys = pkCaptor.getValue();
+		assertEquals(rows.size(), pkKeys.size());
+		for (String pkKey : pkKeys) {
+			assertFalse("null-".equals(pkKey), "precomputed pkKey must not degrade to null-");
+		}
+		return rows;
 	}
 
 	@Nested
@@ -149,6 +156,7 @@ public class AbstractCacheGetterTest {
 			AbstractCacheGetter getter = newGetter(config, new ArrayList<>());
 			getter.getAndSetCache(CACHE_NAME, false, "P1");
 			verify(cacheStore, org.mockito.Mockito.never()).cacheRow(anyString(), anyString(), any());
+			verify(cacheStore, org.mockito.Mockito.never()).cacheRow(anyString(), anyString(), any(), any());
 		}
 	}
 

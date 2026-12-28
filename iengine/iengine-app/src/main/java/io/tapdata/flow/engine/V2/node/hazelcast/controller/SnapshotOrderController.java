@@ -50,18 +50,17 @@ public class SnapshotOrderController implements Serializable {
 		}
 		List<Node> nodes = taskDto.getDag().getNodes();
 		Node foundNode = nodes.stream().filter(node -> node instanceof MergeTableNode).findFirst().orElse(null);
-		MergeTableNode mergeTableNode = null;
+		MergeTableNode mergeTableNode = foundNode instanceof MergeTableNode ? (MergeTableNode) foundNode : null;
 		if (null == snapshotOrderList) {
 			snapshotOrderList = new ArrayList<>();
-			if (null != foundNode) {
-				mergeTableNode = (MergeTableNode) foundNode;
+			if (null != mergeTableNode) {
 				List<MergeTableProperties> mergeProperties = mergeTableNode.getMergeProperties();
 				recursiveBuildSnapshotOrderListByMergeNode(mergeProperties, snapshotOrderList, mergeTableNode, 1);
 			}
 		}
 		SnapshotOrderController snapshotOrderController = new SnapshotOrderController(taskDto, snapshotOrderList);
 		snapshotOrderController.setMergeTableNode(mergeTableNode);
-		return new SnapshotOrderController(taskDto, snapshotOrderList);
+		return snapshotOrderController;
 	}
 
 	protected static void recursiveBuildSnapshotOrderListByMergeNode(List<MergeTableProperties> mergeTableProperties, List<NodeControlLayer> snapshotOrderList, MergeTableNode mergeNode, int level) {

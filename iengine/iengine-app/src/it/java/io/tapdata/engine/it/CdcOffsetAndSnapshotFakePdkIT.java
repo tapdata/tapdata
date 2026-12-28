@@ -21,7 +21,6 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.annotation.EngineFakePdk;
 import io.tapdata.testsupport.annotation.ItTags;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -225,7 +224,7 @@ class CdcOffsetAndSnapshotFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-03.2-11 saveToSnapshot 外层 Throwable 吞异常返 true（锁 ENG-DEF-63）与预编码前缀跳过 flushOffsetRequests")
+    @DisplayName("ENG-03.2-11 saveToSnapshot 外层 Throwable 返 false 与预编码前缀跳过 flushOffsetRequests")
     void eng03_2_11_saveToSnapshotOuterThrowableAndPreEncodedPrefixBoundary() throws Exception {
         // 构造真实 HazelcastTargetPdkDataNode 实例走生产 saveToSnapshot() -> createSnapshotPayload() 入口
         HazelcastTargetPdkDataNode targetNode = mock(HazelcastTargetPdkDataNode.class);
@@ -310,11 +309,7 @@ class CdcOffsetAndSnapshotFakePdkIT {
         assertNotNull(handledError.get(), "外层 catch (Throwable) 应将异常交给 errorHandle");
         assertTrue(String.valueOf(handledError.get().getMessage()).contains("it-create-snapshot-payload-boom"));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#123/ENG-DEF-63",
-                "HazelcastTargetPdkBaseNode#saveToSnapshot:2358-2363 外层 catch(Throwable) 调用 errorHandle 后仍落到 L2363 返回 true 而非 false",
-                "应返回 false",
-                () -> assertFalse(savedOnBoom, "createSnapshotPayload 抛异常后 saveToSnapshot 应返回 false"));
+        assertFalse(savedOnBoom, "createSnapshotPayload 抛异常后 saveToSnapshot 应返回 false");
     }
 
     private void assertPureCdcPointTypeFailure(String prefix, String pointType, String expectedErrorCode) {

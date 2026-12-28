@@ -25,7 +25,6 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
@@ -373,7 +372,7 @@ class FanoutAndSnapshotOrderPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-03.6-05 SUB_TABLE_FIRST_MERGE_MODE 首次 flush 丢 mergeTableNode 重启报 21009/21001 回归（锁 ENG-DEF-64）")
+    @DisplayName("ENG-03.6-05 SUB_TABLE_FIRST_MERGE_MODE 首次 flush 保留 mergeTableNode 且奇偶无重置重启保序回归")
     void eng03_6_05_pgSubTableFirstMergeModeFirstFlushDropsMergeNodeDefect() throws Exception {
         // 1. 正常对照组：MAIN_TABLE_FIRST_MERGE_MODE 首次运行 + 停机无重置重启成功进入 CDC
         EngineFeatureHarness.DbPair ctrlPair = newPgToMongoPair("fan05_ctrl");
@@ -472,60 +471,29 @@ class FanoutAndSnapshotOrderPostgresIT {
                         && "sub_item_1".equals(d1.getString("sub_val"));
             }, "SUB_TABLE_FIRST 首次启动同键 id=1 必须完整保留 main_name=order_1 与 sub_val=sub_item_1");
 
-            // 停止任务不重置直接执行首次重启：以纯业务端到端契约锁 ENG-DEF-64（不绑定内部 mergeTableNode 字段实现）
+            // 停止任务不重置直接执行首次与二次重启：验证奇偶无重置重启均成功进入 running 且首层仍为子表
             String finalSubTaskId = subTaskId;
             String firstRestartStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
-            if (!TaskDto.STATUS_RUNNING.equals(firstRestartStatus)) {
-                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200),
-                        () -> harness.tm().getMonitoringLogs(finalSubTaskId).stream().anyMatch(log -> {
-                            String s = String.valueOf(log);
-                            return s.contains(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET)
-                                    || s.contains(SnapshotOrderControllerExCode_21.UNKNOWN_ERROR)
-                                    || s.contains("initSnapshotOrder");
-                        }),
-                        "无重置重启失败时 MonitoringLogs 应记录 21009/21001/initSnapshotOrder 异常，status=" + firstRestartStatus);
-            }
+            assertEquals(TaskDto.STATUS_RUNNING, firstRestartStatus,
+                    "SUB_TABLE_FIRST 首次无重置重启必须成功进入 running，实际=" + firstRestartStatus);
+            SnapshotOrderController firstRestartCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
+            boolean observedFirstSubOrder = firstRestartCtrl != null && !firstRestartCtrl.getSnapshotOrderList().isEmpty()
+                    && firstRestartCtrl.getSnapshotOrderList().get(0).getNodeControllers()
+                    .stream()
+                    .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
+            assertTrue(observedFirstSubOrder,
+                    "SUB_TABLE_FIRST 首次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生奇数次顺序反转");
 
-            // 若首次无重置重启成功进入 running（修复 DEF-64 后），立即校验首次重启首层仍为子表，
-            // 再继续验证二次无重置重启仍成功且首层仍为子表（奇偶双锁，堵死两次 Collections.reverse 负负得正漏洞）
-            boolean firstRestartKeepsSubTableFirst = false;
-            String secondRestartStatus = firstRestartStatus;
-            boolean secondRestartKeepsSubTableFirst = false;
-            if (TaskDto.STATUS_RUNNING.equals(firstRestartStatus)) {
-                SnapshotOrderController firstRestartCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
-                if (firstRestartCtrl != null && !firstRestartCtrl.getSnapshotOrderList().isEmpty()) {
-                    firstRestartKeepsSubTableFirst = firstRestartCtrl.getSnapshotOrderList().get(0).getNodeControllers()
-                            .stream()
-                            .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
-                }
-                secondRestartStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
-                if (TaskDto.STATUS_RUNNING.equals(secondRestartStatus)) {
-                    SnapshotOrderController secondCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
-                    if (secondCtrl != null && !secondCtrl.getSnapshotOrderList().isEmpty()) {
-                        secondRestartKeepsSubTableFirst = secondCtrl.getSnapshotOrderList().get(0).getNodeControllers()
-                                .stream()
-                                .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
-                    }
-                }
-            }
-
-            boolean observedFirstSubOrder = firstRestartKeepsSubTableFirst;
-            String observedSecondStatus = secondRestartStatus;
-            boolean observedSecondSubOrder = secondRestartKeepsSubTableFirst;
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#127/ENG-DEF-64",
-                    "SnapshotOrderController#create:61-63 丢弃 mergeTableNode 致 SUB_TABLE_FIRST_MERGE_MODE 首次 flush() 误存 MAIN_TABLE_FIRST_MERGE_MODE，无重置重启报 21009/21001 且恢复后存在二次反转风险",
-                    "ENG-DEF-64 SUB_TABLE_FIRST",
-                    () -> assertAll(
-                            () -> assertEquals(TaskDto.STATUS_RUNNING, firstRestartStatus,
-                                    "ENG-DEF-64 SUB_TABLE_FIRST: 首次无重置重启必须成功进入 running，实际=" + firstRestartStatus),
-                            () -> assertTrue(observedFirstSubOrder,
-                                    "ENG-DEF-64 SUB_TABLE_FIRST: 首次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生奇数次顺序反转"),
-                            () -> assertEquals(TaskDto.STATUS_RUNNING, observedSecondStatus,
-                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启必须仍成功进入 running，实际=" + observedSecondStatus),
-                            () -> assertTrue(observedSecondSubOrder,
-                                    "ENG-DEF-64 SUB_TABLE_FIRST: 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生偶数次顺序反转")
-                    ));
+            String observedSecondStatus = restartSubFirstAndAwaitOutcome(finalSubTaskId);
+            assertEquals(TaskDto.STATUS_RUNNING, observedSecondStatus,
+                    "SUB_TABLE_FIRST 二次无重置重启必须仍成功进入 running，实际=" + observedSecondStatus);
+            SnapshotOrderController secondCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
+            boolean observedSecondSubOrder = secondCtrl != null && !secondCtrl.getSnapshotOrderList().isEmpty()
+                    && secondCtrl.getSnapshotOrderList().get(0).getNodeControllers()
+                    .stream()
+                    .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
+            assertTrue(observedSecondSubOrder,
+                    "SUB_TABLE_FIRST 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生偶数次顺序反转");
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);
             try {

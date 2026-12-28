@@ -215,7 +215,7 @@ class BasicCdcAndPkChangeMongoIT {
             Long initialSeq = EngineFeatureHarness.extractFakePdkStreamSeq(harness.tm(), taskId);
             long baseSeq = initialSeq != null ? initialSeq : 0L;
 
-            // 投递满批 50 条有序 I -> U -> D 序列（触发 BatchAcceptor 满批清表分支，规避已知 ENG-DEF-61 超时重刷；终态保留 30 行、更新 10 行、删除 5 行）
+            // 投递满批 50 条有序 I -> U -> D 序列（终态保留 30 行、更新 10 行、删除 5 行）
             for (int i = 1; i <= 35; i++) {
                 oboPair.source().emitInsert(table, intRow(i, "ins_" + i));
             }

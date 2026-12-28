@@ -752,6 +752,11 @@ public abstract class AbstractCacheService implements ICacheService {
 	}
 
 	@Override
+	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows, List<String> pkKeys) throws Throwable {
+		withCacheStore(cacheName, store -> { store.cacheRow(cacheName, key, rows, pkKeys); return null; });
+	}
+
+	@Override
 	public void removeByKey(String cacheName, String cacheKey, String pkKey) throws Throwable {
 		withCacheStore(cacheName, store -> { store.removeByKey(cacheName, cacheKey, pkKey); return null; });
 	}
