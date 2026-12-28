@@ -20,15 +20,19 @@ import com.tapdata.tm.commons.dag.vo.Operation;
 import com.tapdata.tm.commons.dag.vo.TableFieldInfo;
 import com.tapdata.tm.commons.dag.vo.TableRenameTableInfo;
 import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
+import com.tapdata.tm.commons.schema.DataSourceDefinitionDto;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.Schema;
 import com.tapdata.tm.commons.schema.TableIndex;
 import com.tapdata.tm.commons.schema.TableIndexColumn;
+import com.tapdata.tm.commons.schema.TransformerWsMessageDto;
+import com.tapdata.tm.commons.schema.bean.SourceDto;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.CapitalizedEnum;
 import com.tapdata.tm.commons.util.JsonUtil;
+import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
 import com.tapdata.tm.error.TapDynamicTableNameExCode_35;
 import com.tapdata.tm.task.service.impl.TaskNodeServiceImpl;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
@@ -860,6 +864,208 @@ class MigrateProcessorsSchemaDeductionIT {
         runDdlStep(dag, storage, missingField);
         assertEquals(Set.of("id", "full_name", "drop_by_js"), activeNames(saved.get("js").get(0)),
                 "DDL 新增字段在输入模型中不存在时必须回退输入模型");
+    }
+
+    // ==================== TM-02.4-15 ====================
+
+    @Test
+    @DisplayName("TM-02.4-15 真实 DAGDataServiceImpl 链路：上游软删列剔除唯一索引、同名重建不继承旧元数据且经 fromPdk 保留存量索引元数据")
+    void tm02_4_15_realDagDataServicePreservesIndexMetadataDropsSoftDeletedUniqueAndIsolatesRebuiltIndex() {
+        ObjectId taskId = new ObjectId();
+        String srcConnId = new ObjectId().toHexString();
+        String tgtConnId = new ObjectId().toHexString();
+
+        Map<String, Object> src = new LinkedHashMap<>();
+        src.put("id", "src");
+        src.put("type", "database");
+        src.put("name", "src");
+        src.put("connectionId", srcConnId);
+        src.put("databaseType", "MySQL");
+        src.put("migrateTableSelectType", "custom");
+        src.put("tableNames", Collections.singletonList("orders"));
+
+        Map<String, Object> typeFilter = new LinkedHashMap<>();
+        typeFilter.put("id", "tf");
+        typeFilter.put("type", "migrate_field_mod_type_filter_processor");
+        typeFilter.put("name", "type-filter");
+        typeFilter.put("filterTypes", Collections.singletonList("blob"));
+
+        Map<String, Object> js = new LinkedHashMap<>();
+        js.put("id", "js");
+        js.put("type", "migrate_js_processor");
+        js.put("name", "js");
+        js.put("script", "function process(r){ return r; }");
+
+        Map<String, Object> tgt = new LinkedHashMap<>();
+        tgt.put("id", "tgt");
+        tgt.put("type", "database");
+        tgt.put("name", "tgt");
+        tgt.put("connectionId", tgtConnId);
+        tgt.put("databaseType", "MySQL");
+
+        DAG dag = DAG.build(JsonUtil.parseJsonUseJackson(
+                JsonUtil.toJsonUseJackson(Map.of(
+                        "nodes", Arrays.asList(src, typeFilter, js, tgt),
+                        "edges", Arrays.asList(
+                                Map.of("source", "src", "target", "tf"),
+                                Map.of("source", "tf", "target", "js"),
+                                Map.of("source", "js", "target", "tgt"))
+                )), Dag.class));
+        dag.setTaskId(taskId);
+        dag.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+
+        DataSourceConnectionDto srcConn = connection(srcConnId, "MySQL");
+        srcConn.setDefinitionPdkId("mysql");
+        srcConn.setDefinitionGroup("mysql");
+        srcConn.setDefinitionVersion("1.0");
+        srcConn.setDefinitionBuildNumber("1");
+        DataSourceConnectionDto tgtConn = connection(tgtConnId, "MySQL");
+        tgtConn.setDefinitionPdkId("mysql");
+        tgtConn.setDefinitionGroup("mysql");
+        tgtConn.setDefinitionVersion("1.0");
+        tgtConn.setDefinitionBuildNumber("1");
+
+        DataSourceDefinitionDto mysqlDef = new DataSourceDefinitionDto();
+        mysqlDef.setType("MySQL");
+        mysqlDef.setPdkId("mysql");
+        mysqlDef.setGroup("mysql");
+        mysqlDef.setVersion("1.0");
+        mysqlDef.setBuildNumber(1);
+        mysqlDef.setScope("public");
+        mysqlDef.setExpression("{\"int\":{\"to\":\"TapNumber\"},\"varchar($byte)\":{\"byte\":65535,\"to\":\"TapString\"},\"blob\":{\"to\":\"TapBinary\"}}");
+
+        MetadataInstancesDto srcDbMeta = buildDbMeta(srcConn);
+        MetadataInstancesDto tgtDbMeta = buildDbMeta(tgtConn);
+
+        MetadataInstancesDto ordersMeta = new MetadataInstancesDto();
+        ordersMeta.setId(new ObjectId());
+        ordersMeta.setName("orders");
+        ordersMeta.setOriginalName("orders");
+        ordersMeta.setMetaType("table");
+        ordersMeta.setDatabaseId(srcDbMeta.getId().toHexString());
+        SourceDto srcSourceDto = new SourceDto();
+        srcSourceDto.set_id(srcConnId);
+        srcSourceDto.setDatabase_type("MySQL");
+        ordersMeta.setSource(srcSourceDto);
+        ordersMeta.setQualifiedName(MetaDataBuilderUtils.generateQualifiedName("table", srcConn, "orders"));
+        ordersMeta.setFields(new ArrayList<>(Arrays.asList(
+                field("id", "int", 1, true),
+                field("del_blob", "blob", 2, false),
+                field("keep_col", "varchar(32)", 3, false)
+        )));
+
+        TableIndex ukKeep = tableIndex("uk_keep", "id");
+        ukKeep.setUnique(true);
+        ukKeep.setClustered("YES");
+        ukKeep.setIndexType("BTREE");
+        ukKeep.setIndexSourceType("MYSQL");
+        ukKeep.setDbIndexDescriptionJson("{\"desc\":\"uk_keep\"}");
+
+        TableIndex ukRefSoftDeleted = tableIndex("uk_soft_del", "id", "del_blob");
+        ukRefSoftDeleted.setUnique(true);
+        TableIndex cukRefSoftDeleted = tableIndex("cuk_soft_del", "del_blob", "keep_col");
+        cukRefSoftDeleted.setCoreUnique(true);
+
+        TableIndex idxRebuild = tableIndex("idx_rebuild", "id");
+        idxRebuild.setClustered("YES");
+        idxRebuild.setIndexType("HASH");
+        idxRebuild.setIndexSourceType("MYSQL");
+        idxRebuild.setDbIndexDescriptionJson("{\"old\":\"idx_rebuild\"}");
+
+        ordersMeta.setIndices(new ArrayList<>(Arrays.asList(ukKeep, ukRefSoftDeleted, cukRefSoftDeleted, idxRebuild)));
+
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(taskId);
+        taskDto.setName("real-dag-index-it");
+        taskDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        taskDto.setTransformTaskId(new ObjectId().toHexString());
+        taskDto.setDag(dag);
+
+        List<MigrateJsResultVo> jsOps = Arrays.asList(
+                new MigrateJsResultVo("CREATE", "js_extra", tapField("js_extra", "varchar(16)", 4, false, new TapString()), null),
+                new MigrateJsResultVo("REMOVE_INDEX", null, null, new TapIndex().name("idx_rebuild")),
+                new MigrateJsResultVo("ADD_INDEX", null, null,
+                        new TapIndex().name("idx_rebuild").indexField(new TapIndexField().name("keep_col").fieldAsc(true)))
+        );
+
+        TransformerWsMessageDto wsDto = new TransformerWsMessageDto();
+        wsDto.setTaskDto(taskDto);
+        wsDto.setMetadataInstancesDtoList(Arrays.asList(srcDbMeta, tgtDbMeta, ordersMeta));
+        wsDto.setDataSourceMap(Map.of(srcConnId, srcConn, tgtConnId, tgtConn));
+        wsDto.setDefinitionDtoMap(Map.of("MySQL", mysqlDef));
+        wsDto.setTransformerDtoMap(new HashMap<>());
+        wsDto.setUserId("it-user");
+        wsDto.setUserName("it-user");
+
+        DAGDataServiceImpl realStorage = new DAGDataServiceImpl(wsDto) {
+            @Override
+            public List<MigrateJsResultVo> getJsResult(String jsNodeId, String virtualTargetId, TaskDto taskDto) {
+                return jsOps;
+            }
+        };
+
+        DAG.Options opts = new DAG.Options();
+        opts.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+        opts.setBatchNum(100);
+        opts.setUuid("20001");
+        Map<String, ?> errors = dag.transformSchema(null, realStorage, opts);
+        assertTrue(errors.isEmpty(), "真实 DAGDataServiceImpl 推演不应报错: " + errors);
+
+        // 1. 断言 JS 节点与 Target 节点输出模型（经真实 processFieldToDB + PdkSchemaConvert.fromPdk）
+        Node<?> jsNode = dag.getNode("js");
+        Node<?> tgtNode = dag.getNode("tgt");
+        @SuppressWarnings("unchecked")
+        List<Schema> jsOutSchemas = (List<Schema>) jsNode.getOutputSchema();
+        @SuppressWarnings("unchecked")
+        List<Schema> tgtOutSchemas = (List<Schema>) tgtNode.getOutputSchema();
+        assertNotNull(jsOutSchemas);
+        assertNotNull(tgtOutSchemas);
+        assertExpectedRealIndices(jsOutSchemas.get(0).getIndices(), "js outputSchema");
+        assertExpectedRealIndices(tgtOutSchemas.get(0).getIndices(), "tgt outputSchema");
+
+        // 2. 断言待持久化 MetadataInstancesDto（batchInsertMetaDataList）完整保留已校验索引元数据
+        MetadataInstancesDto persistedTgtDto = realStorage.getBatchInsertMetaDataList().stream()
+                .filter(m -> "tgt".equals(m.getNodeId()) && "orders".equals(m.getOriginalName()))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("未找到目标节点待持久化 DTO"));
+        assertExpectedRealIndices(persistedTgtDto.getIndices(), "persisted target DTO");
+    }
+
+    private static MetadataInstancesDto buildDbMeta(DataSourceConnectionDto conn) {
+        MetadataInstancesDto db = new MetadataInstancesDto();
+        db.setId(new ObjectId());
+        db.setMetaType("database");
+        db.setName("db_" + conn.getId().toHexString());
+        db.setOriginalName("db_" + conn.getId().toHexString());
+        SourceDto source = new SourceDto();
+        source.set_id(conn.getId().toHexString());
+        source.setDatabase_type(conn.getDatabase_type());
+        db.setSource(source);
+        db.setQualifiedName(MetaDataBuilderUtils.generateQualifiedName("database", conn, null));
+        return db;
+    }
+
+    private static void assertExpectedRealIndices(List<TableIndex> indices, String label) {
+        assertNotNull(indices, label + " indices 不应为空");
+        Map<String, TableIndex> byName = indices.stream()
+                .collect(Collectors.toMap(TableIndex::getIndexName, i -> i));
+        assertEquals(Set.of("uk_keep", "idx_rebuild"), byName.keySet(),
+                label + " 应剔除引用上游软删除列的唯一/核心唯一索引并保留有效索引");
+
+        TableIndex keep = byName.get("uk_keep");
+        assertEquals("YES", keep.getClustered(), label + " clustered 不得被 fromPdk 覆写为 false");
+        assertEquals("BTREE", keep.getIndexType(), label + " indexType 不得丢失");
+        assertEquals("MYSQL", keep.getIndexSourceType(), label + " indexSourceType 不得丢失");
+        assertEquals("{\"desc\":\"uk_keep\"}", keep.getDbIndexDescriptionJson(), label + " dbIndexDescriptionJson 不得丢失");
+
+        TableIndex rebuilt = byName.get("idx_rebuild");
+        assertEquals(Collections.singletonList("keep_col"),
+                rebuilt.getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()),
+                label + " 同名重建索引列应为新定义");
+        assertNull(rebuilt.getClustered(), label + " 同名重建索引不得继承旧 clustered");
+        assertNull(rebuilt.getIndexType(), label + " 同名重建索引不得继承旧 indexType");
+        assertNull(rebuilt.getIndexSourceType(), label + " 同名重建索引不得继承旧 indexSourceType");
+        assertNull(rebuilt.getDbIndexDescriptionJson(), label + " 同名重建索引不得继承旧 dbIndexDescriptionJson");
     }
 
     private static void runDdlStep(DAG dag, DAGDataServiceImpl storage, io.tapdata.entity.event.ddl.TapDDLEvent ddl) throws Exception {

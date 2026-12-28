@@ -264,7 +264,6 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                 jsSchema.setAncestorsName(schema.getAncestorsName());
 
                 List<Field> fields = jsSchema.getFields();
-                Set<String> fieldNames = fields.stream().map(Field::getFieldName).collect(Collectors.toSet());
                 Map<String, Field> originFieldMap = schema.getFields().stream().collect(Collectors.toMap(Field::getFieldName, f -> f));
 
                 if (CollectionUtils.isNotEmpty(fields)) {
@@ -293,10 +292,17 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                         ScriptNewFieldOrderHelper.collectActiveInputFieldNames(schema),
                         getNewFieldOrder());
 
+                Set<String> activeFieldNames = CollectionUtils.isEmpty(jsSchema.getFields())
+                        ? Collections.emptySet()
+                        : jsSchema.getFields().stream()
+                        .filter(f -> f != null && !f.isDeleted() && f.getFieldName() != null)
+                        .map(Field::getFieldName)
+                        .collect(Collectors.toSet());
+
                 Map<String, TableIndex> originIndexMap = CollectionUtils.isEmpty(schema.getIndices())
                         ? Collections.emptyMap()
                         : schema.getIndices().stream()
-                        .filter(i -> i != null && i.getIndexName() != null)
+                        .filter(i -> i != null && i.getIndexName() != null && !removeIndexMap.containsKey(i.getIndexName()))
                         .collect(Collectors.toMap(TableIndex::getIndexName, Function.identity(), (e1, e2) -> e1));
 
                 List<TableIndex> indices = new ArrayList<>();
@@ -321,7 +327,7 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                         List<TableIndexColumn> newColumns = new ArrayList<>();
                         if (CollectionUtils.isNotEmpty(columns)) {
                             for (TableIndexColumn column : columns) {
-                                if (fieldNames.contains(column.getColumnName())) {
+                                if (activeFieldNames.contains(column.getColumnName())) {
                                     newColumns.add(column);
                                 }
                             }

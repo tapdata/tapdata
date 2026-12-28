@@ -573,5 +573,57 @@ class DAGDataServiceImplTest {
                         .autoFill(any(LinkedHashMap.class), any(DefaultExpressionMatchingMap.class));
             }
         }
+
+        @Test
+        void testProcessFieldToDbPreservesIndexMetadataThroughRealPdkConvert() {
+            Schema realSchema = new Schema();
+            realSchema.setName("orders");
+            realSchema.setOriginalName("orders");
+            realSchema.setAncestorsName("orders");
+            realSchema.setNodeId("js-node");
+            Field idField = new Field();
+            idField.setFieldName("id");
+            idField.setOriginalFieldName("id");
+            idField.setDataType("INT");
+            idField.setTapType("{\"type\":5}");
+            idField.setColumnPosition(1);
+            idField.setPrimaryKey(true);
+            idField.setPrimaryKeyPosition(1);
+            realSchema.setFields(new ArrayList<>(Arrays.asList(idField)));
+
+            com.tapdata.tm.commons.schema.TableIndex index = new com.tapdata.tm.commons.schema.TableIndex();
+            index.setIndexName("uk_id");
+            index.setUnique(true);
+            index.setClustered("YES");
+            index.setIndexType("BTREE");
+            index.setIndexSourceType("MYSQL");
+            index.setDbIndexDescriptionJson("{\"desc\":\"uk_id\"}");
+            com.tapdata.tm.commons.schema.TableIndexColumn col = new com.tapdata.tm.commons.schema.TableIndexColumn();
+            col.setColumnName("id");
+            col.setColumnIsAsc(true);
+            index.setColumns(new ArrayList<>(Arrays.asList(col)));
+            realSchema.setIndices(new ArrayList<>(Arrays.asList(index)));
+
+            DataSourceConnectionDto mysqlSource = new DataSourceConnectionDto();
+            mysqlSource.setDatabase_type("MySQL");
+            mysqlSource.setDb_version("8.0");
+            DataSourceDefinitionDto mysqlDef = new DataSourceDefinitionDto();
+            mysqlDef.setExpression("{\"INT\":{\"to\":\"TapNumber\"},\"VARCHAR($byte)\":{\"byte\":65535,\"to\":\"TapString\"}}");
+            when(definitionDtoMap.get("MySQL")).thenReturn(mysqlDef);
+
+            MetadataInstancesDto dto = new MetadataInstancesDto();
+            dto.setFields(new ArrayList<>(realSchema.getFields()));
+
+            MetadataInstancesDto converted = service.processFieldToDB(realSchema, dto, mysqlSource, false);
+
+            Assertions.assertNotNull(converted.getIndices());
+            Assertions.assertEquals(1, converted.getIndices().size());
+            com.tapdata.tm.commons.schema.TableIndex outIdx = converted.getIndices().get(0);
+            Assertions.assertEquals("uk_id", outIdx.getIndexName());
+            Assertions.assertEquals("YES", outIdx.getClustered());
+            Assertions.assertEquals("BTREE", outIdx.getIndexType());
+            Assertions.assertEquals("MYSQL", outIdx.getIndexSourceType());
+            Assertions.assertEquals("{\"desc\":\"uk_id\"}", outIdx.getDbIndexDescriptionJson());
+        }
     }
 }

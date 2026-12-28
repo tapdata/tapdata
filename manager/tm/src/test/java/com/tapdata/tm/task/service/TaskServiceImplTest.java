@@ -870,14 +870,14 @@ class TaskServiceImplTest {
                 return null;
             };
             if (async) {
-                doAnswer(callback).when(transformSchemaAsyncService).transformSchema(database, user, id);
+                doAnswer(callback).when(transformSchemaAsyncService).transformSchema(eq(database), eq(user), eq(id), anyString());
                 when(taskRepository.saveGetUpdateResultWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
                     stored.setDag(taskDto.getDag());
                     return UpdateResult.acknowledged(1, 1L, null);
                 });
                 taskService.updateById(taskDto, user, false);
             } else {
-                doAnswer(callback).when(transformSchemaService).transformSchema(database, user, id);
+                doAnswer(callback).when(transformSchemaService).transformSchema(eq(database), eq(user), eq(id), anyString());
                 when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
                     stored.setDag(taskDto.getDag());
                     return call.getArgument(0);
@@ -916,6 +916,62 @@ class TaskServiceImplTest {
             when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenReturn(null);
             BizException ex = assertThrows(BizException.class, () -> taskService.updateById(taskDto, user));
             assertEquals("Task.OldVersion", ex.getErrorCode());
+            verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void databaseDagSavePersistsTransformedFalseAndDispatchesOnceWithCommittedEditVersion(boolean returnUpdateResult) {
+            DAG database = sources("mysql");
+            TaskDto stored = editSources(sources("mysql"), database);
+            when(workerService.checkEngineVersion(user)).thenReturn(true);
+            AtomicReference<Boolean> savedTransformed = new AtomicReference<>();
+            AtomicReference<String> savedEditVersion = new AtomicReference<>();
+            if (returnUpdateResult) {
+                when(taskRepository.saveGetUpdateResultWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
+                    TaskEntity entity = call.getArgument(0);
+                    savedTransformed.set(entity.getTransformed());
+                    savedEditVersion.set(entity.getEditVersion());
+                    return UpdateResult.acknowledged(1, 1L, null);
+                });
+                taskService.updateById(taskDto, user, false);
+            } else {
+                when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
+                    TaskEntity entity = call.getArgument(0);
+                    savedTransformed.set(entity.getTransformed());
+                    savedEditVersion.set(entity.getEditVersion());
+                    return entity;
+                });
+                taskService.updateById(taskDto, user);
+            }
+
+            assertEquals(Boolean.FALSE, savedTransformed.get());
+            assertNotNull(savedEditVersion.get());
+            assertNotEquals("old", savedEditVersion.get());
+            verify(transformSchemaAsyncService, times(1))
+                    .transformSchema(database, user, stored.getId(), savedEditVersion.get());
+            verifyNoMoreInteractions(transformSchemaAsyncService);
+            verifyNoInteractions(transformSchemaService);
+        }
+
+        @Test
+        void migrateDagWithoutSourceNodeKeepsTransformedNullAndSkipsTransform() {
+            DAG emptyMigrateDag = mock(DAG.class);
+            when(emptyMigrateDag.getSourceNodes()).thenReturn(Collections.emptyList());
+            when(emptyMigrateDag.getSourceNode()).thenReturn(new LinkedList<>());
+            TaskDto stored = editSources(sources("mysql"), emptyMigrateDag);
+            stored.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            taskDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            AtomicReference<Boolean> savedTransformed = new AtomicReference<>(Boolean.TRUE);
+            when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
+                TaskEntity entity = call.getArgument(0);
+                savedTransformed.set(entity.getTransformed());
+                return entity;
+            });
+
+            taskService.updateById(taskDto, user);
+
+            assertNull(savedTransformed.get());
             verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
         }
 

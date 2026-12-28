@@ -746,6 +746,7 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
         ObjectId oldId = metadataInstancesDto.getOldId();
         metadataInstancesDto = PdkSchemaConvert.fromPdk(tapTable);
+        restoreIndexMetadata(schema.getIndices(), metadataInstancesDto.getIndices());
         metadataInstancesDto.setOldId(oldId);
         metadataInstancesDto.setAncestorsName(schema.getAncestorsName());
         metadataInstancesDto.setNodeId(schema.getNodeId());
@@ -798,6 +799,43 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
 
 
         return metadataInstancesDto;
+    }
+
+    private static void restoreIndexMetadata(List<TableIndex> sourceIndices, List<TableIndex> targetIndices) {
+        if (CollectionUtils.isEmpty(sourceIndices) || CollectionUtils.isEmpty(targetIndices)) {
+            return;
+        }
+        Map<String, TableIndex> sourceIndexMap = new HashMap<>();
+        for (TableIndex sourceIndex : sourceIndices) {
+            if (sourceIndex != null && sourceIndex.getIndexName() != null) {
+                sourceIndexMap.putIfAbsent(sourceIndex.getIndexName(), sourceIndex);
+            }
+        }
+        for (int i = 0; i < targetIndices.size(); i++) {
+            TableIndex targetIndex = targetIndices.get(i);
+            if (targetIndex == null) {
+                continue;
+            }
+            TableIndex sourceIndex = targetIndex.getIndexName() != null
+                    ? sourceIndexMap.get(targetIndex.getIndexName())
+                    : (i < sourceIndices.size() && sourceIndices.get(i) != null
+                            && sourceIndices.get(i).getIndexName() == null ? sourceIndices.get(i) : null);
+            if (sourceIndex == null) {
+                continue;
+            }
+            if (sourceIndex.getClustered() != null) {
+                targetIndex.setClustered(sourceIndex.getClustered());
+            }
+            if (targetIndex.getIndexType() == null) {
+                targetIndex.setIndexType(sourceIndex.getIndexType());
+            }
+            if (targetIndex.getIndexSourceType() == null) {
+                targetIndex.setIndexSourceType(sourceIndex.getIndexSourceType());
+            }
+            if (targetIndex.getDbIndexDescriptionJson() == null) {
+                targetIndex.setDbIndexDescriptionJson(sourceIndex.getDbIndexDescriptionJson());
+            }
+        }
     }
 
     private Long ensureLong(Long value) {

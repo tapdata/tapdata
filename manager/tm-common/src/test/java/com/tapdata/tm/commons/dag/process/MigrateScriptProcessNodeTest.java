@@ -566,6 +566,124 @@ public class MigrateScriptProcessNodeTest {
             assertFalse(resultIndices.containsKey("cuk_bc"));
         }
 
+        @Test
+        void recreatedSameNameIndexDoesNotInheritRemovedIndexMetadata() {
+            ObjectId taskId = new ObjectId();
+            DatabaseNode src = new DatabaseNode();
+            src.setId("src");
+            src.setName("src");
+            src.setConnectionId(new ObjectId().toHexString());
+            src.setTableNames(Collections.singletonList("orders"));
+
+            MigrateJsProcessorNode jsNode = new MigrateJsProcessorNode();
+            jsNode.setId("js");
+            jsNode.setName("js");
+            jsNode.setScript("function process(r){ return r; }");
+
+            Dag rawDag = new Dag(Collections.singletonList(new Edge("src", "js")), Arrays.asList(src, jsNode));
+            DAG dag = DAG.build(rawDag);
+            dag.setTaskId(taskId);
+            dag.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+
+            Schema sourceSchema = new Schema();
+            sourceSchema.setName("orders");
+            sourceSchema.setOriginalName("orders");
+            sourceSchema.setAncestorsName("orders");
+            sourceSchema.setFields(new ArrayList<>(Arrays.asList(
+                    schemaField("a", "INT", 1),
+                    schemaField("b", "INT", 2)
+            )));
+            TableIndex oldIndex = buildIndex("idx_rebuilt", false, false, "YES", "BTREE", "MYSQL", "{\"old\":true}", "a");
+            sourceSchema.setIndices(new ArrayList<>(Collections.singletonList(oldIndex)));
+            src.setOutputSchema(Collections.singletonList(sourceSchema));
+
+            io.tapdata.entity.schema.TapIndex removed = new io.tapdata.entity.schema.TapIndex().name("idx_rebuilt");
+            io.tapdata.entity.schema.TapIndex added = new io.tapdata.entity.schema.TapIndex().name("idx_rebuilt")
+                    .indexField(new io.tapdata.entity.schema.TapIndexField().name("b").fieldAsc(true));
+
+            DAGDataServiceImpl service = mock(DAGDataServiceImpl.class);
+            TaskDto taskDto = new TaskDto();
+            taskDto.setId(taskId);
+            taskDto.setName("t-rebuild-idx");
+            taskDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            taskDto.setTransformTaskId(new ObjectId().toHexString());
+            when(service.getTaskById(taskId.toHexString())).thenReturn(taskDto);
+            when(service.getJsResult(eq("js"), anyString(), org.mockito.ArgumentMatchers.any(TaskDto.class)))
+                    .thenReturn(Arrays.asList(
+                            new MigrateJsResultVo("REMOVE_INDEX", null, null, removed),
+                            new MigrateJsResultVo("ADD_INDEX", null, null, added)
+                    ));
+            jsNode.setService(service);
+
+            List<Schema> loaded = ReflectionTestUtils.invokeMethod(jsNode, "loadSchema", Collections.emptyList());
+            assertNotNull(loaded);
+            assertEquals(1, loaded.get(0).getIndices().size());
+            TableIndex rebuilt = loaded.get(0).getIndices().get(0);
+            assertEquals("idx_rebuilt", rebuilt.getIndexName());
+            assertEquals(Collections.singletonList("b"),
+                    rebuilt.getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()));
+            assertNull(rebuilt.getClustered());
+            assertNull(rebuilt.getIndexType());
+            assertNull(rebuilt.getIndexSourceType());
+            assertNull(rebuilt.getDbIndexDescriptionJson());
+        }
+
+        @Test
+        void dropsUniqueAndCoreUniqueIndexReferencingUpstreamSoftDeletedField() {
+            ObjectId taskId = new ObjectId();
+            DatabaseNode src = new DatabaseNode();
+            src.setId("src");
+            src.setName("src");
+            src.setConnectionId(new ObjectId().toHexString());
+            src.setTableNames(Collections.singletonList("orders"));
+
+            MigrateJsProcessorNode jsNode = new MigrateJsProcessorNode();
+            jsNode.setId("js");
+            jsNode.setName("js");
+            jsNode.setScript("function process(r){ return r; }");
+
+            Dag rawDag = new Dag(Collections.singletonList(new Edge("src", "js")), Arrays.asList(src, jsNode));
+            DAG dag = DAG.build(rawDag);
+            dag.setTaskId(taskId);
+            dag.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+
+            Field activeA = schemaField("a", "INT", 1);
+            Field softDeletedB = schemaField("b", "INT", 2);
+            softDeletedB.setDeleted(true);
+            Field activeC = schemaField("c", "VARCHAR(32)", 3);
+
+            Schema sourceSchema = new Schema();
+            sourceSchema.setName("orders");
+            sourceSchema.setOriginalName("orders");
+            sourceSchema.setAncestorsName("orders");
+            sourceSchema.setFields(new ArrayList<>(Arrays.asList(activeA, softDeletedB, activeC)));
+
+            TableIndex ukRefDeleted = buildIndex("uk_ab", true, false, "NO", "BTREE", "MYSQL", "{\"desc\":\"uk_ab\"}", "a", "b");
+            TableIndex cukRefDeleted = buildIndex("cuk_bc", false, true, "NO", "BTREE", "MYSQL", "{\"desc\":\"cuk_bc\"}", "b", "c");
+            TableIndex ukActiveOnly = buildIndex("uk_a", true, false, "YES", "BTREE", "MYSQL", "{\"desc\":\"uk_a\"}", "a");
+            sourceSchema.setIndices(new ArrayList<>(Arrays.asList(ukRefDeleted, cukRefDeleted, ukActiveOnly)));
+            src.setOutputSchema(Collections.singletonList(sourceSchema));
+
+            DAGDataServiceImpl service = mock(DAGDataServiceImpl.class);
+            TaskDto taskDto = new TaskDto();
+            taskDto.setId(taskId);
+            taskDto.setName("t-soft-del");
+            taskDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            taskDto.setTransformTaskId(new ObjectId().toHexString());
+            when(service.getTaskById(taskId.toHexString())).thenReturn(taskDto);
+            when(service.getJsResult(eq("js"), anyString(), org.mockito.ArgumentMatchers.any(TaskDto.class)))
+                    .thenReturn(Collections.singletonList(
+                            new MigrateJsResultVo("CREATE", "extra_col", new TapField("extra_col", "VARCHAR(16)").pos(4), null)));
+            jsNode.setService(service);
+
+            List<Schema> loaded = ReflectionTestUtils.invokeMethod(jsNode, "loadSchema", Collections.emptyList());
+            assertNotNull(loaded);
+            Map<String, TableIndex> resultIndices = loaded.get(0).getIndices().stream()
+                    .collect(Collectors.toMap(TableIndex::getIndexName, i -> i));
+            assertEquals(Collections.singleton("uk_a"), resultIndices.keySet());
+            assertEquals("YES", resultIndices.get("uk_a").getClustered());
+        }
+
         private Field schemaField(String name, String dataType, int pos) {
             Field f = new Field();
             f.setFieldName(name);

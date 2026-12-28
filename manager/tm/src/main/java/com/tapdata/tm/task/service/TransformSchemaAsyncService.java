@@ -46,6 +46,12 @@ public class TransformSchemaAsyncService {
 
     @Async
     @Lock(value = "taskId", type = LockType.TRANSFORM_SCHEMA)
+    public void transformSchema(DAG dag, UserDetail user, ObjectId taskId, String expectedEditVersion) {
+        transformSchemaService.transformSchema(dag, user, taskId, expectedEditVersion);
+    }
+
+    @Async
+    @Lock(value = "taskId", type = LockType.TRANSFORM_SCHEMA)
     public void transformSchema(TaskDto taskDto, UserDetail user, ObjectId taskId) {
         transformSchemaService.transformSchema(taskDto, user);
         //taskUpdateDagService.updateDag(taskId, taskDto.getDag());

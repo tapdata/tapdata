@@ -688,12 +688,13 @@ public class TaskServiceImpl extends TaskService{
             return null;
         }
         OptimisticLockGuard lockGuard = lockGuardRef.get();
+        String committedEditVersion = taskDto.getEditVersion();
         String pendingEdit = pendingTransformEdit(taskDto);
         UpdateResult updateResult = lockGuard != null
                 ? saveGetUpdateResultWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : saveGetUpdateResult(taskDto, user);
         if (updateResult != null && updateResult.getMatchedCount() == 1) {
-            transformAfterSave(taskDto, pendingEdit, pendingDbTransform.get(), user);
+            transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransform.get(), user);
         }
         return updateResult;
     }
@@ -703,30 +704,54 @@ public class TaskServiceImpl extends TaskService{
         return Boolean.FALSE.equals(task.getTransformed()) ? task.getEditVersion() : null;
     }
 
-    private void transformAfterSave(TaskDto task, String pendingEdit, boolean pendingDbTransform, UserDetail user) {
-        if (pendingEdit != null && pendingEdit.equals(task.getEditVersion())) {
-            if (TransformSchemaService.hasFileSource(task.getDag())) {
-                transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
-            } else {
-                transformDatabaseTask(task, user);
+    private static boolean willRunDatabaseTransform(TaskDto task) {
+        DAG dag = task == null ? null : task.getDag();
+        if (dag == null) {
+            return false;
+        }
+        return !TaskDto.SYNC_TYPE_MIGRATE.equals(task.getSyncType())
+                || CollectionUtils.isNotEmpty(dag.getSourceNode());
+    }
+
+    private void transformAfterSave(TaskDto task, String committedEditVersion, String pendingEdit,
+                                    boolean pendingDbTransform, UserDetail user) {
+        if (pendingEdit != null) {
+            if (pendingEdit.equals(task.getEditVersion())) {
+                if (TransformSchemaService.hasFileSource(task.getDag())) {
+                    transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
+                } else {
+                    transformDatabaseTask(task, committedEditVersion, user);
+                }
             }
             return;
         }
         if (pendingDbTransform) {
-            transformDatabaseTask(task, user);
+            transformDatabaseTask(task, committedEditVersion, user);
         }
     }
 
-    private void transformDatabaseTask(TaskDto task, UserDetail user) {
+    private void transformDatabaseTask(TaskDto task, String expectedEditVersion, UserDetail user) {
         DAG dag = task.getDag();
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(task.getSyncType())) {
             if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
-                transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+                if (expectedEditVersion != null) {
+                    transformSchemaAsyncService.transformSchema(dag, user, task.getId(), expectedEditVersion);
+                } else {
+                    transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+                }
             }
         } else if (workerService.checkEngineVersion(user)) {
-            transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+            if (expectedEditVersion != null) {
+                transformSchemaAsyncService.transformSchema(dag, user, task.getId(), expectedEditVersion);
+            } else {
+                transformSchemaAsyncService.transformSchema(dag, user, task.getId());
+            }
         } else {
-            transformSchemaService.transformSchema(dag, user, task.getId());
+            if (expectedEditVersion != null) {
+                transformSchemaService.transformSchema(dag, user, task.getId(), expectedEditVersion);
+            } else {
+                transformSchemaService.transformSchema(dag, user, task.getId());
+            }
         }
     }
 
@@ -807,9 +832,11 @@ public class TaskServiceImpl extends TaskService{
         boolean transformAfterSave = dag != null && (hasFileSource || TransformSchemaService.hasFileSource(oldTaskDto.getDag()));
         if (dag != null && !transformAfterSave) {
             if (pendingDbTransform != null) {
-                pendingDbTransform.set(true);
+                if (willRunDatabaseTransform(taskDto)) {
+                    pendingDbTransform.set(true);
+                }
             } else {
-                transformDatabaseTask(taskDto, user);
+                transformDatabaseTask(taskDto, null, user);
             }
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
@@ -823,7 +850,7 @@ public class TaskServiceImpl extends TaskService{
         //更新任务
         log.debug("update task, task dto = {}", taskDto);
         // Persist readiness with the new edit. Pre-save transforms own their readiness independently.
-        taskDto.setTransformed(transformAfterSave ? Boolean.FALSE : null);
+        taskDto.setTransformed((transformAfterSave || (pendingDbTransform != null && pendingDbTransform.get())) ? Boolean.FALSE : null);
         taskDto.setTransformUuid(null);
         taskDto.setTransformDagHash(0);
 
@@ -1012,11 +1039,12 @@ public class TaskServiceImpl extends TaskService{
             return result;
         }
         OptimisticLockGuard lockGuard = lockGuardRef.get();
+        String committedEditVersion = taskDto.getEditVersion();
         String pendingEdit = pendingTransformEdit(taskDto);
         TaskDto saved = lockGuard != null
                 ? saveWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : save(taskDto, user);
-        transformAfterSave(taskDto, pendingEdit, pendingDbTransform.get(), user);
+        transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransform.get(), user);
         return saved;
     }
 

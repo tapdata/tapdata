@@ -1266,6 +1266,67 @@ class TransformSchemaServiceTest {
             transformSchemaService.transformerResult(user, result, saveHistory);
             verify(ldpService, new Times(1)).afterLdpTask(anyString(), any(UserDetail.class));
         }
+
+        @Test
+        void staleDatabaseEditVersionIsBlockedAtEntryClaimAndResultPersistence() {
+            ObjectId taskId = new ObjectId();
+            DAG dagV2 = mock(DAG.class);
+            when(dagV2.getSourceNodes()).thenReturn(List.of());
+            TaskDto currentV3 = new TaskDto();
+            currentV3.setId(taskId);
+            currentV3.setEditVersion("v3");
+            currentV3.setTransformUuid("2000");
+
+            // 1. Entry guard skips stale editVersion before touching DB or transforming
+            when(taskService.checkExistById(taskId)).thenReturn(currentV3);
+            doCallRealMethod().when(transformSchemaService).transformSchema(dagV2, user, taskId, "v2");
+            transformSchemaService.transformSchema(dagV2, user, taskId, "v2");
+            verify(taskService, never()).update(any(Query.class), any(Update.class));
+            verify(dagV2, never()).transformSchema(any(), any(), any());
+
+            // 2. Claim guard skips when conditional update matches 0 docs
+            TaskDto taskAtV2 = new TaskDto();
+            taskAtV2.setId(taskId);
+            taskAtV2.setEditVersion("v2");
+            taskAtV2.setDag(dagV2);
+            TransformerWsMessageDto param = new TransformerWsMessageDto();
+            DAG.Options options = new DAG.Options();
+            options.setUuid("3000");
+            param.setOptions(options);
+            when(taskService.checkExistById(taskId)).thenReturn(taskAtV2);
+            when(transformSchemaService.getTransformParam(taskAtV2, user)).thenReturn(param);
+            when(taskService.update(any(Query.class), any(Update.class))).thenReturn(UpdateResult.acknowledged(0, 0L, null));
+            transformSchemaService.transformSchema(dagV2, user, taskId, "v2");
+            var claimQueryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+            verify(taskService).update(claimQueryCaptor.capture(), any(Update.class));
+            Assertions.assertEquals("v2", claimQueryCaptor.getValue().getQueryObject().get("editVersion"));
+            verify(dagV2, never()).transformSchema(any(), any(), any());
+
+            // 3. Result guard rejects stale editVersion even with higher transformUuid
+            TransformerWsMessageResult staleResult = new TransformerWsMessageResult();
+            staleResult.setTaskId(taskId.toHexString());
+            staleResult.setTransformUuid("9999");
+            staleResult.setEditVersion("v2");
+            staleResult.setDag(dagV2);
+            when(taskService.checkExistById(taskId, "transformUuid", "dag", "editVersion")).thenReturn(currentV3);
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, staleResult, false);
+            transformSchemaService.transformerResult(user, staleResult, false);
+            verifyNoInteractions(metadataInstancesService, ldpService);
+
+            // 4. Matching editVersion includes editVersion condition on final task update
+            TransformerWsMessageResult freshResult = new TransformerWsMessageResult();
+            freshResult.setTaskId(taskId.toHexString());
+            freshResult.setTransformUuid("9999");
+            freshResult.setEditVersion("v3");
+            freshResult.setDag(dagV2);
+            doCallRealMethod().when(transformSchemaService).transformerResult(user, freshResult, false);
+            transformSchemaService.transformerResult(user, freshResult, false);
+            var persistQueryCaptor = org.mockito.ArgumentCaptor.forClass(Query.class);
+            verify(taskService, times(2)).update(persistQueryCaptor.capture(), any(Update.class));
+            List<?> andClauses = persistQueryCaptor.getAllValues().get(1).getQueryObject().getList("$and", Object.class);
+            Assertions.assertNotNull(andClauses);
+            Assertions.assertEquals("v3", ((org.bson.Document) andClauses.get(0)).getString("editVersion"));
+        }
     }
 
 }
