@@ -14,6 +14,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.BasicQuery;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -22,6 +23,7 @@ import org.springframework.util.Assert;
 
 import java.lang.reflect.Field;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -161,8 +163,8 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         return mongoOperations.updateFirst(casQuery, update, entityInformation.getJavaType());
     }
 
-    private Query buildOptimisticLockQuery(ObjectId id, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
-        Query query = getIdQuery(id);
+    Query buildOptimisticLockQuery(ObjectId id, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Query query = new Query(Criteria.where("_id").is(id));
         applyUserDetail(query, userDetail);
         Criteria casCriteria = new Criteria().orOperator(
                 Criteria.where("editVersion").is(expectedEditVersion),
@@ -170,11 +172,11 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
                 Criteria.where("pageVersion").is(null),
                 Criteria.where("pageVersion").exists(false)
         );
-        if (query.getQueryObject().containsKey("$or")) {
-            query.addCriteria(new Criteria().andOperator(casCriteria));
-        } else {
-            query.addCriteria(casCriteria);
+        Document baseDoc = query.getQueryObject();
+        if (baseDoc.containsKey("$or") || baseDoc.containsKey("$and")) {
+            return new BasicQuery(new Document("$and", List.of(baseDoc, casCriteria.getCriteriaObject())));
         }
+        query.addCriteria(casCriteria);
         return query;
     }
 
