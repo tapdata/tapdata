@@ -4275,7 +4275,7 @@ class TaskServiceImplTest {
             id = mock(ObjectId.class);
             user = mock(UserDetail.class);
             dto = mock(TaskDto.class);
-            when(taskService.checkExistById(id,user, "dag", "name", "status", "_id", "taskRecordId", "agentId", "stopedDate", "restartFlag")).thenReturn(dto);
+            when(taskService.checkExistById(id,user, "dag", "name", "status", "_id", "taskRecordId", "agentId", "stopedDate", "restartFlag", "type", "syncType")).thenReturn(dto);
             stateMachineService = mock(StateMachineService.class);
             monitoringLogsService = mock(MonitoringLogsService.class);
             logCollectorService = mock(LogCollectorService.class);
@@ -4296,7 +4296,7 @@ class TaskServiceImplTest {
         @Test
         @DisplayName("test stopped method normal")
         void test2(){
-            when(dto.getResetFlag()).thenReturn(true);
+            when(dto.getRestartFlag()).thenReturn(true);
             StateMachineResult stateMachineResult = mock(StateMachineResult.class);
             when(stateMachineResult.isFail()).thenReturn(false);
             when(stateMachineService.executeAboutTask(dto, DataFlowEvent.STOPPED, user)).thenReturn(stateMachineResult);
@@ -4359,7 +4359,7 @@ class TaskServiceImplTest {
         @Test
         @DisplayName("ignore stopped report from stale task record")
         void ignoreStoppedReportFromStaleTaskRecord() {
-            when(taskService.checkExistById(id, user, "dag", "name", "status", "_id", "taskRecordId", "agentId", "stopedDate", "restartFlag")).thenReturn(dto);
+            when(taskService.checkExistById(id, user, "dag", "name", "status", "_id", "taskRecordId", "agentId", "stopedDate", "restartFlag", "type", "syncType")).thenReturn(dto);
             when(dto.getAgentId()).thenReturn("fe2");
             when(dto.getTaskRecordId()).thenReturn("record-2");
             doCallRealMethod().when(taskService).stopped(id, user, "fe2", "record-1");

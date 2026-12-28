@@ -138,6 +138,46 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
         return update;
     }
 
+    public TaskEntity saveWithOptimisticLock(TaskEntity entity, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(entity, "Entity must not be null!");
+        beforeUpdateEntity(entity, userDetail);
+
+        Query casQuery = buildOptimisticLockQuery(entity.getId(), userDetail, expectedEditVersion, reqPageVersion);
+        Update update = buildUpdateSet(entity, userDetail);
+        UpdateResult result = mongoOperations.updateFirst(casQuery, update, entityInformation.getJavaType());
+        if (result == null || result.getMatchedCount() == 0) {
+            return null;
+        }
+        return findOne(getIdQuery(entity.getId()), userDetail).orElse(entity);
+    }
+
+    public UpdateResult saveGetUpdateResultWithOptimisticLock(TaskEntity entity, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(entity, "Entity must not be null!");
+        beforeUpdateEntity(entity, userDetail);
+        entity.setLastUpdAt(null);
+
+        Query casQuery = buildOptimisticLockQuery(entity.getId(), userDetail, expectedEditVersion, reqPageVersion);
+        Update update = buildUpdateSet(entity, userDetail);
+        return mongoOperations.updateFirst(casQuery, update, entityInformation.getJavaType());
+    }
+
+    private Query buildOptimisticLockQuery(ObjectId id, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Query query = getIdQuery(id);
+        applyUserDetail(query, userDetail);
+        Criteria casCriteria = new Criteria().orOperator(
+                Criteria.where("editVersion").is(expectedEditVersion),
+                Criteria.where("pageVersion").is(reqPageVersion),
+                Criteria.where("pageVersion").is(null),
+                Criteria.where("pageVersion").exists(false)
+        );
+        if (query.getQueryObject().containsKey("$or")) {
+            query.addCriteria(new Criteria().andOperator(casCriteria));
+        } else {
+            query.addCriteria(casCriteria);
+        }
+        return query;
+    }
+
     public UpdateResult updateFirst(Query query, Update update, UserDetail userDetail) {
         Assert.notNull(query, "Query must not be null!");
 

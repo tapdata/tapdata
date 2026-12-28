@@ -400,33 +400,26 @@ class TaskConnHeartbeatLifecycleMongoIT extends AbstractTmIntegrationTest {
         assertNotNull(capturedT1.getDag(), "前置哨兵：stopped(task1) 传入的 TaskDto 必须已投影 dag");
         assertNotNull(capturedT2, "前置哨兵：stopped(task2) 必须调用 endConnHeartbeat 并传入非空 TaskDto");
 
-        // 2. Strict XFAIL 锁开源生产缺陷 TM-DEF-46：
-        // TaskServiceImpl#stoppedInternal:L5916 投影漏 "type" 与 "syncType"，致 L5946 传入 endConnHeartbeat 的 TaskDto
-        // syncType/type 恒为 null，ConnHeartbeatUtils.checkTask 恒返 false，任务停止永远无法退订心跳引用和归零暂停心跳！
+        // 2. 校验 stoppedInternal 传入 endConnHeartbeat 的 TaskDto 正确投影 type/syncType 并通过 checkTask，
+        //    企业版运行时须完成引用退订与末任务归零暂停心跳
         Document hbFinal = seed.findTaskDoc(hbId);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#6/TM-DEF-46",
-                "TaskServiceImpl#stoppedInternal:L5916 checkExistById 投影漏 \"type\" 与 \"syncType\"，致 L5946 endConnHeartbeat 的 ConnHeartbeatUtils.checkTask 恒返 false，业务任务停止永不退订或暂停心跳",
-                "stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
-                () -> {
-                    if (isEnterpriseRuntime()) {
-                        assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
-                                () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
-                                () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
-                                () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
-                                        "ConnHeartbeatUtils.checkTask 必须返回 true"),
-                                () -> assertTrue(hbFinal.getList("heartbeatTasks", String.class).isEmpty(),
-                                        "末任务停止后 heartbeatTasks 必须归空: " + hbFinal.getList("heartbeatTasks", String.class)),
-                                () -> assertTrue(List.of(TaskDto.STATUS_STOPPING, TaskDto.STATUS_STOP).contains(hbFinal.getString("status")),
-                                        "归零后心跳任务必须被 pause 停止，实际=" + hbFinal.getString("status")));
-                    } else {
-                        assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
-                                () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
-                                () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
-                                () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
-                                        "ConnHeartbeatUtils.checkTask 必须返回 true"));
-                    }
-                });
+        if (isEnterpriseRuntime()) {
+            assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
+                    () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
+                    () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
+                    () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
+                            "ConnHeartbeatUtils.checkTask 必须返回 true"),
+                    () -> assertTrue(hbFinal.getList("heartbeatTasks", String.class).isEmpty(),
+                            "末任务停止后 heartbeatTasks 必须归空: " + hbFinal.getList("heartbeatTasks", String.class)),
+                    () -> assertTrue(List.of(TaskDto.STATUS_STOPPING, TaskDto.STATUS_STOP).contains(hbFinal.getString("status")),
+                            "归零后心跳任务必须被 pause 停止，实际=" + hbFinal.getString("status")));
+        } else {
+            assertAll("stopped 传入 endConnHeartbeat 的 TaskDto 必须投影 type/syncType 并通过 checkTask",
+                    () -> assertNotNull(capturedT1.getType(), "TaskDto.type 不得为 null"),
+                    () -> assertNotNull(capturedT1.getSyncType(), "TaskDto.syncType 不得为 null"),
+                    () -> assertTrue(ConnHeartbeatUtils.checkTask(capturedT1.getType(), capturedT1.getSyncType()),
+                            "ConnHeartbeatUtils.checkTask 必须返回 true"));
+        }
     }
 
     // ==================== TM-01.6-06 ====================
