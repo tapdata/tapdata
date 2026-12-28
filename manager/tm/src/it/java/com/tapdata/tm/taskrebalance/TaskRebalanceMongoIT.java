@@ -804,6 +804,50 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
         assertThat(badRebDoc).isNotNull();
         assertThat(badRebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.FAILED);
         assertThat(badRebDoc.containsKey("isActived")).isFalse();
+
+        // 已取消或已易主的 rebalance 不会被旧线程 failScheduledRebalance 覆盖
+        cleanTrackedRebalanceDocs();
+        ObjectId cancelledRebId = new ObjectId();
+        trackRebalanceId(cancelledRebId);
+        mongoTemplate.getCollection(COLL_REBALANCE).insertOne(new Document("_id", cancelledRebId)
+                .append("name", "already-cancelled")
+                .append("status", TaskRebalanceStatus.CANCELLED)
+                .append("executeOwner", "stale-owner")
+                .append("createTime", new Date())
+                .append("user_id", "bad-user")
+                .append("customId", admin.getCustomerId()));
+
+        ObjectId takenOverRebId = new ObjectId();
+        trackRebalanceId(takenOverRebId);
+        mongoTemplate.getCollection(COLL_REBALANCE).insertOne(new Document("_id", takenOverRebId)
+                .append("name", "taken-over-running")
+                .append("status", TaskRebalanceStatus.RUNNING)
+                .append("isActived", true)
+                .append("executeOwner", "new-owner")
+                .append("createTime", new Date())
+                .append("user_id", "bad-user")
+                .append("customId", admin.getCustomerId()));
+
+        Object targetRebalanceService = AopTestUtils.getUltimateTargetObject(rebalanceService);
+        TaskRebalanceDto staleCancelledDto = new TaskRebalanceDto();
+        staleCancelledDto.setId(cancelledRebId);
+        staleCancelledDto.setExecuteOwner("stale-owner");
+        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleCancelledDto, "stale-thread");
+
+        TaskRebalanceDto staleOwnerDto = new TaskRebalanceDto();
+        staleOwnerDto.setId(takenOverRebId);
+        staleOwnerDto.setExecuteOwner("stale-owner");
+        ReflectionTestUtils.invokeMethod(targetRebalanceService, "failScheduledRebalance", staleOwnerDto, "stale-thread");
+
+        Document cancelledAfter = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", cancelledRebId)).first();
+        assertThat(cancelledAfter.getString(TaskRebalanceDto.FIELD_STATUS)).isEqualTo(TaskRebalanceStatus.CANCELLED);
+        assertThat(cancelledAfter.getString(TaskRebalanceDto.FIELD_ERROR_MESG)).isNull();
+
+        Document takenOverAfter = mongoTemplate.getCollection(COLL_REBALANCE).find(new Document("_id", takenOverRebId)).first();
+        assertThat(takenOverAfter.getString(TaskRebalanceDto.FIELD_STATUS)).isEqualTo(TaskRebalanceStatus.RUNNING);
+        assertThat(takenOverAfter.getBoolean(TaskRebalanceDto.FIELD_IS_ACTIVED)).isTrue();
+        assertThat(takenOverAfter.getString(TaskRebalanceDto.FIELD_EXECUTE_OWNER)).isEqualTo("new-owner");
+        assertThat(takenOverAfter.getString(TaskRebalanceDto.FIELD_ERROR_MESG)).isNull();
     }
 
     @Test

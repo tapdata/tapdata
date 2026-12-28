@@ -1358,6 +1358,20 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 () -> assertEquals(3L, divZeroJson.path("data").path("total").asLong(), "limit=0 total 必须保持为 3: " + divZeroResp.body()),
                 () -> assertEquals(0, divZeroJson.path("data").path("items").size(), "limit=0 必须返回空列表防止 Mongo 全表扫描: " + divZeroResp.body()),
                 () -> assertFalse(divZeroResp.body().contains("/ by zero"), "响应不应暴露除零异常: " + divZeroResp.body()));
+
+        // skip 超过 Integer.MAX_VALUE（含 2^32 回绕值 4294967296L）必须短路返回空列表，不得因 l2i 截断回绕首页
+        for (long overflowSkip : new long[]{(long) Integer.MAX_VALUE + 1L, 4294967296L}) {
+            HttpResponse<String> overflowResp = httpPostJson("/api/previewData",
+                    MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", overflowSkip, "limit", 2)),
+                    adminId.bearerHeaders());
+            JsonNode overflowJson = MAPPER.readTree(overflowResp.body());
+            assertAll("skip=" + overflowSkip + " 不得回绕首页",
+                    () -> assertEquals(200, overflowResp.statusCode(), overflowResp.body()),
+                    () -> assertEquals("ok", overflowJson.path("code").asText(), overflowResp.body()),
+                    () -> assertEquals(3L, overflowJson.path("data").path("total").asLong(), overflowResp.body()),
+                    () -> assertEquals(0, overflowJson.path("data").path("items").size(),
+                            "skip=" + overflowSkip + " 必须返回空列表而非回绕首页: " + overflowResp.body()));
+        }
     }
 
     // ==================== TM-01.5-13 ====================

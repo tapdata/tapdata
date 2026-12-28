@@ -214,6 +214,23 @@ class DagStaticValidationIT {
         );
     }
 
+    @Test
+    @DisplayName("TM-02.2-05 A -> B <-> C 环图构造不触发 parseLinkedNode 死循环 OOM 并返回 DAG.IsCyclic")
+    void tm02_2_05_shouldNotOomOnCyclicDagAndReportIsCyclic() {
+        TableNode nodeA = tableNode("node-a", "orders");
+        FieldRenameProcessorNode nodeB = new FieldRenameProcessorNode();
+        nodeB.setId("node-b");
+        nodeB.setName("proc-b");
+        TableNode nodeC = tableNode("node-c", "orders_out");
+
+        DAG cyclicDag = buildDag(
+                List.of(nodeA, nodeB, nodeC),
+                List.of(new Edge("node-a", "node-b"), new Edge("node-b", "node-c"), new Edge("node-c", "node-b")));
+
+        Set<String> codes = collectErrorCodes(cyclicDag.validate());
+        assertTrue(codes.contains("DAG.IsCyclic"), "环图必须产出 DAG.IsCyclic，实际=" + codes);
+    }
+
     private static TableNode tableNode(String id, String tableName) {
         TableNode node = new TableNode();
         node.setId(id);

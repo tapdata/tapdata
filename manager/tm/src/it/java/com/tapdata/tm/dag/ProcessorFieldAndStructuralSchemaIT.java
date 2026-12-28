@@ -691,6 +691,14 @@ class ProcessorFieldAndStructuralSchemaIT {
         assertAll("3 参 mergeSchema 必须执行 Union 异构宽化并剔除唯一索引",
                 () -> assertInstanceOf(TapString.class, parseTapType(threeArgMap.get("mixed_col"))),
                 () -> assertTrue(threeArgMerged.getIndices().stream().noneMatch(TableIndex::isUnique)));
+
+        // 3. 一侧缺 tapType 时安全降级不抛 NPE 并保留有效类型与合并可空性/主键
+        Schema missingLeft = buildUnionSchema1();
+        missingLeft.getFields().stream().filter(f -> "note".equals(f.getFieldName())).findFirst().orElseThrow().setTapType(null);
+        Schema mergedWithMissingTapType = unionNode.mergeSchema(List.of(missingLeft, buildUnionSchema2()), null, new DAG.Options());
+        Map<String, Field> missingMap = fieldMap(mergedWithMissingTapType);
+        TapString preserved = assertInstanceOf(TapString.class, parseTapType(missingMap.get("note")));
+        assertEquals(200L, preserved.getBytes());
     }
 
     // ==================== TM-02.3-12 ====================

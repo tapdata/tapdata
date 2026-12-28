@@ -795,6 +795,7 @@ class TaskServiceImplTest {
         private TransformSchemaAsyncService transformSchemaAsyncService;
         private TransformSchemaService transformSchemaService;
         private WorkerService workerService;
+        private TaskRepository taskRepository;
         @BeforeEach
         void setUp() {
             taskDto = mock(TaskDto.class);
@@ -805,12 +806,14 @@ class TaskServiceImplTest {
             transformSchemaAsyncService = mock(TransformSchemaAsyncService.class);
             transformSchemaService = mock(TransformSchemaService.class);
             workerService = mock(WorkerService.class);
+            taskRepository = mock(TaskRepository.class);
             ReflectionTestUtils.setField(taskService, "dateNodeService",dateNodeService);
             ReflectionTestUtils.setField(taskService, "measurementServiceV2", measurementServiceV2);
             ReflectionTestUtils.setField(taskService, "taskSaveService", taskSaveService);
             ReflectionTestUtils.setField(taskService, "transformSchemaService", transformSchemaService);
             ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", transformSchemaAsyncService);
             ReflectionTestUtils.setField(taskService, "workerService", workerService);
+            ReflectionTestUtils.setField(taskService, "repository", taskRepository);
         }
         private DAG sources(String... types) {
             DAG dag = mock(DAG.class);
@@ -837,6 +840,7 @@ class TaskServiceImplTest {
             taskDto.setEditVersion("old");
             taskDto.setTransformed(true);
             when(taskService.findById(stored.getId())).thenReturn(stored);
+            doCallRealMethod().when(taskService).convertToEntity(eq(TaskEntity.class), any(TaskDto.class));
             doCallRealMethod().when(taskService).checkTask(taskDto, user, false);
             doCallRealMethod().when(taskService).updateById(taskDto, user);
             doCallRealMethod().when(taskService).updateById(taskDto, user, false);
@@ -867,16 +871,16 @@ class TaskServiceImplTest {
             };
             if (async) {
                 doAnswer(callback).when(transformSchemaAsyncService).transformSchema(database, user, id);
-                when(taskService.saveGetUpdateResult(taskDto, user)).thenAnswer(call -> {
+                when(taskRepository.saveGetUpdateResultWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
                     stored.setDag(taskDto.getDag());
                     return UpdateResult.acknowledged(1, 1L, null);
                 });
                 taskService.updateById(taskDto, user, false);
             } else {
                 doAnswer(callback).when(transformSchemaService).transformSchema(database, user, id);
-                when(taskService.save(taskDto, user)).thenAnswer(call -> {
+                when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
                     stored.setDag(taskDto.getDag());
-                    return taskDto;
+                    return call.getArgument(0);
                 });
                 taskService.updateById(taskDto, user);
             }
@@ -887,7 +891,8 @@ class TaskServiceImplTest {
         @Test
         void remainingFileSourceQueuesOnlyTheNewPendingEdit() {
             editSources(sources("csv", "excel"), sources("excel"));
-            when(taskService.save(taskDto, user)).thenReturn(taskDto);
+            when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old")))
+                    .thenAnswer(call -> call.getArgument(0));
             taskService.updateById(taskDto, user);
             assertNotEquals("old", taskDto.getEditVersion());
             assertEquals(Boolean.FALSE, taskDto.getTransformed());
@@ -898,8 +903,19 @@ class TaskServiceImplTest {
         @Test
         void unmatchedSaveDoesNotDispatchAfterLastFileSourceRemoval() {
             editSources(sources("csv"), sources("mysql"));
-            when(taskService.saveGetUpdateResult(taskDto, user)).thenReturn(UpdateResult.acknowledged(0, 0L, null));
-            taskService.updateById(taskDto, user, false);
+            when(taskRepository.saveGetUpdateResultWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old")))
+                    .thenReturn(UpdateResult.acknowledged(0, 0L, null));
+            BizException ex = assertThrows(BizException.class, () -> taskService.updateById(taskDto, user, false));
+            assertEquals("Task.OldVersion", ex.getErrorCode());
+            verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
+        }
+
+        @Test
+        void rejectedDatabaseSaveDoesNotTriggerDatabaseTransform() {
+            editSources(sources("mysql"), sources("mysql"));
+            when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenReturn(null);
+            BizException ex = assertThrows(BizException.class, () -> taskService.updateById(taskDto, user));
+            assertEquals("Task.OldVersion", ex.getErrorCode());
             verifyNoInteractions(transformSchemaService, transformSchemaAsyncService);
         }
 

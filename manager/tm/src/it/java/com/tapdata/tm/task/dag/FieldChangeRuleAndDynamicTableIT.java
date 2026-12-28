@@ -200,6 +200,29 @@ class FieldChangeRuleAndDynamicTableIT {
 
         assertEquals("int", untouched.getDataType());
         assertNull(untouched.getChangeRuleId());
+
+        // Field 级与 Node 级存在 type == null 损坏规则时通过 process() 跳过并命中后续有效规则
+        FieldChangeRuleGroup groupWithNullType = new FieldChangeRuleGroup();
+        groupWithNullType.add("target-node", fieldDataTypeRule("valid-field", "target-node", "orders", "title", "varchar(32)", "varchar(128)"));
+        FieldChangeRule brokenField = fieldDataTypeRule("broken-field", "target-node", "orders", "title", "varchar(32)", "varchar(999)");
+        brokenField.setType(null);
+        groupWithNullType.add("target-node", brokenField);
+
+        groupWithNullType.add("target-node", nodeDataTypeRule("valid-node", "target-node", "varchar(32)", "varchar(64)"));
+        FieldChangeRule brokenNode = nodeDataTypeRule("broken-node", "target-node", "varchar(32)", "varchar(888)");
+        brokenNode.setType(null);
+        groupWithNullType.add("target-node", brokenNode);
+
+        DefaultExpressionMatchingMap exprMap = DefaultExpressionMatchingMap.map(VARCHAR_EXPR);
+        Field f1 = field("title", "varchar(32)", Field.SOURCE_AUTO);
+        assertDoesNotThrow(() -> groupWithNullType.process("target-node", "orders", f1, exprMap));
+        assertEquals("varchar(128)", f1.getDataType());
+        assertEquals("valid-field", f1.getChangeRuleId());
+
+        Field f2 = field("subtitle", "varchar(32)", Field.SOURCE_AUTO);
+        assertDoesNotThrow(() -> groupWithNullType.process("target-node", "orders", f2, exprMap));
+        assertEquals("varchar(64)", f2.getDataType());
+        assertEquals("valid-node", f2.getChangeRuleId());
     }
 
     // ==================== TM-02.5-05 ====================

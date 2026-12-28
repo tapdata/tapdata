@@ -76,7 +76,7 @@ public class PreviewService {
         long safeSkip = skip == null || skip < 0 ? 0L : skip;
         Query query = new Query();
         List<Document> documentList;
-        if (limit == null || limit <= 0) {
+        if (limit == null || limit <= 0 || safeSkip > Integer.MAX_VALUE) {
             documentList = Collections.emptyList();
         } else {
             query.skip(safeSkip).limit((int) Math.min(limit, Integer.MAX_VALUE)).with(Sort.by("_id").descending());

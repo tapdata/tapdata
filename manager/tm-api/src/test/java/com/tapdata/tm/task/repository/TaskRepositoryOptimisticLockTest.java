@@ -88,7 +88,7 @@ class TaskRepositoryOptimisticLockTest {
 
         ObjectId taskId = new ObjectId();
         Query casQuery = assertDoesNotThrow(() ->
-                repository.buildOptimisticLockQuery(taskId, userDetail, "1001", "page-A"));
+                repository.buildOptimisticLockQuery(taskId, userDetail, "1001"));
 
         assertInstanceOf(BasicQuery.class, casQuery);
         Document root = casQuery.getQueryObject();
@@ -105,7 +105,7 @@ class TaskRepositoryOptimisticLockTest {
         assertTrue(baseDoc.containsKey("$or"));
 
         Document casDoc = andList.get(1);
-        assertCasOrDocument(casDoc, "1001", "page-A");
+        assertEquals(new Document("editVersion", "1001"), casDoc);
     }
 
     @Test
@@ -124,7 +124,7 @@ class TaskRepositoryOptimisticLockTest {
 
         ObjectId taskId = new ObjectId();
         Query casQuery = assertDoesNotThrow(() ->
-                repository.buildOptimisticLockQuery(taskId, userDetail, "1002", "page-B"));
+                repository.buildOptimisticLockQuery(taskId, userDetail, "1002"));
 
         assertInstanceOf(BasicQuery.class, casQuery);
         Document root = casQuery.getQueryObject();
@@ -138,24 +138,51 @@ class TaskRepositoryOptimisticLockTest {
         assertEquals("cust-1", baseDoc.get("customId"));
         assertTrue(baseDoc.containsKey("$or") || baseDoc.containsKey("$and"));
 
-        assertCasOrDocument(andList.get(1), "1002", "page-B");
+        assertEquals(new Document("editVersion", "1002"), andList.get(1));
     }
 
     @Test
-    @DisplayName("standard query without $or/$and adds CAS $or criteria directly")
+    @DisplayName("standard query without $or/$and adds strict editVersion CAS criteria without pageVersion bypass")
     void buildOptimisticLockQueryWithoutOrOrAndFilter() {
         when(mockHelper.setFilterConditions(anyBoolean(), any(Query.class), eq(userDetail))).thenReturn(false);
 
         ObjectId taskId = new ObjectId();
         Query casQuery = assertDoesNotThrow(() ->
-                repository.buildOptimisticLockQuery(taskId, userDetail, "1003", "page-C"));
+                repository.buildOptimisticLockQuery(taskId, userDetail, "1003"));
 
         Document root = casQuery.getQueryObject();
         assertFalse(root.containsKey("$and"));
+        assertFalse(root.containsKey("$or"));
         assertEquals(taskId, root.get("_id"));
         assertEquals("cust-1", root.get("customId"));
         assertEquals("user-1", root.get("user_id"));
-        assertCasOrDocument(root, "1003", "page-C");
+        assertEquals("1003", root.get("editVersion"));
+        assertFalse(root.containsKey("pageVersion"));
+    }
+
+    @Test
+    @DisplayName("null expectedEditVersion matches null or missing editVersion and wraps safely under enterprise $or filter")
+    void buildOptimisticLockQueryWithNullExpectedEditVersion() {
+        when(mockHelper.setFilterConditions(anyBoolean(), any(Query.class), eq(userDetail))).thenReturn(false);
+        ObjectId taskId = new ObjectId();
+        Query standardQuery = repository.buildOptimisticLockQuery(taskId, userDetail, null);
+        Document standardDoc = standardQuery.getQueryObject();
+        assertNullEditVersionOrDocument(standardDoc);
+
+        when(mockHelper.setFilterConditions(anyBoolean(), any(Query.class), eq(userDetail))).thenAnswer(inv -> {
+            Query q = inv.getArgument(1);
+            BaseRepository.addOrFilter(q,
+                    Criteria.where("user_id").is("user-1"),
+                    Criteria.where("permissions.typeId").is("role-edit"));
+            return true;
+        });
+        Query enterpriseQuery = assertDoesNotThrow(() ->
+                repository.buildOptimisticLockQuery(taskId, userDetail, null));
+        assertInstanceOf(BasicQuery.class, enterpriseQuery);
+        @SuppressWarnings("unchecked")
+        List<Document> andList = enterpriseQuery.getQueryObject().get("$and", List.class);
+        assertEquals(2, andList.size());
+        assertNullEditVersionOrDocument(andList.get(1));
     }
 
     @Test
@@ -183,8 +210,8 @@ class TaskRepositoryOptimisticLockTest {
         persisted.setEditVersion("1002");
         when(mongoTemplate.findOne(any(Query.class), eq(TaskEntity.class), any())).thenReturn(persisted);
 
-        assertNull(repository.saveWithOptimisticLock(entity, userDetail, "1001", "page-A"));
-        TaskEntity result = repository.saveWithOptimisticLock(entity, userDetail, "1001", "page-A");
+        assertNull(repository.saveWithOptimisticLock(entity, userDetail, "1001"));
+        TaskEntity result = repository.saveWithOptimisticLock(entity, userDetail, "1001");
         assertSame(persisted, result);
 
         ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
@@ -196,15 +223,13 @@ class TaskRepositoryOptimisticLockTest {
         }
     }
 
-    private static void assertCasOrDocument(Document doc, String expectedEditVersion, String reqPageVersion) {
+    private static void assertNullEditVersionOrDocument(Document doc) {
         assertTrue(doc.containsKey("$or"));
         @SuppressWarnings("unchecked")
         List<Document> orList = doc.get("$or", List.class);
         assertNotNull(orList);
-        assertEquals(4, orList.size());
-        assertEquals(new Document("editVersion", expectedEditVersion), orList.get(0));
-        assertEquals(new Document("pageVersion", reqPageVersion), orList.get(1));
-        assertEquals(new Document("pageVersion", null), orList.get(2));
-        assertEquals(new Document("pageVersion", new Document("$exists", false)), orList.get(3));
+        assertEquals(2, orList.size());
+        assertEquals(new Document("editVersion", null), orList.get(0));
+        assertEquals(new Document("editVersion", new Document("$exists", false)), orList.get(1));
     }
 }

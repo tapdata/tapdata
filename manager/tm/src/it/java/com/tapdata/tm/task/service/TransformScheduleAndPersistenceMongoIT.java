@@ -148,22 +148,28 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
     void tm02_6_02_transformerScheduleErrorInvertedTimeoutDirectionDefect() {
         long now = System.currentTimeMillis();
         String activeFlowId = new ObjectId().toHexString();
-        String staleFlowId = new ObjectId().toHexString();
+        String staleFlowId1 = new ObjectId().toHexString();
+        String staleFlowId2 = new ObjectId().toHexString();
         trackedDataFlowIds.add(activeFlowId);
-        trackedDataFlowIds.add(staleFlowId);
+        trackedDataFlowIds.add(staleFlowId1);
+        trackedDataFlowIds.add(staleFlowId2);
 
         ObjectId activeId = seedTransformerRecord(activeFlowId, "stage-active", MetadataTransformerDto.StatusEnum.running.name(), now - 1_000L);
-        ObjectId staleId = seedTransformerRecord(staleFlowId, "stage-stale", MetadataTransformerDto.StatusEnum.running.name(), now - 30_000L);
+        ObjectId staleId1 = seedTransformerRecord(staleFlowId1, "stage-stale-1", MetadataTransformerDto.StatusEnum.running.name(), now - 30_000L);
+        ObjectId staleId2 = seedTransformerRecord(staleFlowId2, "stage-stale-2", MetadataTransformerDto.StatusEnum.running.name(), now - 40_000L);
 
         transformerSchedule.error();
 
         String activeStatus = seed.findDocById(COLL_METADATA_TRANSFORMER, activeId).getString("status");
-        String staleStatus = seed.findDocById(COLL_METADATA_TRANSFORMER, staleId).getString("status");
+        String staleStatus1 = seed.findDocById(COLL_METADATA_TRANSFORMER, staleId1).getString("status");
+        String staleStatus2 = seed.findDocById(COLL_METADATA_TRANSFORMER, staleId2).getString("status");
 
         assertEquals(MetadataTransformerDto.StatusEnum.running.name(), activeStatus,
                 "活跃推演记录必须保持 running，但实际被改成了 " + activeStatus);
-        assertEquals(MetadataTransformerDto.StatusEnum.error.name(), staleStatus,
-                "超时 30s 的推演记录必须转为 error，但实际仍为 " + staleStatus);
+        assertEquals(MetadataTransformerDto.StatusEnum.error.name(), staleStatus1,
+                "超时 30s 的首条推演记录必须转为 error，但实际仍为 " + staleStatus1);
+        assertEquals(MetadataTransformerDto.StatusEnum.error.name(), staleStatus2,
+                "超时 40s 的第二条推演记录必须在一轮内一并转为 error，但实际仍为 " + staleStatus2);
     }
 
     // ==================== TM-02.6-03 ====================
@@ -186,9 +192,10 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         ObjectId migJsNotDueTaskId = seedJsMigrateTask("tm02603-mig-notdue", "migrate_js_processor",
                 manyTables, String.valueOf(now - 45_000L));
 
-        // 同时播种 standard_js_processor 与 python_processor 超时任务（验证 L141 遗漏缺陷）
+        // 同时播种 standard_js_processor、python_processor 与跨位数 transformUuid="999999999999" 超时任务
         ObjectId stdJsTaskId = seedJsSyncTask("tm02603-std-js", "standard_js_processor", String.valueOf(now - 45_000L));
         ObjectId pyTaskId = seedJsSyncTask("tm02603-py", "python_processor", String.valueOf(now - 45_000L));
+        ObjectId crossDigitJsTaskId = seedJsSyncTask("tm02603-cross-digit", "js_processor", "999999999999");
 
         transformerSchedule.completeJsTransformer();
 
@@ -199,11 +206,13 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         assertNotEquals(Boolean.TRUE, seed.findTaskDoc(migJsNotDueTaskId).getBoolean("transformed"),
                 "500 表需要 100s 等待窗口，仅过 45s 的迁移任务不得提前兜底");
 
-        // standard_js_processor 与 python_processor 超时任务均应被兜底推演完成
+        // standard_js_processor、python_processor 与跨位数 transformUuid 超时任务均应被兜底推演完成
         Boolean stdTransformed = seed.findTaskDoc(stdJsTaskId).getBoolean("transformed");
         Boolean pyTransformed = seed.findTaskDoc(pyTaskId).getBoolean("transformed");
         assertEquals(Boolean.TRUE, stdTransformed, "standard_js_processor 超时任务应被兜底推演完成");
         assertEquals(Boolean.TRUE, pyTransformed, "python_processor 超时任务应被兜底推演完成");
+        assertEquals(Boolean.TRUE, seed.findTaskDoc(crossDigitJsTaskId).getBoolean("transformed"),
+                "跨位数 transformUuid=999999999999 必须按数值比较被捞出并完成兜底推演");
 
         // 2. 遇到无 sourceNode 的迁移任务必须 continue 跳过，不得中断排在后面的合法任务兜底
         // 先插入空 sourceNode 的迁移任务（_id 更小确保排在前面），再插入合法 js_processor 任务

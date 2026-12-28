@@ -16,6 +16,7 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.apache.commons.collections4.CollectionUtils;
+import org.bson.Document;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -64,7 +65,7 @@ public class TransformerSchedule {
             Query query = new Query(criteria);
 
             Update update = new Update().set("status", MetadataTransformerDto.StatusEnum.error.name());
-            transformerService.update(query, update);
+            transformerService.updateMany(query, update);
         } catch (Exception e) {
             log.error("TransformerSchedule error {}", ThrowableUtils.getStackTraceByPn(e));
         }
@@ -136,9 +137,9 @@ public class TransformerSchedule {
             //查询较长时间没有推演结束的任务，较长时间定义为30秒。   private String transformUuid;
             //    private Boolean transformed;
             long currentTime = System.currentTimeMillis();
-            String currentTimeString = String.valueOf(currentTime - 30000);
-            Criteria criteria = Criteria.where("transformed").ne(true)
-                    .and("transformUuid").lt(currentTimeString)
+            long cutoffTime = currentTime - 30000;
+            String currentTimeString = String.valueOf(cutoffTime);
+            Criteria baseCriteria = Criteria.where("transformed").ne(true)
                     .and("is_deleted").ne(true)
                     .and("syncType").in(TaskDto.SYNC_TYPE_MIGRATE, TaskDto.SYNC_TYPE_SYNC)
                     .and("dag.nodes.type").in(
@@ -150,6 +151,7 @@ public class TransformerSchedule {
                             "python_processor",
                             "migrate_python_processor",
                             "huawei_drs_kafka_convertor");
+            Criteria criteria = withTransformUuidLtCriteria(baseCriteria, cutoffTime, currentTimeString);
 
             Query query = new Query(criteria);
             List<TaskDto> taskDtos = taskService.findAll(query);
@@ -203,6 +205,24 @@ public class TransformerSchedule {
         } catch (Exception e) {
             log.warn("task transform retry error!");
         }
+    }
+
+    private static Criteria withTransformUuidLtCriteria(Criteria baseCriteria, long cutoffTime, String cutoffTimeString) {
+        Document convertToLong = new Document("$convert", new Document("input", "$transformUuid")
+                .append("to", "long")
+                .append("onError", null)
+                .append("onNull", null));
+        Document fallbackStringLt = new Document("$cond", Arrays.asList(
+                new Document("$eq", Arrays.asList(new Document("$type", "$transformUuid"), "string")),
+                new Document("$lt", Arrays.asList("$transformUuid", cutoffTimeString)),
+                false));
+        Document compareExpr = new Document("$cond", Arrays.asList(
+                new Document("$ne", Arrays.asList("$$num", null)),
+                new Document("$lt", Arrays.asList("$$num", cutoffTime)),
+                fallbackStringLt));
+        Document letExpr = new Document("$let", new Document("vars", new Document("num", convertToLong))
+                .append("in", compareExpr));
+        return new Criteria().andOperator(baseCriteria, Criteria.expr(() -> letExpr));
     }
 
 

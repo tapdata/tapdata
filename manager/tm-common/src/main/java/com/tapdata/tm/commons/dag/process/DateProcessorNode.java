@@ -8,6 +8,7 @@ import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
+import java.util.Objects;
 
 
 @NodeType("date_processor")
@@ -56,5 +57,22 @@ public class DateProcessorNode extends ProcessorNode {
             return true;
         }
         return false;
+    }
+
+    @Override
+    public int hashCode() {
+        int result = 1;
+        for (Class<?> className = DateProcessorNode.class; className != Object.class; className = className.getSuperclass()) {
+            for (java.lang.reflect.Field declaredField : className.getDeclaredFields()) {
+                if (declaredField.getAnnotation(EqField.class) != null) {
+                    try {
+                        declaredField.setAccessible(true);
+                        result = 31 * result + Objects.hashCode(declaredField.get(this));
+                    } catch (IllegalAccessException ignored) {
+                    }
+                }
+            }
+        }
+        return result;
     }
 }
