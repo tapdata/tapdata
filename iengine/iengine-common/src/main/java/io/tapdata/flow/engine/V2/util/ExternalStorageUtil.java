@@ -16,6 +16,7 @@ import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.logCollector.HazelCastImdgNode;
 import com.tapdata.tm.commons.dag.logCollector.LogCollectorNode;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.externalStorage.CacheCollection;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -59,6 +60,7 @@ public class ExternalStorageUtil {
 		addConfig(externalStorageDto, ConstructType.IMAP, name);
 		try {
 			PersistenceStorage.getInstance().initMapStoreConfig(referenceId, config, name);
+			SharedCacheMapStore.install(config, name, externalStorageDto);
 			logger.info("Init IMap store config succeed, name: " + name);
 		} catch (Exception e) {
 			throw new RuntimeException(LOG_PREFIX + "Init hazelcast IMap persistence failed. " + e.getMessage(), e);
@@ -227,6 +229,7 @@ public class ExternalStorageUtil {
 		switch (syncType) {
 			case TaskDto.SYNC_TYPE_SYNC:
 			case TaskDto.SYNC_TYPE_MIGRATE:
+			case TaskDto.SYNC_TYPE_MEM_CACHE:
 				for (Node node : nodes) {
 					if (StringUtils.isNotBlank(node.getExternalStorageId())) {
 						ids.add(node.getExternalStorageId());
@@ -294,8 +297,10 @@ public class ExternalStorageUtil {
 			externalStorageDto = getExternalStorageDto(externalStorageDtoMap, node);
 		}
 		if (null == externalStorageDto) {
+			requireImplicitCacheStorage(node);
 			externalStorageDto = getDefaultExternalStorage(externalStorageDtoMap, node);
 		}
+		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
 		return externalStorageDto;
 	}
 
@@ -358,9 +363,18 @@ public class ExternalStorageUtil {
 			externalStorageDto = getExternalStorageDto(node, clientMongoOperator);
 		}
 		if (null == externalStorageDto) {
+			requireImplicitCacheStorage(node);
 			externalStorageDto = getDefaultExternalStorage(node, clientMongoOperator);
 		}
+		if (node instanceof CacheNode) CacheCollection.requireOwner(node.getId(), externalStorageDto);
 		return externalStorageDto;
+	}
+
+	private static void requireImplicitCacheStorage(Node node) {
+		String id = node.getExternalStorageId();
+		if (node instanceof CacheNode && StringUtils.isNotBlank(id) && !"default".equals(id)) {
+			throw new IllegalStateException("Bound cache storage is unavailable");
+		}
 	}
 
 	private static ExternalStorageDto getShareCacheExternalStorageDto(@NotNull Node node, @NotNull ClientMongoOperator clientMongoOperator) {

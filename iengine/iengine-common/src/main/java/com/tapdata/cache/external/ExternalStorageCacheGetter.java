@@ -42,7 +42,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 		this.hazelcastInstance = hazelcastInstance;
 		String cacheName = this.cacheConfig.getCacheName();
 		this.externalStorageDto = ExternalStorageUtil.getExternalStorage(cacheConfig.getCacheNode());
-		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(cacheConfig.getCacheNode(), externalStorageDto);
+		this.cacheKeyRevision = CacheUtil.storageKeyRevision(cacheConfig.getCacheNode(), externalStorageDto);
 		this.referenceId = String.format("%s", getClass().getSimpleName());
 		this.dataMap = new DocumentIMap<>(hazelcastInstance, referenceId, CacheUtil.CACHE_NAME_PREFIX + cacheName, externalStorageDto);
 	}

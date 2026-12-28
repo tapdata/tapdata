@@ -11,6 +11,7 @@ import com.tapdata.entity.dataflow.DataFlowCacheConfig;
 import com.tapdata.entity.dataflow.Stage;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.externalStorage.CacheCollection;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
@@ -79,6 +80,16 @@ public class CacheUtil {
 			return cacheNode.getCacheKeyRevision();
 		}
 		return null;
+	}
+
+	/** A dedicated collection provides isolation. Keep the logical revision for invalidation only. */
+	public static boolean usesRawKeys(Node<?> node, ExternalStorageDto storage) {
+		return node instanceof CacheNode && storage != null && ExternalStorageType.mongodb.name().equals(storage.getType())
+				&& CacheCollection.owns(node.getId(), storage.getId(), storage.getTable(), storage.getAttrs());
+	}
+
+	public static String storageKeyRevision(Node<?> node, ExternalStorageDto storage) {
+		return usesRawKeys(node, storage) ? null : mongoCacheKeyRevision(node, storage);
 	}
 
 	public static String externalStorageKey(String revision, String key) {

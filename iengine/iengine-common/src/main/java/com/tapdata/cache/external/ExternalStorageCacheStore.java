@@ -38,7 +38,7 @@ public class ExternalStorageCacheStore implements ICacheStore {
 							  ExternalStorageDto storage) {
 		this.cacheConfig = config;
 		this.dataMap = dataMap;
-		this.cacheKeyRevision = CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage);
+		this.cacheKeyRevision = CacheUtil.storageKeyRevision(config.getCacheNode(), storage);
 	}
 
 	@Override
