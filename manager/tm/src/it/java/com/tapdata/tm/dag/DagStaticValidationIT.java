@@ -92,6 +92,12 @@ class DagStaticValidationIT {
         assertTrue(shareCacheDag.isShareCacheDag());
         Map<String, List<Message>> cacheErrors = shareCacheDag.validate();
         assertTrue(cacheErrors.isEmpty(), "共享缓存 DAG 应豁免静态拓扑校验，实际错误=" + cacheErrors);
+
+        // 3. 日志挖掘 / 共享缓存 DAG 即使携带悬空边，validate() 遍历节点时也不应因 null 顶点抛 NPE
+        DAG danglingLogDag = buildDag(List.of(logNode), List.of(new Edge("lc-1", "ghost-node")));
+        assertTrue(danglingLogDag.validate().isEmpty(), "日志挖掘 DAG 携带悬空目标边调用 validate() 不得抛 NPE");
+        DAG danglingCacheDag = buildDag(List.of(cacheNode), List.of(new Edge("mc-1", "ghost-node")));
+        assertTrue(danglingCacheDag.validate().isEmpty(), "共享缓存 DAG 携带悬空目标边调用 validate() 不得抛 NPE");
     }
 
     @Test

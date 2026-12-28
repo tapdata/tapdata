@@ -711,6 +711,9 @@ public class DAG implements Serializable, Cloneable {
 
         ignoreDisabledDAG.graph.getNodes().forEach(nodeId -> {
             Node node = ignoreDisabledDAG.graph.getNode(nodeId);
+            if (node == null) {
+                return;
+            }
             boolean result = node.validate();
             if (!result) {
                 messages.put(nodeId, node.getMessages());
