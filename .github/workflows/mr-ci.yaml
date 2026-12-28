@@ -348,14 +348,14 @@ jobs:
           case "${SONAR_BUILD_SCOPE:-full}" in
             partial)
               mvn -U install -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
-              mvn -B verify -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas \
+              mvn -B verify -T1C -Dmaven.compile.fork=true -DforkCount=2 -DreuseForks=true -Dtm.skipITs=true -DskipITs=true -P idaas \
                 -pl "${SONAR_CHANGED_MODULES:?SONAR_CHANGED_MODULES is required for partial scope}" -amd || exit "$?"
               ;;
             none)
               mvn -B test-compile -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
               ;;
             *)
-              mvn -U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
+              mvn -U clean install -T1C -Dmaven.compile.fork=true -DforkCount=2 -DreuseForks=true -Dtm.skipITs=true -DskipITs=true -P idaas || exit "$?"
               ;;
           esac
           mvn -B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \

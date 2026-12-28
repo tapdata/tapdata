@@ -265,6 +265,8 @@ def _normalize_enterprise_modules(modules: dict[str, Any], path: Path) -> list[d
             meta = raw_meta or {}
             tier = str(meta.get('tier', '')).strip()
             triggers = [str(t).strip() for t in (meta.get('triggers') or []) if str(t).strip()]
+            raw_weight = meta.get('weight', 1)
+            weight = int(raw_weight) if isinstance(raw_weight, int) and not isinstance(raw_weight, bool) else 1
             normalized.append({
                 'module': mod_name.strip(),
                 'class': fqcn.strip(),
@@ -274,6 +276,7 @@ def _normalize_enterprise_modules(modules: dict[str, Any], path: Path) -> list[d
                 'triggers': triggers,
                 'editions': ['enterprise'],
                 'requires_mongo': bool(meta.get('requiresExternalDb', False)),
+                'weight': weight,
             })
     return normalized
 
@@ -316,6 +319,9 @@ def _validate_classification_entry(
     editions = entry.get('editions', [])
     if not editions or any(e not in VALID_EDITIONS for e in editions):
         errors.append(f'Invalid editions {editions} for {module}:{cls}')
+    weight = entry.get('weight', 1)
+    if isinstance(weight, bool) or not isinstance(weight, int) or weight < 1:
+        errors.append(f'Invalid weight {weight!r} for {module}:{cls} (must be integer >= 1)')
     return errors
 
 
@@ -485,6 +491,15 @@ def apply_shard(entries: list[dict], shard_index: int | None, shard_total: int |
         raise ValueError('--shard-index and --shard-total must be provided together')
     if shard_total < 1 or shard_index < 1 or shard_index > shard_total:
         raise ValueError(f'Invalid shard specification: {shard_index}/{shard_total}')
+    if any(int(e.get('weight', 1) or 1) > 1 for e in entries):
+        weighted = sorted(entries, key=lambda e: (-int(e.get('weight', 1) or 1), e['module'], e['class']))
+        buckets: list[list[dict]] = [[] for _ in range(shard_total)]
+        loads = [0] * shard_total
+        for entry in weighted:
+            target = min(range(shard_total), key=lambda i: (loads[i], len(buckets[i]), i))
+            buckets[target].append(entry)
+            loads[target] += int(entry.get('weight', 1) or 1)
+        return sorted(buckets[shard_index - 1], key=lambda e: (e['module'], e['class']))
     ordered = sorted(entries, key=lambda e: (e['module'], e['class']))
     return [e for idx, e in enumerate(ordered) if (idx % shard_total) == (shard_index - 1)]
 
