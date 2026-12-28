@@ -128,14 +128,14 @@ public class CacheUtil {
 
 
 	public static Map<String, Object> returnCacheRow(Map<String, Object> result) {
-
-		if (MapUtils.isNotEmpty(result)) {
-			Map<String, Object> newMap = new HashMap<>();
-			MapUtil.copyToNewMap(result, newMap);
-			result = newMap;
+		if (result == null) {
+			return null;
 		}
-
-		return result;
+		Map<String, Object> newMap = new HashMap<>();
+		if (MapUtils.isNotEmpty(result)) {
+			MapUtil.copyToNewMap(result, newMap);
+		}
+		return newMap;
 	}
 
 	public static synchronized void registerCache(Job job, ClientMongoOperator clientMongoOperator, ICacheConfigurator cacheService) {
@@ -191,7 +191,7 @@ public class CacheUtil {
 				cacheNode.getMaxRows(),
 				cacheNode.getMaxMemory() == null ? 500L : cacheNode.getMaxMemory(),
 				cacheNode.getTtl(),
-				new HashSet<>(cacheNode.getFields()),
+				cacheNode.getFields() == null ? null : new HashSet<>(cacheNode.getFields()),
 				sourceConnection,
 				sourceNode,
 				sourceNode.getTableName(),
@@ -312,7 +312,7 @@ public class CacheUtil {
 				cacheNode.getMaxRows(),
 				cacheNode.getMaxMemory() == null ? 500L : cacheNode.getMaxMemory(),
 				cacheNode.getTtl(),
-				new HashSet<>(cacheNode.getFields()),
+				cacheNode.getFields() == null ? null : new HashSet<>(cacheNode.getFields()),
 				sourceConnections,
 				tableNode,
 				tableNode.getTableName(),

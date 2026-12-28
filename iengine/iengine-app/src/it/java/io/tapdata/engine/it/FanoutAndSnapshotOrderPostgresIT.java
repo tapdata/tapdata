@@ -17,6 +17,7 @@ import io.tapdata.aspect.taskmilestones.SnapshotReadTableEndAspect;
 import io.tapdata.entity.aspect.AspectManager;
 import io.tapdata.entity.aspect.AspectObserver;
 import io.tapdata.entity.utils.InstanceFactory;
+import io.tapdata.entity.utils.ObjectSerializable;
 import io.tapdata.flow.engine.V2.node.hazelcast.controller.NodeControlLayer;
 import io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderController;
 import io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderControllerExCode_21;
@@ -35,7 +36,9 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -494,6 +497,62 @@ class FanoutAndSnapshotOrderPostgresIT {
                     .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
             assertTrue(observedSecondSubOrder,
                     "SUB_TABLE_FIRST 二次无重置重启后首层必须仍为子表 " + subNodeId + "，不得发生偶数次顺序反转");
+
+            // 模拟老版本原地升级无重置重启：改写持久化 SNAPSHOT_ORDER_LIST 为无 mergeModeTrusted 且错写 MAIN_TABLE_FIRST 的旧格式
+            harness.stopCleanly(finalSubTaskId);
+            Map<String, Object> storedTask = harness.tm().findById(EngineRuntime.TASK_COLLECTION, finalSubTaskId);
+            assertNotNull(storedTask);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> persistedAttrs = (Map<String, Object>) storedTask.get("attrs");
+            assertNotNull(persistedAttrs);
+            Object rawSnapshotOrder = persistedAttrs.get(SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY);
+            assertNotNull(rawSnapshotOrder, "新版本停机后必须持久化 attrs.SNAPSHOT_ORDER_LIST");
+            byte[] rawBytes = rawSnapshotOrder instanceof byte[]
+                    ? (byte[]) rawSnapshotOrder
+                    : Base64.getDecoder().decode(String.valueOf(rawSnapshotOrder));
+            ObjectSerializable serializer = InstanceFactory.instance(ObjectSerializable.class);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> persistedMap = (Map<String, Object>) serializer.toObject(rawBytes);
+            assertEquals(MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE, persistedMap.get(SnapshotOrderService.MERGE_MODE_KEY));
+            assertEquals(Boolean.TRUE, persistedMap.get(SnapshotOrderService.MERGE_MODE_TRUSTED_KEY));
+
+            Map<String, Object> legacyMap = new LinkedHashMap<>(persistedMap);
+            legacyMap.put(SnapshotOrderService.MERGE_MODE_KEY, MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE);
+            legacyMap.remove(SnapshotOrderService.MERGE_MODE_TRUSTED_KEY);
+            byte[] legacyBytes = serializer.fromObject(legacyMap);
+            Object legacyStored = rawSnapshotOrder instanceof byte[]
+                    ? legacyBytes
+                    : Base64.getEncoder().encodeToString(legacyBytes);
+            Map<String, Object> updatedAttrs = new LinkedHashMap<>(persistedAttrs);
+            updatedAttrs.put(SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY, legacyStored);
+            harness.tm().updateField(EngineRuntime.TASK_COLLECTION, finalSubTaskId, "attrs", updatedAttrs);
+
+            long cdcStartLogsBeforeLegacyRestart = harness.tm().getMonitoringLogs(finalSubTaskId).stream()
+                    .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                    .count();
+            harness.runtime().resubmitExistingTask(finalSubTaskId);
+            ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300), () -> {
+                String st = harness.runtime().getTaskStatus(finalSubTaskId);
+                if (TaskDto.STATUS_ERROR.equals(st) || "runError".equals(st)) {
+                    return true;
+                }
+                if (TaskDto.STATUS_RUNNING.equals(st)) {
+                    long cdcStartLogsNow = harness.tm().getMonitoringLogs(finalSubTaskId).stream()
+                            .filter(m -> String.valueOf(m).contains("Starting incremental sync using database log parser"))
+                            .count();
+                    return cdcStartLogsNow > cdcStartLogsBeforeLegacyRestart;
+                }
+                return false;
+            }, "等待旧格式快照原地升级无重置重启进入 CDC");
+            assertEquals(TaskDto.STATUS_RUNNING, harness.runtime().getTaskStatus(finalSubTaskId),
+                    "老版本无 mergeModeTrusted 且错写 MAIN_TABLE_FIRST 的 SUB_TABLE_FIRST 任务原地升级无重置重启必须成功");
+            SnapshotOrderController legacyUpgradeCtrl = SnapshotOrderService.getInstance().getController(finalSubTaskId);
+            boolean legacyUpgradeSubFirst = legacyUpgradeCtrl != null && !legacyUpgradeCtrl.getSnapshotOrderList().isEmpty()
+                    && legacyUpgradeCtrl.getSnapshotOrderList().get(0).getNodeControllers()
+                    .stream()
+                    .anyMatch(nc -> nc.getNode() != null && subNodeId.equals(nc.getNode().getId()));
+            assertTrue(legacyUpgradeSubFirst,
+                    "旧格式快照原地升级重启后首层必须保持子表 " + subNodeId);
         } finally {
             aspectManager.unregisterAspectObserver(SnapshotReadTableBeginAspect.class, beginObs);
             try {

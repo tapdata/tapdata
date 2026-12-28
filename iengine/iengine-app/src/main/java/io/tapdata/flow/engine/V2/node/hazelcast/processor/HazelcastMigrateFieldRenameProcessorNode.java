@@ -23,6 +23,7 @@ import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapIndex;
 import io.tapdata.entity.schema.TapIndexField;
+import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.util.TapEventUtil;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 import org.apache.commons.collections4.MapUtils;
@@ -414,7 +415,16 @@ public class HazelcastMigrateFieldRenameProcessorNode extends HazelcastProcessor
 
 	@Override
 	public boolean supportConcurrentProcess() {
-		return true;
+		return false;
+	}
+
+	@Override
+	protected void doClose() throws TapCodeException {
+		try {
+			super.doClose();
+		} finally {
+			pendingApplyConfigByDdl.clear();
+		}
 	}
 
 	@Override

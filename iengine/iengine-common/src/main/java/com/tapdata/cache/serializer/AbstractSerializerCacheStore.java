@@ -6,7 +6,7 @@ import com.tapdata.constant.MapUtil;
 import com.tapdata.entity.dataflow.DataFlowCacheConfig;
 import org.apache.commons.collections4.CollectionUtils;
 
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -51,7 +51,7 @@ public abstract class AbstractSerializerCacheStore implements ICacheStore {
 			dataMap.put(pk, row);
 			Set<String> pkSet = indexMap.get(cacheKeys);
 			if (CollectionUtils.isEmpty(pkSet)) {
-				pkSet = new HashSet<>();
+				pkSet = new LinkedHashSet<>();
 			}
 			pkSet.add(pk);
 			indexMap.put(cacheKeys, pkSet);

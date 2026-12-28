@@ -1,13 +1,26 @@
 package io.tapdata.flow.engine.V2.node.hazelcast.controller;
 
+import com.tapdata.constant.BeanUtil;
+import com.tapdata.constant.ConnectorConstant;
+import com.tapdata.mongo.ClientMongoOperator;
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.process.MergeTableNode;
 import com.tapdata.tm.commons.task.dto.MergeTableProperties;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import io.tapdata.entity.utils.InstanceFactory;
+import io.tapdata.entity.utils.ObjectSerializable;
 import io.tapdata.flow.engine.V2.util.GraphUtil;
+import io.tapdata.observable.logging.ObsLogger;
+import io.tapdata.observable.logging.ObsLoggerFactory;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 
 import java.util.*;
 
@@ -52,6 +65,48 @@ public class SnapshotOrderControllerTest {
             List<NodeControlLayer> nodeControlLayers = new ArrayList<>();
             SnapshotOrderController.recursiveBuildSnapshotOrderListByMergeNode(mergeTablePropertiesList,nodeControlLayers, mergeNode,0);
             Assertions.assertEquals(0,nodeControlLayers.size());
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void test_flush_writesMergeModeAndTrustedFlag() {
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(new ObjectId());
+        DAG dag = mock(DAG.class);
+        MergeTableNode mergeNode = new MergeTableNode();
+        mergeNode.setId("merge-1");
+        mergeNode.setMergeMode(MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE);
+        when(dag.getNodes()).thenReturn(Collections.singletonList(mergeNode));
+        taskDto.setDag(dag);
+
+        TableNode subNode = new TableNode();
+        subNode.setId("sub-1");
+        List<NodeControlLayer> layers = Collections.singletonList(
+                new NodeControlLayer(Collections.singletonList(new NodeController(subNode))));
+
+        ClientMongoOperator mongoOperator = mock(ClientMongoOperator.class);
+        ObsLoggerFactory loggerFactory = mock(ObsLoggerFactory.class);
+        when(loggerFactory.getObsLogger(any(TaskDto.class))).thenReturn(mock(ObsLogger.class));
+        ObjectSerializable serializer = mock(ObjectSerializable.class);
+        ArgumentCaptor<Object> payloadCaptor = ArgumentCaptor.forClass(Object.class);
+        when(serializer.fromObject(payloadCaptor.capture())).thenReturn(new byte[]{1, 2, 3});
+
+        try (MockedStatic<BeanUtil> beanUtil = mockStatic(BeanUtil.class);
+             MockedStatic<ObsLoggerFactory> obsFactory = mockStatic(ObsLoggerFactory.class);
+             MockedStatic<InstanceFactory> instanceFactory = mockStatic(InstanceFactory.class)) {
+            beanUtil.when(() -> BeanUtil.getBean(ClientMongoOperator.class)).thenReturn(mongoOperator);
+            obsFactory.when(ObsLoggerFactory::getInstance).thenReturn(loggerFactory);
+            instanceFactory.when(() -> InstanceFactory.instance(ObjectSerializable.class)).thenReturn(serializer);
+
+            SnapshotOrderController controller = SnapshotOrderController.create(taskDto, layers);
+            controller.flush();
+
+            verify(mongoOperator).update(any(Query.class), any(Update.class), eq(ConnectorConstant.TASK_COLLECTION));
+            Map<String, Object> serializedMap = (Map<String, Object>) payloadCaptor.getValue();
+            Assertions.assertEquals(MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE, serializedMap.get(SnapshotOrderService.MERGE_MODE_KEY));
+            Assertions.assertEquals(Boolean.TRUE, serializedMap.get(SnapshotOrderService.MERGE_MODE_TRUSTED_KEY));
+            Assertions.assertSame(layers, serializedMap.get(SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY));
         }
     }
 }

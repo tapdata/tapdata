@@ -275,5 +275,102 @@ class HazelcastMigrateFieldRenameProcessorNodeTest extends BaseTaskTest {
 				assertEquals("p_test_column_t", nc.getAfter());
 			});
 		}
+
+		@Test
+		@DisplayName("disables concurrent batch processing so consecutive rename DDLs and interleaved DMLs apply in strict order")
+		void shouldDisableConcurrentProcessAndApplyConsecutiveRenameDdlsInOrder() {
+			String table = "orders";
+			MigrateFieldRenameProcessorNode initialNode = renameNode("proc-mfr-seq", table, "col_v1", "col_biz");
+			setupContext(initialNode);
+			HazelcastMigrateFieldRenameProcessorNode runtimeNode = new HazelcastMigrateFieldRenameProcessorNode(processorBaseContext);
+			assertFalse(runtimeNode.supportConcurrentProcess());
+
+			TapAlterFieldNameEvent ddl1 = new TapAlterFieldNameEvent();
+			ddl1.setTableId(table);
+			ddl1.setNameChange(new ValueChange<>("col_v1", "col_v2"));
+			TapdataEvent ddlEvent1 = new TapdataEvent();
+			ddlEvent1.setTapEvent(ddl1);
+
+			TapAlterFieldNameEvent ddl2 = new TapAlterFieldNameEvent();
+			ddl2.setTableId(table);
+			ddl2.setNameChange(new ValueChange<>("col_v2", "col_v3"));
+			TapdataEvent ddlEvent2 = new TapdataEvent();
+			ddlEvent2.setTapEvent(ddl2);
+
+			// Both DDLs receive updated node configs before tryProcess drains the ordered queue
+			when(processorBaseContext.getNode()).thenReturn((com.tapdata.tm.commons.dag.Node) renameNode("proc-mfr-seq", table, "col_v2", "col_biz"));
+			runtimeNode.updateNodeConfig(ddlEvent1);
+			when(processorBaseContext.getNode()).thenReturn((com.tapdata.tm.commons.dag.Node) renameNode("proc-mfr-seq", table, "col_v3", "col_biz"));
+			runtimeNode.updateNodeConfig(ddlEvent2);
+
+			assertDmlRenamed(runtimeNode, table, "col_v1", "v1", "col_biz");
+			runtimeNode.tryProcess(ddlEvent1, (ev, pr) -> {
+				ValueChange<String> nc = ((TapAlterFieldNameEvent) ev.getTapEvent()).getNameChange();
+				assertEquals("col_biz", nc.getBefore());
+				assertEquals("col_biz", nc.getAfter());
+			});
+			assertDmlRenamed(runtimeNode, table, "col_v2", "v2", "col_biz");
+			runtimeNode.tryProcess(ddlEvent2, (ev, pr) -> {
+				ValueChange<String> nc = ((TapAlterFieldNameEvent) ev.getTapEvent()).getNameChange();
+				assertEquals("col_biz", nc.getBefore());
+				assertEquals("col_biz", nc.getAfter());
+			});
+			assertDmlRenamed(runtimeNode, table, "col_v3", "v3", "col_biz");
+		}
+
+		@Test
+		@DisplayName("clears pending DDL configs on doClose")
+		@SuppressWarnings("unchecked")
+		void shouldClearPendingApplyConfigByDdlOnDoClose() {
+			String table = "orders";
+			MigrateFieldRenameProcessorNode initialNode = renameNode("proc-mfr-close", table, "col_v1", "col_biz");
+			setupContext(initialNode);
+			HazelcastMigrateFieldRenameProcessorNode runtimeNode = new HazelcastMigrateFieldRenameProcessorNode(processorBaseContext);
+
+			TapAlterFieldNameEvent ddl = new TapAlterFieldNameEvent();
+			ddl.setTableId(table);
+			ddl.setNameChange(new ValueChange<>("col_v1", "col_v2"));
+			TapdataEvent ddlEvent = new TapdataEvent();
+			ddlEvent.setTapEvent(ddl);
+
+			when(processorBaseContext.getNode()).thenReturn((com.tapdata.tm.commons.dag.Node) renameNode("proc-mfr-close", table, "col_v2", "col_biz"));
+			runtimeNode.updateNodeConfig(ddlEvent);
+			Map<?, ?> pending = (Map<?, ?>) ReflectionTestUtils.getField(runtimeNode, "pendingApplyConfigByDdl");
+			assertNotNull(pending);
+			assertEquals(1, pending.size());
+
+			ReflectionTestUtils.setField(runtimeNode, "obsLogger", mock(io.tapdata.observable.logging.ObsLogger.class));
+			runtimeNode.doClose();
+			assertTrue(pending.isEmpty());
+		}
+
+		private MigrateFieldRenameProcessorNode renameNode(String id, String table, String sourceField, String targetField) {
+			MigrateFieldRenameProcessorNode node = new MigrateFieldRenameProcessorNode();
+			node.setId(id);
+			TableFieldInfo tfi = new TableFieldInfo();
+			tfi.setOriginTableName(table);
+			tfi.setPreviousTableName(table);
+			tfi.setFields(new LinkedList<>(Collections.singletonList(
+					new FieldInfo(sourceField, targetField, true, "VARCHAR"))));
+			node.setFieldsMapping(new LinkedList<>(Collections.singletonList(tfi)));
+			return node;
+		}
+
+		private void assertDmlRenamed(
+				HazelcastMigrateFieldRenameProcessorNode runtimeNode,
+				String table,
+				String sourceCol,
+				String value,
+				String expectedTargetCol) {
+			TapInsertRecordEvent dml = TapInsertRecordEvent.create().init().table(table);
+			dml.setAfter(new HashMap<>(Map.of("id", 1, sourceCol, value)));
+			TapdataEvent event = new TapdataEvent();
+			event.setTapEvent(dml);
+			runtimeNode.tryProcess(event, (ev, pr) -> {
+				Map<String, Object> after = ((TapInsertRecordEvent) ev.getTapEvent()).getAfter();
+				assertEquals(value, after.get(expectedTargetCol));
+				assertFalse(after.containsKey(sourceCol));
+			});
+		}
 	}
 }

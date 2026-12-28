@@ -224,10 +224,12 @@ public class MilestoneAspectTask extends AbstractAspectTask {
             }
         }));
         nodeRegister(SnapshotWriteBeginAspect.class, KPI_SNAPSHOT_WRITE, (aspect, m) -> setRunning(m));
-        nodeRegister(SnapshotWriteEndAspect.class, KPI_SNAPSHOT_WRITE, (aspect, m) -> {
-            setFinish(m);
-            if (snapshotTableProgress.get() >= snapshotTableCounts.get()) {
-                taskMilestone(KPI_SNAPSHOT, this::setFinish);
+        nodeRegister(SnapshotWriteEndAspect.class, (nodeId, aspect) -> {
+            if (hasSnapshot()) {
+                nodeMilestones(nodeId, KPI_SNAPSHOT_WRITE, this::setFinish);
+                if (snapshotTableProgress.get() >= snapshotTableCounts.get()) {
+                    taskMilestone(KPI_SNAPSHOT, this::setFinish);
+                }
             }
         });
         nodeRegister(CDCWriteBeginAspect.class, (nodeId, aspect) -> {

@@ -120,7 +120,7 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 
 	protected List<Map<String, Object>> projectFields(List<Map<String, Object>> rows) {
 		Set<String> fields = cacheConfig == null ? null : cacheConfig.getFields();
-		if (CollectionUtils.isEmpty(rows) || CollectionUtils.isEmpty(fields)) {
+		if (CollectionUtils.isEmpty(rows) || fields == null) {
 			return rows;
 		}
 		Set<String> projectFields = new HashSet<>(fields);
