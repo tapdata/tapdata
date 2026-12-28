@@ -176,10 +176,6 @@ class ProcessorScriptAndSampleSchemaIT {
 
         for (ScriptProcessNode scriptNode : variants) {
             scriptNode.setId("script-" + scriptNode.getClass().getSimpleName());
-            // 注意 PyProcessNode 构造器 type 存在 TM-DEF-48，这里用其 @NodeType 避免无关序列化退化
-            if (scriptNode instanceof PyProcessNode) {
-                scriptNode.setType("python_processor");
-            }
             scriptNode.setScript("function process(record) { var out = {}; out.step1 = record.src_col; out.final_alias = out.step1; return out; }");
 
             ObjectId taskId = new ObjectId();

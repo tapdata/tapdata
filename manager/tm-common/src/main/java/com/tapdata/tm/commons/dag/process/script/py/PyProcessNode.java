@@ -16,7 +16,7 @@ import lombok.Setter;
 @Setter
 public class PyProcessNode extends ScriptProcessNode {
     public PyProcessNode() {
-        super(NodeEnum.python_processor.getNodeName());
+        super(NodeEnum.python_processor.name());
     }
 
     public PyProcessNode(String type) {

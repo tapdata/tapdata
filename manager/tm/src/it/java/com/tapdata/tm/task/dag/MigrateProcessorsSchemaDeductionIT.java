@@ -47,7 +47,6 @@ import io.tapdata.entity.schema.type.TapString;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.exception.TapCodeException;
 import io.tapdata.testsupport.annotation.TmL1Lite;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -310,8 +309,7 @@ class MigrateProcessorsSchemaDeductionIT {
         assertEquals("ods_orders", tableInfo.getPreviousTableName(), "ApplyConfig 应按 originTableName 刷新 previousTableName");
         assertEquals("f_amount", out.get(0).getFields().get(0).getFieldName());
 
-        // 2. 真生产缺陷（TM-DEF-55）：仅配置全局 fieldsOperation（fieldsMapping == null）且上游存在 tableRenameRelationMap 时
-        // MigrateFieldRenameProcessorNode.ApplyConfig:L268 未判空直接 node.getFieldsMapping().forEach(...) 抛 NullPointerException
+        // 2. 仅配置全局 fieldsOperation（fieldsMapping == null）且上游存在 tableRenameRelationMap 时安全生效不抛 NPE
         MigrateFieldRenameProcessorNode globalOnlyNode = new MigrateFieldRenameProcessorNode();
         globalOnlyNode.setFieldsOperation(new Operation("g_", null, null));
         globalOnlyNode.setFieldsMapping(null);
@@ -319,16 +317,9 @@ class MigrateProcessorsSchemaDeductionIT {
         DAG.Options optionsWithRenameMap = new DAG.Options();
         optionsWithRenameMap.setTableRenameRelationMap(Map.of("orders", "ods_orders"));
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#10/TM-DEF-55",
-                "MigrateFieldRenameProcessorNode.ApplyConfig:L268 在 fieldsMapping==null 且 tableRenameRelationMap!=null 时未判空抛 NPE",
-                NullPointerException.class,
-                "getFieldsMapping",
-                () -> {
-                    List<Schema> globalOut = globalOnlyNode.mergeSchema(
-                            Collections.singletonList(Collections.singletonList(schemaForGlobal)), null, optionsWithRenameMap);
-                    assertEquals("g_amount", globalOut.get(0).getFields().get(0).getFieldName());
-                });
+        List<Schema> globalOut = globalOnlyNode.mergeSchema(
+                Collections.singletonList(Collections.singletonList(schemaForGlobal)), null, optionsWithRenameMap);
+        assertEquals("g_amount", globalOut.get(0).getFields().get(0).getFieldName());
     }
 
     // ==================== TM-02.4-07 ====================
@@ -487,15 +478,11 @@ class MigrateProcessorsSchemaDeductionIT {
         assertEquals(2, out.get(0).getFields().size(), "重复调用 mergeSchema 不得重复添加同名日期字段");
         assertEquals(2, out.get(1).getFields().size(), "已存在同名字段的表不得重复添加");
 
-        // 3. 真生产缺陷（复用 TM-DEF-48）：L35 无参构造器误传 NodeEnum.migrate_field_rename_processor.name()
+        // 3. 无参构造器默认 type 与 @NodeType 一致
         MigrateAddDateFieldProcessorNode freshConstructed = new MigrateAddDateFieldProcessorNode();
         assertNotNull(freshConstructed.getType(), "前置哨兵：构造后 type 非空");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#7/TM-DEF-48",
-                "MigrateAddDateFieldProcessorNode:L35 无参构造器误传 migrate_field_rename_processor 而非 migrate_add_date_field_processor",
-                "migrate_add_date_field_processor",
-                () -> assertEquals("migrate_add_date_field_processor", freshConstructed.getType(),
-                        "MigrateAddDateFieldProcessorNode 默认 type 应为 migrate_add_date_field_processor"));
+        assertEquals("migrate_add_date_field_processor", freshConstructed.getType(),
+                "MigrateAddDateFieldProcessorNode 默认 type 应为 migrate_add_date_field_processor");
     }
 
     // ==================== TM-02.4-11 ====================
@@ -712,18 +699,11 @@ class MigrateProcessorsSchemaDeductionIT {
                     idxMap.get("idx_mixed").getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()));
             assertFalse(idxMap.containsKey("idx_drop_only"), "全悬空列的索引必须被移除");
 
-            // 真生产缺陷（TM-DEF-56）：MigrateScriptProcessNode#loadSchema L282-297 重新遍历输入 schema.getIndices() 并覆写
-            // jsSchema.setIndices(indices)，导致 L235-245 的 ADD_INDEX 被清空、REMOVE_INDEX 被复活
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#10/TM-DEF-56",
-                    "MigrateScriptProcessNode#loadSchema:L282-297 遍历输入 schema.getIndices() 覆写 jsSchema.indices，抹除 ADD_INDEX 并复活 REMOVE_INDEX",
-                    "idx_added_by_js",
-                    () -> {
-                        assertTrue(idxMap.containsKey("idx_added_by_js"),
-                                "ADD_INDEX 新增索引 idx_added_by_js 应在输出模型保留，实际 indices=" + idxMap.keySet());
-                        assertFalse(idxMap.containsKey("idx_removed"),
-                                "REMOVE_INDEX 删除的索引 idx_removed 不应再出现在输出模型，实际 indices=" + idxMap.keySet());
-                    });
+            // ADD_INDEX 新增索引保留且 REMOVE_INDEX 删除索引彻底移除
+            assertTrue(idxMap.containsKey("idx_added_by_js"),
+                    "ADD_INDEX 新增索引 idx_added_by_js 应在输出模型保留，实际 indices=" + idxMap.keySet());
+            assertFalse(idxMap.containsKey("idx_removed"),
+                    "REMOVE_INDEX 删除的索引 idx_removed 不应再出现在输出模型，实际 indices=" + idxMap.keySet());
         }
     }
 

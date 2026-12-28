@@ -2,6 +2,7 @@ package com.tapdata.tm.commons.dag.process;
 
 import cn.hutool.core.lang.Assert;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.NodeEnum;
 import com.tapdata.tm.commons.dag.NodeType;
 import com.tapdata.tm.commons.schema.Field;
@@ -28,6 +29,11 @@ public class UnionProcessorNode extends ProcessorNode{
 
     public UnionProcessorNode() {
         super(NodeEnum.union_processor.name());
+    }
+
+    @Override
+    public Schema mergeSchema(List<Schema> inputSchemas, Schema schema, DAG.Options options) {
+        return mergeSchema(inputSchemas, schema);
     }
 
     public Schema mergeSchema(List<Schema> inputSchemas, Schema schema) {

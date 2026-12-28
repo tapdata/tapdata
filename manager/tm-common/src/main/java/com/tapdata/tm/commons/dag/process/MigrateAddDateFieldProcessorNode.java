@@ -3,7 +3,6 @@ package com.tapdata.tm.commons.dag.process;
 import com.google.common.collect.Lists;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.EqField;
-import com.tapdata.tm.commons.dag.NodeEnum;
 import com.tapdata.tm.commons.dag.NodeType;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.Schema;
@@ -32,7 +31,7 @@ public class MigrateAddDateFieldProcessorNode extends MigrateProcessorNode{
     private String dateFieldName;
 
     public MigrateAddDateFieldProcessorNode() {
-        super(NodeEnum.migrate_field_rename_processor.name(), NodeCatalog.processor);
+        super("migrate_add_date_field_processor", NodeCatalog.processor);
     }
 
     @Override

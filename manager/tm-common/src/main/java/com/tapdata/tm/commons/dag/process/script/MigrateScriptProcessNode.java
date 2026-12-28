@@ -251,8 +251,11 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
 
                 if (!addIndexMap.isEmpty()) {
                     Set<String> existIndexNameSet = indexList.stream().map(TapIndex::getName).collect(Collectors.toSet());
-                    addIndexMap.entrySet().removeIf(e -> existIndexNameSet.contains(e.getKey()));
-                    indexList.addAll(addIndexMap.values());
+                    addIndexMap.forEach((indexName, tapIndex) -> {
+                        if (!existIndexNameSet.contains(indexName)) {
+                            indexList.add(tapIndex);
+                        }
+                    });
                 }
                 tapTable.setIndexList(indexList);
 
@@ -291,13 +294,15 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                         getNewFieldOrder());
 
                 List<TableIndex> indices = new ArrayList<>();
-                if (CollectionUtils.isNotEmpty(schema.getIndices())) {
-                    for (TableIndex index : schema.getIndices()) {
+                if (CollectionUtils.isNotEmpty(jsSchema.getIndices())) {
+                    for (TableIndex index : jsSchema.getIndices()) {
                         List<TableIndexColumn> columns = index.getColumns();
                         List<TableIndexColumn> newColumns = new ArrayList<>();
-                        for (TableIndexColumn column : columns) {
-                            if (fieldNames.contains(column.getColumnName())){
-                                newColumns.add(column);
+                        if (CollectionUtils.isNotEmpty(columns)) {
+                            for (TableIndexColumn column : columns) {
+                                if (fieldNames.contains(column.getColumnName())) {
+                                    newColumns.add(column);
+                                }
                             }
                         }
                         if (CollectionUtils.isNotEmpty(newColumns)) {
