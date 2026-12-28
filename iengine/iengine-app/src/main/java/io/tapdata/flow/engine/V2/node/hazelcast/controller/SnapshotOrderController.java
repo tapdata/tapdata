@@ -157,42 +157,50 @@ public class SnapshotOrderController implements Serializable {
 	}
 
 	public void finish(Node<?> node) {
-		NodeControlLayer currentLayer = null;
-		NodeControlLayer nextLayer = null;
-		Iterator<NodeControlLayer> iterator = snapshotOrderList.iterator();
-		while (iterator.hasNext()) {
-			currentLayer = iterator.next();
-			NodeController nodeController = currentLayer.getNodeControllers().stream().filter(nc -> nc.getNode().getId().equals(node.getId())).findFirst().orElse(null);
+		int currentIndex = -1;
+		for (int i = 0; i < snapshotOrderList.size(); i++) {
+			NodeControlLayer layer = snapshotOrderList.get(i);
+			NodeController nodeController = layer.getNodeControllers().stream()
+					.filter(nc -> nc.getNode().getId().equals(node.getId()))
+					.findFirst().orElse(null);
 			if (null != nodeController) {
 				nodeController.finish();
-				if (iterator.hasNext()) {
-					nextLayer = iterator.next();
-				}
+				currentIndex = i;
 				break;
 			}
 		}
-		if (null == currentLayer) {
+		if (currentIndex < 0) {
 			return;
 		}
-
-		if (null == currentLayer.getNodeControllers().stream().filter(nc -> nc.getStatus().get() != NodeController.FINISH).findFirst().orElse(null)) {
-			// All node finish in current layer
-			// Notify next layer to run
-			if (currentLayer.finish()) {
-				if (null != nextLayer && CollectionUtils.isNotEmpty(nextLayer.getNodeControllers())) {
-					obsLogger.trace("Node[{}] finish, notify next layer to run", node.getName());
-					nextLayer.run();
-					obsLogger.trace("Next layer have been notified: [{}]", nextLayer.getNodeControllers().stream().map(nc -> nc.getNode().getName()).collect(Collectors.joining(",")));
+		NodeControlLayer currentLayer = snapshotOrderList.get(currentIndex);
+		if (isLayerFinished(currentLayer) && currentLayer.finish()) {
+			for (int i = currentIndex + 1; i < snapshotOrderList.size(); i++) {
+				NodeControlLayer candidate = snapshotOrderList.get(i);
+				if (isLayerFinished(candidate)) {
+					if (null != candidate) {
+						candidate.finish();
+					}
+					continue;
 				}
+				obsLogger.trace("Node[{}] finish, notify next layer to run", node.getName());
+				candidate.run();
+				obsLogger.trace("Next layer have been notified: [{}]", candidate.getNodeControllers().stream().map(nc -> nc.getNode().getName()).collect(Collectors.joining(",")));
+				break;
 			}
 		}
+	}
+
+	private static boolean isLayerFinished(NodeControlLayer layer) {
+		return layer == null
+				|| CollectionUtils.isEmpty(layer.getNodeControllers())
+				|| layer.getNodeControllers().stream().allMatch(nc -> nc.getStatus().get() == NodeController.FINISH);
 	}
 
 	public void flush() {
 		if (null != clientMongoOperator && CollectionUtils.isNotEmpty(snapshotOrderList)) {
 			removeUnnecessaryProperties(snapshotOrderList);
 			Map<String, Object> map = new HashMap<>();
-			map.put(SnapshotOrderService.MERGE_MODE_KEY, null == mergeTableNode ? MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE : mergeTableNode.getMergeMode());
+			map.put(SnapshotOrderService.MERGE_MODE_KEY, SnapshotOrderService.normalizeMergeMode(null == mergeTableNode ? null : mergeTableNode.getMergeMode()));
 			map.put(SnapshotOrderService.MERGE_MODE_TRUSTED_KEY, Boolean.TRUE);
 			map.put(SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY, snapshotOrderList);
 			byte[] bytes = InstanceFactory.instance(ObjectSerializable.class).fromObject(map);

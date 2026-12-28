@@ -183,7 +183,7 @@ public class HazelcastUtil {
 			stage.setCacheKeys(cacheNode.getCacheKeys());
 			stage.setCacheName(cacheNode.getCacheName());
 			stage.setTtl(cacheNode.getTtl());
-			stage.setFields(new HashSet<>(cacheNode.getFields()));
+			stage.setFields(cacheNode.getFields() == null ? null : new HashSet<>(cacheNode.getFields()));
 		} else if (node instanceof DatabaseNode) {
 			stage.setConnectionId(((DatabaseNode) node).getConnectionId());
 			DatabaseNode databaseNode = (DatabaseNode) node;

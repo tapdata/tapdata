@@ -209,31 +209,86 @@ class HazelcastTargetPdkCacheNodeTest{
         }
     }
 
+    @Test
+    void pushWriteWithNullFieldsRetainsFullRowAndEmptyFieldsWritesEmptyRow() throws Throwable {
+        var hazelcast = mock(HazelcastInstance.class);
+        @SuppressWarnings("unchecked")
+        IMap<String, Object> map = mock(IMap.class);
+        Map<String, Object> records = new HashMap<>();
+        when(hazelcast.<String, Object>getMap(MAP_NAME)).thenReturn(map);
+        when(map.getName()).thenReturn(MAP_NAME);
+        when(map.get(anyString())).thenAnswer(call -> records.get(call.getArgument(0)));
+        when(map.containsKey(anyString())).thenAnswer(call -> records.containsKey(call.getArgument(0)));
+        when(map.put(anyString(), any())).thenAnswer(call -> records.put(call.getArgument(0), call.getArgument(1)));
+        when(map.remove(anyString())).thenAnswer(call -> records.remove(call.getArgument(0)));
+
+        var invalidation = mock(CacheInvalidationService.class);
+        try (MockedStatic<ExternalStorageUtil> external = mockStatic(ExternalStorageUtil.class);
+             MockedStatic<HazelcastUtil> hazelcastUtil = mockStatic(HazelcastUtil.class)) {
+            var storage = new ExternalStorageDto();
+            storage.setType("mongodb");
+            external.when(() -> ExternalStorageUtil.getExternalStorage(any(CacheNode.class))).thenReturn(storage);
+            hazelcastUtil.when(HazelcastUtil::getCacheInvalidationService).thenReturn(invalidation);
+
+            DataFlowCacheConfig nullFieldsCfg = configWithFields("id", null, null);
+            var nullWriter = writerWithConfig(hazelcast, nullFieldsCfg);
+            var insert = new TapInsertRecordEvent();
+            Map<String, Object> full = new HashMap<>(Map.of("id", 70001, "payload", "alpha", "extra", "secret"));
+            insert.setAfter(full);
+            insert.addInfo(TapRecordEvent.INFO_KEY_SYNC_STAGE, "CDC");
+            nullWriter.processEvents(List.of(insert));
+
+            var nullReader = getterWithConfig(hazelcast, nullFieldsCfg);
+            Map<String, Object> hitFull = nullReader.getAndSetCache(NAME, false, 70001);
+            assertEquals(full, hitFull);
+
+            DataFlowCacheConfig emptyFieldsCfg = configWithFields("id", "rev-empty", Collections.emptySet());
+            var emptyWriter = writerWithConfig(hazelcast, emptyFieldsCfg);
+            emptyWriter.processEvents(List.of(insert));
+
+            var emptyReader = getterWithConfig(hazelcast, emptyFieldsCfg);
+            Map<String, Object> hitEmpty = emptyReader.getAndSetCache(NAME, false, 70001);
+            assertNotNull(hitEmpty);
+            assertTrue(hitEmpty.isEmpty());
+        }
+    }
+
     private static ExternalStorageCacheGetter getter(HazelcastInstance hazelcast, String key, String revision) {
-        var config = config(key, revision);
+        return getterWithConfig(hazelcast, config(key, revision));
+    }
+
+    private static ExternalStorageCacheGetter getterWithConfig(HazelcastInstance hazelcast, DataFlowCacheConfig config) {
         var store = new ExternalStorageCacheStore(config, hazelcast);
         return new ExternalStorageCacheGetter(store, config, mock(ClientMongoOperator.class), hazelcast);
     }
 
     private static HazelcastTargetPdkCacheNode writer(HazelcastInstance hazelcast, String key, String revision)
             throws Exception {
+        return writerWithConfig(hazelcast, config(key, revision));
+    }
+
+    private static HazelcastTargetPdkCacheNode writerWithConfig(HazelcastInstance hazelcast, DataFlowCacheConfig config)
+            throws Exception {
         var node = mock(HazelcastTargetPdkCacheNode.class);
-        var config = config(key, revision);
         var storage = ExternalStorageUtil.getExternalStorage(config.getCacheNode());
         ReflectionTestUtils.setField(node, "dataFlowCacheConfig", config);
         ReflectionTestUtils.setField(node, "cacheKeyRevision",
                 CacheUtil.mongoCacheKeyRevision(config.getCacheNode(), storage));
         ReflectionTestUtils.setField(node, "mongoBackedCache", true);
         ReflectionTestUtils.setField(node, "dataMap",
-                new DocumentIMap<>(hazelcast, "probe-" + key, MAP_NAME));
+                new DocumentIMap<>(hazelcast, "probe-" + config.getCacheKeys(), MAP_NAME));
         doCallRealMethod().when(node).processEvents(anyList());
         doCallRealMethod().when(node).awaitCacheInvalidationService();
         return node;
     }
 
     private static DataFlowCacheConfig config(String key, String revision) {
+        return configWithFields(key, revision, Set.of("id", "payload"));
+    }
+
+    private static DataFlowCacheConfig configWithFields(String key, String revision, Set<String> fields) {
         var config = new DataFlowCacheConfig(key, NAME, "all", 1000L, 500L, 1000L,
-                Set.of("id", "payload"), null, null, "probe", null, List.of("id"));
+                fields, null, null, "probe", null, List.of("id"));
         var cacheNode = new CacheNode();
         cacheNode.setCacheKeys(key);
         cacheNode.setCacheKeyRevision(revision);

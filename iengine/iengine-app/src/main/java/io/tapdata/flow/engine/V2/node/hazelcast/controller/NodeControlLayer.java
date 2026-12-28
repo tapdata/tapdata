@@ -35,7 +35,9 @@ public class NodeControlLayer implements Serializable {
 			return;
 		}
 		for (NodeController nodeController : nodeControllers) {
-			nodeController.runningAndNotify();
+			if (nodeController.getStatus().get() != NodeController.FINISH) {
+				nodeController.runningAndNotify();
+			}
 		}
 	}
 

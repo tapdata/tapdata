@@ -34,7 +34,7 @@ public abstract class AbstractSerializerCacheGetter extends AbstractCacheGetter 
 		if (CollectionUtils.isNotEmpty(pkSet)) {
 			for (String pk : pkSet) {
 				Map<String, Object> record = dateMap.get(pk);
-				resultList.add(record);
+				resultList.add(projectCachedRow(record));
 			}
 		}
 		return resultList;
@@ -56,7 +56,7 @@ public abstract class AbstractSerializerCacheGetter extends AbstractCacheGetter 
 
 		if (CollectionUtils.isNotEmpty(pkSet)) {
 			final Map<String, Object> dataRow = dateMap.get(pkSet.iterator().next());
-			result = CacheUtil.returnCacheRow(dataRow);
+			result = projectCachedRow(dataRow);
 		}
 		return result;
 	}

@@ -54,7 +54,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 		List<Map<String, Object>> resultList = new ArrayList<>();
 		if (recordMap != null && CollectionUtils.isNotEmpty(recordMap.values())) {
 			for (Map.Entry<String, Map<String, Object>> entry : usableRecords(recordMap).entrySet()) {
-				resultList.add(CacheUtil.returnCacheRow(entry.getValue()));
+				resultList.add(projectCachedRow(entry.getValue()));
 			}
 		}
 		return resultList;
@@ -67,7 +67,7 @@ public class ExternalStorageCacheGetter extends AbstractCacheGetter {
 		if (recordMap != null && CollectionUtils.isNotEmpty(recordMap.values())) {
 			Optional<Map<String, Object>> optional = usableRecords(recordMap).values().stream().findFirst();
 			if (optional.isPresent()) {
-				result = CacheUtil.returnCacheRow(optional.get());
+				result = projectCachedRow(optional.get());
 			}
 		}
 		return result;

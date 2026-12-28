@@ -32,7 +32,9 @@ import static io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderS
 import static io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderService.MERGE_MODE_TRUSTED_KEY;
 import static io.tapdata.flow.engine.V2.node.hazelcast.controller.SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -91,8 +93,11 @@ public class SnapshotOrderServiceTest {
         List<NodeControlLayer> restored = controller.getSnapshotOrderList();
         assertEquals(2, restored.size());
         assertEquals("sub-node", restored.get(0).getNodeControllers().get(0).getNode().getId());
+        assertEquals(NodeController.FINISH, restored.get(0).getNodeControllers().get(0).getStatus().get());
+        assertTrue(restored.get(0).getFinish().get());
         assertEquals("main-node", restored.get(1).getNodeControllers().get(0).getNode().getId());
-        assertEquals(NodeController.WAIT_RUN, restored.get(1).getNodeControllers().get(0).getStatus().get());
+        assertEquals(NodeController.RUNNING, restored.get(1).getNodeControllers().get(0).getStatus().get());
+        assertFalse(restored.get(1).getFinish().get());
     }
 
     @Test
@@ -150,6 +155,101 @@ public class SnapshotOrderServiceTest {
         TapCodeException ex = assertThrows(TapCodeException.class,
                 () -> restoreWithPersistedMap(taskDto, legacySubPersisted));
         assertEquals(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET, ex.getCode());
+    }
+
+    @Test
+    void addController_blankMergeModeFlushedAndRestartedWithoutResetSucceeds() {
+        for (String blankMode : Arrays.asList("", "   ")) {
+            TaskDto taskDto = buildTwoLevelMergeTask(blankMode);
+            List<NodeControlLayer> persistedLayers = new ArrayList<>(Arrays.asList(
+                    new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("main-node")))),
+                    new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("sub-node"))))
+            ));
+            Map<String, Object> trustedPersisted = new HashMap<>();
+            trustedPersisted.put(MERGE_MODE_KEY, SnapshotOrderService.normalizeMergeMode(blankMode));
+            trustedPersisted.put(MERGE_MODE_TRUSTED_KEY, Boolean.TRUE);
+            trustedPersisted.put(SNAPSHOT_ORDER_LIST_KEY, persistedLayers);
+
+            SnapshotOrderController controller = restoreWithPersistedMap(taskDto, trustedPersisted);
+            assertEquals("main-node", controller.getSnapshotOrderList().get(0).getNodeControllers().get(0).getNode().getId());
+            assertEquals(NodeController.RUNNING, controller.getSnapshotOrderList().get(0).getNodeControllers().get(0).getStatus().get());
+
+            Map<String, Object> rawBlankTrusted = new HashMap<>();
+            rawBlankTrusted.put(MERGE_MODE_KEY, blankMode);
+            rawBlankTrusted.put(MERGE_MODE_TRUSTED_KEY, Boolean.TRUE);
+            rawBlankTrusted.put(SNAPSHOT_ORDER_LIST_KEY, new ArrayList<>(Arrays.asList(
+                    new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("main-node")))),
+                    new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("sub-node"))))
+            )));
+            SnapshotOrderController compatController = restoreWithPersistedMap(buildTwoLevelMergeTask(blankMode), rawBlankTrusted);
+            assertEquals("main-node", compatController.getSnapshotOrderList().get(0).getNodeControllers().get(0).getNode().getId());
+        }
+    }
+
+    @Test
+    void addController_threeLayerLegacyInvertedProgressResetsMiddleLayerToWaitRunAndKeepsMainFinished() {
+        TaskDto taskDto = buildThreeLevelMergeTask(SUB_TABLE_FIRST_MERGE_MODE);
+        NodeController mainCtrl = new NodeController(stubNode("main-node"));
+        mainCtrl.finish();
+        NodeController midCtrl = new NodeController(stubNode("mid-node"));
+        midCtrl.running();
+        NodeController leafCtrl = new NodeController(stubNode("leaf-node"));
+        leafCtrl.waitRun();
+        List<NodeControlLayer> invertedLayers = new ArrayList<>(Arrays.asList(
+                new NodeControlLayer(Collections.singletonList(mainCtrl)),
+                new NodeControlLayer(Collections.singletonList(midCtrl)),
+                new NodeControlLayer(Collections.singletonList(leafCtrl))
+        ));
+
+        Map<String, Object> legacyPersisted = new HashMap<>();
+        legacyPersisted.put(MERGE_MODE_KEY, MAIN_TABLE_FIRST_MERGE_MODE);
+        legacyPersisted.put(SNAPSHOT_ORDER_LIST_KEY, invertedLayers);
+
+        SnapshotOrderController controller = restoreWithPersistedMap(taskDto, legacyPersisted);
+        List<NodeControlLayer> restored = controller.getSnapshotOrderList();
+        assertEquals(3, restored.size());
+        assertEquals("leaf-node", restored.get(0).getNodeControllers().get(0).getNode().getId());
+        assertEquals(NodeController.RUNNING, restored.get(0).getNodeControllers().get(0).getStatus().get());
+        assertFalse(restored.get(0).getFinish().get());
+
+        assertEquals("mid-node", restored.get(1).getNodeControllers().get(0).getNode().getId());
+        assertEquals(NodeController.WAIT_RUN, restored.get(1).getNodeControllers().get(0).getStatus().get());
+        assertFalse(restored.get(1).getFinish().get());
+
+        assertEquals("main-node", restored.get(2).getNodeControllers().get(0).getNode().getId());
+        assertEquals(NodeController.FINISH, restored.get(2).getNodeControllers().get(0).getStatus().get());
+        assertTrue(restored.get(2).getFinish().get());
+    }
+
+    @Test
+    void addController_firstLayerAlreadyFinishedKeepsFinishedAndActivatesSecondLayer() {
+        TaskDto taskDto = buildThreeLevelMergeTask(MAIN_TABLE_FIRST_MERGE_MODE);
+        NodeController mainCtrl = new NodeController(stubNode("main-node"));
+        mainCtrl.finish();
+        NodeController midCtrl = new NodeController(stubNode("mid-node"));
+        midCtrl.waitRun();
+        NodeController leafCtrl = new NodeController(stubNode("leaf-node"));
+        leafCtrl.running();
+
+        List<NodeControlLayer> persistedLayers = new ArrayList<>(Arrays.asList(
+                new NodeControlLayer(Collections.singletonList(mainCtrl)),
+                new NodeControlLayer(Collections.singletonList(midCtrl)),
+                new NodeControlLayer(Collections.singletonList(leafCtrl))
+        ));
+
+        Map<String, Object> persisted = new HashMap<>();
+        persisted.put(MERGE_MODE_KEY, MAIN_TABLE_FIRST_MERGE_MODE);
+        persisted.put(MERGE_MODE_TRUSTED_KEY, Boolean.TRUE);
+        persisted.put(SNAPSHOT_ORDER_LIST_KEY, persistedLayers);
+
+        SnapshotOrderController controller = restoreWithPersistedMap(taskDto, persisted);
+        List<NodeControlLayer> restored = controller.getSnapshotOrderList();
+        assertEquals(NodeController.FINISH, restored.get(0).getNodeControllers().get(0).getStatus().get());
+        assertTrue(restored.get(0).getFinish().get());
+        assertEquals(NodeController.RUNNING, restored.get(1).getNodeControllers().get(0).getStatus().get());
+        assertFalse(restored.get(1).getFinish().get());
+        assertEquals(NodeController.WAIT_RUN, restored.get(2).getNodeControllers().get(0).getStatus().get());
+        assertFalse(restored.get(2).getFinish().get());
     }
 
     private SnapshotOrderController restoreWithPersistedMap(TaskDto taskDto, Map<String, Object> persistedMap) {
@@ -212,6 +312,60 @@ public class SnapshotOrderServiceTest {
         rawDag.setEdges(Arrays.asList(
                 new Edge("main-node", "merge-node"),
                 new Edge("sub-node", "merge-node"),
+                new Edge("merge-node", "target-node")
+        ));
+
+        TaskDto taskDto = new TaskDto();
+        taskDto.setId(new ObjectId());
+        taskDto.setDag(DAG.build(rawDag));
+        return taskDto;
+    }
+
+    private static TaskDto buildThreeLevelMergeTask(String mergeMode) {
+        TableNode mainNode = new TableNode();
+        mainNode.setId("main-node");
+        mainNode.setName("main_tbl");
+        mainNode.setTableName("main_tbl");
+
+        TableNode midNode = new TableNode();
+        midNode.setId("mid-node");
+        midNode.setName("mid_tbl");
+        midNode.setTableName("mid_tbl");
+
+        TableNode leafNode = new TableNode();
+        leafNode.setId("leaf-node");
+        leafNode.setName("leaf_tbl");
+        leafNode.setTableName("leaf_tbl");
+
+        MergeTableProperties leafProp = new MergeTableProperties();
+        leafProp.setId("leaf-node");
+        leafProp.setTableName("leaf_tbl");
+
+        MergeTableProperties midProp = new MergeTableProperties();
+        midProp.setId("mid-node");
+        midProp.setTableName("mid_tbl");
+        midProp.setChildren(Collections.singletonList(leafProp));
+
+        MergeTableProperties mainProp = new MergeTableProperties();
+        mainProp.setId("main-node");
+        mainProp.setTableName("main_tbl");
+        mainProp.setChildren(Collections.singletonList(midProp));
+
+        MergeTableNode mergeNode = new MergeTableNode();
+        mergeNode.setId("merge-node");
+        mergeNode.setMergeMode(mergeMode);
+        mergeNode.setMergeProperties(Collections.singletonList(mainProp));
+
+        TableNode targetNode = new TableNode();
+        targetNode.setId("target-node");
+        targetNode.setTableName("target_tbl");
+
+        Dag rawDag = new Dag();
+        rawDag.setNodes(Arrays.asList(mainNode, midNode, leafNode, mergeNode, targetNode));
+        rawDag.setEdges(Arrays.asList(
+                new Edge("main-node", "merge-node"),
+                new Edge("mid-node", "merge-node"),
+                new Edge("leaf-node", "merge-node"),
                 new Edge("merge-node", "target-node")
         ));
 
