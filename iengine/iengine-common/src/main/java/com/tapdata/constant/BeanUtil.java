@@ -37,6 +37,7 @@ public class BeanUtil {
 	private static Logger logger = LogManager.getLogger(BeanUtil.class);
 	public static ConfigurableApplicationContext configurableApplicationContext;
 	private static final String CLASS_SUFFIX = ".class";
+	private static final String OPTIONAL_TEST_SUPPORT_PREFIX = "io.tapdata.testsupport.";
 	private static final Pattern INNER_PATTERN = Pattern.compile("\\$(\\d+).", Pattern.CASE_INSENSITIVE);
 	public static final String TAPDATA_DEFAULT_PACKAGE_PATH = "io.tapdata";
 
@@ -82,10 +83,18 @@ public class BeanUtil {
 		Set<Class<?>> set = new HashSet<>(classMap.size());
 		for (String key : classMap.keySet()) {
 			String className = classMap.get(key);
+			String fqcn = className.replace('/', '.');
 			try {
-				set.add(Class.forName(className.replaceAll("/", ".")));
+				set.add(Class.forName(fqcn));
 			} catch (ClassNotFoundException e) {
 				logger.error("Class[" + className + "] not found Exception");
+			} catch (NoClassDefFoundError e) {
+				if (fqcn.startsWith(OPTIONAL_TEST_SUPPORT_PREFIX)) {
+					logger.debug("Skip optional test-support class[{}] due to missing dependency: {}", fqcn, e.getMessage());
+				} else {
+					logger.warn("Failed to load class[{}] due to missing dependency: {}", fqcn, e.getMessage());
+					throw e;
+				}
 			}
 		}
 		return set;

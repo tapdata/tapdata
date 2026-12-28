@@ -414,9 +414,16 @@ def _glob_step(norm_pat: str, idx: int) -> tuple[str, int]:
     return re.escape(ch), idx + 1
 
 
+def _normalize_rel_path(value: str) -> str:
+    norm = value.replace('\\', '/')
+    while norm.startswith('./') or norm.startswith('/'):
+        norm = norm[2:] if norm.startswith('./') else norm[1:]
+    return norm
+
+
 def glob_matches(rel_path: str, pattern: str) -> bool:
-    norm_path = rel_path.replace('\\', '/').lstrip('./')
-    norm_pat = pattern.replace('\\', '/').lstrip('./')
+    norm_path = _normalize_rel_path(rel_path)
+    norm_pat = _normalize_rel_path(pattern)
     regex_parts: list[str] = ['^']
     idx = 0
     while idx < len(norm_pat):
@@ -445,7 +452,7 @@ def load_changed_files(changed_files_path: Path | None) -> list[str]:
     parts = decoded.split('\x00') if '\x00' in decoded else decoded.splitlines()
     items: list[str] = []
     for raw in parts:
-        line = raw.strip().replace('\\', '/').lstrip('./')
+        line = _normalize_rel_path(raw.strip())
         if line and not line.startswith('#'):
             items.append(line)
     return items
@@ -514,7 +521,7 @@ def filter_expected_entries(
     exclude_policies: set[str] | None = None,
 ) -> list[dict]:
     data = load_classification(classification_path)
-    changed = [f.replace('\\', '/').lstrip('./') for f in (changed_files or []) if f.strip()]
+    changed = [_normalize_rel_path(f.strip()) for f in (changed_files or []) if f.strip()]
     changed_set = set(changed)
     excluded = exclude_policies or set()
     expected: list[dict] = []

@@ -19,8 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ClassScannerTest {
 
     @Test
-    void findMatchComponentsShouldSkipClassWithMissingDependency() throws Exception {
-        String pkg = "io.tapdata.common.scannerfixture";
+    void findMatchComponentsShouldSkipOptionalTestSupportClassWithMissingDependency() throws Exception {
+        String pkg = "io.tapdata.testsupport.scannerfixture";
         String validName = pkg + ".ValidTarget";
         String brokenName = pkg + ".BrokenTarget";
         String missingSuperName = pkg + ".MissingParent";
@@ -56,7 +56,36 @@ class ClassScannerTest {
             assertTrue(matched.stream().anyMatch(c -> validName.equals(c.getName())),
                     "Valid class should be loaded by ClassScanner");
             assertFalse(matched.stream().anyMatch(c -> brokenName.equals(c.getName())),
-                    "Class with missing superclass should be skipped without failing scan");
+                    "Optional test-support class with missing dependency should be skipped without failing scan");
+        } finally {
+            deleteRecursively(fixtureDir);
+        }
+    }
+
+    @Test
+    void findMatchComponentsShouldPropagateNoClassDefFoundErrorForProductionClass() throws Exception {
+        String pkg = "io.tapdata.common.scannerfixture";
+        String brokenName = pkg + ".BrokenProdTarget";
+        String missingSuperName = pkg + ".MissingProdParent";
+
+        Path testClassesRoot = Paths.get(
+                ClassScannerTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        Path fixtureDir = testClassesRoot.resolve(pkg.replace('.', '/'));
+        Files.createDirectories(fixtureDir);
+
+        try {
+            DynamicType.Unloaded<?> missingSuper = new ByteBuddy()
+                    .subclass(Object.class)
+                    .name(missingSuperName)
+                    .make();
+            byte[] brokenBytes = new ByteBuddy()
+                    .subclass(missingSuper.getTypeDescription())
+                    .name(brokenName)
+                    .make()
+                    .getBytes();
+            Files.write(fixtureDir.resolve("BrokenProdTarget.class"), brokenBytes);
+
+            assertThrows(NoClassDefFoundError.class, () -> ClassScanner.findMatchComponents(pkg + "."));
         } finally {
             deleteRecursively(fixtureDir);
         }
