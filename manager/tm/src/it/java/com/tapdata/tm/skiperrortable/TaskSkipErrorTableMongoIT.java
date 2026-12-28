@@ -20,7 +20,6 @@ import com.tapdata.tm.skiperrortable.dto.TaskSkipErrorTableDto;
 import com.tapdata.tm.skiperrortable.repository.TaskSkipErrorTableRepository;
 import com.tapdata.tm.skiperrortable.vo.SkipErrorTableRecoveredVo;
 import com.tapdata.tm.task.service.TaskServiceImpl;
-import io.tapdata.testsupport.util.ItAssertions;
 import jakarta.servlet.http.HttpServletRequest;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -29,7 +28,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.http.MediaType;
@@ -248,25 +246,14 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 .getContentAsString();
         JsonNode filteredRoot = JSON.readTree(filteredBody);
         String filteredCode = filteredRoot.path("code").asText();
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#19/TM-DEF-35",
-                "TaskSkipErrorTableRepository#pageOfTaskId(L129-130) 向 MongoDB $regex 传入非法 options \"ig\"（MongoDB 不支持 g 标志）导致 tableFilter 搜索必抛 51108 SystemError",
-                AssertionError.class,
-                err -> "SystemError".equals(filteredCode)
-                        && (filteredBody.contains("51108") || filteredBody.contains("invalid flag in regex options"))
-                        && err.getMessage() != null
-                        && err.getMessage().contains("tableFilter search must return ok"),
-                () -> {
-                    assertThat(filteredCode)
-                            .as("tableFilter search must return ok")
-                            .isEqualTo("ok");
-                    assertThat(filteredRoot.path("data").path("total").asLong()).isEqualTo(2L);
-                    assertThat(filteredRoot.path("data").path("items").get(0).path("sourceTable").asText())
-                            .isEqualTo("beta_users");
-                    assertThat(filteredRoot.path("data").path("items").get(1).path("sourceTable").asText())
-                            .isEqualTo("Gamma_Special");
-                }
-        );
+        assertThat(filteredCode)
+                .as("tableFilter search must return ok")
+                .isEqualTo("ok");
+        assertThat(filteredRoot.path("data").path("total").asLong()).isEqualTo(2L);
+        assertThat(filteredRoot.path("data").path("items").get(0).path("sourceTable").asText())
+                .isEqualTo("beta_users");
+        assertThat(filteredRoot.path("data").path("items").get(1).path("sourceTable").asText())
+                .isEqualTo("Gamma_Special");
     }
 
     @Test
@@ -338,7 +325,7 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-03.7-06: 多表与全量切 RECOVERING 批量更新及返回计数缺陷守卫（TM-DEF-32）")
+    @DisplayName("TM-03.7-06: 多表与全量切 RECOVERING 批量更新及返回计数验证")
     void tm037_06_shouldGuardMultiAndAllTableRecoveringUpdateAndReturnCountDefect() throws Exception {
         ObjectId multiTaskId = seedStoppedMigrateTask(admin, "skip-multi-rec");
         String multiHex = multiTaskId.toHexString();
@@ -392,34 +379,19 @@ class TaskSkipErrorTableMongoIT extends AbstractTmIntegrationTest {
                 .as("all-table recovering must update at least 1 row (must not regress to 0)")
                 .isGreaterThanOrEqualTo(1L);
 
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#19/TM-DEF-32",
-                "TaskSkipErrorTableRepository#changeTableStatus(L171-172) 误用 updateFirst 仅更新首条且硬编码 return 0 导致多表/全量恢复漏更新且响应 data 恒为 false",
-                AssertionError.class,
-                err -> err instanceof MultipleFailuresError mfe
-                        && multiRecoveringCount == 1L
-                        && allRecoveringCount == 1L
-                        && !multiData
-                        && !allData
-                        && mfe.getFailures().size() == 4
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table recovering count"))
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("multi-table response data"))
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("all-table recovering count"))
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null && f.getMessage().contains("all-table response data")),
-                () -> assertAll(
-                        () -> assertThat(multiRecoveringCount)
-                                .as("multi-table recovering count")
-                                .isEqualTo(2L),
-                        () -> assertThat(multiData)
-                                .as("multi-table response data")
-                                .isTrue(),
-                        () -> assertThat(allRecoveringCount)
-                                .as("all-table recovering count")
-                                .isEqualTo(3L),
-                        () -> assertThat(allData)
-                                .as("all-table response data")
-                                .isTrue()
-                )
+        assertAll(
+                () -> assertThat(multiRecoveringCount)
+                        .as("multi-table recovering count")
+                        .isEqualTo(2L),
+                () -> assertThat(multiData)
+                        .as("multi-table response data")
+                        .isTrue(),
+                () -> assertThat(allRecoveringCount)
+                        .as("all-table recovering count")
+                        .isEqualTo(3L),
+                () -> assertThat(allData)
+                        .as("all-table response data")
+                        .isTrue()
         );
     }
 

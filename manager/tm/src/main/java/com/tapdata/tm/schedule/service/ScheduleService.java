@@ -110,10 +110,7 @@ public class ScheduleService {
                     performTaskWithSpin(taskId, TaskDto.STATUS_STOP, taskService);
                     taskService.renew(taskId, userDetail, true);
                     return "ok";
-                })).exceptionally(ex -> {
-                    log.error("schedule task pause error", ex);
-                    return "error";
-                });
+                }));
                 CompletableFuture<String> start = renew.thenCompose(result -> CompletableFuture.supplyAsync(() -> {
                     performTaskWithSpin(taskId, TaskDto.STATUS_WAIT_START, taskService);
                     transformSchema.transformSchemaBeforeDynamicTableName(taskDto, userDetail);
@@ -172,24 +169,33 @@ public class ScheduleService {
      * @param taskService
      */
     private void performTaskWithSpin(ObjectId taskId, String compareStatus, TaskService taskService) {
-			TaskDto taskDto;
-			String status;
-			int maxAttempts = 10;
-			int attempts = 0;
-			do {
-				taskDto = taskService.findByTaskId(taskId, "status");
-				status = taskDto.getStatus();
-				// If the status is not "OK", sleep for 3 seconds before the next attempt
-				if (compareStatus.equals(status)) break;
+        int maxAttempts = 10;
+        int attempts = 0;
+        String status;
+        do {
+            TaskDto taskDto = taskService.findByTaskId(taskId, "status");
+            status = taskDto == null ? null : taskDto.getStatus();
+            // If the status is not "OK", sleep for 3 seconds before the next attempt
+            if (compareStatus.equals(status)) {
+                return;
+            }
+            try {
+                attempts++;
+                Thread.sleep(3000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(
+                        "Interrupted while waiting task " + taskId + " to reach status " + compareStatus + ", current=" + status, e);
+            }
+        } while (attempts < maxAttempts);
 
-				try {
-					attempts++;
-					Thread.sleep(3000);
-				} catch (InterruptedException ignore) {
-					break;
-				}
-			} while (attempts < maxAttempts);
-		}
+        TaskDto latest = taskService.findByTaskId(taskId, "status");
+        status = latest == null ? null : latest.getStatus();
+        if (!compareStatus.equals(status)) {
+            throw new IllegalStateException(
+                    "Task " + taskId + " did not reach expected status " + compareStatus + " after " + maxAttempts + " attempts, current=" + status);
+        }
+    }
 
 }
 

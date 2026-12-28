@@ -475,7 +475,9 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
 
         applyUserDetail(query, userDetail);
         update.set("lastUpdAt", new Date());
-        update.set("lastUpdBy", userDetail.getUserId());
+        if (userDetail != null) {
+            update.set("lastUpdBy", userDetail.getUserId());
+        }
 
         return mongoOperations.updateFirst(query, update, entityClass);
     }

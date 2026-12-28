@@ -16,7 +16,6 @@ import com.tapdata.tm.task.service.TransformSchemaService;
 import com.tapdata.tm.taskrebalance.constant.TaskRebalanceJobStatus;
 import com.tapdata.tm.taskrebalance.service.TaskRebalanceJobService;
 import io.tapdata.testsupport.ItAwait;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -26,7 +25,6 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.opentest4j.MultipleFailuresError;
 import org.quartz.CronScheduleBuilder;
 import org.quartz.CronTrigger;
 import org.quartz.TriggerBuilder;
@@ -435,7 +433,7 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-03.4-09: ScheduleService#executeTask 状态互斥跳过、终态/待启分支与 exceptionally 吞错继续启动缺陷（TM-DEF-33）")
+    @DisplayName("TM-03.4-09: ScheduleService#executeTask 状态互斥跳过、终态/待启分支与 pause 失败阻断后续启动")
     void tm034_09_shouldHandleStateMutexTerminalBranchesAndExposeSpinExceptionSwallowDefect() throws Exception {
         long due = System.currentTimeMillis() - 10_000L;
         ObjectId schedulingId = seedCronTask("mutex-sched", ParentTaskDto.TYPE_INITIAL_SYNC,
@@ -554,24 +552,13 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
                 .as("pause must genuinely hit active rebalance lock")
                 .isGreaterThanOrEqualTo(1);
 
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#16/TM-DEF-33",
-                "ScheduleService#executeTask(L113-123) 的 exceptionally 吞掉 pause/renew 异常并返回正常值 \"error\" 且 performTaskWithSpin 超时后仍继续调用 transformSchema 与 taskService.start",
-                AssertionError.class,
-                err -> err instanceof MultipleFailuresError mfe
-                        && mfe.getFailures().size() == 2
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
-                                && f.getMessage().contains("transformSchema invocations after pause failure"))
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
-                                && f.getMessage().contains("taskService.start invocations after pause failure")),
-                () -> assertAll(
-                        () -> assertThat(transformCallsAfterPause.get())
-                                .as("transformSchema invocations after pause failure must be 0")
-                                .isZero(),
-                        () -> assertThat(startCallsAfterPause.get())
-                                .as("taskService.start invocations after pause failure must be 0")
-                                .isZero()
-                )
+        assertAll(
+                () -> assertThat(transformCallsAfterPause.get())
+                        .as("transformSchema invocations after pause failure must be 0")
+                        .isZero(),
+                () -> assertThat(startCallsAfterPause.get())
+                        .as("taskService.start invocations after pause failure must be 0")
+                        .isZero()
         );
     }
 

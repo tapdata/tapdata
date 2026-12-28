@@ -881,7 +881,7 @@ class TaskScheduleSourceAgentPolicyTest {
         f.service.validateConnectionAgentPolicy(f.task, f.user);
         org.mockito.ArgumentCaptor<Query> query = org.mockito.ArgumentCaptor.forClass(Query.class);
         verify(f.sources).findAll(query.capture());
-        assertEquals(java.util.Set.of("_id", "name", "accessNodeType", "accessNodeProcessId", "priorityProcessId", "user_id"),
+        assertEquals(java.util.Set.of("_id", "name", "accessNodeType", "accessNodeProcessId", "accessNodeProcessIdList", "priorityProcessId", "user_id"),
                 query.getValue().getFieldsObject().keySet());
         assertEquals(List.of(f.connection.getId().toHexString()),
                 ((org.bson.Document) query.getValue().getQueryObject().get("_id")).get("$in"));

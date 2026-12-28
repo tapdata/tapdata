@@ -27,6 +27,7 @@ import java.util.function.Function;
 import com.tapdata.tm.task.entity.TaskEntity;
 import com.tapdata.tm.task.repository.TaskRepository;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -135,8 +136,16 @@ public class TaskStateMachineConfig extends AbstractStateMachineConfigurer<TaskS
 				setOperTime(stateContext.getTarget().getName(), update);
 
 				TaskDto task = ((TaskStateContext) stateContext).getData();
-				Query query = Query.query(Criteria.where("_id").is(task.getId())
-						.and("status").is(stateContext.getSource().getName()));
+				Criteria criteria = Criteria.where("_id").is(task.getId())
+						.and("status").is(stateContext.getSource().getName());
+				if (stateContext.getEvent() == DataFlowEvent.SCHEDULE_SUCCESS
+						&& StringUtils.isNotBlank(task.getAgentId())) {
+					criteria.and("agentId").is(task.getAgentId());
+					if (task.getAttrs() != null && task.getAttrs().get("throttleRunEpoch") != null) {
+						criteria.and("attrs.throttleRunEpoch").is(task.getAttrs().get("throttleRunEpoch"));
+					}
+				}
+				Query query = Query.query(criteria);
 
 				UserDetail userDetail = stateContext.getUserDetail();
 				query = taskRepository.applyUserDetail(query, userDetail);
@@ -156,11 +165,11 @@ public class TaskStateMachineConfig extends AbstractStateMachineConfigurer<TaskS
 					log.error("Trace task status behavior failed", e);
 				}
 
-				if (updateResult.getModifiedCount() == 0) {
+				if (updateResult.getMatchedCount() == 0) {
 					return StateMachineResult.fail("update status failed");
 				}
 
-				if (updateResult.wasAcknowledged() && updateResult.getModifiedCount() > 0){
+				if (updateResult.wasAcknowledged() && updateResult.getMatchedCount() > 0){
 					stateContext.setNeedPostProcessor(true);
 					((TaskStateContext)stateContext).getData().setStatus(stateContext.getTarget().getName());
 				}

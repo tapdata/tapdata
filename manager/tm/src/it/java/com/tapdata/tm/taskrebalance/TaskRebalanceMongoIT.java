@@ -29,7 +29,6 @@ import com.tapdata.tm.taskrebalance.vo.TaskRebalanceDetailVo;
 import com.tapdata.tm.taskrebalance.vo.TaskRebalancePreviewVo;
 import com.tapdata.tm.taskrebalance.vo.TaskRebalanceVo;
 import io.tapdata.testsupport.ItAwait;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
@@ -692,7 +691,7 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-03.6-10: scheduleOnce 按创建序选最老任务、入口及执行中 executeOwner 切换防脑裂与坏创建者 NPE 缺陷（TM-DEF-34）")
+    @DisplayName("TM-03.6-10: scheduleOnce 按创建序选最老任务、入口及执行中 executeOwner 切换防脑裂与坏创建者失败落库")
     void tm036_10_shouldSelectOldestRunningFailOnInvalidCreatorAndAbortOnExecuteOwnerChange() throws Exception {
         ObjectId alienOwnerRebId = seedActiveRebalance(TaskRebalanceStatus.RUNNING, "other-tm-owner-" + suffix, admin);
         String taskIdHex = new ObjectId().toHexString();
@@ -799,23 +798,12 @@ class TaskRebalanceMongoIT extends AbstractTmIntegrationTest {
                 .append("user_id", "not-a-valid-user-oid")
                 .append("customId", admin.getCustomerId()));
 
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#18/TM-DEF-34",
-                "TaskRebalanceService#failScheduledRebalance(L458) 向 updateById(..., null) 传 null UserDetail 在 BaseRepository#updateFirst(L478) 触发 NPE，导致坏创建者 RUNNING 父单无法转 FAILED 且单活锁 isActived 未释放",
-                NullPointerException.class,
-                npe -> Arrays.stream(npe.getStackTrace()).anyMatch(el ->
-                                el.getClassName().endsWith("BaseRepository") && "updateFirst".equals(el.getMethodName()))
-                        && Arrays.stream(npe.getStackTrace()).anyMatch(el ->
-                                el.getClassName().endsWith("TaskRebalanceService") && "failScheduledRebalance".equals(el.getMethodName())),
-                () -> {
-                    rebalanceService.scheduleOnce();
-                    Document badRebDoc = mongoTemplate.getCollection(COLL_REBALANCE)
-                            .find(new Document("_id", badCreatorRebId)).first();
-                    assertThat(badRebDoc).isNotNull();
-                    assertThat(badRebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.FAILED);
-                    assertThat(badRebDoc.containsKey("isActived")).isFalse();
-                }
-        );
+        rebalanceService.scheduleOnce();
+        Document badRebDoc = mongoTemplate.getCollection(COLL_REBALANCE)
+                .find(new Document("_id", badCreatorRebId)).first();
+        assertThat(badRebDoc).isNotNull();
+        assertThat(badRebDoc.getString("status")).isEqualTo(TaskRebalanceStatus.FAILED);
+        assertThat(badRebDoc.containsKey("isActived")).isFalse();
     }
 
     @Test

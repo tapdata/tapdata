@@ -1,6 +1,7 @@
 package com.tapdata.tm.skiperrortable.repository;
 
 import com.mongodb.client.result.DeleteResult;
+import com.mongodb.client.result.UpdateResult;
 import com.tapdata.tm.base.dto.Page;
 import com.tapdata.tm.skiperrortable.SkipErrorTableStatusEnum;
 import com.tapdata.tm.skiperrortable.dto.TaskSkipErrorTableDto;
@@ -21,6 +22,7 @@ import org.springframework.util.Assert;
 import java.util.Date;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -124,9 +126,10 @@ public class TaskSkipErrorTableRepository {
 
         Criteria criteria = Criteria.where(TaskSkipErrorTableDto.FIELD_TASK_ID).is(taskId);
         if (null != tableFilter) {
+            String escapedFilter = Pattern.quote(tableFilter);
             criteria.orOperator(
-                Criteria.where(TaskSkipErrorTableDto.FIELD_SOURCE_TABLE).regex(String.format(".*%s.*", tableFilter), "ig"),
-                Criteria.where(TaskSkipErrorTableDto.FIELD_TARGET_TABLE).regex(String.format(".*%s.*", tableFilter), "ig")
+                Criteria.where(TaskSkipErrorTableDto.FIELD_SOURCE_TABLE).regex(String.format(".*%s.*", escapedFilter), "i"),
+                Criteria.where(TaskSkipErrorTableDto.FIELD_TARGET_TABLE).regex(String.format(".*%s.*", escapedFilter), "i")
             );
         }
 
@@ -168,7 +171,7 @@ public class TaskSkipErrorTableRepository {
         Update update = Update.update(TaskSkipErrorTableDto.FIELD_STATUS, status.name())
             .set(TaskSkipErrorTableDto.FIELD_UPDATED, new Date());
 
-        mongoTemplate.updateFirst(query, update, entityClass);
-        return 0;
+        UpdateResult result = mongoTemplate.updateMulti(query, update, entityClass);
+        return result.getModifiedCount();
     }
 }

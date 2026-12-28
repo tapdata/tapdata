@@ -483,7 +483,7 @@ public class TaskScheduleServiceImpl implements TaskScheduleService {
         // Connections may belong to a different user than the task. Preserve the unscoped
         // ID lookup, but read only policy fields and resolve groups under their own owners.
         Query policyQuery = Query.query(Criteria.where("_id").in(connectionIds));
-        policyQuery.fields().include("_id", "name", "accessNodeType", "accessNodeProcessId", "priorityProcessId", "user_id");
+        policyQuery.fields().include("_id", "name", "accessNodeType", "accessNodeProcessId", "accessNodeProcessIdList", "priorityProcessId", "user_id");
         List<DataSourceConnectionDto> connections = dataSourceService.findAll(policyQuery);
         Map<String, DataSourceConnectionDto> byId = (connections == null ? Collections.<DataSourceConnectionDto>emptyList() : connections).stream()
                 .filter(connection -> connection != null && connection.getId() != null)

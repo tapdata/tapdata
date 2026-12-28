@@ -20,7 +20,6 @@ import com.tapdata.tm.statemachine.model.StateMachineResult;
 import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.service.TaskService;
 import io.tapdata.testsupport.ItAwait;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -29,7 +28,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
-import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -350,18 +348,7 @@ class TaskStateMachineMongoIT extends AbstractTmIntegrationTest {
                         .isEqualTo("ok");
             });
         }
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#13/TM-DEF-30",
-                "TaskStateMachineConfig#commonAction(L159) 对无时间戳自环边按 modifiedCount==0 误判 CAS 失败返回 fail",
-                AssertionError.class,
-                err -> err instanceof MultipleFailuresError mfe
-                        && mfe.getFailures().size() == noTimestampSelfLoops.size()
-                        && mfe.getFailures().stream().allMatch(f -> f.getMessage() != null
-                                && f.getMessage().contains("data.code must be ok (message=update status failed)")
-                                && f.getMessage().contains("expected: \"ok\"")
-                                && f.getMessage().contains("but was: \"fail\"")),
-                () -> assertAll("5 no-timestamp self-loop edges", selfLoopAssertions)
-        );
+        assertAll("5 no-timestamp self-loop edges", selfLoopAssertions);
     }
 
     @Test

@@ -49,7 +49,6 @@ import com.tapdata.tm.worker.vo.CalculationEngineVo;
 import com.tapdata.tm.ws.endpoint.WebSocketManager;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.LogCapture;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -933,14 +932,9 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
         manualConnTask.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
         manualConnTask.setDag(DAG.build(new Dag(List.of(new Edge("man-src", "man-tgt")), List.of(manSrc, manTgt))));
         Set<String> manualConnAllowed = taskScheduleService.connectionAllowedAgents(manualConnTask, admin, Map.of());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#15/TM-DEF-37",
-                "TaskScheduleServiceImpl#resolveConnectionAgentPolicy(L486) 投影查 Connections 漏含 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 对 MANUALLY_SPECIFIED_BY_THE_USER 读 accessNodeProcessIdList.get(0)，导致单机手动连接策略全部静默返回 null",
-                "Expecting actual not to be null",
-                () -> assertThat(manualConnAllowed)
-                        .as("manual connection policy must resolve exactly [%s]", agent1)
-                        .containsExactly(agent1)
-        );
+        assertThat(manualConnAllowed)
+                .as("manual connection policy must resolve exactly [%s]", agent1)
+                .containsExactly(agent1);
 
         WorkerDto targetW1 = new WorkerDto();
         targetW1.setProcessId(agent1);
@@ -1165,14 +1159,9 @@ class TaskAgentScheduleAndConcurrencyIT extends AbstractTmIntegrationTest {
             assertThat(countA + countB).isEqualTo(1L);
             String wsReceiver = countA == 1L ? agentA : agentB;
             String persistedAgentId = doc.getString("agentId");
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#15/TM-DEF-36",
-                    "TaskScheduleServiceImpl#scheduling(L148-181) 先写 agentId 与转态 wait_run 非原子且状态机 CAS 未校验 agentId，双调度并发下 T2 覆写 agentId=B 后 T1 赢下 wait_run 并向 A 推 start，导致库归属与 WS 派单目标错位",
-                    "persisted agentId must match WS start receiver",
-                    () -> assertThat(persistedAgentId)
-                            .as("persisted agentId must match WS start receiver")
-                            .isEqualTo(wsReceiver)
-            );
+            assertThat(persistedAgentId)
+                    .as("persisted agentId must match WS start receiver")
+                    .isEqualTo(wsReceiver);
         } finally {
             pool.shutdownNow();
         }
