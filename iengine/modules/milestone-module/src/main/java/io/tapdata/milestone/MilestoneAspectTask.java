@@ -404,13 +404,15 @@ public class MilestoneAspectTask extends AbstractAspectTask {
         Node<?> node = dataProcessorContext.getNode();
         List<? extends Node<?>> predecessors = node.predecessors();
         if (null == predecessors || predecessors.isEmpty()) {
-            if (node instanceof TableNode && !node.disabledNode()) {
-                snapshotTableCounts.addAndGet(1);
-            } else if (node instanceof DatabaseNode && !node.disabledNode()) {
-                DatabaseNode databaseNode = (DatabaseNode) node;
-                snapshotTableCounts.addAndGet(databaseNode.tableSize());
+            if (hasSnapshot()) {
+                if (node instanceof TableNode && !node.disabledNode()) {
+                    snapshotTableCounts.addAndGet(1);
+                } else if (node instanceof DatabaseNode && !node.disabledNode()) {
+                    DatabaseNode databaseNode = (DatabaseNode) node;
+                    snapshotTableCounts.addAndGet(databaseNode.tableSize());
+                }
+                taskMilestone(KPI_SNAPSHOT, tm -> tm.setTotals(snapshotTableCounts.get()));
             }
-            taskMilestone(KPI_SNAPSHOT, tm -> tm.setTotals(snapshotTableCounts.get()));
         }
         dataNodeInitMap.computeIfPresent(nodeId, (k, v) -> MilestoneStatus.RUNNING);
         return null;

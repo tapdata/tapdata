@@ -753,7 +753,15 @@ public abstract class HazelcastBaseNode extends AbstractProcessor {
 		},err->obsLogger.warn("Skip error failed:{}",err.getMessage()));
 		if (isSkip.get()) {
 			List<ErrorEvent> errorEvents = taskDto.getErrorEvents();
-			errorEvents.remove(errorEvent.get());
+			if (CollectionUtils.isNotEmpty(errorEvents) && null != errorEvent.get()) {
+				for (Iterator<ErrorEvent> iter = errorEvents.iterator(); iter.hasNext(); ) {
+					ErrorEvent e = iter.next();
+					if (null != e && Boolean.TRUE.equals(e.getSkip()) && skipError.match(Collections.singletonList(e), errorEvent.get())) {
+						iter.remove();
+						break;
+					}
+				}
+			}
 			TaskDtoUtil.updateErrorEvent(clientMongoOperator, taskDto.getErrorEvents(), taskDto.getId(), obsLogger, "Update task'error events failed: {}");
 			return null;
 		}

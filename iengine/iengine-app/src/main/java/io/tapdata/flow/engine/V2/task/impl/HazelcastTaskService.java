@@ -404,11 +404,11 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 			params.put("time", tmCurrentTime);
 			clientMongoOperator.deleteByMap(params, ConnectorConstant.TASK_COLLECTION + "/history");
 			TaskDto taskDtoByMongoFind = clientMongoOperator.findOne(params, ConnectorConstant.TASK_COLLECTION + "/history", TaskDto.class);
-			taskDtoByMongoFind.setDag(taskDtoByMongoFind.getDag());
-			taskDtoAtomicReference.set(taskDtoByMongoFind);
-			if (null == taskDtoAtomicReference.get()) {
+			if (null == taskDtoByMongoFind) {
 				throw new RuntimeException("Get task history failed, param: " + params + ", result is null");
 			}
+			taskDtoByMongoFind.setDag(taskDtoByMongoFind.getDag());
+			taskDtoAtomicReference.set(taskDtoByMongoFind);
 		}
 
 		TaskConfig taskConfig = getTaskConfig(taskDtoAtomicReference.get());

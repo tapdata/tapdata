@@ -370,15 +370,8 @@ class TaskSchedulerQueueAndErrorHandleFakePdkIT {
         assertTrue(skipNode.isNodeRunning(), "命中跳过策略时节点 running 状态必须保持 true");
         assertNull(skipNode.capturedError(), "命中跳过策略时不得锁定 node.error");
 
-        // 源码实证缺陷（ENG-DEF-73）：HazelcastBaseNode:756 调用 errorEvents.remove(errorEvent.get())，
-        // 但 ErrorEvent 使用 Lombok @Data 默认 equals 比对随机 ObjectId 与 skip 字段，导致已命中的 skip=true 规则永远无法从列表中移除
-        int remainingSkipRuleCount = skipTask.getErrorEvents().size();
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#112/ENG-DEF-73",
-                "HazelcastBaseNode#errorHandle:756 使用 List.remove(new ErrorEvent(...))，而 ErrorEvent(@Data) 默认 equals 比对随机 ObjectId/skip/stacks，导致命中 skip=true 的规则永远无法移除",
-                "ENG-DEF-73 命中跳过项移除",
-                () -> assertEquals(0, remainingSkipRuleCount,
-                        "ENG-DEF-73 命中跳过项移除: 命中 skip=true 策略后应从 taskDto.errorEvents 移除该项"));
+        assertEquals(0, skipTask.getErrorEvents().size(),
+                "命中 skip=true 策略后应从 taskDto.errorEvents 移除该项");
 
         // (2) 非跳过首错：执行 beforeStop 1 次、锁定 this.error、保存 errorEvent；二次不同异常不重复执行 beforeStop
         String fatalTaskId = harness.newObjectIdHex();
