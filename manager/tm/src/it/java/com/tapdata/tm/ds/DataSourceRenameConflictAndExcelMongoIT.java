@@ -390,7 +390,7 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
                 toJson(unchangedReq), browserHeaders(browserTokenA)).body());
         assertEquals("ok", unchangedResp.path("code").asText(), unchangedResp.toString());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-TBD-5A-12",
+                "tapdata/tapdata-baseit#33/TM-DEF-75",
                 "DataSourceServiceImpl#prepareAgentChange(L492) 仅投影 accessNodeProcessId 未投影 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 在手动模式下读取 accessNodeProcessIdList.get(0) 返回空串，导致手动单 Agent 连接无变更短路恒失效",
                 "短路返回 hasConflicts=false",
                 () -> assertFalse(unchangedResp.path("data").path("hasConflicts").asBoolean(),
@@ -961,7 +961,7 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         JsonNode missingJson = parseJson(new String(missingExport.body(), StandardCharsets.UTF_8));
         assertEquals("Connection.Export.Error", missingJson.path("code").asText(), "当前实现越界被包为 Connection.Export.Error: " + missingJson);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-TBD-5A-13",
+                "tapdata/tapdata-baseit#33/TM-DEF-76",
                 "DataSourceServiceImpl#batchLoadConnection(L3347-3351) 未判空 connections 即调用 connections.get(0).getName()，传入不存在连接 ID 时抛出 IndexOutOfBoundsException 并被笼统包为 Connection.Export.Error",
                 "Connection.Export.Error",
                 () -> assertEquals("Datasource.NotFound", missingJson.path("code").asText()));
@@ -974,7 +974,7 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
                 singleExport.body(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 Map.of("importMode", "import_as_copy"), browserHeaders(browserTokenA)).body());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-TBD-5A-14",
+                "tapdata/tapdata-baseit#33/TM-DEF-77",
                 "DataSourceServiceImpl#batchUpConnection(L3360) 使用 !originalFilename.endsWith(\"xlsx\") 缺少前导点且区分大小写，导致 foo_xlsx 绕过格式校验进入内容解析、而合法大写扩展名 VALID.XLSX 被误拒抛 Connection.ImportFormatError",
                 "Connection.ImportFormatError",
                 () -> assertAll("导入扩展名应严格按不区分大小写的 .xlsx 校验",

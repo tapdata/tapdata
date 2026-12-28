@@ -164,7 +164,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                 boolean stillAliveAfterImmediateCheck = WebSocketManager.containsSessionId(noPongSessionId);
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-03",
+                        "tapdata/tapdata-baseit#24/TM-DEF-84",
                         "WebSocketInfo 构造函数未初始化 lastKeepAliveTimestamp(0L)，新连接首轮心跳检查前未回 Pong 即被误杀关闭",
                         "lastKeepAliveTimestamp",
                         () -> {
@@ -342,7 +342,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
             // 核实 WebSocketManager.java:113 注释掉了 LogsHandler.removeSession(id) 导致订阅残留
             boolean logsCleared = !LogsHandler.logsMap.containsKey(logsFlow);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-04",
+                    "tapdata/tapdata-baseit#24/TM-DEF-85",
                     "WebSocketManager#removeSession(L113) 注释了 LogsHandler.removeSession(id) 导致日志订阅内存泄漏",
                     "LogsHandler.logsMap",
                     () -> assertTrue(logsCleared, "断连清理必须同步清除 LogsHandler.logsMap 中的会话订阅"));
@@ -511,7 +511,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
             pingSender.get(5, TimeUnit.SECONDS);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-05",
+                    "tapdata/tapdata-baseit#24/TM-DEF-86",
                     "WebSocketServer#checkConnectionKeepAlive(L90) 与 replayMessage(L389) 未经 sessionSendLocks 直调 session.sendMessage 导致并发帧重叠",
                     "TEXT_PARTIAL_WRITING",
                     () -> assertFalse(overlapDetected.get(),
@@ -579,7 +579,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                 )
         ));
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-06",
+                "tapdata/tapdata-baseit#24/TM-DEF-87",
                 "WebSocketManager#formatMessageIfNeed(L160-161) 缺失 response_body/validate_details 未判空直接抛 NullPointerException",
                 NullPointerException.class,
                 "responseBody",

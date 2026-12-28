@@ -272,7 +272,7 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
 
         String resolvedTag = ReflectionTestUtils.invokeMethod(webSocketServer, "getAttr", sessionWithBoth, "singletonTag");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-01",
+                "tapdata/tapdata-baseit#24/TM-DEF-82",
                 "WebSocketServer#getAttr(L450) 硬编码 get(\"agentId\") 导致读取 singletonTag 返回 agentId",
                 "singleton-expected-99",
                 () -> assertEquals("singleton-expected-99", resolvedTag,
@@ -296,7 +296,7 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
                 () -> ReflectionTestUtils.invokeMethod(webSocketServer, "queryStr2Map", "access_token="));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-02",
+                "tapdata/tapdata-baseit#24/TM-DEF-83",
                 "WebSocketServer#queryStr2Map(L549-551) 未限制 split(\"=\",2) 导致含裸参数/空值时合法 agentId 被吞为 null",
                 "expected: <a1>",
                 () -> {

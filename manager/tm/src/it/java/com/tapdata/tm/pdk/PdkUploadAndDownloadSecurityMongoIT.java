@@ -395,7 +395,7 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
             }
         }
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#35/TM-DEF-TBD-5B-19",
+                "tapdata/tapdata-baseit#35/TM-DEF-100",
                 "PkdSourceService#uploadAndView(L950-960,L976) 与 downloadDoc(L1066-1075) 投影缺失 scope 与 customId 导致跨租户私有 PDK 下载隔离 100% 失效",
                 "跨租户下载私有 PDK",
                 () -> assertTrue(leakedEndpoints.isEmpty(),
@@ -467,7 +467,7 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
         };
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#35/TM-DEF-TBD-5B-18",
+                "tapdata/tapdata-baseit#35/TM-DEF-99",
                 "PkdSourceService#uploadDocs(L1044) 未对缺失的 doc MultipartFile 判空直接抛 NullPointerException 而非明确业务异常",
                 NullPointerException.class,
                 "getInputStream",

@@ -436,7 +436,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
             MongoClientSettings caOnlySettings = SSLUtil.mongoClientSettings(
                     true, null, caFile.toString(), null, "mongodb://127.0.0.1:27017/test");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#36/TM-DEF-TBD-5B-16",
+                    "tapdata/tapdata-baseit#36/TM-DEF-98",
                     "io.tapdata.mongodb.utils.SSLUtil#mongoClientSettings(L260) 仅支持 keyPath&&caPath 同时非空，仅传 caPath 单向 TLS 静默不生效(TAP-13104)",
                     "单向 CA TLS",
                     () -> {

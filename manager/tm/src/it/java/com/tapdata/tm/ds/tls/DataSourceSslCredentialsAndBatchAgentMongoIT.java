@@ -657,7 +657,7 @@ class DataSourceSslCredentialsAndBatchAgentMongoIT extends AbstractTmIntegration
         String upsertMaskedCode = MAPPER.readTree(upsertMaskedResp.body()).path("code").asText();
         String setMaskedCode = MAPPER.readTree(setMaskedResp.body()).path("code").asText();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-09",
+                "tapdata/tapdata-baseit#32/TM-DEF-72",
                 "DatasourceAop#afterUpdateByWherePointcut(L136) 对 3 参数 upsertByWhere/updateByWhere 使用 @After 且硬编码 args[3]，抛 ArrayIndexOutOfBoundsException 覆盖 Datasource.SslCredentialRequired",
                 "Datasource.SslCredentialRequired",
                 () -> {

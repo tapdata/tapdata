@@ -211,7 +211,7 @@ class LegacyControllerAuthBaselineMongoIT extends AbstractTmIntegrationTest {
         cache.evict(sentinelKey);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-07",
+                "tapdata/tapdata-baseit#104/TM-DEF-88",
                 "IndexController(L28,L85-107) 类级 @IgnoreLogin 暴露 GET /cache/{name} 允许匿名清空 memoryCache 并泄露主机名",
                 "IndexController",
                 () -> {
@@ -223,7 +223,7 @@ class LegacyControllerAuthBaselineMongoIT extends AbstractTmIntegrationTest {
         // 3. CacheController GET /clear：类级 @IgnoreLogin 允许匿名清空 Thymeleaf 模板缓存
         HttpResponse<String> cacheClearResp = httpGet("/clear", Map.of());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-08",
+                "tapdata/tapdata-baseit#104/TM-DEF-89",
                 "CacheController(L13,L23-27) 类级 @IgnoreLogin 暴露 /clear 允许匿名清空模板缓存",
                 "CacheController",
                 () -> assertEquals(401, cacheClearResp.statusCode(),
@@ -272,7 +272,7 @@ class LegacyControllerAuthBaselineMongoIT extends AbstractTmIntegrationTest {
                     .countDocuments(new Document("mode", "service").append("init", true));
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-09",
+                    "tapdata/tapdata-baseit#104/TM-DEF-90",
                     "InitController(L33,L60-168) 类级 @IgnoreLogin 允许非云版匿名调用 GET /api/init 静默创建 FDM/MDM/ADM 数据源与 LDP 文档",
                     "InitController",
                     () -> {

@@ -406,7 +406,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         JsonNode upsertHttpResp = parseJson(httpPostJson("/api/Connections/upsertWithWhere?where=" + newWhere,
                 toJson(maskedSsl), browserHeaders(browserTokenA)).body());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-09",
+                "tapdata/tapdata-baseit#32/TM-DEF-72",
                 "DatasourceAop#afterUpdateByWherePointcut(L136) 使用 @After 拦截全部 upsertByWhere 重载并硬取 args[3]，调用 3 参数 POST /api/Connections/upsertWithWhere 时必抛 ArrayIndexOutOfBoundsException 覆盖原 BizException",
                 "SystemError",
                 () -> assertEquals("Datasource.SslCredentialRequired", upsertHttpResp.path("code").asText(),
@@ -609,7 +609,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         assertEquals("ok", parseJson(editPutBody).path("code").asText(), editPutBody);
         assertNoSecretLeak(editPutBody, "PUT-SSL-KEY-05");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-18",
+                "tapdata/tapdata-baseit#32/TM-DEF-81",
                 "DataSourceController#put(L312) 与 DataSourceServiceImpl#replaceOrInsert(L857-864) 仅调用 maskSslSecrets 脱敏 SSL 凭据，未对 BaseRepository#replaceById 解密回读的 database_uri/config.uri/password 执行 hiddenMqPasswd 或 hidePassword 脱敏，导致浏览器 PUT 请求响应直接泄露库内恢复出的 MongoDB 明文密码",
                 "检测到明文凭据泄露",
                 () -> assertNoSecretLeak(editPutBody, "PutSecret05"));
@@ -803,7 +803,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         JsonNode tzResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, tzBody,
                 agentHeaders(adminA.accessToken())).body());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-10",
+                "tapdata/tapdata-baseit#32/TM-DEF-73",
                 "DataSourceServiceImpl#updateConnectionOptions(L2895) 直接将 java.util.TimeZone(sun.util.calendar.ZoneInfo) 写入 Mongo Update，JDK 17 下 Spring Data Mongo 抛出 Cannot create PersistentEntity for 'sun.util.calendar.ZoneInfo'",
                 "ZoneInfo",
                 () -> assertEquals("ok", tzResp.path("code").asText(), "同步 timeZone 应成功落库: " + tzResp));
@@ -813,7 +813,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         JsonNode unsetResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, unsetOnlyBody,
                 agentHeaders(adminA.accessToken())).body());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-11",
+                "tapdata/tapdata-baseit#32/TM-DEF-74",
                 "DataSourceController#updateConnectionOptions(L709-711) 对含 $unset 但无 $set 的请求体直接执行 set.get(\"options\") 未判空，抛出 NullPointerException",
                 "SystemError",
                 () -> assertEquals("ok", unsetResp.path("code").asText(), "无 $set 键时不应抛 NPE: " + unsetResp));
@@ -846,7 +846,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         assertEquals("******", putResp.path("data").path("sslKey").asText());
         assertNoSecretLeak(putRespRaw, "PUT-BY-ID-KEY", "PlainSecretPut#10");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-18",
+                "tapdata/tapdata-baseit#32/TM-DEF-81",
                 "DataSourceController#replaceById(L401) 经 BaseRepository#replaceById 解密回读 config 后仅做 maskSslSecrets 未做 hiddenMqPasswd，导致 PUT /{id} 响应明文泄露 config.password",
                 "检测到明文凭据泄露",
                 () -> assertNoSecretLeak(putRespRaw, "CfgSecretPut#10"));
@@ -875,7 +875,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         assertEquals("******", parseJson(postRepRaw).path("data").path("sslKey").asText());
         assertNoSecretLeak(postRepRaw, "POST-REPLACE-KEY", "PlainSecretPost#10");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-18",
+                "tapdata/tapdata-baseit#32/TM-DEF-81",
                 "DataSourceController#replaceById2(L419) 经 BaseRepository#replaceById 解密回读 config 后仅做 maskSslSecrets 未做 hiddenMqPasswd，导致 POST /{id}/replace 响应明文泄露 config.password",
                 "检测到明文凭据泄露",
                 () -> assertNoSecretLeak(postRepRaw, "CfgSecretPost#10"));

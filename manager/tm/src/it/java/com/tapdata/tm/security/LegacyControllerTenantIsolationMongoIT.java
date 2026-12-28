@@ -138,7 +138,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
 
         try {
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-10",
+                    "tapdata/tapdata-baseit#104/TM-DEF-91",
                     "DataFlowController#updateByWhere(L249,L274,L326) 调用无 userDetail 的 findById 导致跨租户 0 匹配更新仍触发 Behavior 日志与告警 Message 副作用",
                     "DataFlowController#updateByWhere",
                     () -> {
@@ -215,7 +215,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         }
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-11",
+                "tapdata/tapdata-baseit#104/TM-DEF-92",
                 "BaseRepository#replaceById(L978) 与 replaceOrInsert(L984) 写前未调用 applyUserDetail 导致普通租户跨租户覆盖他人文档",
                 "跨租户越权替换",
                 () -> assertTrue(breached.isEmpty(),
@@ -250,7 +250,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         long remaining = mongoTemplate.getCollection("TypeMappings")
                 .countDocuments(new Document("databaseType", scopedDbMarker));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-12",
+                "tapdata/tapdata-baseit#104/TM-DEF-93",
                 "TypeMappingsController#deleteAll(L106) 调用 deleteAll(where) 未传 getLoginUser() 导致普通租户 B 可物理删除租户 A 与系统全局 TypeMappings",
                 "TypeMappings",
                 () -> assertEquals(2L, remaining,
@@ -280,7 +280,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         boolean isDeleted = Boolean.TRUE.equals(afterDelete.getBoolean("is_deleted"));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-13",
+                "tapdata/tapdata-baseit#104/TM-DEF-94",
                 "MetadataController#delete(L47) 调用 deleteLogicsById(id) 未传 getLoginUser() 导致租户 B 可跨租户逻辑删除租户 A 元数据",
                 "is_deleted",
                 () -> assertFalse(isDeleted, "跨租户 DELETE /api/MetaData/{id} 后租户 A 元数据 is_deleted 必须保持 false"));
@@ -321,14 +321,14 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
 
         try {
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-14A",
+                    "tapdata/tapdata-baseit#104/TM-DEF-95",
                     "DatabaseTagsController#cacheEvict(L34-39) 缺少管理员/模块权限校验，普通用户可直接清空全局标签缓存",
                     "cacheEvict",
                     () -> assertTrue(evictResp.statusCode() == 401 || evictResp.statusCode() == 403,
                             "普通用户调 /api/DatabaseTags/cacheEvict 必须越权拒绝(401/403)，实际=" + evictResp.statusCode()));
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-14B",
+                    "tapdata/tapdata-baseit#104/TM-DEF-96",
                     "AlarmController#addDatasourceMsg(L181) 与 updateByWhere(L517-526) 缺少管理员/模块权限校验，普通用户请求直接穿透至服务层",
                     "AlarmController",
                     () -> assertAll("AlarmController 遗留写入接口越权防线",
@@ -490,7 +490,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         Document tenantAAfterMember = seed.findDocById("Customer", new ObjectId(tenantAOid));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-15",
+                "tapdata/tapdata-baseit#104/TM-DEF-97",
                 "CustomerController#update(L52-71) 缺少企业管理/管理员角色权限校验，普通非管理员成员可直接篡改本租户企业信息",
                 "普通成员越权",
                 () -> {
