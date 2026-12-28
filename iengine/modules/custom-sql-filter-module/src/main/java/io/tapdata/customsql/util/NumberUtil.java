@@ -12,14 +12,14 @@ public class NumberUtil {
         // operator   1:> 2:>= 3:< 4:<= 5:=
         Object filterValue = queryOperator.getValue();
         int operator = queryOperator.getOperator();
-        BigDecimal filterBigDecimal = new BigDecimal(filterValue.toString());
-        BigDecimal databaseBigDecimal = new BigDecimal(databaseValue.toString());
         if (filterValue == null || databaseValue == null) {
-            return Objects.equals(filterBigDecimal, filterBigDecimal) && (
+            return Objects.equals(filterValue, databaseValue) && (
                     operator == QueryOpertorEnum.GTE.getOp()
                             || operator == QueryOpertorEnum.LTE.getOp()
                             || operator == QueryOpertorEnum.EQL.getOp());
         }
+        BigDecimal filterBigDecimal = new BigDecimal(filterValue.toString());
+        BigDecimal databaseBigDecimal = new BigDecimal(databaseValue.toString());
         int compareResult = databaseBigDecimal.compareTo(filterBigDecimal);
         if (compareResult > 0 && (operator == QueryOpertorEnum.GT.getOp()
                 || operator == QueryOpertorEnum.GTE.getOp())) {
@@ -31,7 +31,7 @@ public class NumberUtil {
             return true;
 
         }
-        if (compareResult < 1 && (operator == QueryOpertorEnum.LE.getOp() ||
+        if (compareResult < 0 && (operator == QueryOpertorEnum.LE.getOp() ||
                 operator == QueryOpertorEnum.LTE.getOp())) {
             return true;
 

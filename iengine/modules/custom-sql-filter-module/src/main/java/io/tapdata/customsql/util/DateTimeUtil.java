@@ -20,7 +20,7 @@ public class DateTimeUtil {
             //将字符串转换为日期和时间
             Date filterDate;
             try {
-                SimpleDateFormat dateformat = new SimpleDateFormat("yyyy-MM-dd hh:mm:ss");
+                SimpleDateFormat dateformat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
                 filterDate = dateformat.parse(filterValue.toString());
             } catch (Exception e) {
                 log.error("SimpleDateFormat is error{}", e.getMessage());

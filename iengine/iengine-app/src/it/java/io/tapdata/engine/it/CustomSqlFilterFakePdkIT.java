@@ -33,7 +33,6 @@ import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.schema.TapTableMap;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.EngineFakePdk;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -330,6 +329,10 @@ class CustomSqlFilterFakePdkIT {
         assertTrue(NumberUtil.compare(op("score", 10, 5), 10));
         assertFalse(NumberUtil.compare(op("score", 10, 5), 11));
 
+        assertTrue(NumberUtil.compare(op("score", 10, QueryOperator.LT), 9));
+        assertFalse(NumberUtil.compare(op("score", 10, QueryOperator.LT), 10));
+        assertFalse(NumberUtil.compare(op("score", 10, QueryOperator.LT), 11));
+
         // 真实引擎端到端验证 score < 10 三点边界（9/10/11）
         EngineFeatureHarness.FakePdkPair pair = harness.fakePdkToFakePdk("csf05_lt");
         String table = pair.table();
@@ -355,11 +358,7 @@ class CustomSqlFilterFakePdkIT {
             assertNull(pair.target().targetRow(table, 3), "11 < 10 应被拦截");
 
             Map<String, Object> eq10Row = pair.target().targetRow(table, 2);
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#126/ENG-DEF-57",
-                    "NumberUtil:34 compareResult < 1 导致严格小于 < 10 放行等值 10",
-                    "score=10",
-                    () -> assertNull(eq10Row, "条件 score < 10 严禁放行等值 score=10，实际落库=" + eq10Row));
+            assertNull(eq10Row, "条件 score < 10 严禁放行等值 score=10，实际落库=" + eq10Row);
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -397,15 +396,11 @@ class CustomSqlFilterFakePdkIT {
             Map<String, Object> row3 = pair.target().targetRow(table, 3);
             Map<String, Object> row1 = pair.target().targetRow(table, 1);
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#126/ENG-DEF-57",
-                    "NumberUtil:34 等值误判致 <10 跨界 UPDATE（10→11 错转 D、11→10 错转 I、9→10 错保 U）",
-                    "跨界",
-                    () -> assertAll(
-                            () -> assertNull(ev2, "[10→11] 跨界 UPDATE 应为 F→F 丢弃，不应错转 DELETE: " + ev2),
-                            () -> assertNull(row3, "[11→10] 跨界 UPDATE 应为 F→F 丢弃，不应错转 INSERT 写脏行: " + row3),
-                            () -> assertNull(row1, "[9→10] 跨界 UPDATE 应为 T→F 转 DELETE 删目标行，不应留脏值 10: " + row1)
-                    ));
+            assertAll(
+                    () -> assertNull(ev2, "[10→11] 跨界 UPDATE 应为 F→F 丢弃，不应错转 DELETE: " + ev2),
+                    () -> assertNull(row3, "[11→10] 跨界 UPDATE 应为 F→F 丢弃，不应错转 INSERT 写脏行: " + row3),
+                    () -> assertNull(row1, "[9→10] 跨界 UPDATE 应为 T→F 转 DELETE 删目标行，不应留脏值 10: " + row1)
+            );
         } finally {
             harness.stopCleanly(taskId);
         }
@@ -439,7 +434,7 @@ class CustomSqlFilterFakePdkIT {
             harness.stopCleanly(taskId);
         }
 
-        // 2. 真实入口 CustomSqlAspectTask#compareValue：TableNode.conditions 配置 value==null 且记录字段非空 Number 触发 NumberUtil:15 NPE
+        // 2. 真实入口 CustomSqlAspectTask#compareValue：TableNode.conditions 配置 value==null 且记录字段非空 Number 应安全判 false 无 NPE
         CustomSqlAspectTask aspectTask = new CustomSqlAspectTask();
         TapTable tapTable = buildScoreTapTable("t_null_cond");
         TableNode tableNode = new TableNode();
@@ -448,16 +443,16 @@ class CustomSqlFilterFakePdkIT {
         TapCodecsFilterManager codecs = TapCodecsFilterManager.create(TapCodecsRegistry.create());
         Map<String, Object> record = scoreRow(1, 10, "non_null");
 
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#126/ENG-DEF-59",
-                "NumberUtil:15 filterValue==null 在判空前调用 toString() 触发 NPE（注：记录侧 databaseValue==null 已被入口 L159 拦截）",
-                NullPointerException.class,
-                e -> e.getStackTrace().length > 0 && e.getStackTrace()[0].getClassName().endsWith("NumberUtil"),
-                () -> assertFalse(aspectTask.compareValue(record, tapTable.getNameFieldMap(), tableNode, codecs)));
+        assertFalse(aspectTask.compareValue(record, tapTable.getNameFieldMap(), tableNode, codecs),
+                "filterValue==null 与非空记录值比较应安全判 false 且不抛 NPE");
+        assertTrue(NumberUtil.compare(op("score", null, 5), null));
+        assertFalse(NumberUtil.compare(op("score", null, 5), 10));
+        assertFalse(NumberUtil.compare(op("score", 10, 5), null));
+        assertFalse(NumberUtil.compare(op("score", null, QueryOperator.LT), null));
     }
 
     @Test
-    @DisplayName("ENG-03.5-08a StringUtil 字典序与 LT 严格小于等值放行缺陷回归（独立锁 ENG-DEF-58）")
+    @DisplayName("ENG-03.5-08a StringUtil 字典序与 LT 严格小于等值边界校验")
     void eng03_5_08_shouldVerifyStringUtilAndExposeLtEqualityBug() {
         // 1. StringUtil 常规操作符与双 null 比较
         assertTrue(StringUtil.compare(op("code", "b", QueryOperator.GT), "c"));
@@ -470,7 +465,7 @@ class CustomSqlFilterFakePdkIT {
         assertTrue(StringUtil.compare(op("code", "b", QueryOperator.LT), "a"));
         assertFalse(StringUtil.compare(op("code", "b", QueryOperator.LT), "c"));
 
-        // 经真实入口 CustomSqlAspectTask 验证 StringUtil:37 < "b" 放行等值 "b" 的同源缺陷
+        // 经真实入口 CustomSqlAspectTask 验证 StringUtil:37 < "b" 严格拦截等值 "b"
         CustomSqlAspectTask aspectTask = new CustomSqlAspectTask();
         TapCodecsFilterManager codecs = TapCodecsFilterManager.create(TapCodecsRegistry.create());
         TapTable strTable = buildScoreTapTable("t_str");
@@ -478,15 +473,11 @@ class CustomSqlFilterFakePdkIT {
         strNode.setIsFilter(true);
         strNode.setConditions(List.of(op("status", "b", QueryOperator.LT)));
         boolean eqStringResult = aspectTask.compareValue(scoreRow(1, 1, "b"), strTable.getNameFieldMap(), strNode, codecs);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#126/ENG-DEF-58",
-                "StringUtil:37 compareResult < 1 导致严格小于 < 'b' 放行等值 'b'",
-                "status='b'",
-                () -> assertFalse(eqStringResult, "条件 status < 'b' 严禁放行等值 status='b'"));
+        assertFalse(eqStringResult, "条件 status < 'b' 严禁放行等值 status='b'");
     }
 
     @Test
-    @DisplayName("ENG-03.5-08b DateTimeUtil 纳秒精度、非法格式容错与 hh 12 小时制解析缺陷回归（独立锁 ENG-DEF-60）")
+    @DisplayName("ENG-03.5-08b DateTimeUtil 纳秒精度、非法格式容错与 24 小时制时间解析校验")
     void eng03_5_08b_shouldVerifyDateTimeUtilAndExpose12HourFormatBug() {
         // 1. DateTimeUtil 同秒不同纳秒（100 vs 200）五操作符精确区分与非法日期容错
         DateTime threshold = dateTime(1_700_000_000L, 200);
@@ -503,7 +494,7 @@ class CustomSqlFilterFakePdkIT {
         assertTrue(DateTimeUtil.compare(op("ts", threshold, 5), sameNano));
         assertFalse(DateTimeUtil.compare(op("ts", "not-a-valid-datetime", QueryOperator.GT), laterNano));
 
-        // 2. DateTimeUtil:23 误用 12 小时制 "hh" 导致 "2024-06-01 12:00:00" 解析为午夜 00:00:00（经真实 CustomSqlAspectTask 入口复现）
+        // 2. DateTimeUtil:23 使用 24 小时制 "HH" 精确解析 "2024-06-01 12:00:00"（经真实 CustomSqlAspectTask 入口验证）
         CustomSqlAspectTask aspectTask = new CustomSqlAspectTask();
         TapCodecsFilterManager codecs = TapCodecsFilterManager.create(TapCodecsRegistry.create());
         TapTable dtTable = buildScoreTapTable("t_dt");
@@ -515,11 +506,13 @@ class CustomSqlFilterFakePdkIT {
         dtRecord.put("id", 1);
         dtRecord.put("createdAt", new DateTime(morning08));
         boolean morningAfterNoon = aspectTask.compareValue(dtRecord, dtTable.getNameFieldMap(), dtNode, codecs);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#126/ENG-DEF-60",
-                "DateTimeUtil:23 SimpleDateFormat(\"yyyy-MM-dd hh:mm:ss\") 将 12:00:00 解析为 00:00:00",
-                "08:00:00",
-                () -> assertFalse(morningAfterNoon, "上午 08:00:00 不应被判定为大于正午 12:00:00"));
+        assertFalse(morningAfterNoon, "上午 08:00:00 不应被判定为大于正午 12:00:00");
+        Instant afternoon14 = LocalDateTime.of(2024, 6, 1, 14, 0, 0).atZone(ZoneId.systemDefault()).toInstant();
+        Map<String, Object> afternoonRecord = new LinkedHashMap<>();
+        afternoonRecord.put("id", 2);
+        afternoonRecord.put("createdAt", new DateTime(afternoon14));
+        assertTrue(aspectTask.compareValue(afternoonRecord, dtTable.getNameFieldMap(), dtNode, codecs),
+                "下午 14:00:00 应判定为大于正午 12:00:00");
     }
 
     @Test

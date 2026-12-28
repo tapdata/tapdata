@@ -34,7 +34,7 @@ public class StringUtil {
             return true;
 
         }
-        return compareResult < 1 && (operator == QueryOpertorEnum.LE.getOp() || operator == QueryOpertorEnum.LTE.getOp());
+        return compareResult < 0 && (operator == QueryOpertorEnum.LE.getOp() || operator == QueryOpertorEnum.LTE.getOp());
     }
 
 }
