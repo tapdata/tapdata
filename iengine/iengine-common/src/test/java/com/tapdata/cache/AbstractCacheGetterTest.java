@@ -339,6 +339,85 @@ public class AbstractCacheGetterTest {
 			}
 			assertNull(CacheUtil.returnCacheRow(null));
 			assertTrue(CacheUtil.returnCacheRow(Collections.emptyMap()).isEmpty());
+
+			Map<String, Object> sourceRow = fullRow();
+			Map<String, Object> nullFieldsProjected = CacheUtil.cacheFieldRow(sourceRow, null);
+			assertEquals(sourceRow, nullFieldsProjected);
+			nullFieldsProjected.put("EXTRA", "mutated");
+			assertFalse(sourceRow.containsKey("EXTRA"));
+			assertNull(CacheUtil.cacheFieldRow(null, null));
+			assertTrue(CacheUtil.cacheFieldRow(sourceRow, Collections.emptySet()).isEmpty());
+		}
+	}
+
+	@Nested
+	class CachedHitProjectionOnLegacyFullPayload {
+
+		@Test
+		void externalStorageCacheHitProjectsLegacyFullPayloadForEmptyAndSelectedFields() throws Throwable {
+			Map<String, Map<String, Object>> persisted = new HashMap<>();
+			persisted.put("P1-", fullRow());
+
+			for (Set<String> fields : Arrays.asList(Collections.<String>emptySet(), Collections.singleton("CUSTOMER_ID"), null)) {
+				DataFlowCacheConfig config = cacheConfig(fields, Collections.singletonList("POLICY_ID"));
+				ExternalStorageCacheGetter getter;
+				try (MockedStatic<ExternalStorageUtil> externalStorageUtil = mockStatic(ExternalStorageUtil.class);
+					 MockedConstruction<DocumentIMap> ignored = mockConstruction(DocumentIMap.class,
+							 (mockMap, ctx) -> when(mockMap.find(anyString())).thenReturn(persisted))) {
+					externalStorageUtil.when(() -> ExternalStorageUtil.getExternalStorage((Node) any()))
+							.thenReturn(new ExternalStorageDto());
+					getter = new ExternalStorageCacheGetter(cacheStore, config, null, null);
+				}
+
+				Map<String, Object> viaGetCache = getter.getCache(CACHE_NAME, false, "P1");
+				Map<String, Object> viaGetAndSet = getter.getAndSetCache(CACHE_NAME, false, "P1");
+				List<Map<String, Object>> viaArray = getter.getAndSetCacheArray(CACHE_NAME, false, "P1");
+
+				assertNotNull(viaGetCache);
+				assertNotNull(viaGetAndSet);
+				assertEquals(1, viaArray.size());
+				if (fields == null) {
+					assertEquals(fullRow(), viaGetCache);
+					assertEquals(fullRow(), viaGetAndSet);
+					assertEquals(fullRow(), viaArray.get(0));
+				} else if (fields.isEmpty()) {
+					assertTrue(viaGetCache.isEmpty());
+					assertTrue(viaGetAndSet.isEmpty());
+					assertTrue(viaArray.get(0).isEmpty());
+				} else {
+					assertEquals(Collections.singletonMap("CUSTOMER_ID", "C1"), viaGetCache);
+					assertEquals(Collections.singletonMap("CUSTOMER_ID", "C1"), viaGetAndSet);
+					assertEquals(Collections.singletonMap("CUSTOMER_ID", "C1"), viaArray.get(0));
+				}
+			}
+		}
+
+		@Test
+		void serializerCacheHitProjectsLegacyFullPayloadForEmptyAndSelectedFields() throws Throwable {
+			Map<String, Map<String, Object>> dataMap = new HashMap<>();
+			Map<String, Set<String>> indexMap = new HashMap<>();
+			dataMap.put("P1-", fullRow());
+			indexMap.put(CacheUtil.cacheKey("P1"), Collections.singleton("P1-"));
+
+			for (Set<String> fields : Arrays.asList(Collections.<String>emptySet(), Collections.singleton("CUSTOMER_ID"))) {
+				DataFlowCacheConfig config = cacheConfig(fields, Collections.singletonList("POLICY_ID"));
+				AbstractSerializerCacheGetter getter = new AbstractSerializerCacheGetter(
+						config, cacheStore, cacheStats, indexMap, dataMap, null) {
+				};
+
+				Map<String, Object> single = getter.getCache(CACHE_NAME, false, "P1");
+				List<Map<String, Object>> array = getter.getAndSetCacheArray(CACHE_NAME, false, "P1");
+
+				assertNotNull(single);
+				assertEquals(1, array.size());
+				if (fields.isEmpty()) {
+					assertTrue(single.isEmpty());
+					assertTrue(array.get(0).isEmpty());
+				} else {
+					assertEquals(Collections.singletonMap("CUSTOMER_ID", "C1"), single);
+					assertEquals(Collections.singletonMap("CUSTOMER_ID", "C1"), array.get(0));
+				}
+			}
 		}
 	}
 

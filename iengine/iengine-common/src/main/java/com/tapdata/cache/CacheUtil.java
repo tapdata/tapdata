@@ -86,7 +86,10 @@ public class CacheUtil {
 	}
 
 	public static Map<String, Object> cacheFieldRow(Map<String, Object> row, Set<String> fields) {
-		if (CollectionUtils.isEmpty(fields)) {
+		if (fields == null) {
+			return row == null ? null : new HashMap<>(row);
+		}
+		if (fields.isEmpty()) {
 			return Collections.emptyMap();
 		}
 		Map<String, Object> cacheFieldRow = new HashMap<>();

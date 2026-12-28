@@ -4,6 +4,8 @@ import com.hazelcast.core.HazelcastInstance;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import com.tapdata.cache.CacheInvalidationService;
+import com.tapdata.entity.dataflow.Stage;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -156,6 +158,35 @@ class HazelcastUtilTest {
         @DisplayName("Should handle shutdown when not initialized")
         void testShutdownWhenNotInitialized() {
             assertDoesNotThrow(() -> HazelcastUtil.shutdownCacheInvalidationService());
+        }
+    }
+
+    @Nested
+    @DisplayName("Node2CommonStage Tests")
+    class Node2CommonStageTests {
+
+        @Test
+        void preservesNullAndEmptyFieldsOnCacheNode() {
+            CacheNode nullFieldsNode = new CacheNode();
+            nullFieldsNode.setId("cache-null");
+            nullFieldsNode.setCacheName("c-null");
+            nullFieldsNode.setCacheKeys("id");
+            nullFieldsNode.setTtl(0L);
+            nullFieldsNode.setFields(null);
+
+            Stage nullStage = HazelcastUtil.node2CommonStage(nullFieldsNode);
+            assertNull(nullStage.getFields());
+
+            CacheNode emptyFieldsNode = new CacheNode();
+            emptyFieldsNode.setId("cache-empty");
+            emptyFieldsNode.setCacheName("c-empty");
+            emptyFieldsNode.setCacheKeys("id");
+            emptyFieldsNode.setTtl(0L);
+            emptyFieldsNode.setFields(java.util.Collections.emptyList());
+
+            Stage emptyStage = HazelcastUtil.node2CommonStage(emptyFieldsNode);
+            assertNotNull(emptyStage.getFields());
+            assertTrue(emptyStage.getFields().isEmpty());
         }
     }
 }

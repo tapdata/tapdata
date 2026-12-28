@@ -1604,6 +1604,94 @@ class ShareCacheLookupAndEvictionMongoIT {
         }
     }
 
+    @Test
+    @DisplayName("TAP-13812 升级前预置外存旧版全量载荷在 fields=[] / fields=[name] 命中读取时严守投影零泄露")
+    void tap13812_legacyFullPayloadInExternalStorageIsProjectedOnCacheHit() throws Throwable {
+        HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
+        ClientMongoOperator operator = harness.runtime().getBean(ClientMongoOperator.class);
+
+        List<Map<String, Object>> legacyFullRows = List.of(
+                Map.of("_id", "l1", "id", "l1", "k", "grp", "name", "alice", "secret", "top-secret-1"),
+                Map.of("_id", "l2", "id", "l2", "k", "grp", "name", "bob", "secret", "top-secret-2")
+        );
+
+        // 1. fields=[] 场景：预置全量旧载荷进外存，验证热命中与驱逐后 Mongo 冷读均返回空 Map 零泄露
+        String emptyCache = "sc_legacy_empty_" + shortId();
+        String emptyExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + emptyCache;
+        DataFlowCacheConfig emptyCfg = buildSimpleDirectConfig(emptyCache, "k", Collections.emptyList(), List.of("id"));
+        ExternalStorageCacheStore emptyStore = new ExternalStorageCacheStore(emptyCfg, hz);
+        ExternalStorageCacheGetter emptyGetter = new ExternalStorageCacheGetter(emptyStore, emptyCfg, operator, hz);
+        try {
+            emptyStore.cacheRow(emptyCache, CacheUtil.cacheKey("grp"), legacyFullRows, List.of(CacheUtil.cacheKey("l1"), CacheUtil.cacheKey("l2")));
+
+            Map<String, Object> hotGet = emptyGetter.getCache(emptyCache, false, "grp");
+            Map<String, Object> hotGetAndSet = emptyGetter.getAndSetCache(emptyCache, false, "grp");
+            List<Map<String, Object>> hotArray = emptyGetter.getAndSetCacheArray(emptyCache, false, "grp");
+
+            hz.getMap(CacheUtil.CACHE_NAME_PREFIX + emptyCache).evictAll();
+            Map<String, Object> coldGet = emptyGetter.getCache(emptyCache, false, "grp");
+            Map<String, Object> coldGetAndSet = emptyGetter.getAndSetCache(emptyCache, false, "grp");
+            List<Map<String, Object>> coldArray = emptyGetter.getAndSetCacheArray(emptyCache, false, "grp");
+
+            assertAll(
+                    () -> assertNotNull(hotGet),
+                    () -> assertTrue(hotGet.isEmpty(), "fields=[] 热命中 getCache 不得泄露任何字段，实际=" + hotGet),
+                    () -> assertNotNull(hotGetAndSet),
+                    () -> assertTrue(hotGetAndSet.isEmpty(), "fields=[] 热命中 getAndSetCache 不得泄露任何字段，实际=" + hotGetAndSet),
+                    () -> assertEquals(2, hotArray.size()),
+                    () -> assertTrue(hotArray.stream().allMatch(Map::isEmpty), "fields=[] 热命中数组每行必须为空，实际=" + hotArray),
+                    () -> assertNotNull(coldGet),
+                    () -> assertTrue(coldGet.isEmpty(), "fields=[] 冷读 getCache 不得泄露任何字段，实际=" + coldGet),
+                    () -> assertNotNull(coldGetAndSet),
+                    () -> assertTrue(coldGetAndSet.isEmpty(), "fields=[] 冷读 getAndSetCache 不得泄露任何字段，实际=" + coldGetAndSet),
+                    () -> assertEquals(2, coldArray.size()),
+                    () -> assertTrue(coldArray.stream().allMatch(Map::isEmpty), "fields=[] 冷读数组每行必须为空，实际=" + coldArray)
+            );
+        } finally {
+            emptyGetter.close();
+            emptyStore.destroy();
+            harness.externalStorageMongo().dropCollection(emptyExtColl);
+        }
+
+        // 2. fields=[name] 场景：预置全量旧载荷进外存，验证热命中与冷读仅含 name，secret 与主键 id 零泄露
+        String selectedCache = "sc_legacy_sel_" + shortId();
+        String selectedExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + selectedCache;
+        DataFlowCacheConfig selectedCfg = buildSimpleDirectConfig(selectedCache, "k", List.of("name"), List.of("id"));
+        ExternalStorageCacheStore selectedStore = new ExternalStorageCacheStore(selectedCfg, hz);
+        ExternalStorageCacheGetter selectedGetter = new ExternalStorageCacheGetter(selectedStore, selectedCfg, operator, hz);
+        try {
+            selectedStore.cacheRow(selectedCache, CacheUtil.cacheKey("grp"), legacyFullRows, List.of(CacheUtil.cacheKey("l1"), CacheUtil.cacheKey("l2")));
+
+            Map<String, Object> hotGet = selectedGetter.getCache(selectedCache, false, "grp");
+            Map<String, Object> hotGetAndSet = selectedGetter.getAndSetCache(selectedCache, false, "grp");
+            List<Map<String, Object>> hotArray = selectedGetter.getAndSetCacheArray(selectedCache, false, "grp");
+
+            hz.getMap(CacheUtil.CACHE_NAME_PREFIX + selectedCache).evictAll();
+            Map<String, Object> coldGet = selectedGetter.getCache(selectedCache, false, "grp");
+            Map<String, Object> coldGetAndSet = selectedGetter.getAndSetCache(selectedCache, false, "grp");
+            List<Map<String, Object>> coldArray = selectedGetter.getAndSetCacheArray(selectedCache, false, "grp");
+
+            Set<Object> coldNames = new HashSet<>();
+            coldArray.forEach(r -> coldNames.add(r.get("name")));
+
+            assertAll(
+                    () -> assertEquals(Set.of("name"), hotGet.keySet(), "fields=[name] 热命中 getCache 仅应含 name，实际=" + hotGet),
+                    () -> assertEquals(Set.of("name"), hotGetAndSet.keySet(), "fields=[name] 热命中 getAndSetCache 仅应含 name，实际=" + hotGetAndSet),
+                    () -> assertEquals(2, hotArray.size()),
+                    () -> assertTrue(hotArray.stream().allMatch(r -> Set.of("name").equals(r.keySet())), "fields=[name] 热命中数组每行仅应含 name，实际=" + hotArray),
+                    () -> assertEquals(Set.of("name"), coldGet.keySet(), "fields=[name] 冷读 getCache 仅应含 name，实际=" + coldGet),
+                    () -> assertEquals(Set.of("name"), coldGetAndSet.keySet(), "fields=[name] 冷读 getAndSetCache 仅应含 name，实际=" + coldGetAndSet),
+                    () -> assertEquals(2, coldArray.size()),
+                    () -> assertTrue(coldArray.stream().allMatch(r -> Set.of("name").equals(r.keySet())), "fields=[name] 冷读数组每行仅应含 name，实际=" + coldArray),
+                    () -> assertEquals(Set.of("alice", "bob"), coldNames)
+            );
+        } finally {
+            selectedGetter.close();
+            selectedStore.destroy();
+            harness.externalStorageMongo().dropCollection(selectedExtColl);
+        }
+    }
+
     // ==================== 辅助工具 ====================
 
     private DataFlowCacheConfig registerSourceAndBuildConfig(

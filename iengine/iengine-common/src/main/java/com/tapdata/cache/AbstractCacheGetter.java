@@ -118,6 +118,17 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 		return pkKeys;
 	}
 
+	protected Map<String, Object> projectCachedRow(Map<String, Object> row) {
+		if (row == null) {
+			return null;
+		}
+		Set<String> fields = cacheConfig == null ? null : cacheConfig.getFields();
+		if (fields != null) {
+			return CacheUtil.returnCacheRow(CacheUtil.cacheFieldRow(row, fields));
+		}
+		return CacheUtil.returnCacheRow(row);
+	}
+
 	protected List<Map<String, Object>> projectFields(List<Map<String, Object>> rows) {
 		Set<String> fields = cacheConfig == null ? null : cacheConfig.getFields();
 		if (CollectionUtils.isEmpty(rows) || fields == null) {
