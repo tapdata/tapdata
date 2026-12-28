@@ -3181,7 +3181,7 @@ public class MeasurementServiceV2Impl implements MeasurementServiceV2 {
     @Override
     public void cleanRemovedTableMeasurement(String taskId, String taskRecordId, String tableName) {
         Criteria criteria = createMinuteCriteria(taskId, taskRecordId, SAMPLE_TYPE_TABLE)
-            .and(FIELD_TAGS_TABLE).is(tableName);
+            .and(PATH_TAGS_TABLE).is(tableName);
 
         Query query = new Query(criteria);
         mongoOperations.remove(query, MeasurementEntity.class, MeasurementEntity.COLLECTION_NAME);

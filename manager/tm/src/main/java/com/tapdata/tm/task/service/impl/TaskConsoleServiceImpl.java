@@ -303,13 +303,22 @@ public class TaskConsoleServiceImpl implements TaskConsoleService {
     }
 
     private List<TaskDto> getFilterCriteria(RelationTaskRequest request, Criteria criteria) {
+        List<Criteria> criteriaList = new ArrayList<>();
+        if (criteria != null) {
+            criteriaList.add(criteria);
+        }
         if (StringUtils.isNotBlank(request.getStatus())) {
-            criteria.and(STATUS).is(request.getStatus());
+            criteriaList.add(Criteria.where(STATUS).is(request.getStatus()));
         }
         if (StringUtils.isNotBlank(request.getKeyword())) {
-            criteria.and("name").regex(request.getKeyword());
+            criteriaList.add(Criteria.where("name").regex(request.getKeyword()));
         }
 
-        return taskService.findAll(new Query(criteria).with(Sort.by(Sort.Order.desc("startTime"))));
+        Query query = criteriaList.isEmpty()
+                ? new Query()
+                : new Query(criteriaList.size() == 1
+                        ? criteriaList.get(0)
+                        : new Criteria().andOperator(criteriaList.toArray(new Criteria[0])));
+        return taskService.findAll(query.with(Sort.by(Sort.Order.desc("startTime"))));
     }
 }

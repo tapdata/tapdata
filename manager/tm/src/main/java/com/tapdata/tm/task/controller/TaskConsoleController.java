@@ -72,19 +72,23 @@ public class TaskConsoleController extends BaseController {
         } else {
             TaskDagCheckLogVo taskDagCheckLogVo = taskDagCheckLogService.getLogs(dto, getLoginUser(), locale);
             TaskDagCheckLogVo taskResetLogVo = taskResetLogService.getLogs(dto);
-            LinkedHashMap<String, String> nodes = taskResetLogVo.getNodes();
+            LinkedHashMap<String, String> nodes = taskDagCheckLogVo.getNodes();
             if (nodes == null) {
                 nodes = new LinkedHashMap<>();
                 taskDagCheckLogVo.setNodes(nodes);
             }
-            nodes.putAll(taskResetLogVo.getNodes());
+            if (taskResetLogVo.getNodes() != null) {
+                nodes.putAll(taskResetLogVo.getNodes());
+            }
 
             LinkedList<TaskLogInfoVo> taskLogInfoVos = taskDagCheckLogVo.getList();
             if (CollectionUtils.isEmpty(taskLogInfoVos)) {
                 taskLogInfoVos = new LinkedList<>();
                 taskDagCheckLogVo.setList(taskLogInfoVos);
             }
-            taskLogInfoVos.addAll(taskResetLogVo.getList());
+            if (CollectionUtils.isNotEmpty(taskResetLogVo.getList())) {
+                taskLogInfoVos.addAll(taskResetLogVo.getList());
+            }
             boolean over = taskDagCheckLogVo.isOver() && taskResetLogVo.isOver();
             taskDagCheckLogVo.setOver(over);
 

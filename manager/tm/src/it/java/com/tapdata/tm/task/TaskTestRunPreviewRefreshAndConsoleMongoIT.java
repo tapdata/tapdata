@@ -48,7 +48,6 @@ import io.tapdata.proxy.EngineMessageExecutionServiceImpl;
 import io.tapdata.proxy.EngineSessionHandler;
 import io.tapdata.proxy.SubscribeMap;
 import io.tapdata.testsupport.MongoTestGate;
-import io.tapdata.testsupport.util.ItAssertions;
 import io.tapdata.wsserver.channels.gateway.GatewaySessionManager;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -273,11 +272,11 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         );
     }
 
-    // ==================== TM-01-24 (锁 TM-DEF-44) ====================
+    // ==================== TM-01-24 ====================
 
     @Test
-    @DisplayName("TM-01-24 数据预览：单 MySQL 源节点代理路由预览 & 授权 Mongo 单文档集合预览防空返（TM-DEF-44）")
-    void tm01_24_shouldRouteSingleMysqlPreviewAndDetectMongoPreviewEmptyReturnDefect() throws Exception {
+    @DisplayName("TM-01-24 数据预览：单 MySQL 源节点代理路由预览 & 授权 Mongo 单文档集合预览防空返")
+    void tm01_24_shouldRouteSingleMysqlPreviewAndReturnSingleMongoPreviewDoc() throws Exception {
         // 1. 单 MySQL 源节点任务经真实 POST /api/proxy/call 路由至 TaskPreviewService#preview
         String singleSrcNodeId = "mysql-single-" + shortTag();
         ObjectId singleMysqlTaskId = seed.seedTask(new Document()
@@ -314,7 +313,7 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         assertEquals("TaskPreviewService", captured.get(0).getClassName());
         assertEquals("preview", captured.get(0).getMethod());
 
-        // 2. 授权 Mongo 集合仅含 1 条哨兵记录，经真实 POST /api/previewData 预览（暴露 TM-DEF-44 skip((0/10)+1)=1 致空返）
+        // 2. 授权 Mongo 集合仅含 1 条哨兵记录，经真实 POST /api/previewData 预览，skip=0 必须完整返回首条记录
         String colName = "it_preview_single_" + shortTag();
         tempCollectionsToDrop.add(colName);
         mongoTemplate.getCollection(colName).insertOne(new Document("_id", new ObjectId()).append("sentinel", "MONGO-SINGLE-ROW"));
@@ -329,13 +328,9 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         assertEquals(1L, previewJson.path("data").path("total").asLong(), "前置哨兵：Mongo 集合 total 必须为 1");
 
         JsonNode items = previewJson.path("data").path("items");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#5/TM-DEF-44",
-                "PreviewService#preview:L76 使用 skip((skip / limit) + 1) 在 skip=0 时偏移 1 条，导致单文档 Mongo 集合预览返回空数组",
-                "单文档 Mongo 集合预览防空返",
-                () -> assertAll("单文档 Mongo 集合预览防空返",
-                        () -> assertEquals(1, items.size(), "skip=0 必须返回全部 1 条哨兵记录，实际 items=" + items),
-                        () -> assertEquals("MONGO-SINGLE-ROW", items.get(0).path("sentinel").asText())));
+        assertAll("单文档 Mongo 集合预览防空返",
+                () -> assertEquals(1, items.size(), "skip=0 必须返回全部 1 条哨兵记录，实际 items=" + items),
+                () -> assertEquals("MONGO-SINGLE-ROW", items.get(0).path("sentinel").asText()));
     }
 
     // ==================== TM-01-25 ====================
@@ -470,11 +465,11 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 "monitoringLogs 中 JS 节点日志必须经 /api/task-console 可见: " + consoleJson);
     }
 
-    // ==================== TM-01.5-01 (锁 TM-DEF-43) ====================
+    // ==================== TM-01.5-01 ====================
 
     @Test
-    @DisplayName("TM-01.5-01 GET /api/task-console 鉴权、分类路由与合并模式 nodes 丢失/NPE 缺陷回归（TM-DEF-43）")
-    void tm01_5_01_shouldGuardTaskConsoleAuthRouteByTypeAndExposeMergedNodesDefect() throws Exception {
+    @DisplayName("TM-01.5-01 GET /api/task-console 鉴权、分类路由与合并模式 nodes 完整合并")
+    void tm01_5_01_shouldGuardTaskConsoleAuthRouteByTypeAndMergeNodes() throws Exception {
         ObjectId taskId = seed.seedMigrateTask(seed.uniqueName("tm01501-console"), TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("orders"), adminId.user());
         taskIdsToCleanExtra.add(taskId.toHexString());
         mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(taskId)), Update.update("transformed", false), TmTestData.COLL_TASK);
@@ -509,21 +504,16 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         assertEquals("reset-sentinel-node", resetOnlyJson.path("data").path("nodes").path(taskId.toHexString()).asText(),
                 "前置哨兵：reset 路由必须包含重置节点映射");
 
-        // 4. 合并模式（不传 type）：list 已合并 reset 日志，但因 TaskConsoleController:L74 误取 taskResetLogVo.getNodes()，
-        // 导致 taskResetLogVo.nodes 未合入返回的 taskDagCheckLogVo.nodes（Strict XFAIL 锁 TM-DEF-43）
+        // 4. 合并模式（不传 type）：同时合并 DAG 与 reset 的 nodes 与 list
         JsonNode mergedJson = getTaskConsoleWithLang(taskId.toHexString(), null, "en_US");
         assertEquals("ok", mergedJson.path("code").asText(), "前置哨兵：合并模式正常返回 ok");
         assertTrue(mergedJson.path("data").path("list").size() >= 1, "前置哨兵：合并模式 list 必须包含合并后的日志");
         JsonNode mergedNodes = mergedJson.path("data").path("nodes");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#5/TM-DEF-43",
-                "TaskConsoleController#console:L74-L79 误将 taskDagCheckLogVo.getNodes() 写为 taskResetLogVo.getNodes()，导致合并模式丢失 reset 节点映射（且 reset nodes 为 null 时抛 NPE）",
-                "合并模式 nodes 完整合并校验",
-                () -> assertAll("合并模式 nodes 完整合并校验",
-                        () -> assertTrue(mergedNodes.size() >= 3, "合并后节点数应同时覆盖 DAG 与 reset 节点: " + mergedNodes),
-                        () -> assertEquals("reset-sentinel-node", mergedNodes.path(taskId.toHexString()).asText(),
-                                "合并模式 data.nodes 必须包含 taskResetLogVo 的节点条目: " + mergedNodes)));
+        assertAll("合并模式 nodes 完整合并校验",
+                () -> assertTrue(mergedNodes.size() >= 3, "合并后节点数应同时覆盖 DAG 与 reset 节点: " + mergedNodes),
+                () -> assertEquals("reset-sentinel-node", mergedNodes.path(taskId.toHexString()).asText(),
+                        "合并模式 data.nodes 必须包含 taskResetLogVo 的节点条目: " + mergedNodes));
     }
 
     // ==================== TM-01.5-02 ====================
@@ -580,7 +570,7 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         assertTrue(lcIds.contains(activeCollectorId.toHexString()), "应命中活跃挖掘任务: " + lcResp);
         assertEquals(1, lcIds.size(), "已删与 delete_failed 挖掘任务必须被排除: " + lcResp);
 
-        // 2b. shareCache 分支：无 keyword + status 过滤正常命中；叠加 keyword 暴露 TM-DEF-45 重复 name Criteria 异常
+        // 2b. shareCache 分支：无 keyword 与叠加 keyword + status 过滤均正常命中
         JsonNode scNoKwResp = postRelations(Map.of(
                 "taskId", mainTaskId.toHexString(),
                 "type", RelationTaskRequest.type_shareCache,
@@ -597,7 +587,7 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         assertEquals(List.of(activeCollectorId.toHexString()), extractIds(lcKwResp.path("data")),
                 "前置哨兵：logCollector 分支带 status+keyword 正常命中: " + lcKwResp);
 
-        // 2b-3. Strict XFAIL 锁 TM-DEF-45：shareCache 分支叠加 keyword 时向同一 Criteria 重复加 name 条件抛 InvalidMongoDbApiUsageException
+        // 2b-3. shareCache 分支叠加 status + keyword 通过 andOperator 安全合并，不触发 Criteria 重复键异常
         JsonNode scKwResp = postRelations(Map.of(
                 "taskId", mainTaskId.toHexString(),
                 "type", RelationTaskRequest.type_shareCache,
@@ -608,15 +598,11 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
                 "type", RelationTaskRequest.type_shareCache,
                 "status", TaskDto.STATUS_RUNNING,
                 "keyword", "NO_MATCH_SENTINEL_" + shortTag()));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#5/TM-DEF-45",
-                "TaskConsoleServiceImpl#getShareCacheByTaskAttrs:L126 与 getFilterCriteria:L303 向同一 Criteria 重复追加 name 条件导致 Spring Data MongoDB 抛 InvalidMongoDbApiUsageException",
-                "shareCache 关联查询带 keyword 必须正常返回并按关键词过滤",
-                () -> assertAll("shareCache 关联查询带 keyword 必须正常返回并按关键词过滤",
-                        () -> assertEquals("ok", scKwResp.path("code").asText(), "匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwResp),
-                        () -> assertEquals(List.of(shareCacheId.toHexString()), extractIds(scKwResp.path("data"))),
-                        () -> assertEquals("ok", scKwMissResp.path("code").asText(), "不匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwMissResp),
-                        () -> assertTrue(extractIds(scKwMissResp.path("data")).isEmpty(), "不匹配关键词必须返回空列表，防忽略 keyword 假 XPASS: " + scKwMissResp)));
+        assertAll("shareCache 关联查询带 keyword 必须正常返回并按关键词过滤",
+                () -> assertEquals("ok", scKwResp.path("code").asText(), "匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwResp),
+                () -> assertEquals(List.of(shareCacheId.toHexString()), extractIds(scKwResp.path("data"))),
+                () -> assertEquals("ok", scKwMissResp.path("code").asText(), "不匹配关键词不应触发 Criteria 重复 name 键异常: " + scKwMissResp),
+                () -> assertTrue(extractIds(scKwMissResp.path("data")).isEmpty(), "不匹配关键词必须返回空列表: " + scKwMissResp));
 
         // 2c. connHeartbeat 分支（正向业务任务查心跳 + 反向心跳查业务任务）
         JsonNode hbForward = postRelations(Map.of("taskId", mainTaskId.toHexString(), "type", RelationTaskRequest.type_ConnHeartbeat));
@@ -631,8 +617,12 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         JsonNode hbReverse = postRelations(Map.of("taskId", hbTaskId.toHexString(), "type", RelationTaskRequest.type_ConnHeartbeat));
         assertEquals(List.of(mainTaskId.toHexString()), extractIds(hbReverse.path("data")), hbReverse.toString());
 
-        // 2d. task_by_collector 分支（按挖掘任务查下游 shareCdcEnable=true 任务）
-        JsonNode byCollector = postRelations(Map.of("taskId", activeCollectorId.toHexString(), "type", RelationTaskRequest.type_task_by_collector));
+        // 2d. task_by_collector 分支（按挖掘任务查下游 shareCdcEnable=true 任务，叠加 status 过滤不触发重复 status 键异常）
+        JsonNode byCollector = postRelations(Map.of(
+                "taskId", activeCollectorId.toHexString(),
+                "type", RelationTaskRequest.type_task_by_collector,
+                "status", TaskDto.STATUS_RUNNING));
+        assertEquals("ok", byCollector.path("code").asText(), byCollector.toString());
         assertTrue(extractIds(byCollector.path("data")).contains(mainTaskId.toHexString()), byCollector.toString());
 
         // 2e. task_by_collector_table 分支（按 connectionId -> tableNames 匹配业务任务）
@@ -1261,11 +1251,11 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         );
     }
 
-    // ==================== TM-01.5-12 (锁 TM-DEF-44) ====================
+    // ==================== TM-01.5-12 ====================
 
     @Test
-    @DisplayName("TM-01.5-12 POST /api/previewData 类型过滤与 skip/limit 偏移及 limit=0 除零缺陷回归（TM-DEF-44）")
-    void tm01_5_12_shouldFilterPreviewDataTypesAndExposeSkipLimitOffsetAndDivZeroDefect() throws Exception {
+    @DisplayName("TM-01.5-12 POST /api/previewData 类型过滤、精确 skip/limit 分页与 limit=0 空返防除零")
+    void tm01_5_12_shouldFilterPreviewDataTypesAndPaginateAccuratelyWithoutDivZero() throws Exception {
         // 1. metaType 非 collection/api → 返回空 Map
         ObjectId tableMetaId = seed.seedMetadataTable(srcConnId, "orders", "id", List.of("name"), adminId.user());
         HttpResponse<String> tableMetaResp = httpPostJson("/api/previewData",
@@ -1312,7 +1302,17 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         List<String> returnedSeqs = new ArrayList<>();
         items.forEach(n -> returnedSeqs.add(n.path("seq").asText()));
 
-        // 翻页对照：skip=1, limit=2 应返回 [S2, S1]；skip=2, limit=2 应返回 [S1]（堵死仅改 skip(skip/limit) 漏检）
+        // 首页 skip=0, limit=2 必须返回 [S3, S2]（不丢首行），并与 skip=2, limit=2 返回 [S1] 翻页不重叠
+        HttpResponse<String> firstPageResp = httpPostJson("/api/previewData",
+                MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 0, "limit", 2)),
+                adminId.bearerHeaders());
+        assertEquals(200, firstPageResp.statusCode());
+        JsonNode firstPageJson = MAPPER.readTree(firstPageResp.body());
+        assertEquals("ok", firstPageJson.path("code").asText(), "前置哨兵：skip=0,limit=2 预览返回 ok");
+        List<String> firstPageSeqs = new ArrayList<>();
+        firstPageJson.path("data").path("items").forEach(n -> firstPageSeqs.add(n.path("seq").asText()));
+
+        // 翻页对照：skip=1, limit=2 返回 [S2, S1]；skip=2, limit=2 返回 [S1]；负 skip 归 0 返回 [S3, S2]
         HttpResponse<String> page1Resp = httpPostJson("/api/previewData",
                 MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 1, "limit", 2)),
                 adminId.bearerHeaders());
@@ -1331,29 +1331,33 @@ class TaskTestRunPreviewRefreshAndConsoleMongoIT extends AbstractTmIntegrationTe
         List<String> page2Seqs = new ArrayList<>();
         page2Json.path("data").path("items").forEach(n -> page2Seqs.add(n.path("seq").asText()));
 
-        // Strict XFAIL 1：skip=0 / skip=1 / skip=2 必须按精确偏移返回（当前 skip((skip/limit)+1) 在 skip=0 误跳 S3、skip=2 只跳 2 但 skip=1 仅跳 1）
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#5/TM-DEF-44",
-                "PreviewService#preview:L76 使用 skip((skip / limit) + 1) 在 skip=0 误跳首条最新文档 S3，且翻页偏移按页商+1错算",
-                "Mongo 预览分页偏移必须精确对齐 skip/limit",
-                () -> assertAll("Mongo 预览分页偏移必须精确对齐 skip/limit",
-                        () -> assertEquals(List.of("S3", "S2", "S1"), returnedSeqs, "skip=0, limit=10 期望 [S3, S2, S1]，实际=" + returnedSeqs),
-                        () -> assertEquals(List.of("S2", "S1"), page1Seqs, "skip=1, limit=2 期望 [S2, S1]，实际=" + page1Seqs),
-                        () -> assertEquals(List.of("S1"), page2Seqs, "skip=2, limit=2 期望 [S1]，实际=" + page2Seqs)));
+        HttpResponse<String> negSkipResp = httpPostJson("/api/previewData",
+                MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", -5, "limit", 2)),
+                adminId.bearerHeaders());
+        assertEquals(200, negSkipResp.statusCode());
+        JsonNode negSkipJson = MAPPER.readTree(negSkipResp.body());
+        assertEquals("ok", negSkipJson.path("code").asText(), "前置哨兵：负 skip 预览返回 ok");
+        List<String> negSkipSeqs = new ArrayList<>();
+        negSkipJson.path("data").path("items").forEach(n -> negSkipSeqs.add(n.path("seq").asText()));
 
-        // Strict XFAIL 2：limit=0 不得触发 / by zero 崩溃（允许返回 ok、空 Map 或明确参数校验错码，禁止 500 或 SystemError）
+        assertAll("Mongo 预览分页偏移必须精确对齐 skip/limit（首页不丢首行、翻页不重叠、负 skip 归 0）",
+                () -> assertEquals(List.of("S3", "S2", "S1"), returnedSeqs, "skip=0, limit=10 期望 [S3, S2, S1]，实际=" + returnedSeqs),
+                () -> assertEquals(List.of("S3", "S2"), firstPageSeqs, "skip=0, limit=2 首页不得丢首行，期望 [S3, S2]，实际=" + firstPageSeqs),
+                () -> assertEquals(List.of("S2", "S1"), page1Seqs, "skip=1, limit=2 期望 [S2, S1]，实际=" + page1Seqs),
+                () -> assertEquals(List.of("S1"), page2Seqs, "skip=2, limit=2 翻页不得重叠，期望 [S1]，实际=" + page2Seqs),
+                () -> assertEquals(List.of("S3", "S2"), negSkipSeqs, "skip=-5, limit=2 负 skip 归 0 期望 [S3, S2]，实际=" + negSkipSeqs));
+
+        // limit=0 直接返回空列表（既无 / by zero 崩溃，又避免 Mongo limit(0) 无界全表扫描），且 total 准确保留
         HttpResponse<String> divZeroResp = httpPostJson("/api/previewData",
                 MAPPER.writeValueAsString(Map.of("id", mongoMetaId.toHexString(), "skip", 0, "limit", 0)),
                 adminId.bearerHeaders());
         JsonNode divZeroJson = MAPPER.readTree(divZeroResp.body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#5/TM-DEF-44",
-                "PreviewService#preview:L76 直接计算 skip / limit，limit=0 触发 ArithmeticException: / by zero",
-                "limit=0 防除零崩溃",
-                () -> assertAll("limit=0 防除零崩溃",
-                        () -> assertNotEquals(500, divZeroResp.statusCode(), "limit=0 不应返回 HTTP 500: " + divZeroResp.body()),
-                        () -> assertFalse(divZeroResp.body().contains("/ by zero"), "响应不应暴露除零异常: " + divZeroResp.body()),
-                        () -> assertNotEquals("SystemError", divZeroJson.path("code").asText(), "不应落入未捕获 SystemError: " + divZeroResp.body())));
+        assertAll("limit=0 返回空列表无除零崩溃",
+                () -> assertEquals(200, divZeroResp.statusCode(), "limit=0 必须返回 HTTP 200: " + divZeroResp.body()),
+                () -> assertEquals("ok", divZeroJson.path("code").asText(), "limit=0 必须返回 ok: " + divZeroResp.body()),
+                () -> assertEquals(3L, divZeroJson.path("data").path("total").asLong(), "limit=0 total 必须保持为 3: " + divZeroResp.body()),
+                () -> assertEquals(0, divZeroJson.path("data").path("items").size(), "limit=0 必须返回空列表防止 Mongo 全表扫描: " + divZeroResp.body()),
+                () -> assertFalse(divZeroResp.body().contains("/ by zero"), "响应不应暴露除零异常: " + divZeroResp.body()));
     }
 
     // ==================== TM-01.5-13 ====================

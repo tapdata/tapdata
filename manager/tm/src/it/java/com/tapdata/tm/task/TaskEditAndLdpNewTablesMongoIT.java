@@ -45,7 +45,6 @@ import com.tapdata.tm.utils.MetadataInstancesFilterUtil;
 import io.tapdata.entity.schema.partition.TapPartition;
 import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.entity.utils.ObjectSerializable;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.BeforeEach;
@@ -847,10 +846,10 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertEquals(List.of("t3"), seed.findTaskDoc(taskId).getList("ldpNewTables", String.class));
     }
 
-    // ==================== TM-01.2-13 (TM-DEF-41) ====================
+    // ==================== TM-01.2-13 ====================
 
     @Test
-    @DisplayName("TM-01.2-13 删表清指标与 batchOffset 后再加回表必须重入 ldpNewTables（TM-DEF-41）")
+    @DisplayName("TM-01.2-13 删表清指标与 batchOffset 后再加回表必须重入 ldpNewTables")
     void tm01_2_13_shouldCleanRemovedTableMetricsAndBatchOffsetThenReAddIntoLdpNewTables() throws Exception {
         String recordId = new ObjectId().toHexString();
         ObjectId taskId = seedStoppedMigrateTaskWithRecord("tm01213-readd", List.of("t1", "t2"), recordId);
@@ -882,17 +881,11 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         List<String> remainingRunTables = measurementServiceV2.findRunTable(taskId.toHexString(), recordId);
         List<String> reAddedLdpNewTables = seed.findTaskDoc(taskId).getList("ldpNewTables", String.class);
 
-        // Strict XFAIL：MeasurementServiceV2Impl#cleanRemovedTableMeasurement L3184 误用 FIELD_TAGS_TABLE("table")
-        // 导致真 Mongo AgentMeasurementV2 中 tags.table="t2" 未被删除，重新加回 t2 时漏出 ldpNewTables
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#2/TM-DEF-41",
-                "MeasurementServiceV2Impl#cleanRemovedTableMeasurement:L3184 误用 FIELD_TAGS_TABLE(\"table\") 代替 PATH_TAGS_TABLE(\"tags.table\")，真库删不掉已删表指标导致加回该表跳过全量",
-                "已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables",
-                () -> assertAll("已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables",
-                        () -> assertEquals(List.of("t1"), remainingRunTables,
-                                "已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables: runTables=" + remainingRunTables),
-                        () -> assertEquals(List.of("t2"), reAddedLdpNewTables,
-                                "已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables: ldpNewTables=" + reAddedLdpNewTables)));
+        assertAll("已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables",
+                () -> assertEquals(List.of("t1"), remainingRunTables,
+                        "已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables: runTables=" + remainingRunTables),
+                () -> assertEquals(List.of("t2"), reAddedLdpNewTables,
+                        "已删表 t2 必须从 AgentMeasurementV2 清理且加回后重入 ldpNewTables: ldpNewTables=" + reAddedLdpNewTables));
     }
 
     // ==================== TM-01.2-14 ====================

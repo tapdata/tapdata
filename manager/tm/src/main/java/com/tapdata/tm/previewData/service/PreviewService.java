@@ -73,8 +73,15 @@ public class PreviewService {
 
         Long limit = previewParam.getLimit();
         Long skip = previewParam.getSkip();
-        Query query = new Query().skip((skip / limit) + 1).limit(limit.intValue()).with(Sort.by("_id").descending());
-        List<Document> documentList = mongoTemplate.find(query, Document.class, col);
+        long safeSkip = skip == null || skip < 0 ? 0L : skip;
+        Query query = new Query();
+        List<Document> documentList;
+        if (limit == null || limit <= 0) {
+            documentList = Collections.emptyList();
+        } else {
+            query.skip(safeSkip).limit((int) Math.min(limit, Integer.MAX_VALUE)).with(Sort.by("_id").descending());
+            documentList = mongoTemplate.find(query, Document.class, col);
+        }
 
         Set<String> headSet = new HashSet();
         List<Map<String,String>> headList=new ArrayList<>();
