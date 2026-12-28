@@ -62,8 +62,9 @@ public class SnapshotOrderService {
 				}
 			}
 		}
+		boolean restoredFromAttrs = snapshotOrderList != null;
 		SnapshotOrderController snapshotOrderController = SnapshotOrderController.create(taskDto, snapshotOrderList);
-		handleSnapshotOrderMode(taskDto, oldMergeMode, snapshotOrderController.getSnapshotOrderList());
+		handleSnapshotOrderMode(taskDto, oldMergeMode, snapshotOrderController.getSnapshotOrderList(), restoredFromAttrs);
 		runningFirstLayer(snapshotOrderController.getSnapshotOrderList());
 		controllerMap.remove(taskId);
 		controllerMap.put(taskId, snapshotOrderController);
@@ -71,6 +72,10 @@ public class SnapshotOrderService {
 	}
 
 	protected static void handleSnapshotOrderMode(TaskDto taskDto, String oldMergeMode, List<NodeControlLayer> snapshotOrderList) {
+		handleSnapshotOrderMode(taskDto, oldMergeMode, snapshotOrderList, false);
+	}
+
+	protected static void handleSnapshotOrderMode(TaskDto taskDto, String oldMergeMode, List<NodeControlLayer> snapshotOrderList, boolean restoredFromAttrs) {
 		List<Node> nodes = taskDto.getDag().getNodes();
 		Node<?> foundNode = nodes.stream().filter(node -> node instanceof MergeTableNode).findFirst().orElse(null);
 		if (foundNode instanceof MergeTableNode) {
@@ -83,12 +88,14 @@ public class SnapshotOrderService {
 			if (StringUtils.isBlank(mergeMode) || !StringUtils.equalsAny(mergeMode, MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE, MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE)) {
 				mergeMode = MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE;
 			}
-			switch (mergeMode) {
-				case MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE:
-					if (CollectionUtils.isNotEmpty(snapshotOrderList)) {
-						Collections.reverse(snapshotOrderList);
-					}
-					break;
+			if (!restoredFromAttrs) {
+				switch (mergeMode) {
+					case MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE:
+						if (CollectionUtils.isNotEmpty(snapshotOrderList)) {
+							Collections.reverse(snapshotOrderList);
+						}
+						break;
+				}
 			}
 		}
 	}

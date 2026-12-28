@@ -279,22 +279,18 @@ class ShareCacheLookupAndEvictionMongoIT {
                     .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
             Document payload = extDoc != null ? extractDocumentIMapPayload(extDoc) : null;
 
-            // v3.3 P0 缺陷锁定（ENG-DEF-77）：修复后先用未投影行取主键再投影写入，二次冷读返回完整 2 行、外存无 "null-" 覆盖且严格执行投影不泄露 id
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-77",
-                    "AbstractCacheGetter.java:73,90 先调 projectFields 裁掉主键列，再由 ExternalStorageCacheStore.java:54 调 CacheUtil.getPk 全得 \"null-\" 互相覆盖，导致同查找键多行在二次读丢失仅剩 1 行",
-                    "ENG-DEF-77 先投影再取主键多行覆盖",
-                    () -> assertAll(
-                            () -> assertEquals(2, secondRead.size(),
-                                    "ENG-DEF-77 先投影再取主键多行覆盖: 二次冷读必须保留完整 2 行，实际=" + secondRead),
-                            () -> assertFalse(secondRead.get(0).containsKey("id"),
-                                    "ENG-DEF-77 先投影再取主键多行覆盖: 二次冷读仍须严格执行字段投影不得泄露未选主键列 id，实际=" + secondRead.get(0)),
-                            () -> assertNotNull(payload, "ENG-DEF-77 先投影再取主键多行覆盖: 外存文档载荷不可为空"),
-                            () -> assertEquals(2, payload.size(),
-                                    "ENG-DEF-77 先投影再取主键多行覆盖: 外存文档必须按真实主键存储 2 条独立记录，实际 keys=" + payload.keySet()),
-                            () -> assertFalse(payload.containsKey("null-"),
-                                    "ENG-DEF-77 先投影再取主键多行覆盖: 外存不得出现 \"null-\" 污染键，实际 keys=" + payload.keySet())
-                    ));
+            // 先用未投影行取主键再投影写入：二次冷读返回完整 2 行、外存无 "null-" 覆盖且严格执行投影不泄露 id
+            assertAll(
+                    () -> assertEquals(2, secondRead.size(),
+                            "二次冷读必须保留完整 2 行，实际=" + secondRead),
+                    () -> assertFalse(secondRead.get(0).containsKey("id"),
+                            "二次冷读仍须严格执行字段投影不得泄露未选主键列 id，实际=" + secondRead.get(0)),
+                    () -> assertNotNull(payload, "外存文档载荷不可为空"),
+                    () -> assertEquals(2, payload.size(),
+                            "外存文档必须按真实主键存储 2 条独立记录，实际 keys=" + payload.keySet()),
+                    () -> assertFalse(payload.containsKey("null-"),
+                            "外存不得出现 \"null-\" 污染键，实际 keys=" + payload.keySet())
+            );
         } finally {
             service.destroy(cacheName);
             harness.externalStorageMongo().dropCollection(extColl);
@@ -334,24 +330,20 @@ class ShareCacheLookupAndEvictionMongoIT {
                     .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
             Document payload = extDoc != null ? extractDocumentIMapPayload(extDoc) : null;
 
-            // 块 1：复合主键 (p1, p2) 仅投影 p1 不退化 "A-null-" 覆盖（复用同源 P0 缺陷 ENG-DEF-77，解绑 XPASS 死锁）
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-77",
-                    "AbstractCacheGetter.java:73,90 与 ExternalStorageCacheStore.java:54 先投影裁掉复合主键列 p2 再取主键，退化为 \"A-null-\" 互相覆盖仅剩 1 行",
-                    "ENG-DEF-77 复合主键部分投影多行覆盖",
-                    () -> assertAll(
-                            () -> assertEquals(2, secondArray.size(),
-                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 二次读必须保留完整 2 行，实际=" + secondArray),
-                            () -> assertFalse(secondArray.get(0).containsKey("p2"),
-                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 二次读仍须严格执行投影不得泄露未选主键列 p2，实际=" + secondArray.get(0)),
-                            () -> assertNotNull(payload, "ENG-DEF-77 复合主键部分投影多行覆盖: 外存载荷不可为空"),
-                            () -> assertEquals(2, payload.size(),
-                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 外存必须按完整复合主键保留 2 行，实际 keys=" + payload.keySet()),
-                            () -> assertFalse(payload.containsKey("A-null-"),
-                                    "ENG-DEF-77 复合主键部分投影多行覆盖: 外存不得退化为 A-null- 覆盖键，实际 keys=" + payload.keySet())
-                    ));
+            // 块 1：复合主键 (p1, p2) 仅投影 p1 不退化 "A-null-" 覆盖
+            assertAll(
+                    () -> assertEquals(2, secondArray.size(),
+                            "二次读必须保留完整 2 行，实际=" + secondArray),
+                    () -> assertFalse(secondArray.get(0).containsKey("p2"),
+                            "二次读仍须严格执行投影不得泄露未选主键列 p2，实际=" + secondArray.get(0)),
+                    () -> assertNotNull(payload, "外存载荷不可为空"),
+                    () -> assertEquals(2, payload.size(),
+                            "外存必须按完整复合主键保留 2 行，实际 keys=" + payload.keySet()),
+                    () -> assertFalse(payload.containsKey("A-null-"),
+                            "外存不得退化为 A-null- 覆盖键，实际 keys=" + payload.keySet())
+            );
 
-            // 块 2：完整主键场景下首次 getAndSetCache(rows.get(size-1)) 与二次冷读(findFirst()) 返回行一致性（独立锁定 P2 缺陷 ENG-DEF-78）
+            // 块 2：完整主键场景下首次 getAndSetCache 与二次冷读返回行语义一致
             String fullPkCache = "sc_p0_order_" + shortId();
             String fullPkExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + fullPkCache;
             DataFlowCacheConfig fullPkCfg = registerSourceAndBuildConfig(
@@ -368,13 +360,8 @@ class ShareCacheLookupAndEvictionMongoIT {
                 harness.externalStorageMongo().dropCollection(fullPkExtColl);
             }
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-78",
-                    "AbstractCacheGetter.java:77 首次 getAndSetCache 取末行 rows.get(size-1)，而 ExternalStorageCacheGetter.java:68 二次冷读取 recordMap.values().stream().findFirst()，导致首/二次读返回行语义不一致",
-                    "ENG-DEF-78 首二次读返回行语义不一致",
-                    () -> assertEquals(fullFirst.get("val"), fullSecond.get("val"),
-                            "ENG-DEF-78 首二次读返回行语义不一致: 完整主键场景下首次 getAndSetCache 与二次读返回行必须一致，first="
-                                    + fullFirst + ", second=" + fullSecond));
+            assertEquals(fullFirst.get("val"), fullSecond.get("val"),
+                    "完整主键场景下首次 getAndSetCache 与二次读返回行必须一致，first=" + fullFirst + ", second=" + fullSecond);
         } finally {
             service.destroy(cacheName);
             harness.externalStorageMongo().dropCollection(extColl);
@@ -473,14 +460,8 @@ class ShareCacheLookupAndEvictionMongoIT {
             assertEquals("DEF_ROW", getter.getCacheItem(cacheName, "val", "DEF_ROW", "NO_SUCH_KEY"),
                     "getCacheItem 查无行时必须严格返回 defaultValue");
 
-            // 源码实证缺陷（ENG-DEF-79）：AbstractCacheGetter:55 与 getAndSetCache:78 各调一次 hitRateStats(name, false) 致单次 miss 被双计
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#200/ENG-DEF-79",
-                    "AbstractCacheGetter.java:54-55 调用 getAndSetCache(内部 L78 已计 1 次 miss)后又在 L55 再次调用 hitRateStats(cacheName, false)，导致单次未命中回源被双计 miss",
-                    "ENG-DEF-79 getCache 单次未命中双计 miss",
-                    () -> assertEquals(1, observedMissAfterSingleLookup,
-                            "ENG-DEF-79 getCache 单次未命中双计 miss: 单次未命中回源应精确计数 1 次 miss，实际="
-                                    + observedMissAfterSingleLookup));
+            assertEquals(1, observedMissAfterSingleLookup,
+                    "单次未命中回源应精确计数 1 次 miss，实际=" + observedMissAfterSingleLookup);
         } finally {
             getter.close();
             store.destroy();
@@ -1238,20 +1219,14 @@ class ShareCacheLookupAndEvictionMongoIT {
         Throwable finalLookupThrowable = lookupThrowable;
         List<Map<String, Object>> finalLookupResult = lookupResult;
 
-        // 源码实证缺陷（ENG-DEF-80）：非 MongoDB 源被吞异常返回 null 导致裸 NullPointerException
-        // 不在 XFAIL 外裸调 getDataSourceRowsGetter()，避免修复为重新抛出 DataFlowException 时阻塞 XPASS
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#200/ENG-DEF-80",
-                "AbstractCacheGetter.java:124-163 对非 MongoDB 源抛 DataFlowException 后被 catch 吞掉返回 null，导致 getSourceRows:131 直接触发 NullPointerException",
-                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE",
-                () -> assertAll(
-                        () -> assertFalse(finalLookupThrowable instanceof NullPointerException,
-                                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE: 不应抛出裸 NullPointerException，实际=" + finalLookupThrowable),
-                        () -> assertTrue(finalLookupThrowable instanceof DataFlowException
-                                        || (finalLookupThrowable == null && (finalLookupResult == null || finalLookupResult.isEmpty())),
-                                "ENG-DEF-80 非 MongoDB 源吞异常致 NPE: 应显式抛 DataFlowException 或安全返回空列表关闭 lookup，实际 throwable="
-                                        + finalLookupThrowable + ", result=" + finalLookupResult)
-                ));
+        assertAll(
+                () -> assertFalse(finalLookupThrowable instanceof NullPointerException,
+                        "不应抛出裸 NullPointerException，实际=" + finalLookupThrowable),
+                () -> assertTrue(finalLookupThrowable instanceof DataFlowException
+                                || (finalLookupThrowable == null && (finalLookupResult == null || finalLookupResult.isEmpty())),
+                        "应显式抛 DataFlowException 或安全返回空列表关闭 lookup，实际 throwable="
+                                + finalLookupThrowable + ", result=" + finalLookupResult)
+        );
 
         // 2. 对照：ExternalStorageCacheGetter 重写 getDataSourceRowsGetter 走 PdkDataSourceRowsGetter 正常回源
         EngineFeatureHarness.MongoSourceHandle src = harness.mongoSourceWithGate("sc_ext_ok");

@@ -12,7 +12,7 @@ import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -43,15 +43,25 @@ public class ExternalStorageCacheStore implements ICacheStore {
 
 	@Override
 	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows) throws Throwable {
+		cacheRow(cacheName, key, rows, null);
+	}
+
+	@Override
+	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows, List<String> pkKeys) throws Throwable {
 		String storageKey = CacheUtil.externalStorageKey(cacheKeyRevision, key);
 		Map<String, Map<String, Object>> recordMap;
 		if (dataMap.exists(storageKey)) {
 			recordMap = dataMap.find(storageKey);
 		} else {
-			recordMap = new HashMap<>(rows.size());
+			recordMap = new LinkedHashMap<>(rows.size());
 		}
-		for (Map<String, Object> row : rows) {
-			recordMap.put(CacheUtil.getPk(cacheConfig.getPrimaryKeys(), row), row);
+		boolean hasPrecomputedPks = pkKeys != null && pkKeys.size() == rows.size();
+		for (int i = 0; i < rows.size(); i++) {
+			Map<String, Object> row = rows.get(i);
+			String pk = hasPrecomputedPks && pkKeys.get(i) != null
+					? pkKeys.get(i)
+					: CacheUtil.getPk(cacheConfig.getPrimaryKeys(), row);
+			recordMap.put(pk, row);
 		}
 		if (MapUtils.isNotEmpty(recordMap)) {
 			dataMap.insert(storageKey, recordMap);

@@ -2337,6 +2337,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 					flushOffsetFunction.flushOffset(node.getConnectorContext(), request.streamOffset);
 				} catch (Exception e) {
 					needSave.set(false);
+					if (obsLogger != null) {
+						obsLogger.warn("Flush offset failed for source node {}, skip saving snapshot: {}", nodeId, e.getMessage());
+					}
 				}
 			}));
 			TaskDto taskDto = dataProcessorContext.getTaskDto();
@@ -2348,9 +2351,11 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 				collection = throttleRuntime.buildSyncProgressResource(collection, throttleRuntime.getAgentId());
 			}
 			try {
-				if (needSave.get()){
+				if (needSave.get()) {
 					clientMongoOperator.insertOne(snapshotPayload.syncProgressJsonMap, collection);
 					HeartbeatProgressRegistry.persisted(taskDto, snapshotPayload.syncProgressJsonMap);
+				} else {
+					return false;
 				}
 			} catch (Exception e) {
 				obsLogger.warn("Save to snapshot failed, collection: {}, object: {}, errors: {}", collection, snapshotPayload.syncProgressJsonMap, e.getMessage());
@@ -2394,6 +2399,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
             }
         } catch (Throwable throwable) {
             errorHandle(throwable, null);
+            return false;
         } finally {
             ThreadContext.clearAll();
         }

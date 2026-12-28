@@ -42,6 +42,11 @@ public class MemoryCacheStore implements ICacheStore {
 
 	@Override
 	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows) {
+		cacheRow(cacheName, key, rows, null);
+	}
+
+	@Override
+	public void cacheRow(String cacheName, String key, List<Map<String, Object>> rows, List<String> pkKeys) {
 		if (cacheDataRows == null) {
 			logger.warn("Does not have any cache by cache name {}, will abort this cache row {}.", cacheName, rows);
 			return;
@@ -58,13 +63,21 @@ public class MemoryCacheStore implements ICacheStore {
 			pkRows = new ConcurrentHashMap<>();
 			cacheDataRows.put(key, pkRows);
 		}
-		for (Map<String, Object> row : rows) {
-			Object[] pkValues = new Object[primaryKeys.size()];
-			for (int i = 0; i < primaryKeys.size(); i++) {
-				pkValues[i] = MapUtil.getValueByKey(row, primaryKeys.get(i));
+		boolean hasPrecomputedPks = pkKeys != null && pkKeys.size() == rows.size();
+		for (int idx = 0; idx < rows.size(); idx++) {
+			Map<String, Object> row = rows.get(idx);
+			String pkKey;
+			if (hasPrecomputedPks && pkKeys.get(idx) != null) {
+				pkKey = pkKeys.get(idx);
+			} else {
+				Object[] pkValues = new Object[primaryKeys.size()];
+				for (int i = 0; i < primaryKeys.size(); i++) {
+					pkValues[i] = MapUtil.getValueByKey(row, primaryKeys.get(i));
+				}
+				pkKey = CacheUtil.cacheKey(pkValues);
 			}
 			Map<String, Object> previousAssociated = pkRows.put(
-					CacheUtil.cacheKey(pkValues),
+					pkKey,
 					row
 			);
 

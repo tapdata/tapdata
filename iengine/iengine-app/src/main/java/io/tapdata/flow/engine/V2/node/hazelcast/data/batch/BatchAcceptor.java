@@ -99,8 +99,9 @@ public final class BatchAcceptor {
                 }
             }
             if (!events.isEmpty() && System.currentTimeMillis() - lastTime >= delayMsGetter.get()) {
-                this.consumer.accept(events,  this.lastOffset.get());
+                this.consumer.accept(events, this.lastOffset.get());
                 lastTime = System.currentTimeMillis();
+                events = new ArrayList<>();
                 count = 0;
             }
         }

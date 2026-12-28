@@ -10,6 +10,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,12 +51,10 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 	@Override
 	public Map<String, Object> getCache(String cacheName, Boolean lookup, Object... cacheKeys) throws Throwable {
 		Map<String, Object> result = getRecord(cacheName, cacheKeys);
-		if (result == null && lookup) {
-			result = getAndSetCache(cacheName, true, cacheKeys);
-			cacheStats.hitRateStats(cacheName, false);
-		} else {
-			cacheStats.hitRateStats(cacheName, true);
+		if (result == null && Boolean.TRUE.equals(lookup)) {
+			return getAndSetCache(cacheName, true, cacheKeys);
 		}
+		cacheStats.hitRateStats(cacheName, result != null);
 		return result;
 	}
 
@@ -69,16 +68,18 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 	@Override
 	public Map<String, Object> getAndSetCache(String cacheName, Boolean lookup, Object... cacheKeys) throws Throwable {
 		Map<String, Object> record = getRecord(cacheName, cacheKeys);
-		if (record == null && lookup) {
-			List<Map<String, Object>> rows = projectFields(getSourceRows(cacheKeys));
+		if (record == null && Boolean.TRUE.equals(lookup)) {
+			List<Map<String, Object>> rawRows = getSourceRows(cacheKeys);
+			List<String> pkKeys = extractPkKeys(rawRows);
+			List<Map<String, Object>> rows = projectFields(rawRows);
 			if (CollectionUtils.isNotEmpty(rows)) {
 				String key = CacheUtil.cacheKey(cacheKeys);
-				cacheStore.cacheRow(cacheName, key, rows);
-				record = CacheUtil.returnCacheRow(rows.get(rows.size() - 1));
-				cacheStats.hitRateStats(cacheName, false);
+				cacheStore.cacheRow(cacheName, key, rows, pkKeys);
+				record = CacheUtil.returnCacheRow(rows.get(0));
 			}
+			cacheStats.hitRateStats(cacheName, false);
 		} else {
-			cacheStats.hitRateStats(cacheName, true);
+			cacheStats.hitRateStats(cacheName, record != null);
 		}
 		return record;
 	}
@@ -86,21 +87,35 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 	@Override
 	public List<Map<String, Object>> getAndSetCacheArray(String cacheName, Boolean lookup, Object... cacheKeys) throws Throwable {
 		List<Map<String, Object>> recordList = getRecordList(cacheName, cacheKeys);
-		if (CollectionUtils.isEmpty(recordList) && lookup) {
-			List<Map<String, Object>> rows = projectFields(getSourceRows(cacheKeys));
+		if (CollectionUtils.isEmpty(recordList) && Boolean.TRUE.equals(lookup)) {
+			List<Map<String, Object>> rawRows = getSourceRows(cacheKeys);
+			List<String> pkKeys = extractPkKeys(rawRows);
+			List<Map<String, Object>> rows = projectFields(rawRows);
 			if (CollectionUtils.isNotEmpty(rows)) {
 				recordList = new ArrayList<>(rows.size());
 				for (Map<String, Object> row : rows) {
 					recordList.add(CacheUtil.returnCacheRow(row));
 				}
 				String key = CacheUtil.cacheKey(cacheKeys);
-				cacheStore.cacheRow(cacheName, key, rows);
-				cacheStats.hitRateStats(cacheName, false);
+				cacheStore.cacheRow(cacheName, key, rows, pkKeys);
 			}
+			cacheStats.hitRateStats(cacheName, false);
 		} else {
-			cacheStats.hitRateStats(cacheName, true);
+			cacheStats.hitRateStats(cacheName, CollectionUtils.isNotEmpty(recordList));
 		}
 		return recordList;
+	}
+
+	private List<String> extractPkKeys(List<Map<String, Object>> rawRows) {
+		List<String> primaryKeys = cacheConfig == null ? null : cacheConfig.getPrimaryKeys();
+		if (CollectionUtils.isEmpty(rawRows) || CollectionUtils.isEmpty(primaryKeys)) {
+			return null;
+		}
+		List<String> pkKeys = new ArrayList<>(rawRows.size());
+		for (Map<String, Object> rawRow : rawRows) {
+			pkKeys.add(CacheUtil.getPk(primaryKeys, rawRow));
+		}
+		return pkKeys;
 	}
 
 	protected List<Map<String, Object>> projectFields(List<Map<String, Object>> rows) {
@@ -125,6 +140,9 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 		IDataSourceRowsGetter rowsGetter;
 		synchronized (this) {
 			rowsGetter = getDataSourceRowsGetter();
+			if (rowsGetter == null) {
+				return Collections.emptyList();
+			}
 			dataSourceLookups++;
 		}
 		try {
@@ -147,7 +165,8 @@ public abstract class AbstractCacheGetter implements ICacheGetter {
 				if (databaseTypeEnum == DatabaseTypeEnum.MONGODB || databaseTypeEnum == DatabaseTypeEnum.ALIYUN_MONGODB) {
 					this.dataSourceRowsGetter = new MongoRowsGetter(cacheConfig);
 				} else {
-					throw new DataFlowException("Cache with database type " + databaseTypeEnum.getName() + " is not supported ");
+					String dbTypeName = databaseTypeEnum != null ? databaseTypeEnum.getName() : String.valueOf(sourceConnection.getDatabase_type());
+					throw new DataFlowException("Cache with database type " + dbTypeName + " is not supported ");
 				}
 			} catch (Exception e) {
 				logger.error(

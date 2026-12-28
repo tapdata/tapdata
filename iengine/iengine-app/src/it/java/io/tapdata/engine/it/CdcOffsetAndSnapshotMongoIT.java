@@ -24,7 +24,6 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
@@ -191,7 +190,7 @@ class CdcOffsetAndSnapshotMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-03.2-01 [v3.3 P0] saveToSnapshot 单源 flushOffset 失败跳过 TM 持久化仍返 true 回归（锁 ENG-DEF-63）")
+    @DisplayName("ENG-03.2-01 [v3.3 P0] saveToSnapshot 单源 flushOffset 失败跳过 TM 持久化并返 false 回归")
     void eng03_2_01_singleSourceFlushOffsetFailureSkipsTmPersistYetReturnsTrue() {
         // 1. 端到端真 MongoDB 目标链路：正常对照组推进位点 -> 注入 flushOffset 异常 -> 实证 TM 停留在旧值 -> 重启重放首条收敛
         EngineFeatureHarness.FakePdkToMongoPair pair = harness.fakePdkToMongoWithGate("off01_p0_single");
@@ -249,7 +248,7 @@ class CdcOffsetAndSnapshotMongoIT {
             harness.stopCleanly(taskId);
         }
 
-        // 2. 直接验证 saveToSnapshot() 返回值契约：单源 flushOffset 抛异常时不得返回 true（不耦合内部持久化次数，锁 ENG-DEF-63）
+        // 2. 直接验证 saveToSnapshot() 返回值契约：单源 flushOffset 抛异常时记录 warn 并返回 false
         ClientMongoOperator mockOperator = mock(ClientMongoOperator.class);
         ObsLogger mockLogger = mock(ObsLogger.class);
         HazelcastTargetPdkDataNode targetNode = buildTargetNodeForSnapshotTest(mockOperator, mockLogger);
@@ -267,15 +266,11 @@ class CdcOffsetAndSnapshotMongoIT {
         boolean saved = targetNode.saveToSnapshot();
         assertEquals(1, singleFlushAttempts.get(), "必须真实调用到失败的 flushOffset");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#123/ENG-DEF-63",
-                "HazelcastTargetPdkBaseNode#saveToSnapshot:2294-2321,2363 单源 flushOffset 抛异常置 needSave=false 跳过 TM 持久化且无 warn 日志，却仍返回 true",
-                "应返回 false",
-                () -> assertFalse(saved, "单源 flushOffset 失败跳过 TM 持久化时 saveToSnapshot() 应返回 false"));
+        assertFalse(saved, "单源 flushOffset 失败跳过 TM 持久化时 saveToSnapshot() 应返回 false");
     }
 
     @Test
-    @DisplayName("ENG-03.2-02 [v3.3 P0] saveToSnapshot 多源部分成功（A 确认/B 失败）跳过 TM 持久化仍返 true 回归（锁 ENG-DEF-63）")
+    @DisplayName("ENG-03.2-02 [v3.3 P0] saveToSnapshot 多源部分成功（A 确认/B 失败）跳过 TM 持久化并返 false 回归")
     void eng03_2_02_multiSourcePartialFlushFailureSkipsAllTmPersistYetReturnsTrue() {
         // 1. 端到端双源（src-a + src-b）合流至同一真 MongoDB 目标
         EngineFeatureHarness.FakePdkToMongoPair pairA = harness.fakePdkToMongoWithGate("off02_p0_srca");
@@ -365,7 +360,7 @@ class CdcOffsetAndSnapshotMongoIT {
             harness.stopCleanly(taskId);
         }
 
-        // 2. 直接验证双源部分成功时 saveToSnapshot() 不得静默跳过持久化并仍返回 true（锁 ENG-DEF-63，不强绑内部持久化策略以便修复后干净 XPASS）
+        // 2. 直接验证双源部分成功时 saveToSnapshot() 跳过持久化并返回 false
         ClientMongoOperator mockOperator = mock(ClientMongoOperator.class);
         ObsLogger mockLogger = mock(ObsLogger.class);
         HazelcastTargetPdkDataNode targetNode = buildTargetNodeForSnapshotTest(mockOperator, mockLogger);
@@ -386,11 +381,7 @@ class CdcOffsetAndSnapshotMongoIT {
         assertEquals(1, srcAConfirmed.get(), "源 A flushOffset 已确认");
         assertEquals(1, srcBAttempts.get(), "源 B flushOffset 被遍历调用并抛异常");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#123/ENG-DEF-63",
-                "HazelcastTargetPdkBaseNode#saveToSnapshot:2294-2321,2363 双源部分成功（A 确认/B 失败）整体跳过 TM 持久化仍返 true 导致位点分叉",
-                "应返回 false",
-                () -> assertFalse(saved, "双源部分 flushOffset 失败时 saveToSnapshot() 应返回 false"));
+        assertFalse(saved, "双源部分 flushOffset 失败时 saveToSnapshot() 应返回 false");
     }
 
     @Test
