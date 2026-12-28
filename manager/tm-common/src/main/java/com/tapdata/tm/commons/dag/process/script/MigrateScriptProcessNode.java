@@ -293,9 +293,30 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                         ScriptNewFieldOrderHelper.collectActiveInputFieldNames(schema),
                         getNewFieldOrder());
 
+                Map<String, TableIndex> originIndexMap = CollectionUtils.isEmpty(schema.getIndices())
+                        ? Collections.emptyMap()
+                        : schema.getIndices().stream()
+                        .filter(i -> i != null && i.getIndexName() != null)
+                        .collect(Collectors.toMap(TableIndex::getIndexName, Function.identity(), (e1, e2) -> e1));
+
                 List<TableIndex> indices = new ArrayList<>();
                 if (CollectionUtils.isNotEmpty(jsSchema.getIndices())) {
                     for (TableIndex index : jsSchema.getIndices()) {
+                        TableIndex originIndex = index.getIndexName() == null ? null : originIndexMap.get(index.getIndexName());
+                        if (originIndex != null) {
+                            if (index.getClustered() == null) {
+                                index.setClustered(originIndex.getClustered());
+                            }
+                            if (index.getIndexType() == null) {
+                                index.setIndexType(originIndex.getIndexType());
+                            }
+                            if (index.getIndexSourceType() == null) {
+                                index.setIndexSourceType(originIndex.getIndexSourceType());
+                            }
+                            if (index.getDbIndexDescriptionJson() == null) {
+                                index.setDbIndexDescriptionJson(originIndex.getDbIndexDescriptionJson());
+                            }
+                        }
                         List<TableIndexColumn> columns = index.getColumns();
                         List<TableIndexColumn> newColumns = new ArrayList<>();
                         if (CollectionUtils.isNotEmpty(columns)) {
@@ -305,7 +326,8 @@ public class MigrateScriptProcessNode extends MigrateProcessorNode {
                                 }
                             }
                         }
-                        if (CollectionUtils.isNotEmpty(newColumns)) {
+                        boolean isUnique = index.isUnique() || index.isCoreUnique();
+                        if (CollectionUtils.isNotEmpty(newColumns) && (!isUnique || newColumns.size() == columns.size())) {
                             index.setColumns(newColumns);
                             indices.add(index);
                         }

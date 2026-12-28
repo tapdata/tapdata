@@ -534,15 +534,10 @@ class TaskPlanAndCronScheduleMongoIT extends AbstractTmIntegrationTest {
         ReflectionTestUtils.setField(targetSchedule, "transformSchema", observingTransform);
         ReflectionTestUtils.setField(targetTaskService, "taskRebalanceJobService", observingRebalanceJobSvc);
         try {
-            // 不删重平衡锁、不人为强改任务状态、不依赖固定日志文案；真实跑完 pause 抛异常与 performTaskWithSpin 异常路径
-            try {
-                scheduleService.executeTask(taskService.findById(blockedPauseTaskId, admin));
-            } catch (RuntimeException ex) {
-                Throwable root = ex instanceof CompletionException && ex.getCause() != null ? ex.getCause() : ex;
-                if (!(root instanceof BizException biz && "task.rebalance.taskRebalancing".equals(biz.getErrorCode()))) {
-                    throw ex;
-                }
-            }
+            CompletionException ex = assertThrows(CompletionException.class,
+                    () -> scheduleService.executeTask(taskService.findById(blockedPauseTaskId, admin)));
+            assertThat(ex.getCause()).isInstanceOf(BizException.class);
+            assertThat(((BizException) ex.getCause()).getErrorCode()).isEqualTo("task.rebalance.taskRebalancing");
         } finally {
             ReflectionTestUtils.setField(targetSchedule, "transformSchema", origTransform);
             ReflectionTestUtils.setField(targetTaskService, "taskRebalanceJobService", origRebalanceJobSvc);

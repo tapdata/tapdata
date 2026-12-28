@@ -49,6 +49,7 @@ public class FieldChangeRuleGroup {
             fieldChangeRules = new ArrayList<>(fieldChangeRules);
             Collections.reverse(fieldChangeRules);
             for (FieldChangeRule fieldChangeRule : fieldChangeRules) {
+                if (fieldChangeRule == null || fieldChangeRule.getType() == null) continue;
                 if (!fieldName.equals(fieldChangeRule.getFieldName())) continue;
                 String ruleAncestorsName = fieldChangeRule.getAncestorsName();
                 if (null == ruleAncestorsName || ruleAncestorsName.equals(ancestorsName)) {
@@ -62,6 +63,7 @@ public class FieldChangeRuleGroup {
             nodeChangeRules = new ArrayList<>(nodeChangeRules);
             Collections.reverse(nodeChangeRules);
             for (FieldChangeRule fieldChangeRule : nodeChangeRules) {
+                if (fieldChangeRule == null || fieldChangeRule.getType() == null) continue;
                 if (FieldChangeRule.Type.MutiDataType.equals(fieldChangeRule.getType())) {
                     if (exprResult != null && exprResult.getParams() != null
                             && exprResult.getValue() != null
@@ -83,7 +85,7 @@ public class FieldChangeRuleGroup {
     public void process(String nodeId, String ancestorsName, Field f, DefaultExpressionMatchingMap map) {
         TypeExprResult<DataMap> exprResult = map.get(f.getDataType());
         FieldChangeRule rule = getRule(nodeId, ancestorsName, f.getFieldName(), f.getDataType(), exprResult);
-        if (null == rule) return;
+        if (null == rule || null == rule.getType()) return;
 
         switch (rule.getType()) {
             case DataType:

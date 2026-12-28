@@ -634,10 +634,19 @@ class MigrateProcessorsSchemaDeductionIT {
             Field newPkCol = field("biz_key", "VARCHAR(64)", 4, false);
 
             Schema sourceSchema = schema("orders", idField, dropCol, convertCol, newPkCol);
-            // idx_mixed 含被删除列 obsolete_col（悬空列裁剪）；idx_drop_only 全悬空（整条索引裁剪）；idx_removed 被 REMOVE_INDEX 指定删除
+            // idx_mixed 含被删除列 obsolete_col（悬空列裁剪且保留原索引元数据）；idx_drop_only 全悬空（整条索引裁剪）；
+            // uk_partial_removed 为唯一索引且含被删除列（禁止裁剪为窄唯一索引，必须整条移除）；idx_removed 被 REMOVE_INDEX 指定删除
+            TableIndex idxMixed = tableIndex("idx_mixed", "obsolete_col", "biz_key");
+            idxMixed.setClustered("NO");
+            idxMixed.setIndexType("BTREE");
+            idxMixed.setIndexSourceType("MYSQL");
+            idxMixed.setDbIndexDescriptionJson("{\"origin\":\"idx_mixed\"}");
+            TableIndex ukPartial = tableIndex("uk_partial_removed", "obsolete_col", "biz_key");
+            ukPartial.setUnique(true);
             sourceSchema.setIndices(new ArrayList<>(Arrays.asList(
-                    tableIndex("idx_mixed", "obsolete_col", "biz_key"),
+                    idxMixed,
                     tableIndex("idx_drop_only", "obsolete_col"),
+                    ukPartial,
                     tableIndex("idx_removed", "amount")
             )));
 
@@ -691,13 +700,18 @@ class MigrateProcessorsSchemaDeductionIT {
             assertEquals("origin_amount_comment", byName.get("amount").getComment());
             assertTrue(Boolean.TRUE.equals(byName.get("biz_key").getPrimaryKey()));
 
-            // 悬空索引列裁剪：idx_mixed 仅留 biz_key，idx_drop_only 被整条移除
+            // 悬空索引列裁剪：idx_mixed 仅留 biz_key 且保留原索引元数据，idx_drop_only 与部分列被删的唯一索引 uk_partial_removed 被整条移除
             Map<String, TableIndex> idxMap = jsOut.getIndices().stream()
                     .collect(Collectors.toMap(TableIndex::getIndexName, i -> i));
             assertTrue(idxMap.containsKey("idx_mixed"));
             assertEquals(Collections.singletonList("biz_key"),
                     idxMap.get("idx_mixed").getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()));
+            assertEquals("NO", idxMap.get("idx_mixed").getClustered());
+            assertEquals("BTREE", idxMap.get("idx_mixed").getIndexType());
+            assertEquals("MYSQL", idxMap.get("idx_mixed").getIndexSourceType());
+            assertEquals("{\"origin\":\"idx_mixed\"}", idxMap.get("idx_mixed").getDbIndexDescriptionJson());
             assertFalse(idxMap.containsKey("idx_drop_only"), "全悬空列的索引必须被移除");
+            assertFalse(idxMap.containsKey("uk_partial_removed"), "部分列被删的唯一索引不得裁剪成窄唯一索引");
 
             // ADD_INDEX 新增索引保留且 REMOVE_INDEX 删除索引彻底移除
             assertTrue(idxMap.containsKey("idx_added_by_js"),

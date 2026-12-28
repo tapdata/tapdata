@@ -8,6 +8,7 @@ import com.tapdata.tm.commons.dag.process.TableRenameProcessNode;
 import com.tapdata.tm.commons.dag.vo.TableRenameTableInfo;
 import com.tapdata.tm.commons.schema.*;
 import com.tapdata.tm.commons.schema.bean.SourceDto;
+import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.Message;
 import io.github.openlg.graphlib.Graph;
 import org.bson.types.ObjectId;
@@ -649,6 +650,40 @@ public class DAGTest {
 				assertEquals(nodeTypeValue, nodeTypeAnno.value(),
 						() -> "@NodeType value on class " + nodeClass.getName() + " must match the mapping key '" + nodeTypeValue + "'");
 			}
+		}
+	}
+
+	@Nested
+	@DisplayName("Method parseLinkedNode cyclic guard test")
+	class ParseLinkedNodeCyclicTest {
+		@Test
+		@DisplayName("A -> B <-> C cyclic graph terminates without OOM and reports DAG.IsCyclic")
+		void cyclicGraphDoesNotOomAndReportsIsCyclic() {
+			TableNode a = new TableNode();
+			a.setId("A");
+			a.setName("A");
+			JsProcessorNode b = new JsProcessorNode();
+			b.setId("B");
+			b.setName("B");
+			TableNode c = new TableNode();
+			c.setId("C");
+			c.setName("C");
+
+			Dag raw = new Dag(
+					Arrays.asList(new Edge("A", "B"), new Edge("B", "C"), new Edge("C", "B")),
+					Arrays.asList(a, b, c)
+			);
+
+			LinkedList<Node> linked = DAG.parseLinkedNode(raw);
+			assertEquals(Arrays.asList("A", "B", "C"),
+					linked.stream().map(Element::getId).collect(Collectors.toList()));
+
+			DAG built = DAG.build(raw);
+			Set<String> codes = built.validate().values().stream()
+					.flatMap(List::stream)
+					.map(Message::getCode)
+					.collect(Collectors.toSet());
+			assertTrue(codes.contains("DAG.IsCyclic"), "Cyclic graph must report DAG.IsCyclic, actual=" + codes);
 		}
 	}
 }

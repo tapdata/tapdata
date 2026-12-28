@@ -40,6 +40,7 @@ import com.tapdata.tm.statemachine.model.StateMachineResult;
 import com.tapdata.tm.statemachine.service.StateMachineService;
 import com.tapdata.tm.task.service.TaskSaveService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
+import com.tapdata.tm.task.service.TransformSchemaAsyncService;
 import com.tapdata.tm.task.service.impl.TaskSaveServiceImpl;
 import com.tapdata.tm.utils.MetadataInstancesFilterUtil;
 import io.tapdata.entity.schema.partition.TapPartition;
@@ -88,6 +89,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -637,6 +642,123 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertAll("并发同版本双写必须仅一胜一败",
                 () -> assertEquals(1L, okCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes),
                 () -> assertEquals(1L, oldVersionCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes));
+    }
+
+    @Test
+    @DisplayName("TM-01.2-06b 同页并发、缺 pageVersion、oldEditVersion=null 均严格 CAS 且被拒请求绝不触发数据库推演")
+    void tm01_2_06b_shouldEnforceStrictEditVersionCasForSamePageNullPageNullOldVersionAndDeferDbTransform() throws Exception {
+        // 场景 1: 同页（相同 pageVersion）双并发写 + 不同 DAG -> 仅一胜一败，且仅胜者触发一次数据库推演
+        String samePageName = seed.uniqueName("tm01206b-samepage");
+        ObjectId samePageId = seed.seedMigrateTask(samePageName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("t0"), adminId.user());
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(samePageId)),
+                new Update().set("editVersion", "v-same-0").set("pageVersion", "same-page-1").set("desc", "init"),
+                TmTestData.COLL_TASK);
+
+        Map<String, Object> sameReqA = basePatchMap(samePageId, samePageName, "v-same-0", "same-page-1", "winner-A");
+        sameReqA.put("dag", migrateDagMap("src-a", srcConnId.toHexString(), "tgt-a", tgtConnId.toHexString(), "custom", null, List.of("tbl_a")));
+        Map<String, Object> sameReqB = basePatchMap(samePageId, samePageName, "v-same-0", "same-page-1", "winner-B");
+        sameReqB.put("dag", migrateDagMap("src-b", srcConnId.toHexString(), "tgt-b", tgtConnId.toHexString(), "custom", null, List.of("tbl_b")));
+
+        List<List<String>> transformedTables = java.util.Collections.synchronizedList(new ArrayList<>());
+        Object origAsync = ReflectionTestUtils.getField(taskService, "transformSchemaAsyncService");
+        TransformSchemaAsyncService realAsync = (TransformSchemaAsyncService) origAsync;
+        TransformSchemaAsyncService observingAsync = mock(TransformSchemaAsyncService.class, delegatesTo(realAsync));
+        doAnswer(inv -> {
+            DAG argDag = inv.getArgument(0);
+            ObjectId argTaskId = inv.getArgument(2);
+            if (Objects.equals(samePageId, argTaskId) && argDag != null && !argDag.getSourceNode().isEmpty()) {
+                transformedTables.add(new ArrayList<>(argDag.getSourceNode().getFirst().getTableNames()));
+            }
+            return null;
+        }).when(observingAsync).transformSchema(any(DAG.class), any(UserDetail.class), any(ObjectId.class));
+
+        ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", observingAsync);
+        List<String> samePageCodes;
+        try {
+            samePageCodes = runConcurrentPatchPair(samePageId, sameReqA, sameReqB);
+        } finally {
+            ReflectionTestUtils.setField(taskService, "transformSchemaAsyncService", origAsync);
+        }
+
+        Document afterSamePage = seed.findTaskDoc(samePageId);
+        List<String> persistedTables = afterSamePage.get("dag", Document.class)
+                .getList("nodes", Document.class).get(0).getList("tableNames", String.class);
+        assertAll("同页并发写严格一胜一败且仅胜者触发一次数据库推演",
+                () -> assertEquals(1L, samePageCodes.stream().filter("ok"::equals).count(), "codes=" + samePageCodes),
+                () -> assertEquals(1L, samePageCodes.stream().filter("Task.OldVersion"::equals).count(), "codes=" + samePageCodes),
+                () -> assertEquals(1, transformedTables.size(), "被 CAS 拒绝的请求绝不能触发推演: " + transformedTables),
+                () -> assertEquals(persistedTables, transformedTables.get(0), "仅胜者落库的 DAG 才应被推演")
+        );
+
+        // 场景 2: 请求缺 pageVersion（null）并发双写 -> 同样严格 CAS 一胜一败
+        String nullPageName = seed.uniqueName("tm01206b-nullpage");
+        ObjectId nullPageId = seed.seedMigrateTask(nullPageName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("t1"), adminId.user());
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(nullPageId)),
+                new Update().set("editVersion", "v-np-0").set("pageVersion", "p-orig"), TmTestData.COLL_TASK);
+        List<String> nullPageCodes = runConcurrentPatchPair(nullPageId,
+                basePatchMap(nullPageId, nullPageName, "v-np-0", null, "np-A"),
+                basePatchMap(nullPageId, nullPageName, "v-np-0", null, "np-B"));
+        assertAll("缺 pageVersion 并发写必须一胜一败",
+                () -> assertEquals(1L, nullPageCodes.stream().filter("ok"::equals).count(), "codes=" + nullPageCodes),
+                () -> assertEquals(1L, nullPageCodes.stream().filter("Task.OldVersion"::equals).count(), "codes=" + nullPageCodes)
+        );
+
+        // 场景 3: 存量任务 oldEditVersion == null 并发双写 -> 同样严格 CAS 一胜一败
+        String nullOldVerName = seed.uniqueName("tm01206b-nulloldver");
+        ObjectId nullOldVerId = seed.seedMigrateTask(nullOldVerName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("t1"), adminId.user());
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(nullOldVerId)),
+                new Update().unset("editVersion").set("pageVersion", "p-legacy"), TmTestData.COLL_TASK);
+        List<String> nullOldVerCodes = runConcurrentPatchPair(nullOldVerId,
+                basePatchMap(nullOldVerId, nullOldVerName, "req-v1", "p-legacy", "legacy-A"),
+                basePatchMap(nullOldVerId, nullOldVerName, "req-v1", "p-legacy", "legacy-B"));
+        assertAll("存量 oldEditVersion==null 并发写必须一胜一败",
+                () -> assertEquals(1L, nullOldVerCodes.stream().filter("ok"::equals).count(), "codes=" + nullOldVerCodes),
+                () -> assertEquals(1L, nullOldVerCodes.stream().filter("Task.OldVersion"::equals).count(), "codes=" + nullOldVerCodes)
+        );
+    }
+
+    private List<String> runConcurrentPatchPair(ObjectId taskId, Map<String, Object> reqA, Map<String, Object> reqB) throws Exception {
+        Object originalSaveService = ReflectionTestUtils.getField(taskService, "taskSaveService");
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        AtomicBoolean barrierReached = new AtomicBoolean(false);
+        TaskSaveService realSaveService = (TaskSaveService) originalSaveService;
+        TaskSaveService barrierProxy = new TaskSaveService() {
+            @Override
+            public void syncTaskSetting(TaskDto dto, UserDetail userDetail) {
+                realSaveService.syncTaskSetting(dto, userDetail);
+                if (Objects.equals(taskId, dto.getId())) {
+                    try {
+                        barrier.await(5, TimeUnit.SECONDS);
+                        barrierReached.set(true);
+                    } catch (Exception e) {
+                        throw new IllegalStateException("并发屏障等待失败", e);
+                    }
+                }
+            }
+
+            @Override
+            public void supplementAlarm(TaskDto dto, UserDetail userDetail) {
+                realSaveService.supplementAlarm(dto, userDetail);
+            }
+        };
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        List<String> responseCodes = new ArrayList<>();
+        ReflectionTestUtils.setField(taskService, "taskSaveService", barrierProxy);
+        try {
+            List<Future<String>> futures = List.of(
+                    pool.submit(() -> MAPPER.readTree(httpPatchJson("/api/Task", MAPPER.writeValueAsString(reqA), adminId.bearerHeaders()).body()).path("code").asText()),
+                    pool.submit(() -> MAPPER.readTree(httpPatchJson("/api/Task", MAPPER.writeValueAsString(reqB), adminId.bearerHeaders()).body()).path("code").asText())
+            );
+            for (Future<String> future : futures) {
+                responseCodes.add(future.get(15, TimeUnit.SECONDS));
+            }
+        } finally {
+            ReflectionTestUtils.setField(taskService, "taskSaveService", originalSaveService);
+            pool.shutdownNow();
+        }
+        assertTrue(barrierReached.get(), "两个并发请求必须在 checkTask 后 save 前汇合");
+        return responseCodes;
     }
 
     // ==================== TM-01.2-07 ====================

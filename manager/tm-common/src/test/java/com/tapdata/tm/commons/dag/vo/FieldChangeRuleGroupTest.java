@@ -139,5 +139,51 @@ class FieldChangeRuleGroupTest {
             assertNull(field.getChangeRuleId());
             assertNotNull(field);
         }
+
+        @Test
+        void skipsFieldRuleWithNullTypeAndFallsThroughToNextValidRule() {
+            FieldChangeRule validFieldRule = fieldRule(ANCESTORS_NAME, FIELD_NAME, "varchar(12)", "tap-type-12");
+            FieldChangeRule brokenFieldRule = new FieldChangeRule("broken-field", FieldChangeRule.Scope.Field,
+                    new String[]{NODE_ID, ANCESTORS_NAME, FIELD_NAME}, null, "varchar(6)", null, Map.of());
+            group.add(NODE_ID, validFieldRule);
+            group.add(NODE_ID, brokenFieldRule);
+
+            Field field = new Field();
+            field.setFieldName(FIELD_NAME);
+            field.setDataType("varchar(6)");
+
+            DefaultExpressionMatchingMap map = mock(DefaultExpressionMatchingMap.class);
+            when(map.get(anyString())).thenReturn(null);
+
+            group.process(NODE_ID, ANCESTORS_NAME, field, map);
+
+            assertEquals("varchar(12)", field.getDataType());
+            assertEquals("tap-type-12", field.getTapType());
+            assertEquals("rid", field.getChangeRuleId());
+        }
+
+        @Test
+        void skipsNodeRuleWithNullTypeAndFallsThroughToNextValidNodeRule() {
+            FieldChangeRule validNodeRule = new FieldChangeRule("valid-node", FieldChangeRule.Scope.Node,
+                    new String[]{NODE_ID}, FieldChangeRule.Type.DataType, "varchar(6)", null,
+                    Map.of("dataType", "varchar(20)", "tapType", "tap-type-20"));
+            FieldChangeRule brokenNodeRule = new FieldChangeRule("broken-node", FieldChangeRule.Scope.Node,
+                    new String[]{NODE_ID}, null, "varchar(6)", null, Map.of());
+            group.add(NODE_ID, validNodeRule);
+            group.add(NODE_ID, brokenNodeRule);
+
+            Field field = new Field();
+            field.setFieldName("other_col");
+            field.setDataType("varchar(6)");
+
+            DefaultExpressionMatchingMap map = mock(DefaultExpressionMatchingMap.class);
+            when(map.get(anyString())).thenReturn(null);
+
+            group.process(NODE_ID, ANCESTORS_NAME, field, map);
+
+            assertEquals("varchar(20)", field.getDataType());
+            assertEquals("tap-type-20", field.getTapType());
+            assertEquals("valid-node", field.getChangeRuleId());
+        }
     }
 }

@@ -1,13 +1,20 @@
 package com.tapdata.tm.commons.dag.process;
 
+import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.DAGDataServiceImpl;
+import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.process.script.MigrateScriptProcessNode;
+import com.tapdata.tm.commons.dag.vo.MigrateJsResultVo;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
 import com.tapdata.tm.commons.schema.Schema;
 import com.tapdata.tm.commons.schema.TableIndex;
 import com.tapdata.tm.commons.schema.TableIndexColumn;
+import com.tapdata.tm.commons.task.dto.Dag;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import org.bson.types.ObjectId;
 import io.tapdata.entity.event.ddl.TapDDLEvent;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
@@ -475,6 +482,119 @@ public class MigrateScriptProcessNodeTest {
             assertEquals(
                     Arrays.asList(1, 2, 3, 4, 5, 6),
                     merged.get(0).getFields().stream().map(Field::getColumnPosition).collect(Collectors.toList()));
+        }
+    }
+
+    @Nested
+    @DisplayName("loadSchema 保留存量索引元数据并禁止部分列缺失的唯一索引裁剪")
+    class LoadSchemaIndexPreservationTest {
+
+        @Test
+        void preservesOriginalIndexMetadataAndDropsPartiallyRemovedUniqueIndex() {
+            ObjectId taskId = new ObjectId();
+            DatabaseNode src = new DatabaseNode();
+            src.setId("src");
+            src.setName("src");
+            src.setConnectionId(new ObjectId().toHexString());
+            src.setTableNames(Collections.singletonList("orders"));
+
+            MigrateJsProcessorNode jsNode = new MigrateJsProcessorNode();
+            jsNode.setId("js");
+            jsNode.setName("js");
+            jsNode.setScript("function process(r){ return r; }");
+
+            Dag rawDag = new Dag(Collections.singletonList(new Edge("src", "js")), Arrays.asList(src, jsNode));
+            DAG dag = DAG.build(rawDag);
+            dag.setTaskId(taskId);
+            dag.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+
+            Schema sourceSchema = new Schema();
+            sourceSchema.setName("orders");
+            sourceSchema.setOriginalName("orders");
+            sourceSchema.setAncestorsName("orders");
+            sourceSchema.setFields(new ArrayList<>(Arrays.asList(
+                    schemaField("a", "INT", 1),
+                    schemaField("b", "INT", 2),
+                    schemaField("c", "VARCHAR(32)", 3)
+            )));
+
+            TableIndex intactUnique = buildIndex("uk_a", true, false, "YES", "BTREE", "MYSQL", "{\"desc\":\"uk_a\"}", "a");
+            TableIndex partialUnique = buildIndex("uk_ab", true, false, "NO", "BTREE", "MYSQL", "{\"desc\":\"uk_ab\"}", "a", "b");
+            TableIndex partialCoreUnique = buildIndex("cuk_bc", false, true, "NO", "HASH", "MYSQL", "{\"desc\":\"cuk_bc\"}", "b", "c");
+            TableIndex partialNormal = buildIndex("idx_ab", false, false, "NO", "BTREE", "MYSQL", "{\"desc\":\"idx_ab\"}", "a", "b");
+            sourceSchema.setIndices(new ArrayList<>(Arrays.asList(intactUnique, partialUnique, partialCoreUnique, partialNormal)));
+
+            src.setOutputSchema(Collections.singletonList(sourceSchema));
+
+            DAGDataServiceImpl service = mock(DAGDataServiceImpl.class);
+            TaskDto taskDto = new TaskDto();
+            taskDto.setId(taskId);
+            taskDto.setName("t-idx");
+            taskDto.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
+            taskDto.setTransformTaskId(new ObjectId().toHexString());
+            when(service.getTaskById(taskId.toHexString())).thenReturn(taskDto);
+            when(service.getJsResult(eq("js"), anyString(), org.mockito.ArgumentMatchers.any(TaskDto.class)))
+                    .thenReturn(Collections.singletonList(new MigrateJsResultVo("REMOVE", "b", null, null)));
+            jsNode.setService(service);
+
+            List<Schema> loaded = ReflectionTestUtils.invokeMethod(jsNode, "loadSchema", Collections.emptyList());
+            assertNotNull(loaded);
+            assertEquals(1, loaded.size());
+
+            Map<String, TableIndex> resultIndices = loaded.get(0).getIndices().stream()
+                    .collect(Collectors.toMap(TableIndex::getIndexName, i -> i));
+            assertEquals(Arrays.asList("idx_ab", "uk_a"),
+                    resultIndices.keySet().stream().sorted().collect(Collectors.toList()));
+
+            TableIndex keptUk = resultIndices.get("uk_a");
+            assertEquals("YES", keptUk.getClustered());
+            assertEquals("BTREE", keptUk.getIndexType());
+            assertEquals("MYSQL", keptUk.getIndexSourceType());
+            assertEquals("{\"desc\":\"uk_a\"}", keptUk.getDbIndexDescriptionJson());
+            assertEquals(Collections.singletonList("a"),
+                    keptUk.getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()));
+
+            TableIndex keptNormal = resultIndices.get("idx_ab");
+            assertEquals("NO", keptNormal.getClustered());
+            assertEquals("BTREE", keptNormal.getIndexType());
+            assertEquals("MYSQL", keptNormal.getIndexSourceType());
+            assertEquals("{\"desc\":\"idx_ab\"}", keptNormal.getDbIndexDescriptionJson());
+            assertEquals(Collections.singletonList("a"),
+                    keptNormal.getColumns().stream().map(TableIndexColumn::getColumnName).collect(Collectors.toList()));
+
+            assertFalse(resultIndices.containsKey("uk_ab"));
+            assertFalse(resultIndices.containsKey("cuk_bc"));
+        }
+
+        private Field schemaField(String name, String dataType, int pos) {
+            Field f = new Field();
+            f.setFieldName(name);
+            f.setOriginalFieldName(name);
+            f.setDataType(dataType);
+            f.setColumnPosition(pos);
+            return f;
+        }
+
+        private TableIndex buildIndex(String name, boolean unique, boolean coreUnique,
+                                      String clustered, String indexType, String indexSourceType,
+                                      String descJson, String... cols) {
+            TableIndex idx = new TableIndex();
+            idx.setIndexName(name);
+            idx.setUnique(unique);
+            idx.setCoreUnique(coreUnique);
+            idx.setClustered(clustered);
+            idx.setIndexType(indexType);
+            idx.setIndexSourceType(indexSourceType);
+            idx.setDbIndexDescriptionJson(descJson);
+            List<TableIndexColumn> list = new ArrayList<>();
+            for (String col : cols) {
+                TableIndexColumn c = new TableIndexColumn();
+                c.setColumnName(col);
+                c.setColumnIsAsc(true);
+                list.add(c);
+            }
+            idx.setColumns(list);
+            return idx;
         }
     }
 }

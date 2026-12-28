@@ -451,11 +451,14 @@ public class TaskRebalanceService extends BaseService<TaskRebalanceDto, TaskReba
         if (rebalance == null || rebalance.getId() == null) {
             return;
         }
+        Query query = Query.query(Criteria.where("_id").is(rebalance.getId())
+                .and(TaskRebalanceDto.FIELD_STATUS).is(TaskRebalanceStatus.RUNNING)
+                .and(TaskRebalanceDto.FIELD_EXECUTE_OWNER).is(rebalance.getExecuteOwner()));
         Update update = Update.update(TaskRebalanceDto.FIELD_STATUS, TaskRebalanceStatus.FAILED)
                 .set(TaskRebalanceDto.FIELD_FINISH_AT, new Date())
                 .set(TaskRebalanceDto.FIELD_ERROR_MESG, reason)
                 .unset(TaskRebalanceDto.FIELD_IS_ACTIVED);
-        updateById(rebalance.getId(), update, null);
+        update(query, update, null);
     }
 
     private void expireCreatingRebalances() {

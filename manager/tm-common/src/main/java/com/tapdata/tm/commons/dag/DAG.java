@@ -302,7 +302,9 @@ public class DAG implements Serializable, Cloneable {
             edgeMap.put(edge.getSource(), edge.getTarget());
         }
 
-        while ((source = edgeMap.get(source)) != null) {
+        Set<String> visited = new HashSet<>();
+        visited.add(source);
+        while ((source = edgeMap.get(source)) != null && visited.add(source)) {
             list.add(source);
         }
 

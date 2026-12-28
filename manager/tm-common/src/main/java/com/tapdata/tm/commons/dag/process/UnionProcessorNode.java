@@ -69,20 +69,28 @@ public class UnionProcessorNode extends ProcessorNode{
                         Object[] inputBytes = getBytes(inputField.getTapType());
                         Object[] bytes = getBytes(field.getTapType());
 
-                        if (inputBytes[0] != bytes[0]) {
-                            TapString tapString = new TapString().bytes(Long.MAX_VALUE);
-                            field.setTapType(JsonUtil.toJson(tapString));
-                        } else if (Long.parseLong(inputBytes[1].toString()) > Long.parseLong(bytes[1].toString())) {
-                            field.setTapType(inputField.getTapType());
-                            field.setDataType(inputField.getDataType());
-                            field.setDataTypeTemp(inputField.getDataTypeTemp());
+                        if (bytes == null) {
+                            if (inputBytes != null) {
+                                field.setTapType(inputField.getTapType());
+                                field.setDataType(inputField.getDataType());
+                                field.setDataTypeTemp(inputField.getDataTypeTemp());
+                            }
+                        } else if (inputBytes != null) {
+                            if (!Objects.equals(inputBytes[0], bytes[0])) {
+                                TapString tapString = new TapString().bytes(Long.MAX_VALUE);
+                                field.setTapType(JsonUtil.toJson(tapString));
+                            } else if (toLongValue(inputBytes[1]) > toLongValue(bytes[1])) {
+                                field.setTapType(inputField.getTapType());
+                                field.setDataType(inputField.getDataType());
+                                field.setDataTypeTemp(inputField.getDataTypeTemp());
+                            }
                         }
 
-                        if (field.getIsNullable() != inputFieldMap.get(fieldName).getIsNullable()) {
+                        if (!Objects.equals(field.getIsNullable(), inputField.getIsNullable())) {
                             field.setIsNullable(true);
                         }
 
-                        if (field.getPrimaryKey() != inputFieldMap.get(fieldName).getPrimaryKey()) {
+                        if (!Objects.equals(field.getPrimaryKey(), inputField.getPrimaryKey())) {
                             field.setPrimaryKey(false);
                             field.setPrimaryKeyPosition(null);
                         }
@@ -130,15 +138,26 @@ public class UnionProcessorNode extends ProcessorNode{
     }
 
     private Object[] getBytes(String tapTypeJson) {
+        if (StringUtils.isBlank(tapTypeJson)) {
+            return null;
+        }
         TapType tapType = JsonUtil.parseJsonUseJackson(tapTypeJson, new TypeReference<TapType>() {});
+        if (tapType == null) {
+            return null;
+        }
         if (tapType instanceof TapFloat) {
-            return new Object[]{tapType.getType(), ((TapFloat) tapType).getBit().longValue()};
+            Integer bit = ((TapFloat) tapType).getBit();
+            return new Object[]{tapType.getType(), bit != null ? bit.longValue() : 0L};
         }
         if (tapType instanceof TapDouble) {
-            return new Object[]{tapType.getType(), ((TapDouble) tapType).getBit().longValue()};
+            Integer bit = ((TapDouble) tapType).getBit();
+            return new Object[]{tapType.getType(), bit != null ? bit.longValue() : 0L};
         }
         Class<? extends TapType> tapTypeClass = TapType.getTapTypeClass(tapType.getType());
-        switch (Objects.requireNonNull(tapTypeClass).getSimpleName()) {
+        if (tapTypeClass == null) {
+            return null;
+        }
+        switch (tapTypeClass.getSimpleName()) {
             case "TapBinary":
                 TapBinary tapBinary = InstanceFactory.instance(JsonParser.class).fromJson(tapTypeJson, TapBinary.class);
                 return new Object[]{tapBinary.getType(), tapBinary.getBytes()};
@@ -150,7 +169,10 @@ public class UnionProcessorNode extends ProcessorNode{
                 return new Object[]{tapDateTime.getType(), tapDateTime.getBytes()};
             case "TapNumber":
                 TapNumber tapNumber = InstanceFactory.instance(JsonParser.class).fromJson(tapTypeJson, TapNumber.class);
-                return new Object[]{tapNumber.getType(), Objects.nonNull(tapNumber.getBit()) ? tapNumber.getBit().longValue() : tapNumber.getPrecision().longValue()};
+                Long numberSize = tapNumber.getBit() != null
+                        ? tapNumber.getBit().longValue()
+                        : (tapNumber.getPrecision() != null ? tapNumber.getPrecision().longValue() : 0L);
+                return new Object[]{tapNumber.getType(), numberSize};
             case "TapString":
                 TapString tapString = InstanceFactory.instance(JsonParser.class).fromJson(tapTypeJson, TapString.class);
                 return new Object[]{tapString.getType(), tapString.getBytes()};
@@ -159,8 +181,18 @@ public class UnionProcessorNode extends ProcessorNode{
                 return new Object[]{tapTime.getType(), tapTime.getBytes()};
             case "TapYear":
                 TapYear tapYear = InstanceFactory.instance(JsonParser.class).fromJson(tapTypeJson, TapYear.class);
-                return new Object[]{tapYear.getType(), tapYear.getMax().longValue()};
+                return new Object[]{tapYear.getType(), tapYear.getMax() != null ? tapYear.getMax().longValue() : 0L};
         }
         return new Object[]{tapType.getType(), 0L};
+    }
+
+    private static long toLongValue(Object value) {
+        if (value == null) {
+            return 0L;
+        }
+        if (value instanceof Number) {
+            return ((Number) value).longValue();
+        }
+        return Long.parseLong(value.toString());
     }
 }

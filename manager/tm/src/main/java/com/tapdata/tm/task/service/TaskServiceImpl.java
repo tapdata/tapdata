@@ -669,7 +669,7 @@ public class TaskServiceImpl extends TaskService{
     }
 
 
-    private record OptimisticLockGuard(String expectedEditVersion, String reqPageVersion) {
+    private record OptimisticLockGuard(String expectedEditVersion) {
     }
 
     /**
@@ -682,17 +682,18 @@ public class TaskServiceImpl extends TaskService{
     //@Transactional
     public UpdateResult updateById(TaskDto taskDto, UserDetail user, Boolean importTask) {
         AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
-        TaskDto result = checkTask(taskDto, user, importTask, lockGuardRef);
+        AtomicBoolean pendingDbTransform = new AtomicBoolean(false);
+        TaskDto result = checkTask(taskDto, user, importTask, lockGuardRef, pendingDbTransform);
         if (result != null) {
             return null;
         }
         OptimisticLockGuard lockGuard = lockGuardRef.get();
         String pendingEdit = pendingTransformEdit(taskDto);
         UpdateResult updateResult = lockGuard != null
-                ? saveGetUpdateResultWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion(), lockGuard.reqPageVersion())
+                ? saveGetUpdateResultWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : saveGetUpdateResult(taskDto, user);
         if (updateResult != null && updateResult.getMatchedCount() == 1) {
-            transformAfterSave(taskDto, pendingEdit, user);
+            transformAfterSave(taskDto, pendingEdit, pendingDbTransform.get(), user);
         }
         return updateResult;
     }
@@ -702,13 +703,16 @@ public class TaskServiceImpl extends TaskService{
         return Boolean.FALSE.equals(task.getTransformed()) ? task.getEditVersion() : null;
     }
 
-    private void transformAfterSave(TaskDto task, String pendingEdit, UserDetail user) {
-        if (pendingEdit == null || !pendingEdit.equals(task.getEditVersion())) {
+    private void transformAfterSave(TaskDto task, String pendingEdit, boolean pendingDbTransform, UserDetail user) {
+        if (pendingEdit != null && pendingEdit.equals(task.getEditVersion())) {
+            if (TransformSchemaService.hasFileSource(task.getDag())) {
+                transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
+            } else {
+                transformDatabaseTask(task, user);
+            }
             return;
         }
-        if (TransformSchemaService.hasFileSource(task.getDag())) {
-            transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
-        } else {
+        if (pendingDbTransform) {
             transformDatabaseTask(task, user);
         }
     }
@@ -727,10 +731,12 @@ public class TaskServiceImpl extends TaskService{
     }
 
     protected TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask) {
-        return checkTask(taskDto, user, importTask, null);
+        return checkTask(taskDto, user, importTask, null, null);
     }
 
-    private TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask, AtomicReference<OptimisticLockGuard> optimisticLockRef) {
+    private TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask,
+                              AtomicReference<OptimisticLockGuard> optimisticLockRef,
+                              AtomicBoolean pendingDbTransform) {
         checkTaskInspectFlag(taskDto);
         //根据id校验当前需要更新到任务是否存在
         TaskDto oldTaskDto = null;
@@ -776,8 +782,8 @@ public class TaskServiceImpl extends TaskService{
                     throw new BizException("Task.OldVersion");
                 }
             }
-            if (optimisticLockRef != null && reqEditVersion != null && oldEditVersion != null && reqPageVersion != null) {
-                optimisticLockRef.set(new OptimisticLockGuard(oldEditVersion, reqPageVersion));
+            if (optimisticLockRef != null && reqEditVersion != null) {
+                optimisticLockRef.set(new OptimisticLockGuard(oldEditVersion));
             }
         }
 
@@ -800,7 +806,11 @@ public class TaskServiceImpl extends TaskService{
         // Even an immediate database callback must see the removal of the last file source.
         boolean transformAfterSave = dag != null && (hasFileSource || TransformSchemaService.hasFileSource(oldTaskDto.getDag()));
         if (dag != null && !transformAfterSave) {
-            transformDatabaseTask(taskDto, user);
+            if (pendingDbTransform != null) {
+                pendingDbTransform.set(true);
+            } else {
+                transformDatabaseTask(taskDto, user);
+            }
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
@@ -996,16 +1006,17 @@ public class TaskServiceImpl extends TaskService{
 
     public TaskDto updateById(TaskDto taskDto, UserDetail user) {
         AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
-        TaskDto result = checkTask(taskDto, user, false, lockGuardRef);
+        AtomicBoolean pendingDbTransform = new AtomicBoolean(false);
+        TaskDto result = checkTask(taskDto, user, false, lockGuardRef, pendingDbTransform);
         if (result != null) {
             return result;
         }
         OptimisticLockGuard lockGuard = lockGuardRef.get();
         String pendingEdit = pendingTransformEdit(taskDto);
         TaskDto saved = lockGuard != null
-                ? saveWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion(), lockGuard.reqPageVersion())
+                ? saveWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : save(taskDto, user);
-        transformAfterSave(taskDto, pendingEdit, user);
+        transformAfterSave(taskDto, pendingEdit, pendingDbTransform.get(), user);
         return saved;
     }
 
@@ -1027,11 +1038,11 @@ public class TaskServiceImpl extends TaskService{
         return editVersion;
     }
 
-    private TaskDto saveWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+    private TaskDto saveWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion) {
         Assert.notNull(dto, "Dto must not be null!");
         beforeSave(dto, userDetail);
         TaskEntity entity = convertToEntity(TaskEntity.class, dto);
-        TaskEntity persisted = repository.saveWithOptimisticLock(entity, userDetail, expectedEditVersion, reqPageVersion);
+        TaskEntity persisted = repository.saveWithOptimisticLock(entity, userDetail, expectedEditVersion);
         if (persisted == null) {
             throw new BizException("Task.OldVersion");
         }
@@ -1039,11 +1050,11 @@ public class TaskServiceImpl extends TaskService{
         return dto;
     }
 
-    private UpdateResult saveGetUpdateResultWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+    private UpdateResult saveGetUpdateResultWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion) {
         Assert.notNull(dto, "Dto must not be null!");
         beforeSave(dto, userDetail);
         TaskEntity entity = convertToEntity(TaskEntity.class, dto);
-        UpdateResult result = repository.saveGetUpdateResultWithOptimisticLock(entity, userDetail, expectedEditVersion, reqPageVersion);
+        UpdateResult result = repository.saveGetUpdateResultWithOptimisticLock(entity, userDetail, expectedEditVersion);
         if (result == null || result.getMatchedCount() == 0) {
             throw new BizException("Task.OldVersion");
         }

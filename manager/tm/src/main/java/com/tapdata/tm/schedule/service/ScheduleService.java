@@ -40,6 +40,8 @@ public class ScheduleService {
     @Autowired
     private TransformSchemaService transformSchema;
 
+    long spinIntervalMs = 3000L;
+
     public void executeTask(TaskDto taskDto) {
         WorkerService workerService = SpringContextHelper.getBean(WorkerService.class);
         UserService userService = SpringContextHelper.getBean(UserService.class);
@@ -116,10 +118,7 @@ public class ScheduleService {
                     transformSchema.transformSchemaBeforeDynamicTableName(taskDto, userDetail);
                     taskService.start(taskId, userDetail, true);
                     return "ok";
-                })).exceptionally(ex -> {
-                    log.error("schedule renew pause error", ex);
-                    return "error";
-                });
+                }));
 
                 start.join();
 
@@ -133,10 +132,7 @@ public class ScheduleService {
                     transformSchema.transformSchemaBeforeDynamicTableName(taskDto, userDetail);
                     taskService.start(taskId, userDetail, true);
                     return "ok";
-                })).exceptionally(ex -> {
-                    log.error("schedule renew pause error", ex);
-                    return "error";
-                });
+                }));
 
                 start.join();
             } else if (TaskDto.STATUS_WAIT_START.equals(status)) {
@@ -181,7 +177,7 @@ public class ScheduleService {
             }
             try {
                 attempts++;
-                Thread.sleep(3000);
+                Thread.sleep(spinIntervalMs);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException(

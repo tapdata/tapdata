@@ -191,14 +191,22 @@ class TaskRebalanceServiceTest {
         rebalance.setId(rebalanceId);
         rebalance.setUserId("bad-user-id");
         rebalance.setStatus(TaskRebalanceStatus.RUNNING);
+        rebalance.setExecuteOwner(context.executeOwner);
         doReturn(List.of(rebalance)).when(service).findAll(any(Query.class));
-        doReturn(null).when(service).updateById(eq(rebalanceId), any(Update.class), isNull());
+        doReturn(null).when(service).update(any(Query.class), any(Update.class), isNull());
 
         service.scheduleOnce();
 
+        ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
         ArgumentCaptor<Update> updateCaptor = ArgumentCaptor.forClass(Update.class);
-        verify(service).updateById(eq(rebalanceId), updateCaptor.capture(), isNull());
-        org.bson.Document set = updateCaptor.getValue().getUpdateObject().get("$set", org.bson.Document.class);
+        verify(service, org.mockito.Mockito.atLeastOnce()).update(queryCaptor.capture(), updateCaptor.capture(), isNull());
+        Query failQuery = queryCaptor.getAllValues().get(queryCaptor.getAllValues().size() - 1);
+        Update failUpdate = updateCaptor.getAllValues().get(updateCaptor.getAllValues().size() - 1);
+        org.bson.Document queryDoc = failQuery.getQueryObject();
+        assertEquals(rebalanceId, queryDoc.get("_id"));
+        assertEquals(TaskRebalanceStatus.RUNNING, queryDoc.get(TaskRebalanceDto.FIELD_STATUS));
+        assertEquals(context.executeOwner, queryDoc.get(TaskRebalanceDto.FIELD_EXECUTE_OWNER));
+        org.bson.Document set = failUpdate.getUpdateObject().get("$set", org.bson.Document.class);
         assertEquals(TaskRebalanceStatus.FAILED, set.get(TaskRebalanceDto.FIELD_STATUS));
         assertTrue(((String) set.get(TaskRebalanceDto.FIELD_ERROR_MESG)).contains("Invalid rebalance userId"));
         verify(context.userService, never()).loadUserById(any(ObjectId.class));
