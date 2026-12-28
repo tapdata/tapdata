@@ -100,7 +100,7 @@ public class SnapshotOrderService {
 			String mergeMode = normalizeMergeMode(mergeTableNode.getMergeMode());
 			String normalizedOldMergeMode = null == oldMergeMode ? null : normalizeMergeMode(oldMergeMode);
 			boolean legacyUntrustedMainToSub = !mergeModeTrusted
-					&& MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE.equals(normalizedOldMergeMode)
+					&& MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE.equals(oldMergeMode)
 					&& MergeTableNode.SUB_TABLE_FIRST_MERGE_MODE.equals(mergeMode);
 			if (null != normalizedOldMergeMode && !mergeMode.equals(normalizedOldMergeMode) && !legacyUntrustedMainToSub) {
 				throw new TapCodeException(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET, String.format("Last merge mode: %s, current merge mode: %s", normalizedOldMergeMode, mergeTableNode.getMergeMode()))

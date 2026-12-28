@@ -252,6 +252,21 @@ public class SnapshotOrderServiceTest {
         assertFalse(restored.get(2).getFinish().get());
     }
 
+    @Test
+    void untrustedLegacyBlankMergeModeStillRejectsSwitchToSubFirst() {
+        TaskDto taskDto = buildTwoLevelMergeTask(SUB_TABLE_FIRST_MERGE_MODE);
+        List<NodeControlLayer> persistedLayers = new ArrayList<>(Arrays.asList(
+                new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("main-node")))),
+                new NodeControlLayer(Collections.singletonList(new NodeController(stubNode("sub-node"))))
+        ));
+        Map<String, Object> persisted = new HashMap<>();
+        persisted.put(MERGE_MODE_KEY, "");
+        persisted.put(SNAPSHOT_ORDER_LIST_KEY, persistedLayers);
+
+        TapCodeException ex = assertThrows(TapCodeException.class, () -> restoreWithPersistedMap(taskDto, persisted));
+        assertEquals(SnapshotOrderControllerExCode_21.CANNOT_CHANGE_MERGE_MODE_WITH_OUT_RESET, ex.getCode());
+    }
+
     private SnapshotOrderController restoreWithPersistedMap(TaskDto taskDto, Map<String, Object> persistedMap) {
         byte[] dummyBytes = new byte[]{1};
         Map<String, Object> attrs = new HashMap<>();

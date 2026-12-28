@@ -682,8 +682,8 @@ public class TaskServiceImpl extends TaskService{
     //@Transactional
     public UpdateResult updateById(TaskDto taskDto, UserDetail user, Boolean importTask) {
         AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
-        AtomicBoolean pendingDbTransform = new AtomicBoolean(false);
-        TaskDto result = checkTask(taskDto, user, importTask, lockGuardRef, pendingDbTransform);
+        AtomicReference<DAG> pendingDbTransformDag = new AtomicReference<>();
+        TaskDto result = checkTask(taskDto, user, importTask, lockGuardRef, pendingDbTransformDag);
         if (result != null) {
             return null;
         }
@@ -694,7 +694,7 @@ public class TaskServiceImpl extends TaskService{
                 ? saveGetUpdateResultWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : saveGetUpdateResult(taskDto, user);
         if (updateResult != null && updateResult.getMatchedCount() == 1) {
-            transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransform.get(), user);
+            transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransformDag.get(), user);
         }
         return updateResult;
     }
@@ -714,24 +714,27 @@ public class TaskServiceImpl extends TaskService{
     }
 
     private void transformAfterSave(TaskDto task, String committedEditVersion, String pendingEdit,
-                                    boolean pendingDbTransform, UserDetail user) {
+                                    DAG pendingDbTransformDag, UserDetail user) {
         if (pendingEdit != null) {
             if (pendingEdit.equals(task.getEditVersion())) {
                 if (TransformSchemaService.hasFileSource(task.getDag())) {
                     transformSchemaAsyncService.transformSavedFileTask(task.getId(), pendingEdit, user);
                 } else {
-                    transformDatabaseTask(task, committedEditVersion, user);
+                    transformDatabaseTask(task, pendingDbTransformDag, committedEditVersion, user);
                 }
             }
             return;
         }
-        if (pendingDbTransform) {
-            transformDatabaseTask(task, committedEditVersion, user);
+        if (pendingDbTransformDag != null) {
+            transformDatabaseTask(task, pendingDbTransformDag, committedEditVersion, user);
         }
     }
 
-    private void transformDatabaseTask(TaskDto task, String expectedEditVersion, UserDetail user) {
-        DAG dag = task.getDag();
+    private void transformDatabaseTask(TaskDto task, DAG dagOverride, String expectedEditVersion, UserDetail user) {
+        DAG dag = dagOverride != null ? dagOverride : task.getDag();
+        if (dag == null) {
+            return;
+        }
         if (TaskDto.SYNC_TYPE_MIGRATE.equals(task.getSyncType())) {
             if (CollectionUtils.isNotEmpty(dag.getSourceNode())) {
                 if (expectedEditVersion != null) {
@@ -761,7 +764,7 @@ public class TaskServiceImpl extends TaskService{
 
     private TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask,
                               AtomicReference<OptimisticLockGuard> optimisticLockRef,
-                              AtomicBoolean pendingDbTransform) {
+                              AtomicReference<DAG> pendingDbTransformDag) {
         checkTaskInspectFlag(taskDto);
         //根据id校验当前需要更新到任务是否存在
         TaskDto oldTaskDto = null;
@@ -830,18 +833,28 @@ public class TaskServiceImpl extends TaskService{
         boolean hasFileSource = TransformSchemaService.hasFileSource(dag);
         // Even an immediate database callback must see the removal of the last file source.
         boolean transformAfterSave = dag != null && (hasFileSource || TransformSchemaService.hasFileSource(oldTaskDto.getDag()));
+        boolean deferDbTransform = false;
+        boolean rotateEditVersion = (!agentReq && !Boolean.TRUE.equals(importTask)) || transformAfterSave;
         if (dag != null && !transformAfterSave) {
-            if (pendingDbTransform != null) {
+            if (pendingDbTransformDag != null) {
                 if (willRunDatabaseTransform(taskDto)) {
-                    pendingDbTransform.set(true);
+                    pendingDbTransformDag.set(dag);
+                    deferDbTransform = true;
+                    rotateEditVersion = true;
                 }
             } else {
-                transformDatabaseTask(taskDto, null, user);
+                transformDatabaseTask(taskDto, null, null, user);
             }
+        } else if (dag == null && rotateEditVersion && pendingDbTransformDag != null
+                && Boolean.FALSE.equals(oldTaskDto.getTransformed())
+                && oldTaskDto.getDag() != null
+                && !TransformSchemaService.hasFileSource(oldTaskDto.getDag())
+                && willRunDatabaseTransform(oldTaskDto)) {
+            pendingDbTransformDag.set(oldTaskDto.getDag());
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
-        if ((!agentReq && !Boolean.TRUE.equals(importTask)) || transformAfterSave) {
+        if (rotateEditVersion) {
             taskDto.setEditVersion(nextEditVersion(taskDto, oldEditVersion));
         }
         checkUnwindProcess(dag);
@@ -850,7 +863,7 @@ public class TaskServiceImpl extends TaskService{
         //更新任务
         log.debug("update task, task dto = {}", taskDto);
         // Persist readiness with the new edit. Pre-save transforms own their readiness independently.
-        taskDto.setTransformed((transformAfterSave || (pendingDbTransform != null && pendingDbTransform.get())) ? Boolean.FALSE : null);
+        taskDto.setTransformed((transformAfterSave || deferDbTransform) ? Boolean.FALSE : null);
         taskDto.setTransformUuid(null);
         taskDto.setTransformDagHash(0);
 
@@ -1033,8 +1046,8 @@ public class TaskServiceImpl extends TaskService{
 
     public TaskDto updateById(TaskDto taskDto, UserDetail user) {
         AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
-        AtomicBoolean pendingDbTransform = new AtomicBoolean(false);
-        TaskDto result = checkTask(taskDto, user, false, lockGuardRef, pendingDbTransform);
+        AtomicReference<DAG> pendingDbTransformDag = new AtomicReference<>();
+        TaskDto result = checkTask(taskDto, user, false, lockGuardRef, pendingDbTransformDag);
         if (result != null) {
             return result;
         }
@@ -1044,7 +1057,7 @@ public class TaskServiceImpl extends TaskService{
         TaskDto saved = lockGuard != null
                 ? saveWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion())
                 : save(taskDto, user);
-        transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransform.get(), user);
+        transformAfterSave(taskDto, committedEditVersion, pendingEdit, pendingDbTransformDag.get(), user);
         return saved;
     }
 

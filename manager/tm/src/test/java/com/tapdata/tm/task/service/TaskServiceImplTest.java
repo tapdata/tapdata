@@ -976,6 +976,57 @@ class TaskServiceImplTest {
         }
 
         @Test
+        void propertyOnlyPatchWhileDatabaseTransformInFlightRedispachesWithNewEditVersion() {
+            DAG storedDag = sources("mysql");
+            TaskDto stored = editSources(storedDag, null);
+            stored.setTransformed(Boolean.FALSE);
+            taskDto.setDag(null);
+            taskDto.setTransformed(null);
+            taskDto.setDesc("renamed-desc");
+            when(workerService.checkEngineVersion(user)).thenReturn(true);
+            AtomicReference<String> savedEditVersion = new AtomicReference<>();
+            when(taskRepository.saveWithOptimisticLock(any(TaskEntity.class), eq(user), eq("old"))).thenAnswer(call -> {
+                TaskEntity entity = call.getArgument(0);
+                savedEditVersion.set(entity.getEditVersion());
+                return entity;
+            });
+
+            taskService.updateById(taskDto, user);
+
+            assertNotNull(savedEditVersion.get());
+            assertNotEquals("old", savedEditVersion.get());
+            verify(transformSchemaAsyncService, times(1))
+                    .transformSchema(storedDag, user, stored.getId(), savedEditVersion.get());
+            verifyNoMoreInteractions(transformSchemaAsyncService);
+        }
+
+        @Test
+        void importOverwriteDatabaseDagRotatesEditVersionAndFencesTransform() {
+            DAG importedDag = sources("mysql");
+            TaskDto stored = editSources(sources("mysql"), importedDag);
+            taskDto.setEditVersion(null);
+            when(workerService.checkEngineVersion(user)).thenReturn(true);
+            doCallRealMethod().when(taskService).updateById(taskDto, user, true);
+            AtomicReference<String> savedEditVersion = new AtomicReference<>();
+            AtomicReference<Boolean> savedTransformed = new AtomicReference<>();
+            when(taskService.saveGetUpdateResult(any(TaskDto.class), eq(user))).thenAnswer(call -> {
+                TaskDto dto = call.getArgument(0);
+                savedEditVersion.set(dto.getEditVersion());
+                savedTransformed.set(dto.getTransformed());
+                return UpdateResult.acknowledged(1, 1L, null);
+            });
+
+            taskService.updateById(taskDto, user, true);
+
+            assertEquals(Boolean.FALSE, savedTransformed.get());
+            assertNotNull(savedEditVersion.get());
+            assertNotEquals("old", savedEditVersion.get());
+            verify(transformSchemaAsyncService, times(1))
+                    .transformSchema(importedDag, user, stored.getId(), savedEditVersion.get());
+            verifyNoMoreInteractions(transformSchemaAsyncService);
+        }
+
+        @Test
         @DisplayName("test updateById method when cron expression occur error")
         void test1(){
             try (MockedStatic<CronScheduleBuilder> mb = Mockito

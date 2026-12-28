@@ -36,9 +36,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.BeanUtils;
 
 import java.io.Serializable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -805,10 +807,10 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
         if (CollectionUtils.isEmpty(sourceIndices) || CollectionUtils.isEmpty(targetIndices)) {
             return;
         }
-        Map<String, TableIndex> sourceIndexMap = new HashMap<>();
+        Map<String, Deque<TableIndex>> sourceIndicesByName = new HashMap<>();
         for (TableIndex sourceIndex : sourceIndices) {
             if (sourceIndex != null && sourceIndex.getIndexName() != null) {
-                sourceIndexMap.putIfAbsent(sourceIndex.getIndexName(), sourceIndex);
+                sourceIndicesByName.computeIfAbsent(sourceIndex.getIndexName(), k -> new ArrayDeque<>()).addLast(sourceIndex);
             }
         }
         for (int i = 0; i < targetIndices.size(); i++) {
@@ -816,10 +818,14 @@ public class DAGDataServiceImpl implements DAGDataService, Serializable {
             if (targetIndex == null) {
                 continue;
             }
-            TableIndex sourceIndex = targetIndex.getIndexName() != null
-                    ? sourceIndexMap.get(targetIndex.getIndexName())
-                    : (i < sourceIndices.size() && sourceIndices.get(i) != null
-                            && sourceIndices.get(i).getIndexName() == null ? sourceIndices.get(i) : null);
+            TableIndex sourceIndex;
+            if (targetIndex.getIndexName() != null) {
+                Deque<TableIndex> bucket = sourceIndicesByName.get(targetIndex.getIndexName());
+                sourceIndex = bucket == null ? null : bucket.pollFirst();
+            } else {
+                sourceIndex = i < sourceIndices.size() && sourceIndices.get(i) != null
+                        && sourceIndices.get(i).getIndexName() == null ? sourceIndices.get(i) : null;
+            }
             if (sourceIndex == null) {
                 continue;
             }

@@ -625,5 +625,73 @@ class DAGDataServiceImplTest {
             Assertions.assertEquals("MYSQL", outIdx.getIndexSourceType());
             Assertions.assertEquals("{\"desc\":\"uk_id\"}", outIdx.getDbIndexDescriptionJson());
         }
+
+        @Test
+        void testProcessFieldToDbPreservesDistinctMetadataForDuplicateIndexNames() {
+            Schema realSchema = new Schema();
+            realSchema.setName("orders");
+            realSchema.setOriginalName("orders");
+            realSchema.setAncestorsName("orders");
+            realSchema.setNodeId("js-node");
+            Field idField = new Field();
+            idField.setFieldName("id");
+            idField.setOriginalFieldName("id");
+            idField.setDataType("INT");
+            idField.setTapType("{\"type\":5}");
+            idField.setColumnPosition(1);
+            Field nameField = new Field();
+            nameField.setFieldName("name");
+            nameField.setOriginalFieldName("name");
+            nameField.setDataType("VARCHAR(64)");
+            nameField.setTapType("{\"type\":7,\"bytes\":64}");
+            nameField.setColumnPosition(2);
+            realSchema.setFields(new ArrayList<>(Arrays.asList(idField, nameField)));
+
+            com.tapdata.tm.commons.schema.TableIndex idx1 = new com.tapdata.tm.commons.schema.TableIndex();
+            idx1.setIndexName("dup_idx");
+            idx1.setClustered("YES");
+            idx1.setIndexType("BTREE");
+            idx1.setIndexSourceType("MYSQL");
+            idx1.setDbIndexDescriptionJson("{\"slot\":1}");
+            com.tapdata.tm.commons.schema.TableIndexColumn col1 = new com.tapdata.tm.commons.schema.TableIndexColumn();
+            col1.setColumnName("id");
+            col1.setColumnIsAsc(true);
+            idx1.setColumns(new ArrayList<>(Arrays.asList(col1)));
+
+            com.tapdata.tm.commons.schema.TableIndex idx2 = new com.tapdata.tm.commons.schema.TableIndex();
+            idx2.setIndexName("dup_idx");
+            idx2.setClustered("NO");
+            idx2.setIndexType("HASH");
+            idx2.setIndexSourceType("PG");
+            idx2.setDbIndexDescriptionJson("{\"slot\":2}");
+            com.tapdata.tm.commons.schema.TableIndexColumn col2 = new com.tapdata.tm.commons.schema.TableIndexColumn();
+            col2.setColumnName("name");
+            col2.setColumnIsAsc(true);
+            idx2.setColumns(new ArrayList<>(Arrays.asList(col2)));
+
+            realSchema.setIndices(new ArrayList<>(Arrays.asList(idx1, idx2)));
+
+            DataSourceConnectionDto mysqlSource = new DataSourceConnectionDto();
+            mysqlSource.setDatabase_type("MySQL");
+            mysqlSource.setDb_version("8.0");
+            DataSourceDefinitionDto mysqlDef = new DataSourceDefinitionDto();
+            mysqlDef.setExpression("{\"INT\":{\"to\":\"TapNumber\"},\"VARCHAR($byte)\":{\"byte\":65535,\"to\":\"TapString\"}}");
+            when(definitionDtoMap.get("MySQL")).thenReturn(mysqlDef);
+
+            MetadataInstancesDto dto = new MetadataInstancesDto();
+            dto.setFields(new ArrayList<>(realSchema.getFields()));
+
+            MetadataInstancesDto converted = service.processFieldToDB(realSchema, dto, mysqlSource, false);
+
+            Assertions.assertNotNull(converted.getIndices());
+            Assertions.assertEquals(2, converted.getIndices().size());
+            Assertions.assertEquals("YES", converted.getIndices().get(0).getClustered());
+            Assertions.assertEquals("BTREE", converted.getIndices().get(0).getIndexType());
+            Assertions.assertEquals("{\"slot\":1}", converted.getIndices().get(0).getDbIndexDescriptionJson());
+            Assertions.assertEquals("NO", converted.getIndices().get(1).getClustered());
+            Assertions.assertEquals("HASH", converted.getIndices().get(1).getIndexType());
+            Assertions.assertEquals("PG", converted.getIndices().get(1).getIndexSourceType());
+            Assertions.assertEquals("{\"slot\":2}", converted.getIndices().get(1).getDbIndexDescriptionJson());
+        }
     }
 }
