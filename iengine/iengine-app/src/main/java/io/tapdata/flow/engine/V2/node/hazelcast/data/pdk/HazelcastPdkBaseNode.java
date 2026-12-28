@@ -10,6 +10,7 @@ import com.tapdata.entity.DatabaseTypeEnum;
 import com.tapdata.entity.dataflow.batch.BatchOffsetUtil;
 import com.tapdata.entity.dataflow.SyncProgress;
 import com.tapdata.entity.task.context.DataProcessorContext;
+import com.tapdata.tm.commons.dag.DDLConfiguration;
 import com.tapdata.tm.commons.dag.DmlPolicy;
 import com.tapdata.tm.commons.dag.DmlPolicyEnum;
 import com.tapdata.tm.commons.dag.Node;
@@ -338,6 +339,16 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 			nodeConfig = new HashMap<>();
 		}
         if (node instanceof DataParentNode) {
+            if (this instanceof HazelcastSourcePdkBaseNode) {
+                // Keep runtime policy separate from the persisted connector settings.
+                nodeConfig = new HashMap<>(nodeConfig);
+                DDLConfiguration ddl = ((DataParentNode<?>) node).getDdlConfiguration();
+                if (ddl == null) {
+                    nodeConfig.remove("ddlConfiguration");
+                } else {
+                    nodeConfig.put("ddlConfiguration", ddl.name());
+                }
+            }
             Integer initialConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getInitialConcurrentWriteNum()).orElse(1);
 			Integer cdcConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getCdcConcurrentWriteNum()).orElse(1);
             nodeConfig.put(WRITE_THREAD_SIZE, Math.max(initialConcurrentWriteNum, cdcConcurrentWriteNum));
