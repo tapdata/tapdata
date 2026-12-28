@@ -86,7 +86,7 @@ class MavenWorkflowTest < Minitest::Test
           }
           #{script}
         SH
-      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -DforkCount=2 -DreuseForks=true -Dtm.skipITs=true -DskipITs=true -P idaas'
+      assert_includes out, '-U clean install -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas'
       scanner = '-B -P idaas org.sonarsource.scanner.maven:sonar-maven-plugin:sonar'
       if build_status.nonzero?
         assert_equal build_status, status.exitstatus
@@ -116,7 +116,7 @@ class MavenWorkflowTest < Minitest::Test
       SH
     assert st_p.success?, err_p
     assert_includes out_p, '-U install -T1C -Dmaven.compile.fork=true -DskipTests -Dtm.skipITs=true -DskipITs=true -P idaas'
-    assert_includes out_p, '-B verify -T1C -Dmaven.compile.fork=true -DforkCount=2 -DreuseForks=true -Dtm.skipITs=true -DskipITs=true -P idaas -pl iengine/iengine-app -amd'
+    assert_includes out_p, '-B verify -T1C -Dmaven.compile.fork=true -Dtm.skipITs=true -DskipITs=true -P idaas -pl iengine/iengine-app -amd'
     assert_includes out_p, '-Dsonar.java.skipUnchanged=true'
     refute_includes out_p, '-Dsonar.inclusions='
     assert_equal 120, job.fetch('timeout-minutes')
