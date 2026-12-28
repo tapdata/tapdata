@@ -115,6 +115,7 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 	private static final String DOUBLE_ACTIVE = "doubleActive";
 	private static final String DATA_SAVING = "dataSaving";
 	private static final String FILE_LOG = "fileLog";
+	private static final String DDL_CONFIGURATION = "ddlConfiguration";
 	private static final String WRITE_THREAD_SIZE = "writeThreadSize";
 	protected TapRecordSkipDetector skipDetector;
 	protected PdkStateMap pdkStateMap;
@@ -331,19 +332,13 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 		} else if (node instanceof LogCollectorNode) {
 			nodeConfig = ((LogCollectorNode) node).getNodeConfig();
 		}
-		if (null == nodeConfig) {
-			nodeConfig = new HashMap<>();
-		}
+		// Source and target processors can share the same persisted settings.
+		nodeConfig = nodeConfig == null ? new HashMap<>() : new HashMap<>(nodeConfig);
         if (node instanceof DataParentNode) {
             if (this instanceof HazelcastSourcePdkBaseNode) {
-                // Keep runtime policy separate from the persisted connector settings.
-                nodeConfig = new HashMap<>(nodeConfig);
+                // DDLFilter also filters ordinary DDL when legacy tasks have no explicit policy.
                 DDLConfiguration ddl = ((DataParentNode<?>) node).getDdlConfiguration();
-                if (ddl == null) {
-                    nodeConfig.remove("ddlConfiguration");
-                } else {
-                    nodeConfig.put("ddlConfiguration", ddl.name());
-                }
+                nodeConfig.put(DDL_CONFIGURATION, (ddl == null ? DDLConfiguration.FILTER : ddl).name());
             }
             Integer initialConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getInitialConcurrentWriteNum()).orElse(1);
 			Integer cdcConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getCdcConcurrentWriteNum()).orElse(1);
