@@ -39,6 +39,7 @@ import com.tapdata.tm.ws.enums.MessageType;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.math.NumberUtils;
+import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -1176,7 +1177,7 @@ public class TransformSchemaService {
             }
 
             if (StringUtils.isNotBlank(result.getTransformUuid())) {
-                criteria = criteria.and(TRANSFORM_UUID).lte(result.getTransformUuid());
+                criteria = withTransformUuidLteCriteria(criteria, result.getTransformUuid());
                 set = (null == set) ? Update.update(TRANSFORMED, true) : set.set(TRANSFORMED, true);
                 set.set(TRANSFORM_UUID, result.getTransformUuid());
             }
@@ -1184,6 +1185,29 @@ public class TransformSchemaService {
             taskService.update(new Query(criteria), set);
         }
 
+    }
+
+    private static Criteria withTransformUuidLteCriteria(Criteria idCriteria, String transformUuid) {
+        try {
+            long targetNum = Long.parseLong(transformUuid);
+            Document convertToLong = new Document("$convert", new Document("input", "$" + TRANSFORM_UUID)
+                    .append("to", "long")
+                    .append("onError", null)
+                    .append("onNull", null));
+            Document fallbackStringLte = new Document("$cond", Arrays.asList(
+                    new Document("$eq", Arrays.asList(new Document("$type", "$" + TRANSFORM_UUID), "string")),
+                    new Document("$lte", Arrays.asList("$" + TRANSFORM_UUID, transformUuid)),
+                    false));
+            Document compareExpr = new Document("$cond", Arrays.asList(
+                    new Document("$ne", Arrays.asList("$$num", null)),
+                    new Document("$lte", Arrays.asList("$$num", targetNum)),
+                    fallbackStringLte));
+            Document letExpr = new Document("$let", new Document("vars", new Document("num", convertToLong))
+                    .append("in", compareExpr));
+            return new Criteria().andOperator(idCriteria, Criteria.expr(() -> letExpr));
+        } catch (NumberFormatException ignored) {
+            return idCriteria.and(TRANSFORM_UUID).lte(transformUuid);
+        }
     }
 
     private static void stampFileModels(TransformerWsMessageResult result) {

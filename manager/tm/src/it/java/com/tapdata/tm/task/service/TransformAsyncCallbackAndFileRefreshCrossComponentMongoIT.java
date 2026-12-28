@@ -81,7 +81,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * TM-02.6（tapdata/tapdata-baseit#12，PR 改动触发，L2 跨组件 8 条原子用例）：
  * 完整 DAG 异步推演与 resultV2 防乱序覆盖、resultWithHistory/V2 权限与共享缓存护栏及 DDlTaskHistories、
  * saveHistory=true 绕过 rv<tv 边界、TransformSchemaAsyncService 分布式锁与异常清零哈希、
- * sendTransformer 5 类脚本节点路由与脱敏剥离、TransformerSchedule#ws 实时推送与除零缺陷、
+ * sendTransformer 5 类脚本节点路由与脱敏剥离、TransformerSchedule#ws 实时推送与进度完成 remainingTime 保护、
  * 文件源刷新操作隔离与状态收敛、普通文件推演单调 UUID/409 冲突/运行时 DDL 发布。
  */
 @Tag(ItTags.TM_L2)
@@ -589,7 +589,7 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
     // ==================== TM-02.6-09 ====================
 
     @Test
-    @DisplayName("TM-02.6-09 TransformerSchedule#ws 监听过滤、objectNames 不一致跳过与 progress=1.0 除零边界")
+    @DisplayName("TM-02.6-09 TransformerSchedule#ws 监听过滤、objectNames 不一致跳过与 progress=1.0 时 remainingTime=0")
     void tm02_6_09_transformerScheduleWsFilteringObjectNamesMismatchAndDivisionByZeroDefect() throws Exception {
         long now = System.currentTimeMillis();
         List<String> capturedPayloads = new CopyOnWriteArrayList<>();
@@ -640,19 +640,12 @@ class TransformAsyncCallbackAndFileRefreshCrossComponentMongoIT extends Abstract
         assertEquals(4, activeData.path("total").asInt());
         assertEquals("tgt-a", activeData.path("stageId").asText());
 
-        // 2. 真生产缺陷（TM-DEF-63）：当 finished == total (progress == 1.0) 时，
-        //    L117 (int)(useTime / (1 - 1.0)) 除零产生 Double.POSITIVE_INFINITY 强转为 Integer.MAX_VALUE (2147483647)
+        // 2. 当 finished == total (progress == 1.0) 时，remainingTime 必须安全归零（不得除零溢出为 Integer.MAX_VALUE）
         JsonNode doneData = pushedByFlowId.get(completedTaskId.toHexString());
         assertNotNull(doneData, "前置哨兵：finished==total 任务必须收到 WS 进度消息");
         assertEquals(1.0d, doneData.path("progress").asDouble(), 0.001d);
-        int actualRemainingTime = doneData.path("remainingTime").asInt();
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-63",
-                "TransformerSchedule#ws:L117 在 finished==total(progress=1.0) 时除零溢出为 Integer.MAX_VALUE(" + actualRemainingTime + ") 而非 0",
-                "进度 100% 时 remainingTime 应为 0",
-                () -> assertEquals(0, actualRemainingTime,
-                        "进度 100% 时 remainingTime 应为 0，实际溢出为 " + actualRemainingTime));
+        assertEquals(0, doneData.path("remainingTime").asInt(),
+                "进度 100% 时 remainingTime 必须为 0");
     }
 
     // ==================== TM-02.6-10 ====================

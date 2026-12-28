@@ -60,7 +60,7 @@ public class TransformerSchedule {
         try {
             //获取当前节点监听的任务id
             log.debug("start check transform error list");
-            Criteria criteria = Criteria.where("status").is(MetadataTransformerDto.StatusEnum.running.name()).and("pingTime").gte(System.currentTimeMillis() - (12 * 1000));
+            Criteria criteria = Criteria.where("status").is(MetadataTransformerDto.StatusEnum.running.name()).and("pingTime").lt(System.currentTimeMillis() - (12 * 1000));
             Query query = new Query(criteria);
 
             Update update = new Update().set("status", MetadataTransformerDto.StatusEnum.error.name());
@@ -106,17 +106,20 @@ public class TransformerSchedule {
                 }
 
                 long useTime = System.currentTimeMillis() - transformer.getBeginTimestamp();
+                int total = transformer.getTotal();
+                int finished = transformer.getFinished();
+                double progress = total <= 0 ? 0d : finished / (total * 1d);
                 TransformWsResp build = TransformWsResp.builder()
-                        .progress(transformer.getFinished() / (transformer.getTotal() * 1d))
-                        .total(transformer.getTotal())
-                        .finished(transformer.getFinished())
+                        .progress(progress)
+                        .total(total)
+                        .finished(finished)
                         .status(transformer.getStatus())
                         .stageId(transformer.getStageId())
                         .build();
 
-                int remainingTime = (int) (useTime / (1 - build.getProgress()));
+                int remainingTime = (progress >= 1d || total <= 0) ? 0 : (int) (useTime / (1 - progress));
                 build.setRemainingTime(remainingTime);
-                build.setProgress(((int) (build.getProgress() * 100)) / 100d);
+                build.setProgress(((int) (progress * 100)) / 100d);
 
                 TransformerStatusPushHandler.sendTransformMessage(dataFlowId, build);
             } catch (Exception e) {
@@ -138,7 +141,15 @@ public class TransformerSchedule {
                     .and("transformUuid").lt(currentTimeString)
                     .and("is_deleted").ne(true)
                     .and("syncType").in(TaskDto.SYNC_TYPE_MIGRATE, TaskDto.SYNC_TYPE_SYNC)
-                    .and("dag.nodes.type").in("migrate_js_processor", "js_processor");
+                    .and("dag.nodes.type").in(
+                            "migrate_js_processor",
+                            "js_processor",
+                            "standard_js_processor",
+                            "standard_migrate_js_processor",
+                            "custom_processor",
+                            "python_processor",
+                            "migrate_python_processor",
+                            "huawei_drs_kafka_convertor");
 
             Query query = new Query(criteria);
             List<TaskDto> taskDtos = taskService.findAll(query);
@@ -150,16 +161,25 @@ public class TransformerSchedule {
             for (TaskDto taskDto : taskDtos) {
                 //对于数据复制，100个表20秒的返回时间计算。
                 if (TaskDto.SYNC_TYPE_MIGRATE.equals(taskDto.getSyncType())) {
+                    if (taskDto.getDag() == null) {
+                        continue;
+                    }
                     LinkedList<DatabaseNode> sourceNode = taskDto.getDag().getSourceNode();
                     if (CollectionUtils.isEmpty(sourceNode)) {
-                        return;
+                        continue;
                     }
 
                     DatabaseNode databaseNode = sourceNode.get(0);
                     int i = databaseNode.tableSize();
                     int needTimes = 200 * i;
                     String transformUuid = taskDto.getTransformUuid();
-                    long startTime = Long.parseLong(transformUuid);
+                    long startTime;
+                    try {
+                        startTime = Long.parseLong(transformUuid);
+                    } catch (NumberFormatException e) {
+                        log.warn("Invalid transformUuid '{}' for task {}", transformUuid, taskDto.getId());
+                        continue;
+                    }
                     if ((startTime + needTimes) < currentTime) {
                         retryTasks.add(taskDto);
                     }

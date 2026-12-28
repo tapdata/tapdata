@@ -14,14 +14,12 @@ import com.tapdata.tm.it.harness.MultiTenantAuthFixture;
 import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.task.entity.TaskDagCheckLog;
 import com.tapdata.tm.task.entity.TaskEntity;
-import com.tapdata.tm.task.service.TaskDagService;
 import com.tapdata.tm.task.service.TaskNodeService;
 import com.tapdata.tm.task.service.TaskScheduleService;
 import com.tapdata.tm.task.service.TaskServiceImpl;
 import com.tapdata.tm.task.service.impl.dagcheckstrategy.DataInspectStrategyImpl;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.TmMongoL1;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -34,11 +32,9 @@ import org.springframework.http.MediaType;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
@@ -76,9 +72,6 @@ class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
 
     @Autowired
     private TaskScheduleService taskScheduleService;
-
-    @Autowired
-    private TaskDagService taskDagService;
 
     @Autowired
     private DataInspectStrategyImpl dataInspectStrategy;
@@ -355,7 +348,7 @@ class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-02.1-09 dag/dagNotHistory 共享缓存写护栏、tmCurrentTime 差异与 calculationDagHash 硬编码短路缺陷")
+    @DisplayName("TM-02.1-09 dag/dagNotHistory 共享缓存写护栏与 tmCurrentTime 差异")
     void tm02_1_09_shouldGuardShareCacheDagWriteDifferentiateTmCurrentTimeAndExposeDagHashShortCircuit() throws Exception {
         // 1. 共享缓存任务（含 mem_cache 节点且 shareCache=true）：通用 /api/Task/dag 与 /api/Task/dagNotHistory 均抛 Task.ShareCacheUseDedicatedUpdate
         Document shareCacheDag = new Document("nodes", List.of(
@@ -405,19 +398,7 @@ class DagUnknownNodeAndUpdateMongoIT extends AbstractTmIntegrationTest {
         assertTrue(tmCurrentTime >= beforeCall, "tmCurrentTime 应反映本次更新时间");
         assertEquals(1L, countDdlHistories(normalTaskId), "POST /api/Task/dag 必须写入 DDlTaskHistories");
 
-        // 3. Strict XFAIL (TM-DEF-49): TaskDagServiceImpl#calculationDagHash 第 43 行存在 if (true) return random.nextInt() 硬编码短路
-        TaskDto sameTask = taskService.findById(normalTaskId, adminId.user());
-        Set<Integer> observedHashes = new LinkedHashSet<>();
-        for (int i = 0; i < 5; i++) {
-            observedHashes.add(taskDagService.calculationDagHash(sameTask));
-        }
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#7/TM-DEF-49",
-                "TaskDagServiceImpl#calculationDagHash:L42-L45 硬编码 if (true) return random.nextInt() 短路，导致同一 DAG 无法产生确定性哈希",
-                "同一 DAG 多次计算哈希必须保持确定性一致",
-                () -> assertEquals(1, observedHashes.size(),
-                        "同一 DAG 多次计算哈希必须保持确定性一致，实际出现多个随机值=" + observedHashes));
+        // 注：TaskDagServiceImpl#calculationDagHash 已全仓生产 0 调用废弃，不再作为本用例断言对象。
     }
 
     private JsonNode postDagEndpoint(String path, ObjectId taskId, Map<String, Object> dagPayload) throws Exception {
