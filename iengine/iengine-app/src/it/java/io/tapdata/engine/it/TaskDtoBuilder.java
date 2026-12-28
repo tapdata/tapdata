@@ -43,7 +43,7 @@ import com.tapdata.tm.commons.dag.vo.TableRenameTableInfo;
 import com.tapdata.tm.commons.task.dto.MergeTableProperties;
 import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
-import com.tapdata.tm.commons.task.dto.alarm.AlarmSettingVO;
+import io.tapdata.pdk.apis.entity.QueryOperator;
 import org.apache.commons.lang3.StringUtils;
 import org.bson.types.ObjectId;
 
@@ -201,10 +201,25 @@ public class TaskDtoBuilder {
 	 * 供红线 #1 双向对照验证）。
 	 */
 	public static TaskDto configureSourceDdl(TaskDto taskDto, DDLConfiguration ddlConfiguration, List<String> disabledEvents) {
+		return configureSourceDdl(taskDto, ddlConfiguration, disabledEvents, null);
+	}
+
+	public static TaskDto configureSourceDdl(
+			TaskDto taskDto, DDLConfiguration ddlConfiguration, List<String> disabledEvents, String ignoredDDLRules) {
 		Node<?> source = findNode(taskDto, SOURCE_NODE_ID);
 		if (source instanceof DataParentNode<?> dpn) {
 			dpn.setDdlConfiguration(ddlConfiguration);
 			dpn.setDisabledEvents(disabledEvents);
+			dpn.setIgnoredDDLRules(ignoredDDLRules);
+		}
+		return taskDto;
+	}
+
+	public static TaskDto configureTableFilter(TaskDto taskDto, boolean isFilter, List<QueryOperator> conditions) {
+		Node<?> source = findNode(taskDto, SOURCE_NODE_ID);
+		if (source instanceof TableNode tn) {
+			tn.setIsFilter(isFilter);
+			tn.setConditions(conditions == null ? null : new ArrayList<>(conditions));
 		}
 		return taskDto;
 	}

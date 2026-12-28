@@ -1,8 +1,15 @@
 package io.tapdata.engine.it.fakepdk;
 
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.ddl.TapDDLUnknownEvent;
+import io.tapdata.entity.event.ddl.TapDDLWarningEvent;
+import io.tapdata.entity.event.ddl.entity.ValueChange;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
+import io.tapdata.entity.event.ddl.table.TapClearTableEvent;
+import io.tapdata.entity.event.ddl.table.TapCreateTableEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
+import io.tapdata.entity.event.ddl.table.TapDropTableEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
 import io.tapdata.entity.event.dml.TapDeleteRecordEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
@@ -24,11 +31,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -43,6 +49,16 @@ public final class FakePdkHub {
     public static final String DATABASE_TYPE = "fake-pdk";
     public static final String PDK_HASH = "fake-pdk-pdk-hash";
     public static final String JAR_FILE_NAME = "fake-pdk-connector-1.0-SNAPSHOT.jar";
+    public static final String SPEC_DATA_TYPES_JSON = """
+            {
+              "STRING": {"to": "TapString", "byte": 65535},
+              "INT": {"to": "TapNumber", "min": -2147483648, "max": 2147483647},
+              "BIGINT": {"to": "TapNumber", "min": -9223372036854775808, "max": 9223372036854775807},
+              "DOUBLE": {"to": "TapNumber", "precision": [1, 38], "scale": [0, 10]},
+              "BOOLEAN": {"to": "TapBoolean"},
+              "DATETIME": {"to": "TapDateTime", "fraction": [0, 6]}
+            }
+            """;
 
     private static final String SPEC_JSON = """
             {
@@ -159,8 +175,14 @@ public final class FakePdkHub {
         private final AtomicReference<Throwable> batchReadError = new AtomicReference<>();
         private final AtomicReference<Throwable> streamReadError = new AtomicReference<>();
         private final AtomicReference<Throwable> writeError = new AtomicReference<>();
+        private final AtomicReference<Throwable> processControlError = new AtomicReference<>();
         private final AtomicLong writeDelayMs = new AtomicLong(0L);
         private final AtomicLong streamOffset = new AtomicLong(0L);
+        private final AtomicInteger streamReadInvocations = new AtomicInteger(0);
+        private final AtomicInteger streamReadOneByOneInvocations = new AtomicInteger(0);
+        private final AtomicInteger streamReadConsumerBatches = new AtomicInteger(0);
+        private final List<String> lastStreamReadTables = new CopyOnWriteArrayList<>();
+        private final List<Map<String, Object>> processControlEvents = new CopyOnWriteArrayList<>();
         private final List<TestItem> testItems = new CopyOnWriteArrayList<>();
         /** 不可变校验请求快照列表（纯 JDK Map，跨 ClassLoader 安全） */
         private final List<Map<String, Object>> capturedInspectCalls = new CopyOnWriteArrayList<>();
@@ -168,6 +190,18 @@ public final class FakePdkHub {
         private final Map<String, Object> inspectProfile = new ConcurrentHashMap<>();
         /** 自定义查询命令响应桩（key = sql 或 "*"） */
         private final Map<String, Map<String, Object>> customQueryStubs = new ConcurrentHashMap<>();
+        private final List<Object> flushedOffsets = new CopyOnWriteArrayList<>();
+        private final AtomicInteger flushOffsetAttempts = new AtomicInteger(0);
+        private final AtomicReference<Throwable> flushOffsetErrorOnce = new AtomicReference<>();
+        private final AtomicReference<Throwable> flushOffsetPersistentError = new AtomicReference<>();
+        private final Map<String, Object> getStreamOffsetResponses = new ConcurrentHashMap<>();
+        private final Map<String, Throwable> getStreamOffsetErrors = new ConcurrentHashMap<>();
+        private final List<String> capturedGetStreamOffsetArgs = new CopyOnWriteArrayList<>();
+        private final AtomicReference<Throwable> timestampToStreamOffsetErrorOnce = new AtomicReference<>();
+        private final AtomicReference<Throwable> timestampToStreamOffsetPersistentError = new AtomicReference<>();
+        private final List<String> capturedTimestampToStreamOffsetArgs = new CopyOnWriteArrayList<>();
+        private final AtomicReference<String> streamOffsetPadding = new AtomicReference<>();
+        private final AtomicBoolean alertOnMissingBefore = new AtomicBoolean(false);
 
         Endpoint(String hubKey) {
             this.hubKey = hubKey;
@@ -184,12 +218,30 @@ public final class FakePdkHub {
             rawState.put("batchReadError", batchReadError);
             rawState.put("streamReadError", streamReadError);
             rawState.put("writeError", writeError);
+            rawState.put("processControlError", processControlError);
             rawState.put("writeDelayMs", writeDelayMs);
             rawState.put("streamOffset", streamOffset);
+            rawState.put("streamReadInvocations", streamReadInvocations);
+            rawState.put("streamReadOneByOneInvocations", streamReadOneByOneInvocations);
+            rawState.put("streamReadConsumerBatches", streamReadConsumerBatches);
+            rawState.put("lastStreamReadTables", lastStreamReadTables);
+            rawState.put("processControlEvents", processControlEvents);
             rawState.put("testItems", testItems);
             rawState.put("capturedInspectCalls", capturedInspectCalls);
             rawState.put("inspectProfile", inspectProfile);
             rawState.put("customQueryStubs", customQueryStubs);
+            rawState.put("flushedOffsets", flushedOffsets);
+            rawState.put("flushOffsetAttempts", flushOffsetAttempts);
+            rawState.put("flushOffsetErrorOnce", flushOffsetErrorOnce);
+            rawState.put("flushOffsetPersistentError", flushOffsetPersistentError);
+            rawState.put("getStreamOffsetResponses", getStreamOffsetResponses);
+            rawState.put("getStreamOffsetErrors", getStreamOffsetErrors);
+            rawState.put("capturedGetStreamOffsetArgs", capturedGetStreamOffsetArgs);
+            rawState.put("timestampToStreamOffsetErrorOnce", timestampToStreamOffsetErrorOnce);
+            rawState.put("timestampToStreamOffsetPersistentError", timestampToStreamOffsetPersistentError);
+            rawState.put("capturedTimestampToStreamOffsetArgs", capturedTimestampToStreamOffsetArgs);
+            rawState.put("streamOffsetPadding", streamOffsetPadding);
+            rawState.put("alertOnMissingBefore", alertOnMissingBefore);
             inspectProfile.put("defaultSortMode", "BINARY");
             inspectProfile.put("defaultNullSort", "NULLS_FIRST");
             inspectProfile.put("honorCollate", Boolean.TRUE);
@@ -252,6 +304,25 @@ public final class FakePdkHub {
             return this;
         }
 
+        /** 一次性批量追加多条 INSERT 事件后再唤醒 streamRead 线程，确保连接器单批次合并消费（用于验证节流多切片）。 */
+        public Endpoint emitInsertBatch(String tableName, List<Map<String, Object>> rows) {
+            long now = System.currentTimeMillis();
+            List<TapEvent> events = new ArrayList<>(rows.size());
+            for (Map<String, Object> after : rows) {
+                TapInsertRecordEvent ev = TapInsertRecordEvent.create()
+                        .table(tableName)
+                        .after(new LinkedHashMap<>(after))
+                        .referenceTime(now);
+                ev.setTime(now);
+                events.add(ev);
+            }
+            streamLog.addAll(events);
+            synchronized (streamSignal) {
+                streamSignal.notifyAll();
+            }
+            return this;
+        }
+
         public Endpoint emitUpdate(String tableName, Map<String, Object> before, Map<String, Object> after) {
             TapUpdateRecordEvent ev = TapUpdateRecordEvent.create()
                     .table(tableName)
@@ -310,6 +381,111 @@ public final class FakePdkHub {
             return this;
         }
 
+        public Endpoint emitRawEvent(TapEvent event) {
+            streamLog.add(event);
+            synchronized (streamSignal) {
+                streamSignal.notifyAll();
+            }
+            return this;
+        }
+
+        public Endpoint emitAlterFieldAttributes(String tableName, String fieldName, String newDataType) {
+            long now = System.currentTimeMillis();
+            TapAlterFieldAttributesEvent ev = new TapAlterFieldAttributesEvent();
+            ev.setTableId(tableName);
+            ev.setFieldName(fieldName);
+            ev.setDataTypeChange(new ValueChange<>(null, newDataType));
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint emitClearTable(String tableName) {
+            long now = System.currentTimeMillis();
+            TapClearTableEvent ev = new TapClearTableEvent();
+            ev.setTableId(tableName);
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint emitCreateTable(TapTable table) {
+            long now = System.currentTimeMillis();
+            TapCreateTableEvent ev = new TapCreateTableEvent();
+            ev.setTableId(table.getId());
+            ev.setTable(table);
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint emitDropTable(String tableName) {
+            long now = System.currentTimeMillis();
+            TapDropTableEvent ev = new TapDropTableEvent();
+            ev.setTableId(tableName);
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint emitUnknownDdl(String tableName, String originDdl) {
+            long now = System.currentTimeMillis();
+            TapDDLUnknownEvent ev = new TapDDLUnknownEvent();
+            ev.setTableId(tableName);
+            ev.setOriginDDL(originDdl);
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint emitWarningDdl(String tableName, String warningMessage) {
+            long now = System.currentTimeMillis();
+            TapDDLWarningEvent ev = new TapDDLWarningEvent();
+            ev.setTableId(tableName);
+            ev.setWarningMessage(warningMessage);
+            ev.setReferenceTime(now);
+            ev.setTime(now);
+            appendStreamEvent(ev);
+            return this;
+        }
+
+        public Endpoint injectProcessControlErrorOnce(Throwable error) {
+            processControlError.set(error);
+            return this;
+        }
+
+        public int streamReadInvocations() {
+            return streamReadInvocations.get();
+        }
+
+        public int streamReadOneByOneInvocations() {
+            return streamReadOneByOneInvocations.get();
+        }
+
+        /** 返回 {@code streamRead} 向 {@code StreamReadConsumer#accept} 投递事件批次的总次数。 */
+        public int streamReadConsumerBatches() {
+            return streamReadConsumerBatches.get();
+        }
+
+        public List<String> lastStreamReadTables() {
+            return new ArrayList<>(lastStreamReadTables);
+        }
+
+        public List<Map<String, Object>> processControlEvents() {
+            return new ArrayList<>(processControlEvents);
+        }
+
+        public void awaitProcessControlEventCount(int minCount, Duration timeout) {
+            ItAwait.awaitUntil(timeout, Duration.ofMillis(100),
+                    () -> processControlEvents.size() >= minCount,
+                    "Fake-PDK 目标应收到至少 " + minCount + " 次 ProcessControl 回调，实际=" + processControlEvents.size());
+        }
+
         public Endpoint injectBatchReadErrorOnce(Throwable error) {
             batchReadError.set(error);
             return this;
@@ -322,6 +498,79 @@ public final class FakePdkHub {
 
         public Endpoint injectWriteErrorOnce(Throwable error) {
             writeError.set(error);
+            return this;
+        }
+
+        public Endpoint injectFlushOffsetErrorOnce(Throwable error) {
+            flushOffsetErrorOnce.set(error);
+            return this;
+        }
+
+        public Endpoint setFlushOffsetError(Throwable error) {
+            flushOffsetPersistentError.set(error);
+            return this;
+        }
+
+        public List<Object> flushedOffsets() {
+            return new ArrayList<>(flushedOffsets);
+        }
+
+        /** 返回 {@code FlushOffsetFunction#flushOffset} 被实际调用的总次数（在抛注入故障前先递增，用于故障触发哨兵）。 */
+        public int flushOffsetAttempts() {
+            return flushOffsetAttempts.get();
+        }
+
+        public Endpoint clearFlushedOffsets() {
+            flushedOffsets.clear();
+            return this;
+        }
+
+        public void awaitFlushedOffsetCount(int minCount, Duration timeout) {
+            ItAwait.awaitUntil(timeout, Duration.ofMillis(100),
+                    () -> flushedOffsets.size() >= minCount,
+                    "Fake-PDK 源应收到至少 " + minCount + " 次 flushOffset 回调，实际=" + flushedOffsets.size());
+        }
+
+        public Endpoint stubGetStreamOffset(String key, Map<String, Object> offset) {
+            getStreamOffsetResponses.put(key, new LinkedHashMap<>(offset));
+            return this;
+        }
+
+        public Endpoint stubGetStreamOffsetNull(String key) {
+            getStreamOffsetResponses.put(key, "__NULL__");
+            return this;
+        }
+
+        public Endpoint stubGetStreamOffsetError(String key, Throwable error) {
+            getStreamOffsetErrors.put(key, error);
+            return this;
+        }
+
+        public List<String> capturedGetStreamOffsetArgs() {
+            return new ArrayList<>(capturedGetStreamOffsetArgs);
+        }
+
+        public Endpoint injectTimestampToStreamOffsetErrorOnce(Throwable error) {
+            timestampToStreamOffsetErrorOnce.set(error);
+            return this;
+        }
+
+        public Endpoint setTimestampToStreamOffsetError(Throwable error) {
+            timestampToStreamOffsetPersistentError.set(error);
+            return this;
+        }
+
+        public List<String> capturedTimestampToStreamOffsetArgs() {
+            return new ArrayList<>(capturedTimestampToStreamOffsetArgs);
+        }
+
+        public Endpoint withStreamOffsetPadding(String padding) {
+            streamOffsetPadding.set(padding);
+            return this;
+        }
+
+        public Endpoint alertOnMissingBefore(boolean enabled) {
+            alertOnMissingBefore.set(enabled);
             return this;
         }
 

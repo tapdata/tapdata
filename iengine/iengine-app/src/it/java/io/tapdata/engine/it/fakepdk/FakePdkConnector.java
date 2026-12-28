@@ -2,6 +2,8 @@ package io.tapdata.engine.it.fakepdk;
 
 import io.tapdata.entity.codec.TapCodecsRegistry;
 import io.tapdata.entity.event.TapEvent;
+import io.tapdata.entity.event.control.ControlEvent;
+import io.tapdata.entity.event.control.HeartbeatEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapClearTableEvent;
@@ -18,6 +20,7 @@ import io.tapdata.entity.utils.DataMap;
 import io.tapdata.pdk.apis.TapConnector;
 import io.tapdata.pdk.apis.annotations.TapConnectorClass;
 import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
+import io.tapdata.pdk.apis.consumer.StreamReadOneByOneConsumer;
 import io.tapdata.pdk.apis.context.TapConnectionContext;
 import io.tapdata.pdk.apis.context.TapConnectorContext;
 import io.tapdata.pdk.apis.entity.Collate;
@@ -42,7 +45,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -52,10 +54,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -153,8 +155,20 @@ public class FakePdkConnector implements TapConnector {
         if (!disabled.contains("streamRead")) {
             functions.supportStreamRead(this::streamRead);
         }
+        if (!disabled.contains("streamReadOneByOne")) {
+            functions.supportOneByOneStreamRead(this::streamReadOneByOne);
+        }
+        if (!disabled.contains("processControl")) {
+            functions.supportProcessControlFunction(this::processControl);
+        }
         if (!disabled.contains("timestampToStreamOffset")) {
             functions.supportTimestampToStreamOffset(this::timestampToStreamOffset);
+        }
+        if (!disabled.contains("flushOffset")) {
+            functions.supportFlushOffsetFunction(this::flushOffset);
+        }
+        if (!disabled.contains("getStreamOffset")) {
+            functions.supportGetStreamOffsetFunction(this::getStreamOffset);
         }
         if (!disabled.contains("writeRecord")) {
             functions.supportWriteRecord(this::writeRecord);
@@ -784,6 +798,7 @@ public class FakePdkConnector implements TapConnector {
             int recordSize,
             StreamReadConsumer consumer) throws Throwable {
         Map<String, Object> state = stateOf(ctx);
+        recordStreamStart(state, "streamReadInvocations", tableList);
         @SuppressWarnings("unchecked")
         List<TapEvent> streamLog = (List<TapEvent>) state.get("streamLog");
         Object streamSignal = state.get("streamSignal");
@@ -801,8 +816,6 @@ public class FakePdkConnector implements TapConnector {
                                 streamSignal.wait(100L);
                             }
                         }
-                    } else {
-                        Thread.sleep(50L);
                     }
                     continue;
                 }
@@ -812,12 +825,101 @@ public class FakePdkConnector implements TapConnector {
                     batch.add(streamLog.get(i));
                 }
                 cursor = end;
-                consumer.accept(batch, new LinkedHashMap<>(Map.of("seq", (long) cursor)));
+                Object batchesObj = state.get("streamReadConsumerBatches");
+                if (batchesObj instanceof AtomicInteger ai) {
+                    ai.incrementAndGet();
+                }
+                consumer.accept(batch, buildStreamOffset(state, cursor));
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
             consumer.streamReadEnded();
+        }
+    }
+
+    private void streamReadOneByOne(
+            TapConnectorContext ctx,
+            List<String> tableList,
+            Object offsetState,
+            StreamReadOneByOneConsumer consumer) throws Throwable {
+        Map<String, Object> state = stateOf(ctx);
+        recordStreamStart(state, "streamReadOneByOneInvocations", tableList);
+        @SuppressWarnings("unchecked")
+        List<TapEvent> streamLog = (List<TapEvent>) state.get("streamLog");
+        Object streamSignal = state.get("streamSignal");
+        int cursor = resolveStartSeq(offsetState);
+        consumer.streamReadStarted();
+        try {
+            while (!stopped.get() && !Thread.currentThread().isInterrupted()) {
+                maybeThrowOnce(state, "streamReadError");
+                int available = streamLog == null ? 0 : streamLog.size();
+                if (available <= cursor) {
+                    if (streamSignal != null) {
+                        synchronized (streamSignal) {
+                            if (streamLog.size() <= cursor && !stopped.get()) {
+                                streamSignal.wait(100L);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                while (cursor < available && !stopped.get() && !Thread.currentThread().isInterrupted()) {
+                    TapEvent ev = streamLog.get(cursor);
+                    cursor++;
+                    consumer.accept(ev, buildStreamOffset(state, cursor));
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            consumer.streamReadEnded();
+        }
+    }
+
+    private static Map<String, Object> buildStreamOffset(Map<String, Object> state, int seq) {
+        Map<String, Object> offset = new LinkedHashMap<>();
+        offset.put("seq", (long) seq);
+        Object padObj = state.get("streamOffsetPadding");
+        if (padObj instanceof AtomicReference<?> ref && ref.get() instanceof String pad && !pad.isEmpty()) {
+            offset.put("pad", pad);
+        }
+        return offset;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void processControl(TapConnectorContext ctx, ControlEvent controlEvent) throws Throwable {
+        Map<String, Object> state = stateOf(ctx);
+        maybeThrowOnce(state, "processControlError");
+        List<Map<String, Object>> captured = (List<Map<String, Object>>) state.get("processControlEvents");
+        if (captured != null && controlEvent != null) {
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("type", controlEvent.getClass().getSimpleName());
+            if (controlEvent instanceof HeartbeatEvent hb) {
+                entry.put("referenceTime", hb.getReferenceTime());
+            }
+            if (controlEvent.getInfo() != null) {
+                Map<String, Object> infoCopy = new LinkedHashMap<>();
+                controlEvent.getInfo().forEach((k, v) -> infoCopy.put(String.valueOf(k), deepCopyValue(v)));
+                entry.put("info", infoCopy);
+            }
+            captured.add(Collections.unmodifiableMap(entry));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void recordStreamStart(Map<String, Object> state, String counterKey, List<String> tableList) {
+        Object counterObj = state.get(counterKey);
+        if (counterObj instanceof AtomicInteger ai) {
+            ai.incrementAndGet();
+        }
+        Object tablesObj = state.get("lastStreamReadTables");
+        if (tablesObj instanceof List<?> list) {
+            List<String> target = (List<String>) list;
+            target.clear();
+            if (tableList != null) {
+                target.addAll(tableList);
+            }
         }
     }
 
@@ -833,9 +935,112 @@ public class FakePdkConnector implements TapConnector {
         return 0;
     }
 
-    private Object timestampToStreamOffset(TapConnectorContext ctx, Long offsetStartTime) {
+    @SuppressWarnings("unchecked")
+    private Object timestampToStreamOffset(TapConnectorContext ctx, Long offsetStartTime) throws Throwable {
+        Map<String, Object> state = stateOf(ctx);
+        List<String> args = (List<String>) state.get("capturedTimestampToStreamOffsetArgs");
+        if (args != null) {
+            args.add(offsetStartTime == null ? "<NULL>" : String.valueOf(offsetStartTime));
+        }
+        maybeThrowOnce(state, "timestampToStreamOffsetErrorOnce");
+        maybeThrowPersistent(state, "timestampToStreamOffsetPersistentError");
         long ts = offsetStartTime != null ? offsetStartTime : System.currentTimeMillis();
         return new LinkedHashMap<>(Map.of("ts", ts, "seq", 0L));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void flushOffset(TapConnectorContext ctx, Object offset) {
+        Map<String, Object> state = stateOf(ctx);
+        Object attemptsObj = state.get("flushOffsetAttempts");
+        if (attemptsObj instanceof AtomicInteger ai) {
+            ai.incrementAndGet();
+        }
+        maybeThrowOnceRuntime(state, "flushOffsetErrorOnce");
+        maybeThrowPersistentRuntime(state, "flushOffsetPersistentError");
+        List<Object> flushed = (List<Object>) state.get("flushedOffsets");
+        if (flushed != null) {
+            flushed.add(deepCopyValue(offset));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object getStreamOffset(TapConnectorContext ctx, String offsetString) {
+        Map<String, Object> state = stateOf(ctx);
+        List<String> args = (List<String>) state.get("capturedGetStreamOffsetArgs");
+        if (args != null) {
+            args.add(offsetString == null ? "<NULL>" : offsetString);
+        }
+        Map<String, Throwable> errors = (Map<String, Throwable>) state.get("getStreamOffsetErrors");
+        if (errors != null) {
+            Throwable err = offsetString != null ? errors.get(offsetString) : null;
+            if (err == null) {
+                err = errors.get("*");
+            }
+            if (err != null) {
+                rethrowUnchecked(err);
+            }
+        }
+        Map<String, Object> responses = (Map<String, Object>) state.get("getStreamOffsetResponses");
+        if (responses != null) {
+            Object resp = offsetString != null ? responses.get(offsetString) : null;
+            if (resp == null) {
+                resp = responses.get("*");
+            }
+            if ("__NULL__".equals(resp)) {
+                return null;
+            }
+            if (resp != null) {
+                return deepCopyValue(resp);
+            }
+        }
+        if (offsetString != null && offsetString.startsWith("seq:")) {
+            long seq = Long.parseLong(offsetString.substring(4).trim());
+            return new LinkedHashMap<>(Map.of("seq", seq));
+        }
+        throw new IllegalArgumentException("Unsupported stream offset string: " + offsetString);
+    }
+
+    private static void maybeThrowOnceRuntime(Map<String, Object> state, String errorKey) {
+        @SuppressWarnings("unchecked")
+        AtomicReference<Throwable> ref = (AtomicReference<Throwable>) state.get(errorKey);
+        if (ref != null) {
+            Throwable err = ref.getAndSet(null);
+            if (err != null) {
+                rethrowUnchecked(err);
+            }
+        }
+    }
+
+    private static void maybeThrowPersistentRuntime(Map<String, Object> state, String errorKey) {
+        @SuppressWarnings("unchecked")
+        AtomicReference<Throwable> ref = (AtomicReference<Throwable>) state.get(errorKey);
+        if (ref != null) {
+            Throwable err = ref.get();
+            if (err != null) {
+                rethrowUnchecked(err);
+            }
+        }
+    }
+
+    private static void rethrowUnchecked(Throwable err) {
+        if (err instanceof RuntimeException re) {
+            throw re;
+        }
+        if (err instanceof Error error) {
+            throw error;
+        }
+        throw new RuntimeException(err);
+    }
+
+    private static void maybeThrowPersistent(Map<String, Object> state, String errorKey) throws Throwable {
+        @SuppressWarnings("unchecked")
+        AtomicReference<Throwable> ref = (AtomicReference<Throwable>) state.get(errorKey);
+        if (ref != null) {
+            Throwable err = ref.get();
+            if (err != null) {
+                throw err;
+            }
+        }
     }
 
     private void writeRecord(
@@ -878,6 +1083,10 @@ public class FakePdkConnector implements TapConnector {
                 }
             } else if (ev instanceof TapUpdateRecordEvent upd) {
                 modified++;
+                boolean alertMissingBefore = state.get("alertOnMissingBefore") instanceof AtomicBoolean ab && ab.get();
+                if (alertMissingBefore && (upd.getBefore() == null || upd.getBefore().isEmpty()) && ctx != null && ctx.getLog() != null) {
+                    ctx.getLog().alert("Missing before-image in CDC update for table " + tableId);
+                }
                 if (tableStore != null && upd.getAfter() != null) {
                     if (upd.getBefore() != null) {
                         String oldKey = extractCompositeKey(upd.getBefore(), pkFields, -1);

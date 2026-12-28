@@ -4,6 +4,8 @@ import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
+import io.tapdata.testsupport.ItAwait;
+import org.bson.BsonTimestamp;
 import org.bson.Document;
 
 import java.sql.Connection;
@@ -13,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -189,6 +192,71 @@ public final class DirectDbVerifiers {
             return names;
         }
 
+        /** PG 旁路查询单列完整元数据（{@code data_type} / {@code character_maximum_length} / {@code is_nullable} / {@code column_default} / {@code ordinal_position}）。 */
+        public Map<String, Object> pgColumnMeta(String table, String column) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT column_name, data_type, character_maximum_length, is_nullable, column_default, ordinal_position "
+                            + "FROM information_schema.columns "
+                            + "WHERE table_schema = current_schema() AND lower(table_name) = lower(?) AND lower(column_name) = lower(?)",
+                    table, column);
+            return rows.isEmpty() ? null : rows.get(0);
+        }
+
+        /** PG 旁路查询指定列的物理注释（{@code pg_description}）。 */
+        public String pgColumnComment(String table, String column) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT d.description FROM pg_catalog.pg_class c "
+                            + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                            + "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped "
+                            + "LEFT JOIN pg_catalog.pg_description d ON d.objoid = c.oid AND d.objsubid = a.attnum "
+                            + "WHERE n.nspname = current_schema() AND lower(c.relname) = lower(?) AND lower(a.attname) = lower(?)",
+                    table, column);
+            if (rows.isEmpty()) {
+                return null;
+            }
+            Object desc = rows.get(0).get("description");
+            return desc == null ? null : String.valueOf(desc);
+        }
+
+        /** PG 旁路查询指定表全部索引定义映射（{@code indexname -> indexdef}）。 */
+        public Map<String, String> pgIndexDefs(String table) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND lower(tablename) = lower(?) ORDER BY indexname",
+                    table);
+            Map<String, String> defs = new LinkedHashMap<>();
+            for (Map<String, Object> r : rows) {
+                defs.put(String.valueOf(r.get("indexname")), String.valueOf(r.get("indexdef")));
+            }
+            return defs;
+        }
+
+        /**
+         * PG 旁路按 {@code conkey}/{@code confkey} 有序下标精确查询外键列配对
+         * （{@code constraintName -> ["refTable:fkCol1->refCol1", "refTable:fkCol2->refCol2", ...]}）。
+         */
+        public Map<String, List<String>> pgForeignKeyMappings(String table) throws SQLException {
+            List<Map<String, Object>> rows = queryRows(
+                    "SELECT con.conname, refc.relname AS ref_table, "
+                            + "a_src.attname AS fk_col, a_ref.attname AS ref_col, u.ord "
+                            + "FROM pg_constraint con "
+                            + "JOIN pg_class src ON src.oid = con.conrelid "
+                            + "JOIN pg_namespace n ON n.oid = src.relnamespace "
+                            + "JOIN pg_class refc ON refc.oid = con.confrelid "
+                            + "JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS u(src_attnum, ref_attnum, ord) ON true "
+                            + "JOIN pg_attribute a_src ON a_src.attrelid = src.oid AND a_src.attnum = u.src_attnum "
+                            + "JOIN pg_attribute a_ref ON a_ref.attrelid = refc.oid AND a_ref.attnum = u.ref_attnum "
+                            + "WHERE con.contype = 'f' AND n.nspname = current_schema() AND lower(src.relname) = lower(?) "
+                            + "ORDER BY con.conname, u.ord",
+                    table);
+            Map<String, List<String>> result = new LinkedHashMap<>();
+            for (Map<String, Object> r : rows) {
+                String name = String.valueOf(r.get("conname"));
+                String pair = r.get("ref_table") + ":" + r.get("fk_col") + "->" + r.get("ref_col");
+                result.computeIfAbsent(name, k -> new ArrayList<>()).add(pair);
+            }
+            return result;
+        }
+
         /** 开启一条独立的可控 JDBC 事务会话（支持 SAVEPOINT 部分回滚与长事务隔离，C-14）。 */
         public HeldJdbcTransaction beginTransaction() throws SQLException {
             return new HeldJdbcTransaction(openConnection());
@@ -209,6 +277,55 @@ public final class DirectDbVerifiers {
 
         public void dropViewIfExists(String view) {
             executeQuietly("DROP VIEW IF EXISTS " + quoteIdentifier(view));
+        }
+
+        /**
+         * 精确回收单条 PostgreSQL 逻辑复制槽：短等待该槽由 active 释放后按精确 {@code slot_name = ?} 删除，
+         * 绝不误伤并发/其他任务的槽；若仍活跃或删除异常打印明确 WARN 日志而非静默吞错。
+         */
+        public void dropPgReplicationSlotExact(String slotName) {
+            if (!postgres || slotName == null || slotName.isBlank()) {
+                return;
+            }
+            try {
+                boolean released = false;
+                try {
+                    ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(200), () -> {
+                        try {
+                            List<Map<String, Object>> rows = queryRows(
+                                    "SELECT active FROM pg_replication_slots WHERE slot_name = ?", slotName);
+                            if (rows.isEmpty()) {
+                                return true;
+                            }
+                            Object active = rows.get(0).get("active");
+                            return Boolean.FALSE.equals(active);
+                        } catch (SQLException e) {
+                            return false;
+                        }
+                    }, "等待 PG 复制槽 " + slotName + " 释放");
+                    released = true;
+                } catch (AssertionError timeout) {
+                    System.err.println("[WARN] PG replication slot still active after 10s, skip drop: slot=" + slotName);
+                }
+                if (released) {
+                    queryRows("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+                            + "WHERE slot_name = ? AND active = false", slotName);
+                }
+            } catch (SQLException e) {
+                System.err.println("[WARN] Failed to drop PG replication slot '" + slotName + "': " + e.getMessage());
+            }
+        }
+
+        /** 清理指定名称的 PostgreSQL 事件触发器，失败打印明确 WARN 日志而非静默吞错。 */
+        public void dropPgEventTriggerWithWarn(String triggerName) {
+            if (!postgres || triggerName == null || triggerName.isBlank()) {
+                return;
+            }
+            try {
+                execute("DROP EVENT TRIGGER IF EXISTS " + quoteIdentifier(triggerName));
+            } catch (SQLException e) {
+                System.err.println("[WARN] Failed to drop PG event trigger '" + triggerName + "': " + e.getMessage());
+            }
         }
 
         /**
@@ -384,6 +501,35 @@ public final class DirectDbVerifiers {
 
         public void dropCollection(String collection) {
             database.getCollection(collection).drop();
+        }
+
+        /**
+         * 读取当前 MongoDB 副本集最新操作时间戳（优先从 {@code local.oplog.rs} 定位指定集合文档的精确写入 {@code ts}，
+         * 回退读取 {@code ping} 响应中的 {@code operationTime}/{@code $clusterTime.clusterTime}）。
+         */
+        public BsonTimestamp latestOplogTimestampForDoc(String collection, Object idValue) {
+            try {
+                String ns = database.getName() + "." + collection;
+                Document oplog = client.getDatabase("local")
+                        .getCollection("oplog.rs")
+                        .find(new Document("ns", ns).append("o._id", idValue))
+                        .sort(new Document("$natural", -1))
+                        .first();
+                if (oplog != null && oplog.get("ts") instanceof BsonTimestamp ts) {
+                    return ts;
+                }
+            } catch (Exception ignored) {
+                // fallback to server operationTime below
+            }
+            Document ping = database.runCommand(new Document("ping", 1));
+            if (ping.get("operationTime") instanceof BsonTimestamp opTs) {
+                return opTs;
+            }
+            Object clusterTime = ping.get("$clusterTime");
+            if (clusterTime instanceof Document ctDoc && ctDoc.get("clusterTime") instanceof BsonTimestamp ctTs) {
+                return ctTs;
+            }
+            throw new IllegalStateException("Unable to obtain MongoDB oplog/operation timestamp for " + collection + "/" + idValue);
         }
 
         @Override

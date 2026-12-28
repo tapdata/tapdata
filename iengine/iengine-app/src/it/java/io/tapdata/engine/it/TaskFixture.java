@@ -13,6 +13,8 @@ import com.tapdata.tm.commons.schema.bean.SourceDto;
 import com.tapdata.tm.commons.schema.bean.SourceTypeEnum;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.util.MetaDataBuilderUtils;
+import io.tapdata.entity.schema.TapConstraint;
+import io.tapdata.entity.schema.partition.TapPartition;
 import io.tapdata.testsupport.RealConnectorGate;
 import org.apache.commons.lang3.StringUtils;
 import org.bson.types.ObjectId;
@@ -71,6 +73,8 @@ public class TaskFixture {
 		public String pdkType;
 		/** PDK 连接配置（connector 读取的 config，如 host/port/user/password/database） */
 		public Map<String, Object> config;
+		public Boolean heartbeatEnable;
+		public List<String> capabilityIds;
 
 		public ConnSpec id(String id) {
 			this.id = id;
@@ -104,6 +108,16 @@ public class TaskFixture {
 
 		public ConnSpec config(Map<String, Object> config) {
 			this.config = config;
+			return this;
+		}
+
+		public ConnSpec heartbeatEnable(Boolean heartbeatEnable) {
+			this.heartbeatEnable = heartbeatEnable;
+			return this;
+		}
+
+		public ConnSpec capabilityIds(List<String> capabilityIds) {
+			this.capabilityIds = capabilityIds == null ? null : new ArrayList<>(capabilityIds);
 			return this;
 		}
 
@@ -143,6 +157,39 @@ public class TaskFixture {
 				config.put("user", user);
 				config.put("password", password);
 			}
+			return new ConnSpec()
+					.id(id)
+					.name(id)
+					.databaseType("mongodb")
+					.pdkHash("mongodb-pdk-hash")
+					.pdkType("pdk")
+					.config(config);
+		}
+
+		/** 基于完整 MongoDB URI 构造连接规格（自动注入目标 database 到 URI path，支持 replicaSet=rs0 与本地/动态供应实例）。 */
+		public static ConnSpec mongodbUri(String id, String uri, String database) {
+			String effectiveUri = StringUtils.isNotBlank(database)
+					? io.tapdata.testsupport.MongoTestGate.withDatabase(uri, database)
+					: uri;
+			com.mongodb.ConnectionString cs = new com.mongodb.ConnectionString(effectiveUri);
+			String host = "127.0.0.1";
+			int port = 27017;
+			if (!cs.getHosts().isEmpty()) {
+				String first = cs.getHosts().get(0);
+				int colon = first.lastIndexOf(':');
+				if (colon > 0) {
+					host = first.substring(0, colon);
+					port = Integer.parseInt(first.substring(colon + 1));
+				} else {
+					host = first;
+				}
+			}
+			Map<String, Object> config = new LinkedHashMap<>();
+			config.put("isUri", true);
+			config.put("uri", effectiveUri);
+			config.put("host", host);
+			config.put("port", port);
+			config.put("database", database);
 			return new ConnSpec()
 					.id(id)
 					.name(id)
@@ -251,18 +298,35 @@ public class TaskFixture {
 		runtime.tm().upsert("DatabaseTypes", buildDatabaseTypeDoc(runtime, spec));
 	}
 
-	/** 灵活自定义表模型描述（支持自定义多列/复合主键/无主键/唯一索引/物理列序/视图 {@code metaType="view"}）。 */
+	/** 灵活自定义表模型描述（支持自定义多列/复合主键/无主键/唯一索引/外键约束/分区元数据/物理列序/视图 {@code metaType="view"}）。 */
 	public static final class TableModelSpec {
 		public final String tableName;
 		public final String metaType;
 		public final List<Field> fields;
 		public final List<TableIndex> indices;
+		public final List<TapConstraint> constraints;
+		public final TapPartition partitionInfo;
+		public final String partitionMasterTableId;
 
 		public TableModelSpec(String tableName, String metaType, List<Field> fields, List<TableIndex> indices) {
+			this(tableName, metaType, fields, indices, Collections.emptyList(), null, null);
+		}
+
+		public TableModelSpec(
+				String tableName,
+				String metaType,
+				List<Field> fields,
+				List<TableIndex> indices,
+				List<TapConstraint> constraints,
+				TapPartition partitionInfo,
+				String partitionMasterTableId) {
 			this.tableName = tableName;
 			this.metaType = StringUtils.isNotBlank(metaType) ? metaType : "table";
 			this.fields = fields != null ? new ArrayList<>(fields) : new ArrayList<>();
 			this.indices = indices != null ? new ArrayList<>(indices) : new ArrayList<>();
+			this.constraints = constraints != null ? new ArrayList<>(constraints) : new ArrayList<>();
+			this.partitionInfo = partitionInfo;
+			this.partitionMasterTableId = partitionMasterTableId;
 		}
 
 		public static TableModelSpec table(String tableName, List<Field> fields) {
@@ -271,6 +335,16 @@ public class TaskFixture {
 
 		public static TableModelSpec table(String tableName, List<Field> fields, List<TableIndex> indices) {
 			return new TableModelSpec(tableName, "table", fields, indices);
+		}
+
+		public static TableModelSpec tableWithConstraints(
+				String tableName, List<Field> fields, List<TableIndex> indices, List<TapConstraint> constraints) {
+			return new TableModelSpec(tableName, "table", fields, indices, constraints, null, null);
+		}
+
+		public static TableModelSpec partitionTable(
+				String tableName, List<Field> fields, TapPartition partitionInfo, String partitionMasterTableId) {
+			return new TableModelSpec(tableName, "table", fields, Collections.emptyList(), Collections.emptyList(), partitionInfo, partitionMasterTableId);
 		}
 
 		public static TableModelSpec view(String viewName, List<Field> fields) {
@@ -319,6 +393,15 @@ public class TaskFixture {
 				tblDto.setHasPrimaryKey(hasPk);
 				if (!modelSpec.indices.isEmpty()) {
 					tblDto.setIndices(modelSpec.indices);
+				}
+				if (!modelSpec.constraints.isEmpty()) {
+					tblDto.setConstraints(modelSpec.constraints);
+				}
+				if (modelSpec.partitionInfo != null) {
+					tblDto.setPartitionInfo(modelSpec.partitionInfo);
+				}
+				if (StringUtils.isNotBlank(modelSpec.partitionMasterTableId)) {
+					tblDto.setPartitionMasterTableId(modelSpec.partitionMasterTableId);
 				}
 				metadataList.add(tblDto);
 			}
@@ -379,6 +462,18 @@ public class TaskFixture {
 		doc.put("pdkHash", spec.pdkHash);
 		doc.put("pdkType", spec.pdkType);
 		doc.put("config", spec.config != null ? new LinkedHashMap<>(spec.config) : new LinkedHashMap<>());
+		if (spec.heartbeatEnable != null) {
+			doc.put("heartbeatEnable", spec.heartbeatEnable);
+		}
+		if (spec.capabilityIds != null && !spec.capabilityIds.isEmpty()) {
+			List<Map<String, Object>> caps = new ArrayList<>();
+			for (String capId : spec.capabilityIds) {
+				Map<String, Object> cap = new LinkedHashMap<>();
+				cap.put("id", capId);
+				caps.add(cap);
+			}
+			doc.put("capabilities", caps);
+		}
 		return doc;
 	}
 
@@ -643,7 +738,19 @@ public class TaskFixture {
 				dto.setDatabase_name(String.valueOf(database));
 			}
 			if ("mongodb".equals(spec.databaseType) && spec.config != null) {
-				dto.setDatabase_uri("mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
+				Object uriVal = spec.config.get("uri");
+				dto.setDatabase_uri(uriVal != null ? String.valueOf(uriVal)
+						: "mongodb://" + spec.config.get("host") + ":" + spec.config.get("port") + "/" + database);
+			}
+			if (spec.heartbeatEnable != null) {
+				dto.setHeartbeatEnable(spec.heartbeatEnable);
+			}
+			if (spec.capabilityIds != null && !spec.capabilityIds.isEmpty()) {
+				List<io.tapdata.pdk.apis.entity.Capability> caps = new ArrayList<>();
+				for (String capId : spec.capabilityIds) {
+					caps.add(io.tapdata.pdk.apis.entity.Capability.create(capId));
+				}
+				dto.setCapabilities(caps);
 			}
 			map.put(spec.id, dto);
 		}
@@ -682,6 +789,9 @@ public class TaskFixture {
 	/** 读 connector jar 里 spec json 的 dataTypes（类型映射表达式），供 JDBC 目标建表类型推导使用 */
 	@SuppressWarnings("unchecked")
 	private static String loadConnectorTypeMappingExpression(String databaseType) {
+		if (io.tapdata.engine.it.fakepdk.FakePdkHub.DATABASE_TYPE.equalsIgnoreCase(databaseType)) {
+			return io.tapdata.engine.it.fakepdk.FakePdkHub.SPEC_DATA_TYPES_JSON;
+		}
 		File jar = resolveConnectorJarFile(databaseType);
 		if (jar == null || !jar.isFile()) {
 			return null;
