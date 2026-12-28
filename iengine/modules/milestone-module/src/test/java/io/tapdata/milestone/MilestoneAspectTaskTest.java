@@ -207,7 +207,6 @@ class MilestoneAspectTaskTest {
 					mockSnapshot2CDCAspect(classType, typeName, consumer);
 					mockCDCReadBeginAspect(classType, typeName, consumer);
 					mockSnapshotWriteBeginAspect(classType, typeName, consumer);
-					mockSnapshotWriteEndAspect(classType, typeName, consumer);
 					mockSnapshotWriteFinishAspect(classType, typeName, consumer);
 					return null;
 				}).when(milestoneAspectTask).nodeRegister(any(Class.class), anyString(), any(BiConsumer.class));
@@ -215,6 +214,7 @@ class MilestoneAspectTaskTest {
 				doAnswer(a -> {
 					Class classType = a.getArgument(0, Class.class);
 					BiConsumer consumer = a.getArgument(1, BiConsumer.class);
+					mockSnapshotWriteEndAspect(classType, consumer);
 					mockCDCReadStartedAspect(classType, consumer);
 					mockCDCReadErrorAspect(classType, consumer);
 					mockCDCWriteBeginAspect(classType, consumer);
@@ -304,11 +304,10 @@ class MilestoneAspectTaskTest {
 
 			SnapshotWriteEndAspect snapshotWriteEndAspect;
 
-			void mockSnapshotWriteEndAspect(Class classType, String typeName, BiConsumer consumer) {
+			void mockSnapshotWriteEndAspect(Class classType, BiConsumer consumer) {
 				snapshotWriteEndAspect = mock();
-				if (classType.getName().equals(SnapshotWriteEndAspect.class.getName())
-						&& MilestoneAspectTask.KPI_SNAPSHOT_WRITE.equals(typeName)) {
-					consumer.accept(snapshotWriteEndAspect, m);
+				if (classType.getName().equals(SnapshotWriteEndAspect.class.getName())) {
+					consumer.accept("nodeId", snapshotWriteEndAspect);
 				}
 			}
 
@@ -2293,6 +2292,37 @@ class MilestoneAspectTaskTest {
 			MilestoneEntity snapshot = milestones.get(MilestoneAspectTask.KPI_SNAPSHOT);
 			Assertions.assertNotNull(snapshot);
 			Assertions.assertEquals(MilestoneStatus.RUNNING, snapshot.getStatus());
+		}
+
+		@Test
+		void testPureCdcSnapshotWriteEndDoesNotCreateOrFinishSnapshotMilestone() {
+			try (MockedStatic<BeanUtil> bu = mockStatic(BeanUtil.class)) {
+				bu.when(() -> BeanUtil.getBean(ClientMongoOperator.class)).thenReturn(mongoOperator);
+				taskInstance.onStart(mock(TaskStartAspect.class));
+			}
+
+			observerHandlers.handle(new SnapshotWriteEndAspect().dataProcessorContext(sourceContext));
+
+			Map<String, MilestoneEntity> milestones = (Map<String, MilestoneEntity>) ReflectionTestUtils.getField(taskInstance, "milestones");
+			Map<String, Map<String, MilestoneEntity>> nodeMilestones = (Map<String, Map<String, MilestoneEntity>>) ReflectionTestUtils.getField(taskInstance, "nodeMilestones");
+			Assertions.assertNull(milestones.get(MilestoneAspectTask.KPI_SNAPSHOT));
+			Assertions.assertNull(nodeMilestones.get("source-node-1"));
+		}
+
+		@Test
+		void testInitialSyncCdcSnapshotWriteEndFinishesSnapshotMilestone() {
+			taskDto.setType(TaskDto.TYPE_INITIAL_SYNC_CDC);
+			try (MockedStatic<BeanUtil> bu = mockStatic(BeanUtil.class)) {
+				bu.when(() -> BeanUtil.getBean(ClientMongoOperator.class)).thenReturn(mongoOperator);
+				taskInstance.onStart(mock(TaskStartAspect.class));
+			}
+
+			observerHandlers.handle(new SnapshotWriteEndAspect().dataProcessorContext(targetContext));
+
+			Map<String, MilestoneEntity> milestones = (Map<String, MilestoneEntity>) ReflectionTestUtils.getField(taskInstance, "milestones");
+			Map<String, Map<String, MilestoneEntity>> nodeMilestones = (Map<String, Map<String, MilestoneEntity>>) ReflectionTestUtils.getField(taskInstance, "nodeMilestones");
+			Assertions.assertEquals(MilestoneStatus.FINISH, milestones.get(MilestoneAspectTask.KPI_SNAPSHOT).getStatus());
+			Assertions.assertEquals(MilestoneStatus.FINISH, nodeMilestones.get("target-node-1").get(MilestoneAspectTask.KPI_SNAPSHOT_WRITE).getStatus());
 		}
 	}
 }

@@ -1539,6 +1539,71 @@ class ShareCacheLookupAndEvictionMongoIT {
         }
     }
 
+    @Test
+    @DisplayName("TAP-13812 显式空投影 fields=[] 回源与冷读不泄露原字段/主键，且 fields=null 兼容保留全字段")
+    void tap13812_explicitEmptyProjectionDoesNotLeakFieldsAndNullFieldsKeepsAll() throws Throwable {
+        EngineFeatureHarness.MongoSourceHandle src = harness.mongoSourceWithGate("sc_empty_proj");
+        String table = src.table();
+        src.sourceMongo().collection(table).insertMany(List.of(
+                new Document("_id", "e1").append("id", "e1").append("k", "grp").append("secret", "s1"),
+                new Document("_id", "e2").append("id", "e2").append("k", "grp").append("secret", "s2")
+        ));
+
+        TapTable tapTable = buildMongoTapTable(table, List.of("id"), List.of("_id", "id", "k", "secret"));
+        HazelcastInstance hz = HazelcastTaskService.getHazelcastInstance();
+        ExternalStorageCacheService service = new ExternalStorageCacheService(
+                hz, harness.runtime().getBean(ClientMongoOperator.class));
+
+        String emptyCache = "sc_empty_proj_" + shortId();
+        String emptyExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + emptyCache;
+        DataFlowCacheConfig emptyCfg = registerSourceAndBuildConfig(
+                src, emptyCache, "k", Collections.emptyList(), List.of("id"), tapTable);
+        service.registerCache(emptyCfg);
+        try {
+            Map<String, Object> firstSingle = service.getAndSetCache(emptyCache, true, "grp");
+            assertNotNull(firstSingle);
+            assertTrue(firstSingle.isEmpty(), "显式空投影首次回源返回必须为空 Map，实际=" + firstSingle);
+
+            hz.getMap(CacheUtil.CACHE_NAME_PREFIX + emptyCache).evictAll();
+            Map<String, Object> coldSingle = service.getAndSetCache(emptyCache, false, "grp");
+            List<Map<String, Object>> coldArray = service.getAndSetCacheArray(emptyCache, false, "grp");
+            Document extDoc = harness.externalStorageMongo().collection(emptyExtColl)
+                    .find(new Document("key", CacheUtil.cacheKey("grp"))).first();
+            Document payload = extDoc != null ? extractDocumentIMapPayload(extDoc) : null;
+
+            assertAll(
+                    () -> assertNotNull(coldSingle, "空投影行二次冷读不得误判为 cache miss"),
+                    () -> assertTrue(coldSingle.isEmpty(), "空投影行二次冷读不得泄露任何字段，实际=" + coldSingle),
+                    () -> assertEquals(2, coldArray.size(), "同键 2 行必须均保留在缓存中"),
+                    () -> assertTrue(coldArray.stream().allMatch(Map::isEmpty),
+                            "空投影数组二次冷读每行必须为空 Map，实际=" + coldArray),
+                    () -> assertNotNull(payload),
+                    () -> assertEquals(Set.of(CacheUtil.cacheKey("e1"), CacheUtil.cacheKey("e2")), payload.keySet(),
+                            "外存必须按真实主键分键存储不得退化为 null-"),
+                    () -> assertTrue(payload.values().stream().allMatch(v -> v instanceof Map<?, ?> m && m.isEmpty()),
+                            "外存载荷不得泄露任何原字段或未选主键，实际=" + payload)
+            );
+        } finally {
+            service.destroy(emptyCache);
+            harness.externalStorageMongo().dropCollection(emptyExtColl);
+        }
+
+        String nullCache = "sc_null_proj_" + shortId();
+        String nullExtColl = "ExternalStorage_" + CacheUtil.CACHE_NAME_PREFIX + nullCache;
+        DataFlowCacheConfig nullCfg = registerSourceAndBuildConfig(
+                src, nullCache, "k", null, List.of("id"), tapTable);
+        service.registerCache(nullCfg);
+        try {
+            Map<String, Object> fullRow = service.getAndSetCache(nullCache, true, "grp");
+            assertNotNull(fullRow);
+            assertTrue(fullRow.containsKey("secret"), "fields=null 时应兼容保留全部源字段，实际=" + fullRow);
+            assertTrue(fullRow.containsKey("id"), "fields=null 时应兼容保留主键字段，实际=" + fullRow);
+        } finally {
+            service.destroy(nullCache);
+            harness.externalStorageMongo().dropCollection(nullExtColl);
+        }
+    }
+
     // ==================== 辅助工具 ====================
 
     private DataFlowCacheConfig registerSourceAndBuildConfig(
@@ -1563,7 +1628,7 @@ class ShareCacheLookupAndEvictionMongoIT {
         cacheNode.setName(cacheName);
         cacheNode.setCacheName(cacheName);
         cacheNode.setCacheKeys(cacheKeys);
-        cacheNode.setFields(new ArrayList<>(fields));
+        cacheNode.setFields(fields == null ? null : new ArrayList<>(fields));
         cacheNode.setExternalStorageId(DEFAULT_EXT_STORAGE_ID);
         cacheNode.setMaxRows(100_000L);
         cacheNode.setMaxMemory(500);
@@ -1579,7 +1644,7 @@ class ShareCacheLookupAndEvictionMongoIT {
 
         DataFlowCacheConfig cfg = new DataFlowCacheConfig(
                 cacheKeys, cacheName, "all", 100_000L, 500L, 0L,
-                new HashSet<>(fields), conn, sourceNode, src.table(), null, new ArrayList<>(primaryKeys));
+                fields == null ? null : new HashSet<>(fields), conn, sourceNode, src.table(), null, new ArrayList<>(primaryKeys));
         cfg.setExternalStorageId(DEFAULT_EXT_STORAGE_ID);
         cfg.setCacheNode(cacheNode);
         return cfg;
@@ -1636,7 +1701,7 @@ class ShareCacheLookupAndEvictionMongoIT {
         cacheNode.setName(cacheName);
         cacheNode.setCacheName(cacheName);
         cacheNode.setCacheKeys(cacheKeys);
-        cacheNode.setFields(new ArrayList<>(fields));
+        cacheNode.setFields(fields == null ? null : new ArrayList<>(fields));
         cacheNode.setExternalStorageId(DEFAULT_EXT_STORAGE_ID);
         cacheNode.setMaxRows(100_000L);
         cacheNode.setMaxMemory(500);

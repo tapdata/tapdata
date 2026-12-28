@@ -193,6 +193,7 @@ public class SnapshotOrderController implements Serializable {
 			removeUnnecessaryProperties(snapshotOrderList);
 			Map<String, Object> map = new HashMap<>();
 			map.put(SnapshotOrderService.MERGE_MODE_KEY, null == mergeTableNode ? MergeTableNode.MAIN_TABLE_FIRST_MERGE_MODE : mergeTableNode.getMergeMode());
+			map.put(SnapshotOrderService.MERGE_MODE_TRUSTED_KEY, Boolean.TRUE);
 			map.put(SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY, snapshotOrderList);
 			byte[] bytes = InstanceFactory.instance(ObjectSerializable.class).fromObject(map);
 			Update update = Update.update("attrs." + SnapshotOrderService.SNAPSHOT_ORDER_LIST_KEY, bytes);

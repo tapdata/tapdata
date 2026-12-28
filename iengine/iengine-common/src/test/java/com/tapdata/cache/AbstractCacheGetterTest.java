@@ -1,11 +1,22 @@
 package com.tapdata.cache;
 
 import com.tapdata.cache.external.ExternalStorageCacheGetter;
+import com.tapdata.cache.serializer.AbstractSerializerCacheGetter;
+import com.tapdata.cache.serializer.AbstractSerializerCacheStore;
+import com.tapdata.entity.Connections;
 import com.tapdata.entity.dataflow.DataFlowCacheConfig;
+import com.tapdata.mongo.ClientMongoOperator;
+import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.task.dto.Dag;
+import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.construct.constructImpl.DocumentIMap;
 import io.tapdata.flow.engine.V2.util.ExternalStorageUtil;
+import io.tapdata.schema.TapTableUtil;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -13,8 +24,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
+import org.springframework.data.mongodb.core.query.Query;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -30,14 +44,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class AbstractCacheGetterTest {
 
@@ -137,16 +155,66 @@ public class AbstractCacheGetterTest {
 		}
 
 		@Test
-		void keepsAllFieldsWhenNoFieldsConfigured() throws Throwable {
-			DataFlowCacheConfig config = cacheConfig(new HashSet<>(), java.util.Collections.singletonList("POLICY_ID"));
+		void keepsAllFieldsWhenFieldsIsNull() throws Throwable {
+			DataFlowCacheConfig config = cacheConfig(null, java.util.Collections.singletonList("POLICY_ID"));
 			List<Map<String, Object>> sourceRows = new ArrayList<>();
 			sourceRows.add(fullRow());
 
 			AbstractCacheGetter getter = newGetter(config, sourceRows);
-			getter.getAndSetCache(CACHE_NAME, true, "P1");
+			Map<String, Object> result = getter.getAndSetCache(CACHE_NAME, true, "P1");
 
 			List<Map<String, Object>> cached = captureCachedRows();
 			assertTrue(cached.get(0).keySet().contains("REMARK"));
+			assertTrue(result.containsKey("REMARK"));
+		}
+
+		@Test
+		void projectsEmptyMapWithoutLeakingFieldsWhenFieldsIsEmptySet() throws Throwable {
+			DataFlowCacheConfig config = cacheConfig(Collections.emptySet(), Collections.singletonList("POLICY_ID"));
+			List<Map<String, Object>> sourceRows = Collections.singletonList(fullRow());
+
+			AbstractCacheGetter getter = newGetter(config, sourceRows);
+			Map<String, Object> result = getter.getAndSetCache(CACHE_NAME, true, "P1");
+
+			List<Map<String, Object>> cached = captureCachedRows();
+			assertEquals(1, cached.size());
+			assertTrue(cached.get(0).isEmpty());
+			assertNotNull(result);
+			assertTrue(result.isEmpty());
+			result.put("mutableCheck", 1);
+			assertEquals(1, result.get("mutableCheck"));
+		}
+
+		@Test
+		void cachesAndHitsEmptyProjectedRowWithoutMisclassifyingAsMiss() throws Throwable {
+			DataFlowCacheConfig config = cacheConfig(Collections.emptySet(), Collections.singletonList("POLICY_ID"));
+			Map<String, Map<String, Object>> dataMap = new HashMap<>();
+			Map<String, Set<String>> indexMap = new HashMap<>();
+			AbstractSerializerCacheStore store = new AbstractSerializerCacheStore(config, dataMap, indexMap) {
+			};
+			AtomicInteger sourceCalls = new AtomicInteger(0);
+			IDataSourceRowsGetter rowsGetter = keys -> {
+				sourceCalls.incrementAndGet();
+				return Collections.singletonList(fullRow());
+			};
+			AbstractSerializerCacheGetter getter = new AbstractSerializerCacheGetter(
+					config, store, cacheStats, indexMap, dataMap, null) {
+				@Override
+				public IDataSourceRowsGetter getDataSourceRowsGetter() {
+					return rowsGetter;
+				}
+			};
+
+			Map<String, Object> first = getter.getCache(CACHE_NAME, true, "P1");
+			Map<String, Object> second = getter.getCache(CACHE_NAME, true, "P1");
+
+			assertNotNull(first);
+			assertTrue(first.isEmpty());
+			assertNotNull(second);
+			assertTrue(second.isEmpty());
+			assertEquals(1, sourceCalls.get());
+			verify(cacheStats).hitRateStats(CACHE_NAME, false);
+			verify(cacheStats).hitRateStats(CACHE_NAME, true);
 		}
 
 		@Test
@@ -188,6 +256,89 @@ public class AbstractCacheGetterTest {
 			}
 			assertEquals(2, result.size());
 			assertFalse(result.get(0).containsKey("REMARK"));
+		}
+
+		@Test
+		void projectsEmptyMapsWhenFieldsIsEmptySet() throws Throwable {
+			DataFlowCacheConfig config = cacheConfig(Collections.emptySet(), Collections.singletonList("POLICY_ID"));
+			List<Map<String, Object>> sourceRows = Arrays.asList(fullRow(), fullRow());
+
+			AbstractCacheGetter getter = newGetter(config, sourceRows);
+			List<Map<String, Object>> result = getter.getAndSetCacheArray(CACHE_NAME, true, "P1");
+
+			List<Map<String, Object>> cached = captureCachedRows();
+			assertEquals(2, cached.size());
+			assertTrue(cached.get(0).isEmpty());
+			assertTrue(cached.get(1).isEmpty());
+			assertEquals(2, result.size());
+			assertTrue(result.get(0).isEmpty());
+			assertTrue(result.get(1).isEmpty());
+		}
+	}
+
+	@Nested
+	class CacheUtilFieldsProjectionConfig {
+
+		@Test
+		void preservesNullVsEmptyFieldsInRegisterCacheAndGetCacheConfigOrThrow() {
+			TableNode tableNode = new TableNode();
+			tableNode.setId("src-1");
+			tableNode.setConnectionId("conn-1");
+			tableNode.setTableName("orders");
+
+			CacheNode nullFieldsNode = new CacheNode();
+			nullFieldsNode.setId("cache-null");
+			nullFieldsNode.setCacheName("c-null");
+			nullFieldsNode.setCacheKeys("k");
+			nullFieldsNode.setMaxRows(1000L);
+			nullFieldsNode.setTtl(0L);
+			nullFieldsNode.setFields(null);
+
+			CacheNode emptyFieldsNode = new CacheNode();
+			emptyFieldsNode.setId("cache-empty");
+			emptyFieldsNode.setCacheName("c-empty");
+			emptyFieldsNode.setCacheKeys("k");
+			emptyFieldsNode.setMaxRows(1000L);
+			emptyFieldsNode.setTtl(0L);
+			emptyFieldsNode.setFields(Collections.emptyList());
+
+			Connections conn = new Connections();
+			conn.setId("conn-1");
+			ClientMongoOperator operator = mock(ClientMongoOperator.class);
+			when(operator.findOne(any(Query.class), anyString(), eq(Connections.class))).thenReturn(conn);
+			ICacheConfigurator configurator = mock(ICacheConfigurator.class);
+
+			try (MockedStatic<TapTableUtil> tapTableUtil = mockStatic(TapTableUtil.class)) {
+				tapTableUtil.when(() -> TapTableUtil.getTapTableByConnectionId("conn-1", "orders")).thenReturn(null);
+
+				CacheUtil.registerCache(nullFieldsNode, tableNode, conn, operator, configurator);
+				CacheUtil.registerCache(emptyFieldsNode, tableNode, conn, operator, configurator);
+
+				ArgumentCaptor<DataFlowCacheConfig> cfgCaptor = ArgumentCaptor.forClass(DataFlowCacheConfig.class);
+				verify(configurator, org.mockito.Mockito.times(2)).registerCache(cfgCaptor.capture());
+				assertNull(cfgCaptor.getAllValues().get(0).getFields());
+				assertNotNull(cfgCaptor.getAllValues().get(1).getFields());
+				assertTrue(cfgCaptor.getAllValues().get(1).getFields().isEmpty());
+
+				TaskDto nullTask = new TaskDto();
+				nullTask.setDag(DAG.build(new Dag(
+						Collections.singletonList(new Edge("src-1", "cache-null")),
+						Arrays.asList(tableNode, nullFieldsNode))));
+				DataFlowCacheConfig nullCfg = CacheUtil.getCacheConfigOrThrow(nullTask, operator);
+				assertNotNull(nullCfg);
+				assertNull(nullCfg.getFields());
+
+				TaskDto emptyTask = new TaskDto();
+				emptyTask.setDag(DAG.build(new Dag(
+						Collections.singletonList(new Edge("src-1", "cache-empty")),
+						Arrays.asList(tableNode, emptyFieldsNode))));
+				DataFlowCacheConfig emptyCfg = CacheUtil.getCacheConfigOrThrow(emptyTask, operator);
+				assertNotNull(emptyCfg);
+				assertNotNull(emptyCfg.getFields());
+				assertTrue(emptyCfg.getFields().isEmpty());
+			}
+			assertNull(CacheUtil.returnCacheRow(null));
+			assertTrue(CacheUtil.returnCacheRow(Collections.emptyMap()).isEmpty());
 		}
 	}
 
