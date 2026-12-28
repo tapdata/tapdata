@@ -21,7 +21,6 @@ import com.tapdata.tm.commons.util.JsonUtil;
 import com.tapdata.tm.dag.convert.DagSerializeConvert;
 import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.annotation.TmL1Lite;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -100,7 +99,7 @@ class DagModelAndSerializationIT {
             assertEquals("name-" + registeredType, restoredNode.getName(), "name 必须完全还原");
         }
 
-        // 2. Strict XFAIL (TM-DEF-48): 无参构造器默认 type 应与 @NodeType 一致，不调 setType 即可往返还原原类
+        // 2. 所有 37 类节点无参构造器默认 type 应与 @NodeType 一致，不调 setType 即可往返还原原类
         List<String> mismatchedCtors = new ArrayList<>();
         for (Map.Entry<String, Class<? extends Node>> entry : DAG.nodeMapping.entrySet()) {
             String registeredType = entry.getKey();
@@ -124,13 +123,8 @@ class DagModelAndSerializationIT {
             }
         }
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#7/TM-DEF-48",
-                "PyProcessNode 默认构造器传入 NodeEnum.python_processor.getNodeName()（中文 'Python节点'）导致往返退化为 UnknownNode；"
-                        + "MigrateAddDateFieldProcessorNode 默认构造器误传 migrate_field_rename_processor 导致往返变异为 MigrateFieldRenameProcessorNode",
-                "无参构造器默认 type 与 @NodeType 一致",
-                () -> assertTrue(mismatchedCtors.isEmpty(),
-                        "所有 37 类节点无参构造器默认 type 与 @NodeType 一致且往返还原原类，实际错配: " + mismatchedCtors));
+        assertTrue(mismatchedCtors.isEmpty(),
+                "所有 37 类节点无参构造器默认 type 与 @NodeType 一致且往返还原原类，实际错配: " + mismatchedCtors);
     }
 
     @Test

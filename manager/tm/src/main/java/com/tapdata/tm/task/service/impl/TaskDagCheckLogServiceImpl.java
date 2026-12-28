@@ -181,7 +181,7 @@ public class TaskDagCheckLogServiceImpl implements TaskDagCheckLogService {
                 } else {
                     // The source may be a node that is not a DatabaseNode, e.g. an UnknownNode.
                     LinkedList<DatabaseNode> sourceNodes = dag.getSourceNode();
-                    number = sourceNodes.isEmpty() ? 0 : sourceNodes.getFirst().getTableNames().size();
+                    number = sourceNodes.isEmpty() ? 0 : CollectionUtils.size(sourceNodes.getFirst().getTableNames());
                 }
                 TaskDagCheckLog modelLog = this.createLog(taskId, null, userDetail.getUserId(), Level.INFO, DagOutputTemplateEnum.MODEL_PROCESS_CHECK, locale, template, number, number);
                 assert checkLogs != null;

@@ -175,16 +175,16 @@ public class DAG implements Serializable, Cloneable {
         List<Edge> edges = beforeDAG.getEdges();
         ConcurrentHashMap<String, String> edgeMap = new ConcurrentHashMap<>();
         List<Node> nodes = beforeDAG.getNodes();
-        Set<String> nodeIds = ignore ? new HashSet<>() : null;
+        Set<String> disabledNodeIds = ignore ? new HashSet<>() : null;
         if (ignore && CollectionUtils.isNotEmpty(nodes)) {
-            nodes = filterDisabledNode(nodes, nodeIds);
+            nodes = filterDisabledNode(nodes, disabledNodeIds);
         }
         if (CollectionUtils.isNotEmpty(edges)) {
             for (Edge edge : edges) {
                 if(null == edge) continue;
                 String from = edge.getSource();
                 String target = edge.getTarget();
-                if (ignore && (!nodeIds.contains(from) || !nodeIds.contains(target))) continue;
+                if (ignore && (disabledNodeIds.contains(from) || disabledNodeIds.contains(target))) continue;
                 graph.setEdge(from, target, edge);
                 edgeMap.put(target, from);
                 edge.setDag(dag);
@@ -271,16 +271,13 @@ public class DAG implements Serializable, Cloneable {
         }
         return tableRenameTableMap;
     }
-    private static List<Node> filterDisabledNode(List<Node> nodes, Set<String> nodeIds) {
-        return nodes.stream().filter(next -> {
+    private static List<Node> filterDisabledNode(List<Node> nodes, Set<String> disabledNodeIds) {
+        return nodes.stream().filter(Objects::nonNull).filter(next -> {
             Map<String, Object> attrs = next.getAttrs();
-            if (null != attrs && !attrs.isEmpty()) {
-                Object disable = attrs.get("disabled");
-                return !((disable instanceof Boolean) && (Boolean)disable);
+            if (null != attrs && Boolean.TRUE.equals(attrs.get("disabled"))) {
+                disabledNodeIds.add(next.getId());
+                return false;
             }
-            return true;
-        }).filter(next -> {
-            nodeIds.add(next.getId());
             return true;
         }).collect(Collectors.toList());
     }
@@ -904,7 +901,9 @@ public class DAG implements Serializable, Cloneable {
         }
 
 
-        List<Node> nodes = this.getNodes();
+        List<Node> rawNodes = this.getNodes();
+        List<Node> nodes = rawNodes == null ? Collections.emptyList()
+                : rawNodes.stream().filter(Objects::nonNull).collect(Collectors.toList());
 
         if (CollectionUtils.isEmpty(nodes)) {
             logger.warn("the number of node is zero");
@@ -993,6 +992,9 @@ public class DAG implements Serializable, Cloneable {
         Map<String, Node> nodeMap = nodes.stream().collect(Collectors.toMap(Node::getId, n -> n));
         for (String source : sources) {
             Node node = nodeMap.get(source);
+            if (node == null) {
+                continue;
+            }
             if (!node.isDataNode()) {
                 Message message = new Message();
                 message.setCode("DAG.SourceIsNotData");
@@ -1015,6 +1017,9 @@ public class DAG implements Serializable, Cloneable {
         Set<String> sinks = graph.getSinks();
         for (String sink : sinks) {
             Node node = nodeMap.get(sink);
+            if (node == null) {
+                continue;
+            }
             if (!node.isDataNode()) {
                 Message message = new Message();
                 message.setCode("DAG.TailIsNotData");
@@ -1088,7 +1093,7 @@ public class DAG implements Serializable, Cloneable {
         Set<String> sources = this.graph.getSources();
         for (String source : sources) {
             Node node = this.graph.getNode(source);
-            if (node.getCatalog() == Node.NodeCatalog.logCollector) {
+            if (node != null && node.getCatalog() == Node.NodeCatalog.logCollector) {
                 return true;
             }
         }

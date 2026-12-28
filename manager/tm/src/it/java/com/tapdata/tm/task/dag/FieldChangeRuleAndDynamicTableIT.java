@@ -36,7 +36,6 @@ import io.tapdata.entity.schema.type.TapString;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.testsupport.annotation.ItTags;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -300,7 +299,7 @@ class FieldChangeRuleAndDynamicTableIT {
         assertEquals("text", noByteField.getDataType());
         assertNull(noByteField.getChangeRuleId());
 
-        // 3. 真生产缺陷（TM-DEF-57）：Node 级规则 accept == null 时在 FieldChangeRuleGroup#getRule:L72 抛 NPE
+        // 3. Node 级规则 accept == null 时在 FieldChangeRuleGroup#getRule 中安全跳过不抛 NPE
         FieldChangeRuleGroup nullAcceptGroup = new FieldChangeRuleGroup();
         FieldChangeRule nullAcceptRule = new FieldChangeRule();
         nullAcceptRule.setId("node-null-accept");
@@ -309,17 +308,10 @@ class FieldChangeRuleAndDynamicTableIT {
         nullAcceptRule.setAccept(null);
         nullAcceptGroup.add("n1", nullAcceptRule);
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#11/TM-DEF-57",
-                "FieldChangeRuleGroup#getRule:L72 未对 fieldChangeRule.getAccept() 判空直接调用 equals 抛 NullPointerException",
-                NullPointerException.class,
-                "getAccept",
-                () -> {
-                    FieldChangeRule matched = nullAcceptGroup.getRule("n1", "orders", "id", "int", null);
-                    assertNull(matched);
-                });
+        FieldChangeRule matched = nullAcceptGroup.getRule("n1", "orders", "id", "int", null);
+        assertNull(matched);
 
-        // 4. 真生产缺陷（复用 TM-DEF-57，FieldChangeRuleGroup 空指针缺陷）：MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process:L95 拆箱抛 NPE
+        // 4. MutiDataType 规则 multiple == null 时在 FieldChangeRuleGroup#process 中安全跳过不抛 NPE
         FieldChangeRuleGroup nullMultipleGroup = new FieldChangeRuleGroup();
         FieldChangeRule nullMultipleRule = new FieldChangeRule();
         nullMultipleRule.setId("multi-null");
@@ -332,15 +324,8 @@ class FieldChangeRuleAndDynamicTableIT {
         Field targetField = field("col", "varchar(32)", Field.SOURCE_AUTO);
         targetField.setTapType(PdkSchemaConvert.getJsonParser().toJson(new TapString(32L, false)));
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#11/TM-DEF-57",
-                "FieldChangeRuleGroup#process:L95 对 null Double multiple 直接比较 multiple > 0 拆箱抛 NullPointerException",
-                NullPointerException.class,
-                "doubleValue",
-                () -> {
-                    nullMultipleGroup.process("n1", "orders", targetField, matchingMap);
-                    assertEquals("varchar(32)", targetField.getDataType());
-                });
+        nullMultipleGroup.process("n1", "orders", targetField, matchingMap);
+        assertEquals("varchar(32)", targetField.getDataType());
     }
 
     // ==================== TM-02.5-07 ====================

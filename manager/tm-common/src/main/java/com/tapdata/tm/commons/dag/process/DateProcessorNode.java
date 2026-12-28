@@ -1,6 +1,7 @@
 package com.tapdata.tm.commons.dag.process;
 
 import com.tapdata.tm.commons.dag.EqField;
+import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.NodeType;
 import lombok.Getter;
 import lombok.Setter;
@@ -25,5 +26,35 @@ public class DateProcessorNode extends ProcessorNode {
     private int hours;
     public DateProcessorNode() {
         super("date_processor");
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+
+        if (o instanceof DateProcessorNode) {
+            Class<?> className = DateProcessorNode.class;
+            for (; className != Object.class; className = className.getSuperclass()) {
+                java.lang.reflect.Field[] declaredFields = className.getDeclaredFields();
+                for (java.lang.reflect.Field declaredField : declaredFields) {
+                    EqField annotation = declaredField.getAnnotation(EqField.class);
+                    if (annotation != null) {
+                        try {
+                            declaredField.setAccessible(true);
+                            Object f2 = declaredField.get(o);
+                            Object f1 = declaredField.get(this);
+                            if (!Node.fieldEq(f1, f2)) {
+                                return false;
+                            }
+                        } catch (IllegalAccessException ignored) {
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        return false;
     }
 }

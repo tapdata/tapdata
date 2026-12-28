@@ -62,14 +62,16 @@ public class FieldChangeRuleGroup {
             nodeChangeRules = new ArrayList<>(nodeChangeRules);
             Collections.reverse(nodeChangeRules);
             for (FieldChangeRule fieldChangeRule : nodeChangeRules) {
-                if (fieldChangeRule.getType().equals(FieldChangeRule.Type.MutiDataType)) {
+                if (FieldChangeRule.Type.MutiDataType.equals(fieldChangeRule.getType())) {
                     if (exprResult != null && exprResult.getParams() != null
-                            && exprResult.getValue().get("_tapMapping") != null && exprResult.getValue().get("_tapMapping") instanceof TapStringMapping) {
+                            && exprResult.getValue() != null
+                            && exprResult.getValue().get("_tapMapping") instanceof TapStringMapping) {
                         return fieldChangeRule;
                     }
+                    continue;
                 }
 
-                if (fieldChangeRule.getAccept().equals(dataType)) {
+                if (fieldChangeRule.getAccept() != null && fieldChangeRule.getAccept().equals(dataType)) {
                     return fieldChangeRule;
                 }
             }
@@ -92,7 +94,7 @@ public class FieldChangeRuleGroup {
                 break;
             case MutiDataType:
                 Double multiple = rule.getMultiple();
-                if (multiple > 0) {
+                if (multiple != null && multiple > 0) {
                     if (exprResult.getParams() != null && !exprResult.getParams().isEmpty()) {
                         TapType tapType = PdkSchemaConvert.getJsonParser().fromJson(f.getTapType(), TapType.class);
                         if (tapType instanceof TapString) {

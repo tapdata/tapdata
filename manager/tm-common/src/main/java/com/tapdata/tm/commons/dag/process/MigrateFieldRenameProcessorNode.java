@@ -265,7 +265,7 @@ public class MigrateFieldRenameProcessorNode extends MigrateProcessorNode {
 			fieldsOperation = node.getFieldsOperation();
 			fieldInfoMaps = new HashMap<>();
 			targetFieldExistMaps = new HashMap<>();
-			if (null != tableRenameRelationoMap) {
+			if (null != tableRenameRelationoMap && CollectionUtils.isNotEmpty(node.getFieldsMapping())) {
 				node.getFieldsMapping().forEach(tableFieldInfo -> {
 					String currentTableName = tableRenameRelationoMap.get(tableFieldInfo.getOriginTableName());
 					tableFieldInfo.setPreviousTableName(currentTableName);

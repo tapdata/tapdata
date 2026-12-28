@@ -33,7 +33,6 @@ import com.tapdata.tm.task.vo.TaskDagCheckLogVo;
 import com.tapdata.tm.task.vo.TaskLogInfoVo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.TmMongoL1;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -157,26 +156,17 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                     "非法拓扑 " + expectedCode + " 不得推进状态至 wait_start");
         }
 
-        // 5. 悬空边（指向不存在节点 ghost-node）：双耦合根因导致 DAG.EdgeNotLink 不可达 (TM-DEF-54)：
-        //    (1) DAG#filterDisabledNode:L276 未对悬空边引入的 null 节点判空即调用 next.getAttrs() 抛 NPE；
-        //    (2) DAG#ignoreDisabledNode:L188 使用 (!nodeIds.contains(from) || !nodeIds.contains(target)) 会连同悬空边一并跳过，
-        //        修复时须仅跳过连向已禁用节点的边，保留悬空边供 checkDag 产出 DAG.EdgeNotLink。
+        // 5. 悬空边（指向不存在节点 ghost-node）：保留悬空边供 checkDag 准确产出 DAG.EdgeNotLink
         ObjectId danglingTaskId = seed.seedSyncTask(seed.uniqueName("tm0107-dangling"),
                 TaskDto.STATUS_EDIT, srcConnId, "orders", tgtConnId, "orders_out", adminId.user());
         TaskDto danglingDto = taskService.findById(danglingTaskId, adminId.user());
         danglingDto.setDag(buildDag(List.of(s1, t1),
                 List.of(new Edge("s1", "t1"), new Edge("s1", "ghost-node"))));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#8/TM-DEF-54",
-                "双耦合根因：DAG#filterDisabledNode:L276 未判空直接 next.getAttrs() 抛 NullPointerException，且 DAG#ignoreDisabledNode:L188 须仅跳过连向已禁用节点的边、保留悬空边供 checkDag 产出 DAG.EdgeNotLink",
-                "NullPointerException",
-                () -> {
-                    BizException ex = assertThrows(BizException.class,
-                            () -> taskService.confirmById(danglingDto, adminId.user(), true, false));
-                    assertEquals("Task.ListWarnMessage", ex.getErrorCode());
-                    assertTrue(extractWarnCodes(ex).contains("DAG.EdgeNotLink"));
-                });
+        BizException danglingEx = assertThrows(BizException.class,
+                () -> taskService.confirmById(danglingDto, adminId.user(), true, false));
+        assertEquals("Task.ListWarnMessage", danglingEx.getErrorCode());
+        assertTrue(extractWarnCodes(danglingEx).contains("DAG.EdgeNotLink"));
         assertEquals(TaskDto.STATUS_EDIT, seed.findTaskDoc(danglingTaskId).getString("status"),
                 "悬空边非法 DAG 不得推进状态至 wait_start");
     }
@@ -524,7 +514,7 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
                         "源为 UnknownNode 应安全输出进度 0/0，实际=" + unkVo.getList())
         );
 
-        // 2. 表达式选表源 DatabaseNode.tableNames == null 且非源节点模型齐全 -> 实测 L184 直接 .size() 抛 NullPointerException (TM-DEF-50)
+        // 2. 表达式选表源 DatabaseNode.tableNames == null 且非源节点模型齐全 -> 安全返回 0/0 MODEL_PROCESS_INFO
         Document exprNullTablesDag = new Document("nodes", List.of(
                 new Document("id", "expr-src").append("type", "database").append("name", "expr-source")
                         .append("connectionId", srcConnId.toHexString())
@@ -551,19 +541,12 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
         TaskLogDto exprDto = new TaskLogDto();
         exprDto.setTaskId(exprTaskId.toHexString());
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#8/TM-DEF-50",
-                "TaskDagCheckLogServiceImpl#getLogs:L184 对表达式选表且 tableNames==null 的源 DatabaseNode 未判空直接调用 .size() 抛出 NullPointerException",
-                NullPointerException.class,
-                "getTableNames()",
-                () -> {
-                    TaskDagCheckLogVo vo = taskDagCheckLogService.getLogs(exprDto, adminId.user(), Locale.US);
-                    assertNotNull(vo, "修复后应返回非空 TaskDagCheckLogVo");
-                    assertTrue(vo.isOver(), "transformed=true 时 vo.isOver() 必须为 true");
-                    assertEquals(0, vo.getErrorNum(), "表达式选表目标模型已齐时不应产生 ERROR 日志");
-                    assertTrue(vo.getList().stream().anyMatch(l -> l.getGrade() == Level.INFO),
-                            "修复后应包含 MODEL_PROCESS_INFO 级别日志，实际=" + vo.getList());
-                });
+        TaskDagCheckLogVo vo = taskDagCheckLogService.getLogs(exprDto, adminId.user(), Locale.US);
+        assertNotNull(vo, "应返回非空 TaskDagCheckLogVo");
+        assertTrue(vo.isOver(), "transformed=true 时 vo.isOver() 必须为 true");
+        assertEquals(0, vo.getErrorNum(), "表达式选表目标模型已齐时不应产生 ERROR 日志");
+        assertTrue(vo.getList().stream().anyMatch(l -> l.getGrade() == Level.INFO),
+                "应包含 MODEL_PROCESS_INFO 级别日志，实际=" + vo.getList());
     }
 
     // ==================== TM-02.2-10 ====================
@@ -610,16 +593,12 @@ class DagCheckAndStrategyMongoIT extends AbstractTmIntegrationTest {
         oneSideTask.setDag(buildDag(List.of(oneSideMissingJoin), List.of()));
         List<TaskDagCheckLog> oneSideLogs = joinNodeStrategy.getLogs(oneSideTask, adminId.user(), Locale.SIMPLIFIED_CHINESE);
 
-        // Strict XFAIL (TM-DEF-51): 锁定 L53 (&& 漏检单侧为空) 与 L57 (anyMatch 导致报错节点仍追加 JOIN_NODE_PASS)
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#8/TM-DEF-51",
-                "JoinNodeStrategyImpl#getLogs:L53 使用 && 漏检单侧节点 ID 为空，L57 使用 anyMatch 而非 noneMatch 导致报错节点仍追加 INFO 级 JOIN_NODE_PASS",
-                "单侧输入为空须报 JOIN_NODE_SET_ERROR 且报错节点严禁追加 JOIN_NODE_PASS",
-                () -> assertAll("单侧输入为空须报 JOIN_NODE_SET_ERROR 且报错节点严禁追加 JOIN_NODE_PASS",
-                        () -> assertTrue(oneSideLogs.stream().anyMatch(l -> l.getGrade() == Level.ERROR && l.getLog().contains("需要有两个输入")),
-                                "单侧输入为空须报 JOIN_NODE_SET_ERROR，实际=" + oneSideLogs),
-                        () -> assertTrue(badAllLogs.stream().noneMatch(l -> l.getGrade() == Level.INFO && l.getLog().contains("检测通过")),
-                                "报错节点严禁追加 JOIN_NODE_PASS，实际=" + badAllLogs)));
+        // 单侧输入为空须报 JOIN_NODE_SET_ERROR 且报错节点严禁追加 JOIN_NODE_PASS
+        assertAll("单侧输入为空须报 JOIN_NODE_SET_ERROR 且报错节点严禁追加 JOIN_NODE_PASS",
+                () -> assertTrue(oneSideLogs.stream().anyMatch(l -> l.getGrade() == Level.ERROR && l.getLog().contains("需要有两个输入")),
+                        "单侧输入为空须报 JOIN_NODE_SET_ERROR，实际=" + oneSideLogs),
+                () -> assertTrue(badAllLogs.stream().noneMatch(l -> l.getGrade() == Level.INFO && l.getLog().contains("检测通过")),
+                        "报错节点严禁追加 JOIN_NODE_PASS，实际=" + badAllLogs));
     }
 
     // ==================== TM-02.2-11 ====================

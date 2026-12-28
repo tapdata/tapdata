@@ -49,7 +49,6 @@ import io.tapdata.entity.schema.type.TapString;
 import io.tapdata.entity.schema.type.TapTime;
 import io.tapdata.entity.schema.type.TapType;
 import io.tapdata.testsupport.annotation.TmL1Lite;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -489,24 +488,33 @@ class ProcessorFieldAndStructuralSchemaIT {
         assertEquals(cl1, clSame);
         assertNotEquals(cl1, clDiff, "修改 CacheLookupProcessorNode @EqField(cacheId) 时 equals 必须返回 false");
 
-        // 4. DateProcessorNode @EqField 校验 -> Strict XFAIL (TM-DEF-52): 未覆写 equals 导致忽略子类 @EqField
+        // 4. DateProcessorNode @EqField 校验：覆写 equals 覆盖子类及父类 @EqField
         DateProcessorNode d1 = new DateProcessorNode();
         d1.setId("dp");
         d1.setDataTypes(List.of("DATETIME"));
         d1.setAdd(true);
         d1.setHours(8);
+        DateProcessorNode dSame = new DateProcessorNode();
+        dSame.setId("dp");
+        dSame.setDataTypes(List.of("DATETIME"));
+        dSame.setAdd(true);
+        dSame.setHours(8);
         DateProcessorNode d2 = new DateProcessorNode();
         d2.setId("dp");
         d2.setDataTypes(List.of("TIMESTAMP"));
         d2.setAdd(false);
         d2.setHours(-4);
+        DateProcessorNode dDiffId = new DateProcessorNode();
+        dDiffId.setId("dp-other");
+        dDiffId.setDataTypes(List.of("DATETIME"));
+        dDiffId.setAdd(true);
+        dDiffId.setHours(8);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#9/TM-DEF-52",
-                "DateProcessorNode 标注了 @EqField(dataTypes/add/hours) 但未覆写 equals(Object)，沿用父类 Node 的 Lombok equals 导致忽略子类配置差异",
-                "修改 DateProcessorNode @EqField 后 equals 必须返回 false",
-                () -> assertFalse(d1.equals(d2),
-                        "修改 DateProcessorNode @EqField 后 equals 必须返回 false"));
+        assertEquals(d1, dSame, "DateProcessorNode 所有 @EqField 相同且 id 一致时 equals 必须返回 true");
+        assertFalse(d1.equals(d2),
+                "修改 DateProcessorNode @EqField 后 equals 必须返回 false");
+        assertFalse(d1.equals(dDiffId),
+                "修改 DateProcessorNode 父类 Element.id(@EqField) 后 equals 必须返回 false");
     }
 
     // ==================== TM-02.3-09 ====================
@@ -676,17 +684,13 @@ class ProcessorFieldAndStructuralSchemaIT {
                 }
         );
 
-        // 2. 对照验证 3 参 mergeSchema(inputs, schema, options) 因未覆写回退 ProcessorNode#mergeSchema -> Strict XFAIL (TM-DEF-53)
+        // 2. 对照验证 3 参 mergeSchema(inputs, schema, options) 与 2 参一致，执行 Union 异构宽化并剔除唯一索引
         Schema threeArgMerged = unionNode.mergeSchema(List.of(buildUnionSchema1(), buildUnionSchema2()), null, new DAG.Options());
         Map<String, Field> threeArgMap = fieldMap(threeArgMerged);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#9/TM-DEF-53",
-                "UnionProcessorNode 仅定义了 2 参 mergeSchema(inputs, schema) 未覆写父类 3 参 mergeSchema(inputs, schema, options)，导致 DAG 推演入口调用 3 参时回退 ProcessorNode#mergeSchema 丢失宽化与索引剔除逻辑",
-                "3 参 mergeSchema 必须执行 Union 异构宽化并剔除唯一索引",
-                () -> assertAll("3 参 mergeSchema 必须执行 Union 异构宽化并剔除唯一索引",
-                        () -> assertInstanceOf(TapString.class, parseTapType(threeArgMap.get("mixed_col"))),
-                        () -> assertTrue(threeArgMerged.getIndices().stream().noneMatch(TableIndex::isUnique))));
+        assertAll("3 参 mergeSchema 必须执行 Union 异构宽化并剔除唯一索引",
+                () -> assertInstanceOf(TapString.class, parseTapType(threeArgMap.get("mixed_col"))),
+                () -> assertTrue(threeArgMerged.getIndices().stream().noneMatch(TableIndex::isUnique)));
     }
 
     // ==================== TM-02.3-12 ====================

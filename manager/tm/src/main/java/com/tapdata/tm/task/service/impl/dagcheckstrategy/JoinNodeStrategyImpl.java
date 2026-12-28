@@ -50,11 +50,11 @@ public class JoinNodeStrategyImpl implements DagLogStrategy {
                         result.add(DagCheckLogs.of(taskId, nodeId, userId, now, Level.ERROR, templateEnum, locale, "JOIN_NODE_NOT_SET", DagCheckLogs.nodeName(node)));
                     }
 
-                    if (StringUtils.isEmpty(node.getLeftNodeId()) && StringUtils.isEmpty(node.getRightNodeId())) {
+                    if (StringUtils.isEmpty(node.getLeftNodeId()) || StringUtils.isEmpty(node.getRightNodeId())) {
                         result.add(DagCheckLogs.of(taskId, nodeId, userId, now, Level.ERROR, templateEnum, locale, "JOIN_NODE_SET_ERROR", DagCheckLogs.nodeName(node)));
                     }
 
-                    if (CollectionUtils.isEmpty(result) || result.stream().anyMatch(log -> nodeId.equals(log.getNodeId()))) {
+                    if (CollectionUtils.isEmpty(result) || result.stream().noneMatch(log -> nodeId.equals(log.getNodeId()))) {
                         result.add(DagCheckLogs.of(taskId, nodeId, userId, now, Level.INFO, templateEnum, locale, "JOIN_NODE_PASS", DagCheckLogs.nodeName(node)));
                     }
                 });
