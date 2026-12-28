@@ -84,7 +84,7 @@ public class TaskRestartSchedule {
         //查询到所有需要重启的任务
         Criteria criteria = Criteria.where("restartFlag").is(true).and("status").is(TaskDto.STATUS_STOP);
         Query query = new Query(criteria);
-        query.fields().include("_id", "restartUserId");
+        query.fields().include("_id", "restartUserId", "syncType", "dag");
         List<TaskDto> restartTasks = taskService.findAll(query);
         for (TaskDto task : restartTasks) {
 

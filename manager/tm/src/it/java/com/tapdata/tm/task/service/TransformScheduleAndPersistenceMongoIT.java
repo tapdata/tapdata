@@ -14,7 +14,6 @@ import com.tapdata.tm.schedule.TransformerSchedule;
 import com.tapdata.tm.transform.service.MetadataTransformerService;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.TmMongoL1;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -35,9 +34,9 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * TM-02.6（tapdata/tapdata-baseit#12，PR 改动触发，L1 真 Mongo 4 条原子用例）：
- * MetadataTransformerService#updateVersion 幂等与 stageId 隔离、TransformerSchedule#error 超时方向缺陷、
- * TransformerSchedule#completeJsTransformer 兜底触发与节点遗漏/提前 return 边界、
- * persistTransformResult 旧项清理/错误清零哈希与字符串 $lte 字典序比较缺陷。
+ * MetadataTransformerService#updateVersion 幂等与 stageId 隔离、TransformerSchedule#error 超时判定、
+ * TransformerSchedule#completeJsTransformer 兜底触发与多节点/空 sourceNode 容错、
+ * persistTransformResult 旧项清理/错误清零哈希与跨位数数值版本号比较。
  */
 @TmMongoL1
 @Tag(ItTags.PR_ON_CHANGE)
@@ -145,7 +144,7 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
     // ==================== TM-02.6-02 ====================
 
     @Test
-    @DisplayName("TM-02.6-02 TransformerSchedule#error 超时判定方向缺陷验证（pingTime.gte 误伤活跃记录）")
+    @DisplayName("TM-02.6-02 TransformerSchedule#error 超时判定（仅将超时记录标为 error 且保持活跃记录 running）")
     void tm02_6_02_transformerScheduleErrorInvertedTimeoutDirectionDefect() {
         long now = System.currentTimeMillis();
         String activeFlowId = new ObjectId().toHexString();
@@ -161,29 +160,16 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         String activeStatus = seed.findDocById(COLL_METADATA_TRANSFORMER, activeId).getString("status");
         String staleStatus = seed.findDocById(COLL_METADATA_TRANSFORMER, staleId).getString("status");
 
-        // 前置哨兵：确认定时方法确实扫描并修改了库中状态
-        assertTrue(MetadataTransformerDto.StatusEnum.error.name().equals(activeStatus)
-                        || MetadataTransformerDto.StatusEnum.error.name().equals(staleStatus),
-                "前置哨兵：TransformerSchedule#error 必须真实执行 MongoDB 状态更新");
-
-        // 真生产缺陷（TM-DEF-59）：TransformerSchedule#error:L63 误用 pingTime.gte(now - 12000)，
-        // 把正常心跳中的活跃记录误改为 error，而真正超时 30s 的记录反而继续保持 running
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-59",
-                "TransformerSchedule#error:L63 比较方向写反（误用 .gte(now-12000)），误将活跃记录标为 error 且漏判超时记录",
-                "活跃推演记录必须保持 running",
-                () -> {
-                    assertEquals(MetadataTransformerDto.StatusEnum.running.name(), activeStatus,
-                            "活跃推演记录必须保持 running，但实际被改成了 " + activeStatus);
-                    assertEquals(MetadataTransformerDto.StatusEnum.error.name(), staleStatus,
-                            "超时 30s 的推演记录必须转为 error，但实际仍为 " + staleStatus);
-                });
+        assertEquals(MetadataTransformerDto.StatusEnum.running.name(), activeStatus,
+                "活跃推演记录必须保持 running，但实际被改成了 " + activeStatus);
+        assertEquals(MetadataTransformerDto.StatusEnum.error.name(), staleStatus,
+                "超时 30s 的推演记录必须转为 error，但实际仍为 " + staleStatus);
     }
 
     // ==================== TM-02.6-03 ====================
 
     @Test
-    @DisplayName("TM-02.6-03 TransformerSchedule#completeJsTransformer 兜底触发与 L141 遗漏节点 / L155 提前 return 边界")
+    @DisplayName("TM-02.6-03 TransformerSchedule#completeJsTransformer 兜底触发、全脚本节点覆盖与空 sourceNode 跳过")
     void tm02_6_03_completeJsTransformerFallbackAndMissedNodesOrEarlyReturnDefects() {
         seedSourceTableMeta(srcConnId, "orders");
         long now = System.currentTimeMillis();
@@ -213,19 +199,13 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         assertNotEquals(Boolean.TRUE, seed.findTaskDoc(migJsNotDueTaskId).getBoolean("transformed"),
                 "500 表需要 100s 等待窗口，仅过 45s 的迁移任务不得提前兜底");
 
-        // 真生产缺陷（TM-DEF-60）：L141 查询条件仅含 migrate_js_processor/js_processor，遗漏 standard_*/python 节点
+        // standard_js_processor 与 python_processor 超时任务均应被兜底推演完成
         Boolean stdTransformed = seed.findTaskDoc(stdJsTaskId).getBoolean("transformed");
         Boolean pyTransformed = seed.findTaskDoc(pyTaskId).getBoolean("transformed");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-60",
-                "TransformerSchedule#completeJsTransformer:L141 查询条件仅包含 js_processor/migrate_js_processor，遗漏 standard_*/python 节点",
-                "standard_js_processor",
-                () -> {
-                    assertEquals(Boolean.TRUE, stdTransformed, "standard_js_processor 超时任务应被兜底推演完成");
-                    assertEquals(Boolean.TRUE, pyTransformed, "python_processor 超时任务应被兜底推演完成");
-                });
+        assertEquals(Boolean.TRUE, stdTransformed, "standard_js_processor 超时任务应被兜底推演完成");
+        assertEquals(Boolean.TRUE, pyTransformed, "python_processor 超时任务应被兜底推演完成");
 
-        // 2. 真生产缺陷（TM-DEF-61）：L155 遇到无 sourceNode 的迁移任务直接 return 中断整个循环，阻断排在后面的合法任务兜底
+        // 2. 遇到无 sourceNode 的迁移任务必须 continue 跳过，不得中断排在后面的合法任务兜底
         // 先插入空 sourceNode 的迁移任务（_id 更小确保排在前面），再插入合法 js_processor 任务
         ObjectId brokenMigTaskId = seedBrokenMigrateTaskWithoutSource("tm02603-empty-src", String.valueOf(now - 50_000L));
         ObjectId victimSyncJsTaskId = seedJsSyncTask("tm02603-victim-js", "js_processor", String.valueOf(now - 45_000L));
@@ -233,19 +213,14 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         transformerSchedule.completeJsTransformer();
 
         assertNotNull(seed.findTaskDoc(brokenMigTaskId), "前置哨兵：空 sourceNode 迁移任务存在于库中");
-        Boolean victimTransformed = seed.findTaskDoc(victimSyncJsTaskId).getBoolean("transformed");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-61",
-                "TransformerSchedule#completeJsTransformer:L155 空 sourceNode 误用 return 而非 continue，中断后续合法任务兜底",
-                "后续合法任务不应被空 sourceNode 迁移任务中断",
-                () -> assertEquals(Boolean.TRUE, victimTransformed,
-                        "后续合法任务不应被空 sourceNode 迁移任务中断，必须完成兜底推演"));
+        assertEquals(Boolean.TRUE, seed.findTaskDoc(victimSyncJsTaskId).getBoolean("transformed"),
+                "后续合法任务不应被空 sourceNode 迁移任务中断，必须完成兜底推演");
     }
 
     // ==================== TM-02.6-04 ====================
 
     @Test
-    @DisplayName("TM-02.6-04 persistTransformResult 清理旧项、错误清零哈希与 $lte 字符串字典序比较边界")
+    @DisplayName("TM-02.6-04 persistTransformResult 清理旧项、错误清零哈希与跨位数数值 transformUuid 比较")
     void tm02_6_04_persistTransformResultCleansOldItemsClearsHashOnErrorAndLexicographicalLteDefect() {
         // 1. 清理旧 MetadataTransformerItem + 正常结果更新 transformed=true
         ObjectId taskId = seedSimpleSyncTask("tm02604-persist", "1000000000001", 987654, false);
@@ -298,8 +273,7 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
         assertEquals(Boolean.TRUE, taskAfterErr.getBoolean("transformed"));
         assertEquals("1000000000002", taskAfterErr.getString("transformUuid"));
 
-        // 2. 真生产缺陷（TM-DEF-62）：MongoDB $lte 对字符串 transformUuid 做字典序比较，
-        //    "999999999999"(12位) 字典序大于 "1000000000000"(13位)，尽管数值 1000000000000 > 999999999999 却无法置 transformed=true
+        // 2. 跨位数数值版本号比较："1000000000000"(13位) 数值大于 "999999999999"(12位)，必须更新 transformed=true 与 transformUuid
         ObjectId crossDigitTaskId = seedSimpleSyncTask("tm02604-lex", "999999999999", 111, false);
         TransformerWsMessageResult crossDigitResult = new TransformerWsMessageResult();
         crossDigitResult.setTaskId(crossDigitTaskId.toHexString());
@@ -309,16 +283,9 @@ class TransformScheduleAndPersistenceMongoIT extends AbstractTmIntegrationTest {
 
         Document afterCrossDigit = seed.findTaskDoc(crossDigitTaskId);
         assertNotNull(afterCrossDigit);
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#12/TM-DEF-62",
-                "TransformSchemaService#persistTransformResult:L1021 MongoDB $lte 对字符串 transformUuid 按字典序比较，跨位数新版本 1000000000000 无法覆盖 999999999999",
-                "跨位数更大版本号",
-                () -> {
-                    assertEquals(Boolean.TRUE, afterCrossDigit.getBoolean("transformed"),
-                            "跨位数更大版本号 1000000000000 > 999999999999 必须将 transformed 置为 true");
-                    assertEquals("1000000000000", afterCrossDigit.getString("transformUuid"));
-                });
+        assertEquals(Boolean.TRUE, afterCrossDigit.getBoolean("transformed"),
+                "跨位数更大版本号 1000000000000 > 999999999999 必须将 transformed 置为 true");
+        assertEquals("1000000000000", afterCrossDigit.getString("transformUuid"));
     }
 
     private ObjectId seedMultiTargetTask(String prefix) {

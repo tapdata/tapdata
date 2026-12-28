@@ -24,7 +24,6 @@ import com.tapdata.tm.schedule.service.ScheduleService;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.TransformSchemaService;
 import io.tapdata.testsupport.annotation.ItTags;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -338,7 +337,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         assertNotNull(redispatchMeta, "TaskRestartSchedule L430 补调度必须触发动态表名模型推演");
         assertEquals("redispatch_out_" + today, redispatchMeta.getString("original_name"));
 
-        // 入口 3b: TaskRestartSchedule#restartTask（L86 仅投影 _id 与 restartUserId 导致 L93 transformSchemaBeforeDynamicTableName 恒空转）
+        // 入口 3b: TaskRestartSchedule#restartTask 跨日重启触发动态表名重算
         // 模拟真实跨日重启场景：任务前一天已推演过（transformed=true，旧表名 restart_out_2020_01_01），今日触发重启
         ObjectId restartTaskId = seedDynamicSyncTask("tm02515-restart", "orders", "restart_out_2020_01_01", true, false,
                 TaskDto.STATUS_STOP, null);
@@ -349,6 +348,7 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
                         .append("transformUuid", "1000000000001")
                         .append("restartUserId", adminId.user().getUserId())));
         ObjectId oldTargetMetaId = new ObjectId();
+        Document tgtConnDoc = seed.findDocById(TmTestData.COLL_CONNECTIONS, tgtConnId);
         mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).insertOne(new Document("_id", oldTargetMetaId)
                 .append("taskId", restartTaskId.toHexString())
                 .append("nodeId", "tgt-node")
@@ -358,6 +358,9 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
                 .append("afterDynamicTableName", "restart_out_2020_01_01")
                 .append("meta_type", "table")
                 .append("sourceType", "VIRTUAL")
+                .append("source", new Document("_id", tgtConnId.toHexString())
+                        .append("name", tgtConnDoc.getString("name"))
+                        .append("database_type", dbType))
                 .append("qualified_name", MetaDataBuilderUtils.generatePdkQualifiedName(
                         "table", tgtConnId.toHexString(), "restart_out_2020_01_01", pdkId, "tapdata", "1.0-SNAPSHOT", restartTaskId.toHexString()))
                 .append("lastUpdate", System.currentTimeMillis())
@@ -376,17 +379,13 @@ class DynamicTableAndTransformParamCrossComponentMongoIT extends AbstractTmInteg
         assertNotEquals(TaskDto.STATUS_STOP, restartedDoc.getString("status"),
                 "前置哨兵：restartTask 必须确实执行到该重启任务并推进状态");
 
-        // 真生产缺陷（TM-DEF-58）：TaskRestartSchedule#restartTask:L86 query.fields().include("_id", "restartUserId")
-        // 漏投影 syncType 与 dag，导致 L93 transformSchemaBeforeDynamicTableName 因 syncType==null 静默返回，跨日重启后目标表名仍停留在旧日期
+        // TaskRestartSchedule#restartTask 补齐 syncType/dag 投影后，跨日重启必须刷新目标表名为今日动态表名且不重复拼接后缀
         Document restartMeta = findTargetNodeMeta(restartTaskId, "tgt-node");
-        assertNotNull(restartMeta, "前置哨兵：目标虚拟表元数据存在");
-        String actualRestartTableName = restartMeta.getString("original_name");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#11/TM-DEF-58",
-                "TaskRestartSchedule#restartTask:L86 漏投影 syncType/dag 导致 L93 transformSchemaBeforeDynamicTableName 恒静默跳过",
-                "跨日重启后目标表名必须刷新为今日动态表名",
-                () -> assertEquals("restart_out_" + today, actualRestartTableName,
-                        "跨日重启后目标表名必须刷新为今日动态表名，但实际仍停留在 " + actualRestartTableName));
+        assertNotNull(restartMeta, "目标虚拟表元数据必须存在");
+        assertEquals("restart_out_" + today, restartMeta.getString("original_name"),
+                "跨日重启后目标表名必须刷新为今日动态表名");
+        assertEquals("restart_out", restartMeta.getString("beforeDynamicTableName"));
+        assertEquals("restart_out_" + today, restartMeta.getString("afterDynamicTableName"));
 
         // 守卫验证：migrate 任务与 needDynamicTableName=null 任务通过 reDispatch 绝不误触动态表名推演
         ObjectId migTaskId = seed.seedMigrateTask(seed.uniqueName("tm02515-mig-guard"), TaskDto.STATUS_SCHEDULING,
