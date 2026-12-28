@@ -39,6 +39,7 @@ import com.tapdata.tm.base.reporitory.BaseRepository;
 import com.tapdata.tm.commons.function.ThrowableConsumer;
 import com.tapdata.tm.commons.task.dto.*;
 import com.tapdata.tm.commons.metrics.MetricCons;
+import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import com.tapdata.tm.ds.entity.DataSourceEntity;
 import com.tapdata.tm.lineage.analyzer.AnalyzerService;
 import com.tapdata.tm.lineage.analyzer.entity.LineageTask;
@@ -668,6 +669,9 @@ public class TaskServiceImpl extends TaskService{
     }
 
 
+    private record OptimisticLockGuard(String expectedEditVersion, String reqPageVersion) {
+    }
+
     /**
      * 根据id修改任务。
      *
@@ -677,12 +681,16 @@ public class TaskServiceImpl extends TaskService{
      */
     //@Transactional
     public UpdateResult updateById(TaskDto taskDto, UserDetail user, Boolean importTask) {
-        TaskDto result = checkTask(taskDto, user,importTask);
+        AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
+        TaskDto result = checkTask(taskDto, user, importTask, lockGuardRef);
         if (result != null) {
             return null;
         }
+        OptimisticLockGuard lockGuard = lockGuardRef.get();
         String pendingEdit = pendingTransformEdit(taskDto);
-        UpdateResult updateResult = saveGetUpdateResult(taskDto, user);
+        UpdateResult updateResult = lockGuard != null
+                ? saveGetUpdateResultWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion(), lockGuard.reqPageVersion())
+                : saveGetUpdateResult(taskDto, user);
         if (updateResult != null && updateResult.getMatchedCount() == 1) {
             transformAfterSave(taskDto, pendingEdit, user);
         }
@@ -719,6 +727,10 @@ public class TaskServiceImpl extends TaskService{
     }
 
     protected TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask) {
+        return checkTask(taskDto, user, importTask, null);
+    }
+
+    private TaskDto checkTask(TaskDto taskDto, UserDetail user, Boolean importTask, AtomicReference<OptimisticLockGuard> optimisticLockRef) {
         checkTaskInspectFlag(taskDto);
         //根据id校验当前需要更新到任务是否存在
         TaskDto oldTaskDto = null;
@@ -745,6 +757,7 @@ public class TaskServiceImpl extends TaskService{
 
         if (oldTaskDto == null) {
             log.debug("task not found, need create new task, task id = {}", taskDto.getId());
+            taskDto.setId(null);
             return create(taskDto, user);
         }
 
@@ -754,11 +767,17 @@ public class TaskServiceImpl extends TaskService{
         dateNodeService.checkTaskDateNode(taskDto, user);
 
         boolean agentReq = isAgentReq();
-        if (!agentReq && !importTask) {
-            if (taskDto.getEditVersion() != null && !oldTaskDto.getEditVersion().equals(taskDto.getEditVersion())) {
-                if (taskDto.getPageVersion() != null && oldTaskDto.getPageVersion() != null && !oldTaskDto.getPageVersion().equals(taskDto.getPageVersion())) {
+        String reqEditVersion = taskDto.getEditVersion();
+        String oldEditVersion = oldTaskDto.getEditVersion();
+        String reqPageVersion = taskDto.getPageVersion();
+        if (!agentReq && !Boolean.TRUE.equals(importTask)) {
+            if (reqEditVersion != null && !Objects.equals(oldEditVersion, reqEditVersion)) {
+                if (reqPageVersion != null && oldTaskDto.getPageVersion() != null && !oldTaskDto.getPageVersion().equals(reqPageVersion)) {
                     throw new BizException("Task.OldVersion");
                 }
+            }
+            if (optimisticLockRef != null && reqEditVersion != null && oldEditVersion != null && reqPageVersion != null) {
+                optimisticLockRef.set(new OptimisticLockGuard(oldEditVersion, reqPageVersion));
             }
         }
 
@@ -785,9 +804,8 @@ public class TaskServiceImpl extends TaskService{
         }
         log.debug("check task dag complete, task id =- {}", taskDto.getId());
 
-        if ((!agentReq && !importTask) || transformAfterSave) {
-            String editVersion = buildEditVersion(taskDto);
-            taskDto.setEditVersion(editVersion);
+        if ((!agentReq && !Boolean.TRUE.equals(importTask)) || transformAfterSave) {
+            taskDto.setEditVersion(nextEditVersion(taskDto, oldEditVersion));
         }
         checkUnwindProcess(dag);
 
@@ -977,14 +995,59 @@ public class TaskServiceImpl extends TaskService{
     }
 
     public TaskDto updateById(TaskDto taskDto, UserDetail user) {
-        TaskDto result = checkTask(taskDto, user,false);
+        AtomicReference<OptimisticLockGuard> lockGuardRef = new AtomicReference<>();
+        TaskDto result = checkTask(taskDto, user, false, lockGuardRef);
         if (result != null) {
             return result;
         }
+        OptimisticLockGuard lockGuard = lockGuardRef.get();
         String pendingEdit = pendingTransformEdit(taskDto);
-        TaskDto saved = save(taskDto, user);
+        TaskDto saved = lockGuard != null
+                ? saveWithOptimisticLock(taskDto, user, lockGuard.expectedEditVersion(), lockGuard.reqPageVersion())
+                : save(taskDto, user);
         transformAfterSave(taskDto, pendingEdit, user);
         return saved;
+    }
+
+    private static String nextEditVersion(TaskDto taskDto, String oldEditVersion) {
+        String editVersion = buildEditVersion(taskDto);
+        if (oldEditVersion != null) {
+            try {
+                long oldVer = Long.parseLong(oldEditVersion);
+                long newVer = Long.parseLong(editVersion);
+                if (newVer <= oldVer) {
+                    return String.valueOf(oldVer + 1L);
+                }
+            } catch (NumberFormatException ignored) {
+                if (Objects.equals(editVersion, oldEditVersion)) {
+                    return editVersion + "-1";
+                }
+            }
+        }
+        return editVersion;
+    }
+
+    private TaskDto saveWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(dto, "Dto must not be null!");
+        beforeSave(dto, userDetail);
+        TaskEntity entity = convertToEntity(TaskEntity.class, dto);
+        TaskEntity persisted = repository.saveWithOptimisticLock(entity, userDetail, expectedEditVersion, reqPageVersion);
+        if (persisted == null) {
+            throw new BizException("Task.OldVersion");
+        }
+        BeanUtils.copyProperties(persisted, dto);
+        return dto;
+    }
+
+    private UpdateResult saveGetUpdateResultWithOptimisticLock(TaskDto dto, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(dto, "Dto must not be null!");
+        beforeSave(dto, userDetail);
+        TaskEntity entity = convertToEntity(TaskEntity.class, dto);
+        UpdateResult result = repository.saveGetUpdateResultWithOptimisticLock(entity, userDetail, expectedEditVersion, reqPageVersion);
+        if (result == null || result.getMatchedCount() == 0) {
+            throw new BizException("Task.OldVersion");
+        }
+        return result;
     }
 
     protected void buildLdpNewTables(TaskDto taskDto, TaskDto oldTaskDto) {
@@ -1014,32 +1077,45 @@ public class TaskServiceImpl extends TaskService{
     }
 
     protected void buildLdpNewTablesFromBatchOffset(TaskDto taskDto, DAG newDag) {
-        LinkedHashMap<String, String> syncProgress = (LinkedHashMap) taskDto.getAttrs().get("syncProgress");
-        syncProgress.forEach((k,v) -> {
-            ObjectMapper objectMapper = new ObjectMapper();
-            Map<String, Object> resultMap = null;
+        Map<?, ?> syncProgress = (Map<?, ?>) taskDto.getAttrs().get("syncProgress");
+        if (syncProgress == null || syncProgress.isEmpty()) {
+            return;
+        }
+        ObjectMapper objectMapper = new ObjectMapper();
+        Set<String> syncedTables = new HashSet<>();
+        for (Object v : syncProgress.values()) {
+            Map<String, Object> resultMap;
             try {
                 resultMap = objectMapper.readValue(v.toString(), new TypeReference<Map<String, Object>>() {});
             } catch (Exception e) {
                 throw new BizException("Task.nodeRefresh", e);
             }
-            String batchOffset = (String) resultMap.get("batchOffset");
+            Object rawBatchOffset = resultMap == null ? null : resultMap.get("batchOffset");
+            if (!(rawBatchOffset instanceof String batchOffset) || StringUtils.isBlank(batchOffset)) {
+                continue;
+            }
             if (batchOffset.startsWith(ENCODE_PREFIX)) {
                 batchOffset = StringUtils.removeStart(batchOffset, ENCODE_PREFIX);
             }
             byte[] bytes = java.util.Base64.getDecoder().decode(batchOffset.replace("\r\n", ""));
-            Map<String, HashMap> tablesMap = (Map) InstanceFactory.instance(ObjectSerializable.class).toObject(bytes);
-            Set<String> tables = tablesMap.keySet();
-            LinkedList<DatabaseNode> newSourceNode = newDag.getSourceNode();
-            if (CollectionUtils.isNotEmpty(newSourceNode)) {
-                DatabaseNode newFirst = newSourceNode.getFirst();
-                if (newFirst.getTableNames() != null) {
-                    List<String> newTableNames = new ArrayList<>(newFirst.getTableNames());
-                    newTableNames.removeAll(tables);
-                    taskDto.setLdpNewTables(newTableNames);
+            Object decoded = InstanceFactory.instance(ObjectSerializable.class).toObject(bytes);
+            if (decoded instanceof Map<?, ?> tablesMap) {
+                for (Object key : tablesMap.keySet()) {
+                    if (key != null) {
+                        syncedTables.add(key.toString());
+                    }
                 }
             }
-        });
+        }
+        LinkedList<DatabaseNode> newSourceNode = newDag.getSourceNode();
+        if (CollectionUtils.isNotEmpty(newSourceNode)) {
+            DatabaseNode newFirst = newSourceNode.getFirst();
+            if (newFirst.getTableNames() != null) {
+                List<String> newTableNames = new ArrayList<>(newFirst.getTableNames());
+                newTableNames.removeAll(syncedTables);
+                taskDto.setLdpNewTables(newTableNames);
+            }
+        }
     }
 
     public TaskDto updateAfter(TaskDto taskDto, UserDetail user) {
@@ -5922,7 +5998,7 @@ public class TaskServiceImpl extends TaskService{
 
     private String stoppedInternal(ObjectId id, UserDetail user, String reportAgentId, String reportTaskRecordId) {
         //判断子任务是否存在。
-        TaskDto taskDto = checkExistById(id, user, "dag", "name", STATUS, "_id", TASK_RECORD_ID, AGENT_ID, STOPED_DATE, RESTART_FLAG);
+        TaskDto taskDto = checkExistById(id, user, "dag", "name", STATUS, "_id", TASK_RECORD_ID, AGENT_ID, STOPED_DATE, RESTART_FLAG, "type", "syncType");
         if (!isValidTaskStatusReporter(taskDto, reportAgentId, reportTaskRecordId, DataFlowEvent.STOPPED)) {
             return null;
         }
@@ -5954,14 +6030,6 @@ public class TaskServiceImpl extends TaskService{
             logCollectorService.endConnHeartbeat(user, taskDto); // 尝试停止心跳任务
         }
 
-
-        //对于需要重启的任务，直接拉起来。
-        FunctionUtils.ignoreAnyError(() -> {
-            if (taskDto.getResetFlag() != null && taskDto.getResetFlag()) {
-                start(id, user);
-            }
-        });
-
         DAG dag = taskDto.getDag();
         if(null != dag && dag.isMergeTableDag()){
             dag.getNodes().stream().filter(node -> node instanceof MergeTableNode).forEach(node -> {
@@ -5969,6 +6037,13 @@ public class TaskServiceImpl extends TaskService{
             });
         }
         taskUpdateDagService.updateDag(taskDto.getId(), dag,false);
+
+        //对于需要重启的任务，直接拉起来。
+        FunctionUtils.ignoreAnyError(() -> {
+            if (Boolean.TRUE.equals(taskDto.getRestartFlag())) {
+                start(id, user);
+            }
+        });
         return id.toHexString();
     }
 
@@ -6039,11 +6114,13 @@ public class TaskServiceImpl extends TaskService{
 
 
     public void updateSyncProgress(ObjectId taskId, Document document) {
-        document.forEach((k, v) -> {
-            Criteria criteria = Criteria.where("_id").is(taskId);
-            Update update = new Update().set("attrs.syncProgress." + k, v);
-            update(new Query(criteria), update);
-        });
+        if (document == null || document.isEmpty()) {
+            return;
+        }
+        Criteria criteria = Criteria.where("_id").is(taskId);
+        Update update = new Update();
+        document.forEach((k, v) -> update.set("attrs.syncProgress." + k, v));
+        update(new Query(criteria), update);
     }
 
     @Override
@@ -6052,11 +6129,17 @@ public class TaskServiceImpl extends TaskService{
             updateSyncProgress(taskId, document);
             return;
         }
-        document.forEach((k, v) -> {
-            Criteria criteria = Criteria.where("_id").is(taskId).and("attrs.throttleRunEpoch").is(runEpoch);
-            Update update = new Update().set("attrs.syncProgress." + k, v);
-            update(new Query(criteria), update);
-        });
+        if (document == null || document.isEmpty()) {
+            return;
+        }
+        Criteria criteria = Criteria.where("_id").is(taskId).and("attrs.throttleRunEpoch").is(runEpoch);
+        Update update = new Update();
+        document.forEach((k, v) -> update.set("attrs.syncProgress." + k, v));
+        UpdateResult result = update(new Query(criteria), update);
+        if (result == null || result.getMatchedCount() == 0) {
+            throw new BizException(ThrottleConstants.ERR_STALE_RUN_EPOCH,
+                    "Stale run epoch " + runEpoch + " for task " + taskId);
+        }
     }
     public void updateDelayTime(ObjectId taskId, long delayTime) {
         Criteria criteria = Criteria.where("_id").is(taskId);

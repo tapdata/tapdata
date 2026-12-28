@@ -41,7 +41,6 @@ import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.worker.service.WorkerService;
 import io.tapdata.testsupport.LogCapture;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -279,7 +278,7 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-15.4-01: v3.3 边界：syncProgress 双源断点逐键更新在切代瞬间产生半份断点（Strict XFAIL）")
+    @DisplayName("TM-15.4-01: v3.3 边界：syncProgress 双源断点单次原子更新在切代瞬间保持全旧或全新不撕裂")
     void tm154_01_shouldExposeNonAtomicMultiKeySyncProgressTearOnEpochSwitch() {
         String agentId = uniqueAgent("tear");
         registerAgent(agentId, "sess-tear", "lock-tear", 1001L);
@@ -317,21 +316,14 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         ReflectionTestUtils.setField(realController, "taskService", realSvcOnInterceptedRepo);
         ReflectionTestUtils.setField(realController, "taskThrottleExecutionGuardService", guardService);
 
-        try {
-            realController.updateSyncProgress(
-                    taskId, 1L, agentId, "{\"src1_tgt\":\"v1_new\",\"src2_tgt\":\"v2_new\"}");
-        } catch (BizException ex) {
-            // 仅放行因先修 TM-DEF-29 导致的预期 STALE_RUN_EPOCH 冲突，其余业务异常一律重抛
-            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
-                throw ex;
-            }
-        }
+        realController.updateSyncProgress(
+                taskId, 1L, agentId, "{\"src1_tgt\":\"v1_new\",\"src2_tgt\":\"v2_new\"}");
 
         Document afterTaskDoc = seed.findTaskDoc(taskOid);
         Document afterAttrs = afterTaskDoc.get("attrs", Document.class);
         assertThat(updateCount.get())
-                .as("must enter real TaskRepository.update path at least once (avoid false XPASS from early reject)")
-                .isGreaterThanOrEqualTo(1);
+                .as("multi-key syncProgress must issue exactly one atomic TaskRepository.update call")
+                .isEqualTo(1);
         assertThat(afterAttrs.getLong("throttleRunEpoch"))
                 .as("epoch must have actually switched to 2 during multi-key syncProgress write")
                 .isEqualTo(2L);
@@ -342,18 +334,13 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         boolean allOld = "v1_old".equals(k1) && "v2_old".equals(k2);
         boolean allNew = "v1_new".equals(k1) && "v2_new".equals(k2);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#81/TM-DEF-28",
-                "TaskServiceImpl#updateSyncProgress(L6048-6052) 逐键循环执行多次 updateFirst，切代瞬间产生半份撕裂断点",
-                "atomic multi-key syncProgress",
-                () -> assertThat(allOld || allNew)
-                        .as("atomic multi-key syncProgress must keep (v1_old, v2_old) or commit (v1_new, v2_new), but got k1=%s, k2=%s", k1, k2)
-                        .isTrue()
-        );
+        assertThat(allOld || allNew)
+                .as("atomic multi-key syncProgress must keep (v1_old, v2_old) or commit (v1_new, v2_new), but got k1=%s, k2=%s", k1, k2)
+                .isTrue();
     }
 
     @Test
-    @DisplayName("TM-15.4-02: v3.3 边界：syncProgress 受保护写零匹配静默返回 ok 假成功（Strict XFAIL + 入口拦截对照）")
+    @DisplayName("TM-15.4-02: v3.3 边界：syncProgress 受保护写零匹配返回显式 STALE_RUN_EPOCH 业务错误（含入口拦截对照）")
     void tm154_02_shouldExposeZeroMatchedProtectedSyncProgressSilentSuccess() throws Exception {
         String agentId = uniqueAgent("zero");
         registerAgent(agentId, "sess-zero", "lock-zero", 1001L);
@@ -405,41 +392,24 @@ class TaskThrottleExecutionGuardMongoIT extends AbstractTmIntegrationTest {
         assertThat(seed.findTaskDoc(taskOid).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_original");
 
-        // 恢复缺失 attrs.throttleRunEpoch 字段与不存在 taskId 两组负例的断点零覆写核验（兼容修复 DEF-29 后抛预期业务异常）
+        // 缺失 attrs.throttleRunEpoch 字段与不存在 taskId 两组负例必须抛 STALE_RUN_EPOCH 且断点零覆写
         ObjectId missingEpochTask = seedRunningTask(agentId, doc -> doc.append("attrs", new Document()
                 .append("syncProgress", new Document("edge1", "v_keep"))));
-        try {
-            taskService.updateSyncProgress(missingEpochTask, new Document("edge1", "v_overwrite"), 1L);
-        } catch (BizException ex) {
-            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
-                throw ex;
-            }
-        }
+        BizException missingEpochEx = assertThrows(BizException.class,
+                () -> taskService.updateSyncProgress(missingEpochTask, new Document("edge1", "v_overwrite"), 1L));
+        assertThat(missingEpochEx.getErrorCode()).isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH);
         assertThat(seed.findTaskDoc(missingEpochTask).get("attrs", Document.class)
                 .get("syncProgress", Document.class).getString("edge1")).isEqualTo("v_keep");
 
         ObjectId ghostTaskId = new ObjectId();
-        try {
-            taskService.updateSyncProgress(ghostTaskId, new Document("edge1", "v_ghost"), 1L);
-        } catch (BizException ex) {
-            if (!ThrottleConstants.ERR_STALE_RUN_EPOCH.equals(ex.getErrorCode())) {
-                throw ex;
-            }
-        }
+        BizException ghostTaskEx = assertThrows(BizException.class,
+                () -> taskService.updateSyncProgress(ghostTaskId, new Document("edge1", "v_ghost"), 1L));
+        assertThat(ghostTaskEx.getErrorCode()).isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH);
         assertThat(seed.findTaskDoc(ghostTaskId)).isNull();
 
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#81/TM-DEF-29",
-                "TaskServiceImpl#updateSyncProgress(L6048-6052) 丢弃 UpdateResult.getMatchedCount()==0 导致受保护断点零匹配仍返 code=ok",
-                AssertionError.class,
-                err -> "ok".equals(responseCode)
-                        && err.getMessage() != null
-                        && err.getMessage().contains("explicit business error code"),
-                () -> assertThat(responseCode)
-                        .as("zero-matched protected syncProgress must return explicit business error code (not ok or SystemError)")
-                        .isNotEqualTo("ok")
-                        .isNotEqualTo("SystemError")
-        );
+        assertThat(responseCode)
+                .as("zero-matched protected syncProgress must return explicit STALE_RUN_EPOCH business error code")
+                .isEqualTo(ThrottleConstants.ERR_STALE_RUN_EPOCH);
     }
 
     @Test

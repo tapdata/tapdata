@@ -476,10 +476,10 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         );
     }
 
-    // ==================== TM-01.2-03 (v3.3 P1 · TM-DEF-38) ====================
+    // ==================== TM-01.2-03 (v3.3 P1) ====================
 
     @Test
-    @DisplayName("TM-01.2-03 [v3.3 P1] 多节点 syncProgress 下 batchOffset 差集必须顺序无关且不被后节点覆盖（TM-DEF-38）")
+    @DisplayName("TM-01.2-03 [v3.3 P1] 多节点 syncProgress 下 batchOffset 差集必须顺序无关且不被后节点覆盖")
     void tm01_2_03_shouldComputeOrderIndependentLdpNewTablesAcrossMultiNodeSyncProgress() throws Exception {
         // 1. 正常单节点对照组：syncProgress 仅含节点 A {t1, t2}，首源 [t1, t2, t3] -> 稳定得出 [t3]
         ObjectId ctrlId = seedStoppedMigrateTask("tm01203-ctrl", List.of("t1", "t2"));
@@ -509,21 +509,17 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertNotNull(forwardNewTables, "前置哨兵：正序必须落库非空 ldpNewTables");
         assertNotNull(reverseNewTables, "前置哨兵：反序必须落库非空 ldpNewTables");
         assertTrue(forwardNewTables.contains("t3") && reverseNewTables.contains("t3"),
-                "前置哨兵：正反序均须包含必新增表 t3（防双空列表误 XPASS）: forward=" + forwardNewTables + ", reverse=" + reverseNewTables);
+                "前置哨兵：正反序均须包含必新增表 t3: forward=" + forwardNewTables + ", reverse=" + reverseNewTables);
 
-        // Strict XFAIL：多节点 syncProgress 反转顺序后差集必须完全稳定，不能被末节点覆盖
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#2/TM-DEF-38",
-                "TaskServiceImpl#buildLdpNewTablesFromBatchOffset 多节点 forEach 逐项重算并覆盖 ldpNewTables 导致节点反转结果不稳定",
-                "多节点 syncProgress 反转顺序后 ldpNewTables 必须保持一致",
-                () -> assertEquals(forwardNewTables, reverseNewTables,
-                        "多节点 syncProgress 反转顺序后 ldpNewTables 必须保持一致: forward=" + forwardNewTables + ", reverse=" + reverseNewTables));
+        assertEquals(List.of("t3"), forwardNewTables, "正序并集差集应为 [t3]: forward=" + forwardNewTables);
+        assertEquals(forwardNewTables, reverseNewTables,
+                "多节点 syncProgress 反转顺序后 ldpNewTables 必须保持一致: forward=" + forwardNewTables + ", reverse=" + reverseNewTables);
     }
 
-    // ==================== TM-01.2-04 (v3.3 P1 · TM-DEF-38) ====================
+    // ==================== TM-01.2-04 (v3.3 P1) ====================
 
     @Test
-    @DisplayName("TM-01.2-04 [v3.3 P1] syncProgress 缺 batchOffset 或非法 JSON 异常边界（TM-DEF-38）")
+    @DisplayName("TM-01.2-04 [v3.3 P1] syncProgress 缺 batchOffset 安全跳过与非法 JSON 异常边界")
     void tm01_2_04_shouldHandleMissingBatchOffsetGracefullyAndRejectCorruptSyncProgressJson() throws Exception {
         // 1. 非法 JSON 字符串 → 精确抛 BizException("Task.nodeRefresh")
         ObjectId badJsonId = seedStoppedMigrateTask("tm01204-badjson", List.of("t1"));
@@ -532,17 +528,14 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         JsonNode badJsonResp = patchTaskWithAttrs(badJsonId, List.of("t1", "t2"), Map.of("syncProgress", badSp));
         assertEquals("Task.nodeRefresh", badJsonResp.path("code").asText(), "非法 syncProgress JSON 应返回 Task.nodeRefresh: " + badJsonResp);
 
-        // 2. syncProgress JSON 合法但缺 batchOffset 键（或值为 null）→ 当前源码 L1026 未判空直接抛 NullPointerException
+        // 2. syncProgress JSON 合法但缺 batchOffset 键（或值为 null）→ 安全跳过不抛 NPE 并正确计算 ldpNewTables
         ObjectId missingOffsetId = seedStoppedMigrateTask("tm01204-missing", List.of("t1"));
         TaskDto missingOffsetDto = buildPatchTaskDto(missingOffsetId, List.of("t1", "t2"),
                 Map.of("syncProgress", new LinkedHashMap<>(Map.of("[\"src\",\"tgt\"]", "{\"syncStage\":\"CDC\"}"))));
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#2/TM-DEF-38",
-                "TaskServiceImpl#buildLdpNewTablesFromBatchOffset:L1026 未对 null/缺失 batchOffset 判空，直接调用 startsWith 抛 NullPointerException",
-                NullPointerException.class,
-                "batchOffset",
-                () -> taskService.updateById(missingOffsetDto, adminId.user()));
+        assertDoesNotThrow(() -> taskService.updateById(missingOffsetDto, adminId.user()),
+                "缺失 batchOffset 的合法 syncProgress JSON 必须安全跳过而非抛出 NPE");
+        assertEquals(List.of("t1", "t2"), seed.findTaskDoc(missingOffsetId).getList("ldpNewTables", String.class));
     }
 
     // ==================== TM-01.2-05 (v3.3 P1) ====================
@@ -575,10 +568,10 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         );
     }
 
-    // ==================== TM-01.2-06 (TM-DEF-40) ====================
+    // ==================== TM-01.2-06 ====================
 
     @Test
-    @DisplayName("TM-01.2-06 双会话同 editVersion 并发写无 DB 级 CAS 覆盖检测（TM-DEF-40）")
+    @DisplayName("TM-01.2-06 双会话同 editVersion 并发写通过 DB 级 CAS 保障仅一胜一败防覆盖")
     void tm01_2_06_shouldRejectConcurrentSameEditVersionWriteWithDbCas() throws Exception {
         String taskName = seed.uniqueName("tm01206-cas");
         ObjectId taskId = seed.seedMigrateTask(taskName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("t1"), adminId.user());
@@ -642,13 +635,9 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         long okCount = responseCodes.stream().filter("ok"::equals).count();
         long oldVersionCount = responseCodes.stream().filter("Task.OldVersion"::equals).count();
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#2/TM-DEF-40",
-                "BaseRepository#save 仅按 _id+租户更新未带 editVersion CAS，双会话同时通过 checkTask 后并发写均返回 ok 且后写静默覆盖先写",
-                "并发同版本双写必须仅一胜一败",
-                () -> assertAll("并发同版本双写必须仅一胜一败",
-                        () -> assertEquals(1L, okCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes),
-                        () -> assertEquals(1L, oldVersionCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes)));
+        assertAll("并发同版本双写必须仅一胜一败",
+                () -> assertEquals(1L, okCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes),
+                () -> assertEquals(1L, oldVersionCount, "并发同版本双写必须仅一胜一败: codes=" + responseCodes));
     }
 
     // ==================== TM-01.2-07 ====================
@@ -1090,7 +1079,7 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
     // ==================== TM-01.2-18 ====================
 
     @Test
-    @DisplayName("TM-01.2-18 updateById 缺失任务回退 create（空 id 正常落库 vs 非空不存在 id 静默丢弃 TM-DEF-42）与告警接收人防篡改")
+    @DisplayName("TM-01.2-18 updateById 缺失任务回退 create（空 id 与非空不存在 id 均正常落库）与告警接收人防篡改")
     void tm01_2_18_shouldFallbackToCreateWhenMissingAndProtectAlarmReceiversOnUpdate() {
         // 1. 对照组：id=null 调用 updateById → 回退 create 正常 insert 落库 edit 态
         String nullIdName = seed.uniqueName("tm01218-nullid");
@@ -1108,8 +1097,7 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertEquals(TaskDto.STATUS_EDIT, createdDoc.getString("status"));
         assertEquals(nullIdName, createdDoc.getString("name"));
 
-        // 2. 缺陷验证（TM-DEF-42）：传入不存在的非空 ObjectId 调 updateById，checkTask L746 回退 create，
-        //    但 create 未清 id，BaseRepository#save 走 updateFirst 匹配 0 行静默丢弃新文档
+        // 2. 传入不存在的非空 ObjectId 调 updateById，checkTask 回退 create 前清 id=null，必须正常 insert 落库
         ObjectId absentId = new ObjectId();
         String absentName = seed.uniqueName("tm01218-absent");
         TaskDto missing = new TaskDto();
@@ -1127,13 +1115,9 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
 
         Document persistedDoc = fallbackResult.getId() == null ? null : seed.findTaskDoc(fallbackResult.getId());
         long persistedCount = seed.countTasksByName(absentName);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#2/TM-DEF-42",
-                "TaskServiceImpl#checkTask:L745-L748 缺失任务回退 create 时未置 id=null，BaseRepository#save 对非空 id 走 updateFirst 匹配 0 行静默丢弃新文档",
-                "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库",
-                () -> assertAll("updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库",
-                        () -> assertNotNull(persistedDoc, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库"),
-                        () -> assertEquals(1L, persistedCount, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库")));
+        assertAll("updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库",
+                () -> assertNotNull(persistedDoc, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库"),
+                () -> assertEquals(1L, persistedCount, "updateById 传入不存在 id 回退 create 后必须在 MongoDB 真实落库"));
 
         // 3. 编辑已有任务（importTask=false）篡改 alarmReceivers/emailReceivers → 强保原值
         Document origReceiver = new Document("type", "EMAIL").append("email", "guard@tapdata.it").append("name", "Guard");
@@ -1189,18 +1173,22 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertEquals(TaskDto.STATUS_WAIT_START, seed.findTaskDoc(taskId).getString("status"));
     }
 
-    // ==================== TM-01.2-20 (TM-DEF-39) ====================
+    // ==================== TM-01.2-20 ====================
 
     @Test
-    @DisplayName("TM-01.2-20 checkDDLConflict 判空反转缺陷回归：enableDDL + MigrateJsProcessorNode 应阻断（TM-DEF-39）")
+    @DisplayName("TM-01.2-20 confirmById 现行 DDL 契约：ddlConfiguration=SYNCHRONIZATION 与 MigrateJsProcessorNode 共存可正常确认无 NPE")
     void tm01_2_20_shouldRejectDdlConflictWithMigrateJsProcessorOnConfirm() throws Exception {
-        // 1. 正常对照组：无 JS 节点开启 enableDDL 时 confirm 正常流转 wait_start
+        // 说明：废弃字段 enableDDL 已被 3.5-12.json 迁移为 ddlConfiguration，且 TAP-13333 已正式支持 JS 脚本节点 + DDL 同步。
+        // 本用例验证现行合法契约：含 ddlConfiguration=SYNCHRONIZATION（未传废弃 enableDDL）及 MigrateJsProcessorNode 的 migrate 任务
+        // 调用 confirmById 均能正常通过无 NPE 并推进至 wait_start。
+
+        // 1. 对照组：无 JS 节点开启 ddlConfiguration=SYNCHRONIZATION 时 confirm 正常流转 wait_start
         String ctrlName = seed.uniqueName("tm01220-ctrl");
         ObjectId ctrlId = seed.seedMigrateTask(ctrlName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("orders"), adminId.user());
         mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(ctrlId)),
                 new Update().set("editVersion", "1").set("pageVersion", "p1"), TmTestData.COLL_TASK);
         Map<String, Object> ctrlSrc = databaseNodeMap("s-ctrl", srcConnId.toHexString(), "custom", null, List.of("orders"));
-        ctrlSrc.put("enableDDL", true);
+        ctrlSrc.put("ddlConfiguration", "SYNCHRONIZATION");
         Map<String, Object> ctrlPayload = new LinkedHashMap<>();
         ctrlPayload.put("name", ctrlName);
         ctrlPayload.put("status", TaskDto.STATUS_EDIT);
@@ -1213,43 +1201,38 @@ class TaskEditAndLdpNewTablesMongoIT extends AbstractTmIntegrationTest {
         assertEquals("ok", patchConfirm(ctrlId, ctrlPayload).path("code").asText());
         assertEquals(TaskDto.STATUS_WAIT_START, seed.findTaskDoc(ctrlId).getString("status"));
 
-        // 2. 冲突场景：enableDDL=true 且挂 MigrateJsProcessorNode 调 confirmById
-        String conflictName = seed.uniqueName("tm01220-conflict");
-        ObjectId conflictId = seed.seedMigrateTask(conflictName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("orders"), adminId.user());
-        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(conflictId)),
+        // 2. 现行合法契约：ddlConfiguration=SYNCHRONIZATION（未传废弃 enableDDL）且挂 MigrateJsProcessorNode 调 confirmById 正常通过无 NPE
+        String jsDdlName = seed.uniqueName("tm01220-js-ddl");
+        ObjectId jsDdlId = seed.seedMigrateTask(jsDdlName, TaskDto.STATUS_EDIT, srcConnId, tgtConnId, List.of("orders"), adminId.user());
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(jsDdlId)),
                 new Update().set("editVersion", "1").set("pageVersion", "p1"), TmTestData.COLL_TASK);
 
-        Map<String, Object> conflictSrc = databaseNodeMap("s-ddl", srcConnId.toHexString(), "custom", null, List.of("orders"));
-        conflictSrc.put("enableDDL", true);
+        Map<String, Object> jsDdlSrc = databaseNodeMap("s-ddl", srcConnId.toHexString(), "custom", null, List.of("orders"));
+        jsDdlSrc.put("ddlConfiguration", "SYNCHRONIZATION");
         Map<String, Object> jsProc = new LinkedHashMap<>();
         jsProc.put("id", "js-ddl");
         jsProc.put("type", "migrate_js_processor");
         jsProc.put("name", "js-node");
         jsProc.put("script", "function process(record){ return record; }");
-        Map<String, Object> conflictPayload = new LinkedHashMap<>();
-        conflictPayload.put("name", conflictName);
-        conflictPayload.put("status", TaskDto.STATUS_EDIT);
-        conflictPayload.put("syncType", TaskDto.SYNC_TYPE_MIGRATE);
-        conflictPayload.put("editVersion", "1");
-        conflictPayload.put("pageVersion", "p1");
-        conflictPayload.put("dag", Map.of(
-                "nodes", List.of(conflictSrc, jsProc, databaseNodeMap("t-ddl", tgtConnId.toHexString(), null, null, null)),
+        Map<String, Object> jsDdlPayload = new LinkedHashMap<>();
+        jsDdlPayload.put("name", jsDdlName);
+        jsDdlPayload.put("status", TaskDto.STATUS_EDIT);
+        jsDdlPayload.put("syncType", TaskDto.SYNC_TYPE_MIGRATE);
+        jsDdlPayload.put("editVersion", "1");
+        jsDdlPayload.put("pageVersion", "p1");
+        jsDdlPayload.put("dag", Map.of(
+                "nodes", List.of(jsDdlSrc, jsProc, databaseNodeMap("t-ddl", tgtConnId.toHexString(), null, null, null)),
                 "edges", List.of(
                         Map.of("source", "s-ddl", "target", "js-ddl"),
                         Map.of("source", "js-ddl", "target", "t-ddl"))));
 
-        JsonNode conflictResp = patchConfirm(conflictId, conflictPayload);
-        String actualStatus = seed.findTaskDoc(conflictId).getString("status");
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#2/TM-DEF-39",
-                "TaskServiceImpl#checkDDLConflict:L1393 CollectionUtils.isNotEmpty(sourceNode) 判空反转导致 DDL 与 JS 节点冲突校验永不触发",
-                "enableDDL 与 MigrateJsProcessorNode 冲突必须返回 Task.DDL.Conflict.Migrate",
-                () -> assertAll("enableDDL 与 MigrateJsProcessorNode 冲突必须返回 Task.DDL.Conflict.Migrate",
-                        () -> assertEquals("Task.DDL.Conflict.Migrate", conflictResp.path("code").asText(),
-                                "enableDDL 与 MigrateJsProcessorNode 冲突必须返回 Task.DDL.Conflict.Migrate: " + conflictResp),
-                        () -> assertEquals(TaskDto.STATUS_EDIT, actualStatus,
-                                "enableDDL 与 MigrateJsProcessorNode 冲突必须返回 Task.DDL.Conflict.Migrate 且维持 edit")));
+        JsonNode jsDdlResp = patchConfirm(jsDdlId, jsDdlPayload);
+        Document jsDdlDoc = seed.findTaskDoc(jsDdlId);
+        assertAll("现行 DDL 契约下 MigrateJsProcessorNode + ddlConfiguration=SYNCHRONIZATION 必须正常 confirm 且推进至 wait_start",
+                () -> assertEquals("ok", jsDdlResp.path("code").asText(),
+                        "confirmById 应正常返回 ok 无 NPE: " + jsDdlResp),
+                () -> assertEquals(TaskDto.STATUS_WAIT_START, jsDdlDoc.getString("status"),
+                        "合法 migrate + JS + DDL 任务 confirm 后必须流转至 wait_start"));
     }
 
     // ==================== TM-01.2-21 ====================

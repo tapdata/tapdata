@@ -27,7 +27,6 @@ import com.tapdata.tm.throttle.dto.TaskThrottlePolicyUpdateRequest;
 import com.tapdata.tm.throttle.entity.TaskThrottlePolicyEntity;
 import com.tapdata.tm.throttle.service.TaskThrottleExecutionGuardService;
 import com.tapdata.tm.throttle.service.TaskThrottlePolicyService;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -35,7 +34,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.opentest4j.MultipleFailuresError;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -770,7 +768,7 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-03.2-13: POST /api/Task/stopped/{id} Fencing、deleting 忽略、字段清理与自动拉起投影缺陷锁证")
+    @DisplayName("TM-03.2-13: POST /api/Task/stopped/{id} Fencing、deleting 忽略、字段清理与 restartFlag 自动拉起")
     void tm032_13_shouldFenceStoppedCleanupFieldsIgnoreDeletingAndExposeAutoRestartProjectionDefect() throws Exception {
         ObjectId stoppingId = seedBasicMigrateTask(TaskDto.STATUS_STOPPING, true, doc -> doc
                 .append("agentId", "agent-s1")
@@ -850,25 +848,13 @@ class TaskStartAndStatusFencingMongoIT extends AbstractTmIntegrationTest {
                 .andExpect(jsonPath("$.data.successIds[0]").value(restartId.toHexString()));
 
         Document afterStopped = seed.findTaskDoc(restartId);
-        ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#14/TM-DEF-31",
-                "TaskServiceImpl#stoppedInternal(L5952) 将 taskDto.getRestartFlag() 笔误写为废弃字段 getResetFlag() 导致自动拉起死代码",
-                AssertionError.class,
-                err -> err instanceof MultipleFailuresError mfe
-                        && mfe.getFailures().size() == 2
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
-                                && f.getMessage().contains("auto-restart status")
-                                && f.getMessage().contains("\"stop\""))
-                        && mfe.getFailures().stream().anyMatch(f -> f.getMessage() != null
-                                && f.getMessage().contains("auto-restart lastStartDate")),
-                () -> assertAll(
-                        () -> assertThat(afterStopped.getString("status"))
-                                .as("auto-restart status must enter scheduling/wait_run/running")
-                                .isIn(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN, TaskDto.STATUS_RUNNING),
-                        () -> assertThat(afterStopped.getLong("lastStartDate"))
-                                .as("auto-restart lastStartDate must advance past oldLastStart")
-                                .isGreaterThan(oldLastStart)
-                )
+        assertAll(
+                () -> assertThat(afterStopped.getString("status"))
+                        .as("auto-restart status must enter scheduling/wait_run/running")
+                        .isIn(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN, TaskDto.STATUS_RUNNING),
+                () -> assertThat(afterStopped.getLong("lastStartDate"))
+                        .as("auto-restart lastStartDate must advance past oldLastStart")
+                        .isGreaterThan(oldLastStart)
         );
     }
 

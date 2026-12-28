@@ -14,6 +14,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.BasicQuery;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
@@ -22,6 +23,7 @@ import org.springframework.util.Assert;
 
 import java.lang.reflect.Field;
 import java.util.Date;
+import java.util.List;
 import java.util.Optional;
 
 /**
@@ -136,6 +138,46 @@ public class TaskRepository extends BaseRepository<TaskEntity, ObjectId> {
             }
         }
         return update;
+    }
+
+    public TaskEntity saveWithOptimisticLock(TaskEntity entity, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(entity, "Entity must not be null!");
+        beforeUpdateEntity(entity, userDetail);
+
+        Query casQuery = buildOptimisticLockQuery(entity.getId(), userDetail, expectedEditVersion, reqPageVersion);
+        Update update = buildUpdateSet(entity, userDetail);
+        UpdateResult result = mongoOperations.updateFirst(casQuery, update, entityInformation.getJavaType());
+        if (result == null || result.getMatchedCount() == 0) {
+            return null;
+        }
+        return findOne(getIdQuery(entity.getId()), userDetail).orElse(entity);
+    }
+
+    public UpdateResult saveGetUpdateResultWithOptimisticLock(TaskEntity entity, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Assert.notNull(entity, "Entity must not be null!");
+        beforeUpdateEntity(entity, userDetail);
+        entity.setLastUpdAt(null);
+
+        Query casQuery = buildOptimisticLockQuery(entity.getId(), userDetail, expectedEditVersion, reqPageVersion);
+        Update update = buildUpdateSet(entity, userDetail);
+        return mongoOperations.updateFirst(casQuery, update, entityInformation.getJavaType());
+    }
+
+    Query buildOptimisticLockQuery(ObjectId id, UserDetail userDetail, String expectedEditVersion, String reqPageVersion) {
+        Query query = new Query(Criteria.where("_id").is(id));
+        applyUserDetail(query, userDetail);
+        Criteria casCriteria = new Criteria().orOperator(
+                Criteria.where("editVersion").is(expectedEditVersion),
+                Criteria.where("pageVersion").is(reqPageVersion),
+                Criteria.where("pageVersion").is(null),
+                Criteria.where("pageVersion").exists(false)
+        );
+        Document baseDoc = query.getQueryObject();
+        if (baseDoc.containsKey("$or") || baseDoc.containsKey("$and")) {
+            return new BasicQuery(new Document("$and", List.of(baseDoc, casCriteria.getCriteriaObject())));
+        }
+        query.addCriteria(casCriteria);
+        return query;
     }
 
     public UpdateResult updateFirst(Query query, Update update, UserDetail userDetail) {
