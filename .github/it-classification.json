@@ -2705,6 +2705,7 @@
     },
     {
       "module": "manager/tm",
+<<<<<<< HEAD
       "class": "com.tapdata.tm.ds.DataSourceCrudAndValidationMongoIT",
       "layer": "tm-l1",
       "policy": "pr-required",
@@ -2715,6 +2716,15 @@
         "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/**",
         "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+=======
+      "class": "com.tapdata.tm.ws.WebSocketHandshakeAuthMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ws/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/security/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/WebSocketHandshakeAuthMongoIT.java"
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       ],
       "editions": [
         "oss",
@@ -2725,6 +2735,7 @@
     },
     {
       "module": "manager/tm",
+<<<<<<< HEAD
       "class": "com.tapdata.tm.ds.DataSourceCredentialsAndEncryptionMongoIT",
       "layer": "tm-l1",
       "policy": "pr-required",
@@ -2735,6 +2746,15 @@
         "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/**",
         "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+=======
+      "class": "com.tapdata.tm.ws.WebSocketKeepAliveAndConcurrencyMongoIT",
+      "layer": "tm-l2",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ws/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/TaskRestartSchedule.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/WebSocketKeepAliveAndConcurrencyMongoIT.java"
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       ],
       "editions": [
         "oss",
@@ -2745,11 +2765,105 @@
     },
     {
       "module": "manager/tm",
+<<<<<<< HEAD
       "class": "com.tapdata.tm.ds.DataSourceRenameConflictAndExcelMongoIT",
+=======
+      "class": "com.tapdata.tm.security.LegacyControllerAuthBaselineMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/config/security/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/security/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/handler/ExceptionHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/cache/**",
+        "manager/tm/src/main/java/com/tapdata/tm/index/**",
+        "manager/tm/src/main/java/com/tapdata/tm/init/**",
+        "manager/tm/src/main/java/com/tapdata/tm/timeStamp/**",
+        "manager/tm/src/it/java/com/tapdata/tm/security/LegacyControllerAuthBaselineMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.security.LegacyControllerTenantIsolationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/reporitory/BaseRepository.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/service/BaseService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/dataflow/**",
+        "manager/tm/src/main/java/com/tapdata/tm/typemappings/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metaData/**",
+        "manager/tm/src/main/java/com/tapdata/tm/databasetags/**",
+        "manager/tm/src/main/java/com/tapdata/tm/alarm/**",
+        "manager/tm/src/main/java/com/tapdata/tm/statemachine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/customer/**",
+        "manager/tm/src/main/java/com/tapdata/tm/scheduleTasks/**",
+        "manager/tm/src/main/java/com/tapdata/tm/job/**",
+        "manager/tm/src/main/java/com/tapdata/tm/dataflowinsight/**",
+        "manager/tm/src/main/java/com/tapdata/tm/cdcEvents/**",
+        "manager/tm/src/it/java/com/tapdata/tm/security/LegacyControllerTenantIsolationMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.pdk.PdkUploadAndDownloadSecurityMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/controller/PdkController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PkdSourceService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PdkReleaseCatalogService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PdkReleaseRegistrationService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/file/**",
+        "manager/tm/src/it/java/com/tapdata/tm/pdk/PdkUploadAndDownloadSecurityMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.pdk.PdkReleaseCatalogAndDownloadCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/controller/PdkController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PkdSourceService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PdkReleaseCatalogService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/PdkReleaseRegistrationService.java",
+        "manager/tm/src/it/java/com/tapdata/tm/pdk/PdkReleaseCatalogAndDownloadCrossComponentIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.tls.DataSourceSslCredentialsAndBatchAgentMongoIT",
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       "layer": "tm-l1",
       "policy": "pr-on-change",
       "triggers": [
         "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+<<<<<<< HEAD
         "manager/tm/src/main/java/com/tapdata/tm/discovery/**",
         "manager/tm/src/main/java/com/tapdata/tm/group/handler/ResourceHandler.java",
         "manager/tm/src/main/java/com/tapdata/tm/utils/ExcelUtil.java",
@@ -2757,6 +2871,13 @@
         "manager/tm/src/main/java/com/tapdata/tm/task/service/batchup/**",
         "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
         "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+=======
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm/src/main/java/com/tapdata/tm/group/handler/ResourceHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/userLog/aop/DatasourceAop.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/tls/DataSourceSslCredentialsAndBatchAgentMongoIT.java"
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       ],
       "editions": [
         "oss",
@@ -2767,11 +2888,16 @@
     },
     {
       "module": "manager/tm",
+<<<<<<< HEAD
       "class": "com.tapdata.tm.ds.DataSourceTestSchemaAndMonitorL2IT",
+=======
+      "class": "com.tapdata.tm.ds.tls.TlsCertificatesAndWsConnectionRoutingCrossComponentIT",
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       "layer": "tm-l2",
       "policy": "pr-on-change",
       "triggers": [
         "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+<<<<<<< HEAD
         "manager/tm/src/main/java/com/tapdata/tm/ws/handler/TestConnectionHandler.java",
         "manager/tm/src/main/java/com/tapdata/tm/schedule/DataSourceSchedule.java",
         "manager/tm/src/main/java/com/tapdata/tm/schedule/ConnectionRecoveryStatusSchedule.java",
@@ -2779,6 +2905,15 @@
         "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
         "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
         "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+=======
+        "manager/tm/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ws/handler/TestConnectionHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ws/handler/TestExternalStorageHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/user/service/UserServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/init/SSLFileUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/sso/service/SamlValidationServiceImpl.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/tls/TlsCertificatesAndWsConnectionRoutingCrossComponentIT.java"
+>>>>>>> feat/TAP-13458-wave1-s5b-sec-ws
       ],
       "editions": [
         "oss",
