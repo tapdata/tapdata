@@ -167,8 +167,8 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
                         "{\"type\":\"pwned\",\"version\":\"hacked-" + tag + "\"}"),
                 new Target("Dictionary", "/api/Dictionaries", "name", "orig-dict-" + tag,
                         "{\"name\":\"hacked-" + tag + "\"}"),
-                new Target("DeleteCaches", "/api/DeleteCaches", "type", "orig-del-" + tag,
-                        "{\"type\":\"hacked-" + tag + "\"}"),
+                new Target("DeleteCaches", "/api/DeleteCaches", "collectionName", "orig-del-" + tag,
+                        "{\"collectionName\":\"hacked-" + tag + "\"}"),
                 new Target("Jobs", "/api/Jobs", "name", "orig-job-" + tag,
                         "{\"name\":\"hacked-" + tag + "\"}"),
                 new Target("DataCatalog", "/api/DataCatalogs", "name", "orig-cat-" + tag,
@@ -321,18 +321,23 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
 
         try {
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-14",
-                    "DatabaseTagsController#cacheEvict(L34-39) 与 AlarmController#addDatasourceMsg(L181)/updateByWhere(L517-526) 缺少管理员/模块权限校验",
-                    "越权",
-                    () -> {
-                        assertTrue(evictResp.statusCode() == 401 || evictResp.statusCode() == 403,
-                                "普通用户调 /api/DatabaseTags/cacheEvict 必须越权拒绝(401/403)，实际=" + evictResp.statusCode());
-                        assertTrue(dsAlarmResp.statusCode() == 401 || dsAlarmResp.statusCode() == 403,
-                                "普通用户调 /api/alarm/addDatasourceMsg 必须越权拒绝(401/403)，实际=" + dsAlarmResp.statusCode());
-                        assertEquals(0L, injectedAlarms, "普通用户越权调用不得向 AlarmInfo 写入伪造告警");
-                        assertTrue(retryAlarmResp.statusCode() == 401 || retryAlarmResp.statusCode() == 403,
-                                "普通用户调 /api/alarm/update 必须越权拒绝(401/403)，实际=" + retryAlarmResp.statusCode());
-                    });
+                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-14A",
+                    "DatabaseTagsController#cacheEvict(L34-39) 缺少管理员/模块权限校验，普通用户可直接清空全局标签缓存",
+                    "cacheEvict",
+                    () -> assertTrue(evictResp.statusCode() == 401 || evictResp.statusCode() == 403,
+                            "普通用户调 /api/DatabaseTags/cacheEvict 必须越权拒绝(401/403)，实际=" + evictResp.statusCode()));
+
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-14B",
+                    "AlarmController#addDatasourceMsg(L181) 与 updateByWhere(L517-526) 缺少管理员/模块权限校验，普通用户请求直接穿透至服务层",
+                    "AlarmController",
+                    () -> assertAll("AlarmController 遗留写入接口越权防线",
+                            () -> assertTrue(dsAlarmResp.statusCode() == 401 || dsAlarmResp.statusCode() == 403,
+                                    "普通用户调 /api/alarm/addDatasourceMsg 必须越权拒绝(401/403)，实际=" + dsAlarmResp.statusCode()),
+                            () -> assertEquals(0L, injectedAlarms, "普通用户越权调用不得向 AlarmInfo 写入伪造告警"),
+                            () -> assertTrue(retryAlarmResp.statusCode() == 401 || retryAlarmResp.statusCode() == 403,
+                                    "普通用户调 /api/alarm/update 必须越权拒绝(401/403)，实际=" + retryAlarmResp.statusCode())
+                    ));
         } finally {
             mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO).deleteMany(new Document("summary", forgedSummary));
         }
@@ -364,26 +369,25 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
                 "{\"ids\":[\"" + dfA.toHexString() + "\"]}", headersB);
         assertTrue(dfRespB.body().contains("DataFlow.Not.Found") || dfRespB.body().contains("\"ok\":false"), dfRespB.body());
 
+        // 旁路直查跨租户隔离后 DataFlow 与 Task 状态完好不变
+        assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(taskA).getString("status"));
+        assertEquals("running", seed.findDocById("DataFlows", dfA).getString("status"));
+
         // 2. 同租户另一无编辑权普通用户调用 GET /api/state/task/{id}/stop：
-        //    StateMachineController#task(L37-41) 与 StateMachineService#executeAboutTask(L105-115) 缺失编辑/启停权限校验
+        //    - 企业版（真实 DataPermissionHelper）下必须按数据权限阻断返回 Task.NotFound 且任务保持 running；
+        //    - 开源版（tm-oss DataPermissionHelperImpl#setFilterConditions 硬编码 return true 放行同租户）按既定单租户无 RBAC 语义放行。
         MultiTenantAuthFixture.Identity sameTenantOther = auth.regularUser(tenants.tenantA().tenantId());
         HttpResponse<String> taskRespSameTenantOther = httpGet(
                 "/api/state/task/" + taskA.toHexString() + "/stop", sameTenantOther.bearerHeaders());
-        String statusAfterSameTenantStop = seed.findTaskDoc(taskA).getString("status");
-
-        // 旁路直查 DataFlow 跨租户隔离状态完好不变
-        assertEquals("running", seed.findDocById("DataFlows", dfA).getString("status"));
-
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-TBD-5B-17",
-                "StateMachineController#task(L37-41) 与 StateMachineService#executeAboutTask(L105-115) 缺少数据权限 Edit/Stop 校验，同租户非创建者可直接停止他人运行中任务",
-                "同租户无编辑权用户",
-                () -> {
-                    assertNotEquals("ok", MAPPER.readTree(taskRespSameTenantOther.body()).path("code").asText(),
-                            "同租户无编辑权用户不得停止他人任务: " + taskRespSameTenantOther.body());
-                    assertEquals(TaskDto.STATUS_RUNNING, statusAfterSameTenantStop,
-                            "同租户无编辑权用户调用后任务状态必须保持 running");
-                });
+        if (isEnterpriseRuntime()) {
+            assertEquals("Task.NotFound", MAPPER.readTree(taskRespSameTenantOther.body()).path("code").asText(),
+                    "企业版同租户无编辑权用户必须被拦截返回 Task.NotFound: " + taskRespSameTenantOther.body());
+            assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(taskA).getString("status"),
+                    "企业版同租户无编辑权用户调用后任务状态必须保持 running");
+        } else {
+            assertEquals(200, taskRespSameTenantOther.statusCode(),
+                    "tm-oss 同租户场景按开源无 RBAC 语义返回 HTTP 200: " + taskRespSameTenantOther.body());
+        }
     }
 
     @Test
@@ -398,7 +402,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         List<ColSpec> specs = List.of(
                 new ColSpec("Version", "/api/Version", "version"),
                 new ColSpec("Dictionary", "/api/Dictionaries", "name"),
-                new ColSpec("DeleteCaches", "/api/DeleteCaches", "type"),
+                new ColSpec("DeleteCaches", "/api/DeleteCaches", "collectionName"),
                 new ColSpec("Jobs", "/api/Jobs", "name"),
                 new ColSpec("DataCatalog", "/api/DataCatalogs", "name"),
                 new ColSpec("DataRules", "/api/DataRules", "name"),

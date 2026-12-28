@@ -138,6 +138,24 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
                 if (icon instanceof String s && ObjectId.isValid(s)) {
                     safeDeleteGridFs(new ObjectId(s));
                 }
+                Object messagesObj = def.get("messages");
+                if (messagesObj instanceof Map<?, ?> langMap) {
+                    for (Object langVal : langMap.values()) {
+                        if (langVal instanceof Map<?, ?> entries) {
+                            for (Map.Entry<?, ?> entry : entries.entrySet()) {
+                                String key = String.valueOf(entry.getKey());
+                                if ("doc".equals(key) || key.startsWith("doc:")) {
+                                    Object docVal = entry.getValue();
+                                    if (docVal instanceof ObjectId oid) {
+                                        safeDeleteGridFs(oid);
+                                    } else if (docVal instanceof String s && ObjectId.isValid(s)) {
+                                        safeDeleteGridFs(new ObjectId(s));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 mongoTemplate.getCollection("WaitingDeleteFile")
                         .deleteMany(new Document("resourceId", def.getObjectId("_id")));
             }
@@ -452,7 +470,7 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
                 "tapdata/tapdata-baseit#35/TM-DEF-TBD-5B-18",
                 "PkdSourceService#uploadDocs(L1044) 未对缺失的 doc MultipartFile 判空直接抛 NullPointerException 而非明确业务异常",
                 NullPointerException.class,
-                null,
+                "getInputStream",
                 () -> pkdSourceService.uploadPdk(files, List.of(brokenDocDto), true, admin.user(), true));
 
         assertNull(fileService.findOne(Query.query(Criteria.where("filename").is(jarName))),

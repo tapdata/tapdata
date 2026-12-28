@@ -68,6 +68,7 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
     private Object origInterceptorMode;
     private Object origServerMode;
     private Object origAllowedOrigins;
+    private final java.util.List<String> cleanupAgentIds = new java.util.ArrayList<>();
 
     @BeforeEach
     void captureOriginalAuthSettings() {
@@ -81,6 +82,19 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
         ReflectionTestUtils.setField(handshakeInterceptor, "urlTokenModeValue", origInterceptorMode);
         ReflectionTestUtils.setField(webSocketServer, "urlTokenModeValue", origServerMode);
         ReflectionTestUtils.setField(handshakeInterceptor, "websocketAllowedOrigins", origAllowedOrigins);
+        for (String agentId : cleanupAgentIds) {
+            WebSocketInfo info = WebSocketManager.getSessionByUid(agentId);
+            if (info != null) {
+                try {
+                    if (info.getSession() != null && info.getSession().isOpen()) {
+                        info.getSession().close();
+                    }
+                } catch (Exception ignored) {
+                }
+                WebSocketManager.removeSession(info.getId());
+            }
+        }
+        cleanupAgentIds.clear();
     }
 
     @Test
@@ -196,6 +210,8 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
     void tm05_1_03_shouldEnforceUrlTokenModesDeprecationHeadersAndSharedClusterInterceptor() throws Exception {
         String tag = shortTag();
         MultiTenantAuthFixture.Identity user = auth.regularUser("ws-mode-" + tag);
+        cleanupAgentIds.addAll(java.util.List.of(
+                "ws-warn-" + tag, "ws-compat-" + tag, "ws-hw-" + tag, "ws-anon-" + tag));
 
         // 1. WARN 模式：仅带 query access_token 允许升级（101）且精确返回 Deprecation: true 与 X-Auth-Source: query
         setUrlTokenMode("WARN");

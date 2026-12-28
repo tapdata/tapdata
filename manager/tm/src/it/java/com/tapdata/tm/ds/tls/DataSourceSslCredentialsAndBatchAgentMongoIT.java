@@ -98,9 +98,6 @@ class DataSourceSslCredentialsAndBatchAgentMongoIT extends AbstractTmIntegration
     @Autowired
     private ExternalStorageService externalStorageService;
 
-    @Autowired
-    private com.tapdata.tm.userLog.aop.DatasourceAop datasourceAop;
-
     private final List<ObjectId> cleanupAgentGroups = new ArrayList<>();
     private final List<String> cleanupUserLogParam1 = new ArrayList<>();
 
@@ -660,7 +657,7 @@ class DataSourceSslCredentialsAndBatchAgentMongoIT extends AbstractTmIntegration
         String upsertMaskedCode = MAPPER.readTree(upsertMaskedResp.body()).path("code").asText();
         String setMaskedCode = MAPPER.readTree(setMaskedResp.body()).path("code").asText();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#36/TM-DEF-TBD-5B-20",
+                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-09",
                 "DatasourceAop#afterUpdateByWherePointcut(L136) 对 3 参数 upsertByWhere/updateByWhere 使用 @After 且硬编码 args[3]，抛 ArrayIndexOutOfBoundsException 覆盖 Datasource.SslCredentialRequired",
                 "Datasource.SslCredentialRequired",
                 () -> {

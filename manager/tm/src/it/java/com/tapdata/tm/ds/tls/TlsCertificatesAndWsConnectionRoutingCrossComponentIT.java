@@ -107,6 +107,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
     private SamlValidationService samlValidationService;
 
     private final List<ObjectId> cleanupAgentGroups = new ArrayList<>();
+    private final List<String> cleanupMqParties = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -119,6 +120,13 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
             mongoTemplate.getCollection("AgentGroup").deleteMany(new Document("_id", gid));
         }
         cleanupAgentGroups.clear();
+        if (!cleanupMqParties.isEmpty()) {
+            mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).deleteMany(new Document("$or", List.of(
+                    new Document("sender", new Document("$in", cleanupMqParties)),
+                    new Document("receiver", new Document("$in", cleanupMqParties))
+            )));
+            cleanupMqParties.clear();
+        }
     }
 
     @Test
@@ -130,6 +138,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
         MultiTenantAuthFixture.Identity intruder = tenants.tenantB();
 
         String engineId = "eng-ws09-" + tag;
+        cleanupMqParties.add(engineId);
         seed.seedOnlineWorker(engineId, owner.user());
         String dbType = seedSimpleDbDef("ItMongoTest_" + tag);
 
@@ -152,6 +161,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
 
         // 1. 合法 View 权限发送 TEST_CONNECTION 带掩码 SSL + 脱敏 Mongo URI -> 下发引擎副本已还原，原请求对象保持 '******'
         String senderOk = "browser-ok-" + tag;
+        cleanupMqParties.add(senderOk);
         Map<String, Object> submittedConfig = new LinkedHashMap<>();
         submittedConfig.put("sslKey", "******");
         submittedConfig.put("sslPass", "******");
@@ -187,6 +197,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
         String intruderEngine = "eng-ws09-intr-" + tag;
         seed.seedOnlineWorker(intruderEngine, intruder.user());
         String senderIntr = "browser-intr-" + tag;
+        cleanupMqParties.addAll(List.of(intruderEngine, senderIntr));
         Map<String, Object> intrData = new LinkedHashMap<>();
         intrData.put("id", saved.getId().toHexString());
         intrData.put("database_type", "mongodb");
@@ -209,6 +220,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
         ObjectId noSslConnId = seed.seedConnection(seed.uniqueName("ws09-nossl"), dbType, "hash-" + dbType,
                 Map.of("host", "127.0.0.1"), owner.user());
         String senderMissing = "browser-miss-" + tag;
+        cleanupMqParties.add(senderMissing);
         Map<String, Object> missData = new LinkedHashMap<>();
         missData.put("id", noSslConnId.toHexString());
         missData.put("database_type", dbType);
@@ -306,6 +318,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
 
         // 3. 未知 externalStorageId -> handleMessage 回传 NotFoundStorage 失败消息
         String senderUnknown = "es-unknown-" + tag;
+        cleanupMqParties.add(senderUnknown);
         MessageInfo unknownMsg = new MessageInfo();
         unknownMsg.setType(MessageType.TEST_EXTERNAL_STORAGE.getType());
         unknownMsg.setData(new LinkedHashMap<>(Map.of("id", new ObjectId().toHexString(), "type", "mongodb")));
@@ -486,6 +499,7 @@ class TlsCertificatesAndWsConnectionRoutingCrossComponentIT extends AbstractTmIn
         MultiTenantAuthFixture.Identity admin = auth.admin("tls14-" + tag);
         String priEngine = "eng-pri-" + tag;
         String bakEngine = "eng-bak-" + tag;
+        cleanupMqParties.addAll(List.of(priEngine, bakEngine, "sender-online-" + tag, "sender-fallback-" + tag));
         ObjectId priWorkerId = seed.seedOnlineWorker(priEngine, admin.user());
         seed.seedOnlineWorker(bakEngine, admin.user());
         String groupId = seedAgentGroup("grp-14-" + tag, List.of(priEngine, bakEngine), admin.user());

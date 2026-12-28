@@ -582,7 +582,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                 "tapdata/tapdata-baseit#24/TM-DEF-TBD-5B-06",
                 "WebSocketManager#formatMessageIfNeed(L160-161) 缺失 response_body/validate_details 未判空直接抛 NullPointerException",
                 NullPointerException.class,
-                null,
+                "responseBody",
                 () -> WebSocketManager.formatMessageIfNeed(missingBodyJson, enSession));
 
         // 3. autoCloseAgentSession 仅关闭并移除带 agentId 的引擎会话，无 agentId 的浏览器会话保持在线
