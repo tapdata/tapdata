@@ -26,7 +26,6 @@ import io.tapdata.pdk.apis.functions.ConnectorFunctions;
 import io.tapdata.pdk.apis.functions.connection.GetTableNamesFunction;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.testsupport.annotation.EngineFakePdk;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -155,9 +154,7 @@ class DdlFilterPoliciesFakePdkIT {
         assertTrue(errorText.contains(TaskProcessorExCode_11.ENCOUNTERED_DDL_EVENT_REPORT_ERROR),
                 "ERROR 策略遇 DDL 应精确上报错误码 11021，实际 errorEvents=" + errorText);
 
-        // 实证缺陷 ENG-DEF-62：HazelcastSourcePdkBaseNode#checkDDLFilterPredicate:684
-        // 配齐完整动态表能力前提（DatabaseNode + expression + enableDynamicTable=true + GetTableNamesFunction + 非 INITIAL_SYNC），
-        // 非空 tableId ("unrelated_table") 因 StringUtils.isNotEmpty(tableId) 反转条件直接返回 true，绕过 tableExpression "^order_.*"
+        // 校验 checkDDLFilterPredicate：具备完整动态表能力前提时，非空且不匹配 ^order_.* 的 tableId 返回 false，不绕过 FILTER 策略
         DatabaseNode dbNode = new DatabaseNode();
         dbNode.setMigrateTableSelectType("expression");
         dbNode.setEnableDynamicTable(true);
@@ -171,16 +168,12 @@ class DdlFilterPoliciesFakePdkIT {
         DDLFilter wiredFilter = DDLFilter.create(Collections.emptyList(), DDLConfiguration.FILTER, null, mock(ObsLogger.class))
                 .dynamicTableTest(ev -> invokeCheckDdlFilterPredicateUnchecked(sourceNode, ev));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#139/ENG-DEF-62",
-                "HazelcastSourcePdkBaseNode:684 StringUtils.isNotEmpty(tableId) 写反条件导致非空 tableId 绕过 tableExpression 恒返 true",
-                "unrelated_table",
-                () -> assertAll(
-                        () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(sourceNode, unmatchedCreate),
-                                "tableId=unrelated_table 不匹配 ^order_.*，checkDDLFilterPredicate 应返回 false"),
-                        () -> assertFalse(wiredFilter.test(unmatchedCreate),
-                                "tableId=unrelated_table 不应绕过 FILTER 策略被提前放行")
-                ));
+        assertAll(
+                () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(sourceNode, unmatchedCreate),
+                        "tableId=unrelated_table 不匹配 ^order_.*，checkDDLFilterPredicate 应返回 false"),
+                () -> assertFalse(wiredFilter.test(unmatchedCreate),
+                        "tableId=unrelated_table 不应绕过 FILTER 策略被提前放行")
+        );
     }
 
     @Test
@@ -391,7 +384,7 @@ class DdlFilterPoliciesFakePdkIT {
     @Test
     @DisplayName("ENG-06.3-09 checkDDLFilterPredicate 分区子表直通、正向匹配、非 DatabaseNode/非动态表/空表达式/不匹配完整分支矩阵")
     void eng06_3_09_shouldCoverCheckDdlFilterPredicateBranchMatrix() throws Exception {
-        // 1. syncSourcePartitionTableEnable=true 且子分区建表 -> L677-680 直接返回 true（修复 ENG-DEF-62 前后均恒为 true）
+        // 1. syncSourcePartitionTableEnable=true 且子分区建表 -> 直接返回 true
         DatabaseNode dbWithExpr = new DatabaseNode();
         dbWithExpr.setMigrateTableSelectType("expression");
         dbWithExpr.setEnableDynamicTable(true);
@@ -416,9 +409,9 @@ class DdlFilterPoliciesFakePdkIT {
         matchedCreate.setTable(new TapTable("order_2026"));
         matchedCreate.setTableId("order_2026");
         assertTrue(invokeCheckDdlFilterPredicate(dynamicNode, matchedCreate),
-                "具备完整动态表能力前提且匹配 ^order_.* 的建表事件在修复 ENG-DEF-62 前后均应稳健返回 true");
+                "具备完整动态表能力前提且匹配 ^order_.* 的建表事件应稳健返回 true");
 
-        // 3. 四类独立负例场景（互不遮蔽，全部在修复 ENG-DEF-62 后应返回 false 并干净触发 XPASS）：
+        // 3. 四类独立负例场景（互不遮蔽，全部应返回 false）：
         // (a) 非 DatabaseNode（TableNode）
         HazelcastSourcePdkBaseNode nonDbNode = newSourceNodeWith(new TableNode(), false, true);
         TapCreateTableEvent plainCreate = new TapCreateTableEvent();
@@ -432,7 +425,7 @@ class DdlFilterPoliciesFakePdkIT {
         nonDynamicDb.setTableExpression("^order_.*");
         HazelcastSourcePdkBaseNode nonDynamicNode = newSourceNodeWith(nonDynamicDb, false, true);
 
-        // (c) 空 tableId 与空 tableExpression（真实触达 L684 后的空表达式 L687 分支而非被非空 tableId 提前短路）
+        // (c) 空 tableId 与空 tableExpression
         DatabaseNode emptyExprDb = new DatabaseNode();
         emptyExprDb.setMigrateTableSelectType("expression");
         emptyExprDb.setEnableDynamicTable(true);
@@ -447,20 +440,16 @@ class DdlFilterPoliciesFakePdkIT {
         unmatchedCreate.setTable(new TapTable("unrelated_table"));
         unmatchedCreate.setTableId("unrelated_table");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#139/ENG-DEF-62",
-                "HazelcastSourcePdkBaseNode:594-595,684-688 缺失 needDynamicTable() 门控、反转 isNotEmpty(tableId) 与空表达式恒返 true，绕过 DDL 策略提前放行建删表",
-                "checkDDLFilterPredicate",
-                () -> assertAll(
-                        () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(nonDbNode, plainCreate),
-                                "checkDDLFilterPredicate: 非 DatabaseNode（TableNode）非动态表应返回 false"),
-                        () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(nonDynamicNode, matchedCreate),
-                                "checkDDLFilterPredicate: 非动态表模式（custom/enableDynamicTable=false）应返回 false"),
-                        () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(emptyExprNode, emptyIdCreate),
-                                "checkDDLFilterPredicate: 空 tableId + 空 tableExpression 应返回 false"),
-                        () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(dynamicNode, unmatchedCreate),
-                                "checkDDLFilterPredicate: 动态表模式下 unrelated_table 不匹配 ^order_.* 应返回 false")
-                ));
+        assertAll(
+                () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(nonDbNode, plainCreate),
+                        "checkDDLFilterPredicate: 非 DatabaseNode（TableNode）非动态表应返回 false"),
+                () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(nonDynamicNode, matchedCreate),
+                        "checkDDLFilterPredicate: 非动态表模式（custom/enableDynamicTable=false）应返回 false"),
+                () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(emptyExprNode, emptyIdCreate),
+                        "checkDDLFilterPredicate: 空 tableId + 空 tableExpression 应返回 false"),
+                () -> assertFalse(invokeCheckDdlFilterPredicateUnchecked(dynamicNode, unmatchedCreate),
+                        "checkDDLFilterPredicate: 动态表模式下 unrelated_table 不匹配 ^order_.* 应返回 false")
+        );
     }
 
     private static HazelcastSourcePdkBaseNode newSourceNodeWith(

@@ -2681,7 +2681,7 @@ class HazelcastSourcePdkBaseNodeTest extends BaseHazelcastNodeTest {
 
 			sourcePdkBaseNode.syncSourcePartitionTableEnable = Boolean.FALSE;
 			result = sourcePdkBaseNode.checkDDLFilterPredicate(event);
-			Assertions.assertTrue(result);
+			Assertions.assertFalse(result);
 		}
 
 		@Test
@@ -2704,10 +2704,31 @@ class HazelcastSourcePdkBaseNodeTest extends BaseHazelcastNodeTest {
 
 			sourcePdkBaseNode.syncSourcePartitionTableEnable = Boolean.FALSE;
 			boolean result = sourcePdkBaseNode.checkDDLFilterPredicate(event);
-			Assertions.assertTrue(result);
+			Assertions.assertFalse(result);
 
-			node.setTableExpression("*");
-			result = sourcePdkBaseNode.checkDDLFilterPredicate(event);
+			ConnectorNode connectorNode = mock(ConnectorNode.class);
+			ConnectorFunctions connectorFunctions = mock(ConnectorFunctions.class);
+			when(connectorFunctions.getGetTableNamesFunction()).thenReturn(mock(GetTableNamesFunction.class));
+			when(connectorNode.getConnectorFunctions()).thenReturn(connectorFunctions);
+			HazelcastSourcePdkBaseNode dynamicSourceNode = new HazelcastSourcePdkBaseNode(context) {
+				@Override
+				void startSourceRunner() {
+
+				}
+
+				@Override
+				public ConnectorNode getConnectorNode() {
+					return connectorNode;
+				}
+			};
+			dynamicSourceNode.syncSourcePartitionTableEnable = Boolean.FALSE;
+			ReflectionTestUtils.setField(dynamicSourceNode, "syncType", SyncTypeEnum.INITIAL_SYNC_CDC);
+			node.setMigrateTableSelectType("expression");
+			node.setEnableDynamicTable(true);
+			Assertions.assertFalse(dynamicSourceNode.checkDDLFilterPredicate(event));
+
+			node.setTableExpression(".*");
+			result = dynamicSourceNode.checkDDLFilterPredicate(event);
 			Assertions.assertTrue(result);
 		}
 	}

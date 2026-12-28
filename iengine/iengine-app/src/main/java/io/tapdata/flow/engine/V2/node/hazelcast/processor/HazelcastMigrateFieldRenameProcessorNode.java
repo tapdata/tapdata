@@ -4,12 +4,15 @@ import com.tapdata.constant.MapUtil;
 import com.tapdata.constant.MapUtilV2;
 import com.tapdata.entity.TapdataEvent;
 import com.tapdata.entity.task.context.ProcessorBaseContext;
+import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.process.MigrateFieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.vo.FieldInfo;
+import com.tapdata.tm.commons.dag.vo.TableFieldInfo;
 import io.tapdata.entity.event.TapBaseEvent;
 import io.tapdata.entity.event.TapEvent;
 import io.tapdata.entity.event.ddl.TapDDLEvent;
 import io.tapdata.entity.event.ddl.entity.FieldAttrChange;
+import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.index.TapCreateIndexEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
@@ -35,7 +38,8 @@ public class HazelcastMigrateFieldRenameProcessorNode extends HazelcastProcessor
 
 	private static final Logger logger = LogManager.getLogger(HazelcastMigrateFieldRenameProcessorNode.class);
 
-	private final DataExecutor applyConfig;
+	private volatile DataExecutor applyConfig;
+	private final Map<TapEvent, DataExecutor> pendingApplyConfigByDdl = Collections.synchronizedMap(new IdentityHashMap<>());
 	private final MigrateFieldRenameProcessorNode.IOperator<Map<String, Object>> dataOperator = new MigrateFieldRenameProcessorNode.IOperator<Map<String, Object>>() {
 		@Override
 		public void renameField(Map<String, Object> param, String fromName, String toName) {
@@ -121,6 +125,41 @@ public class HazelcastMigrateFieldRenameProcessorNode extends HazelcastProcessor
 	}
 
 	@Override
+	protected void updateNodeConfig(TapdataEvent tapdataEvent) {
+		super.updateNodeConfig(tapdataEvent);
+		Node<?> node = getNode();
+		if (node instanceof MigrateFieldRenameProcessorNode) {
+			DataExecutor nextConfig = new DataExecutor((MigrateFieldRenameProcessorNode) node);
+			if (null != tapdataEvent && tapdataEvent.getTapEvent() instanceof TapDDLEvent) {
+				pendingApplyConfigByDdl.put(tapdataEvent.getTapEvent(), nextConfig);
+			} else {
+				this.applyConfig = nextConfig;
+			}
+		}
+	}
+
+	private boolean applyAlterFieldNameEvent(
+			String tableId,
+			TapAlterFieldNameEvent param,
+			DataExecutor beforeConfig,
+			DataExecutor afterConfig) {
+		ValueChange<String> nameChange = param.getNameChange();
+		if (null == nameChange) {
+			return true;
+		}
+		String origBefore = nameChange.getBefore();
+		String origAfter = nameChange.getAfter();
+		boolean validEvent = beforeConfig.apply(tableId, origBefore, param, alterFieldNameOperator);
+		if (!validEvent) {
+			return false;
+		}
+		if (null != origAfter) {
+			nameChange.setAfter(afterConfig.resolveTargetFieldName(tableId, origAfter));
+		}
+		return true;
+	}
+
+	@Override
 	protected void tryProcess(TapdataEvent tapdataEvent, BiConsumer<TapdataEvent, ProcessResult> consumer) {
 		TapEvent tapEvent = tapdataEvent.getTapEvent();
 		if (!(tapEvent instanceof TapBaseEvent)) {
@@ -131,62 +170,72 @@ public class HazelcastMigrateFieldRenameProcessorNode extends HazelcastProcessor
 		String tableId = TapEventUtil.getTableId(tapEvent);
 		if (tapEvent instanceof TapRecordEvent) {
 			//dml event
-			applyConfig.apply(tableId, TapEventUtil.getAfter(tapEvent), dataOperator);
-			applyConfig.apply(tableId, TapEventUtil.getBefore(tapEvent), dataOperator);
+			DataExecutor currentConfig = this.applyConfig;
+			currentConfig.apply(tableId, TapEventUtil.getAfter(tapEvent), dataOperator);
+			currentConfig.apply(tableId, TapEventUtil.getBefore(tapEvent), dataOperator);
 
 			processedEvent.set(tapdataEvent);
 		} else {
 			//ddl event
 			boolean validEvent = true;
 			if (tapEvent instanceof TapDDLEvent) {
-				if (tapEvent instanceof TapAlterFieldAttributesEvent) {
-					TapAlterFieldAttributesEvent param = (TapAlterFieldAttributesEvent) tapEvent;
-					validEvent = applyConfig.apply(tableId, param.getFieldName(), param, alterFieldOperator);
-				} else if (tapEvent instanceof TapNewFieldEvent) {
-					TapNewFieldEvent param = (TapNewFieldEvent) tapEvent;
-					param.getNewFields().removeIf(tapField -> !applyConfig.apply(tableId, tapField.getName(), tapField, newFieldOperator));
-					validEvent = !param.getNewFields().isEmpty();
-				} else if (tapEvent instanceof TapAlterFieldNameEvent) {
-					TapAlterFieldNameEvent param = (TapAlterFieldNameEvent) tapEvent;
-					validEvent = applyConfig.apply(tableId, param.getNameChange().getBefore(), param, alterFieldNameOperator);
-				} else if (tapEvent instanceof TapDropFieldEvent) {
-					TapDropFieldEvent param = (TapDropFieldEvent) tapEvent;
-					validEvent = applyConfig.apply(tableId, param.getFieldName(), param, dropFieldOperator);
-				} else if (tapEvent instanceof TapAlterFieldPrimaryKeyEvent) {
-					List<FieldAttrChange<List<String>>> primaryKeyChanges = ((TapAlterFieldPrimaryKeyEvent) tapEvent).getPrimaryKeyChanges();
-					ListIterator<FieldAttrChange<List<String>>> primaryKeyChangesIter = primaryKeyChanges.listIterator();
-					while (primaryKeyChangesIter.hasNext()) {
-						FieldAttrChange<List<String>> fieldAttrChange = primaryKeyChangesIter.next();
-						List<String> before = fieldAttrChange.getBefore();
-						ListIterator<String> fieldsIter = before.listIterator();
+				DataExecutor currentConfig = this.applyConfig;
+				DataExecutor pendingConfig = pendingApplyConfigByDdl.remove(tapEvent);
+				try {
+					if (tapEvent instanceof TapAlterFieldAttributesEvent) {
+						TapAlterFieldAttributesEvent param = (TapAlterFieldAttributesEvent) tapEvent;
+						validEvent = currentConfig.apply(tableId, param.getFieldName(), param, alterFieldOperator);
+					} else if (tapEvent instanceof TapNewFieldEvent) {
+						TapNewFieldEvent param = (TapNewFieldEvent) tapEvent;
+						param.getNewFields().removeIf(tapField -> !currentConfig.apply(tableId, tapField.getName(), tapField, newFieldOperator));
+						validEvent = !param.getNewFields().isEmpty();
+					} else if (tapEvent instanceof TapAlterFieldNameEvent) {
+						TapAlterFieldNameEvent param = (TapAlterFieldNameEvent) tapEvent;
+						DataExecutor afterConfig = null != pendingConfig ? pendingConfig : currentConfig;
+						validEvent = applyAlterFieldNameEvent(tableId, param, currentConfig, afterConfig);
+					} else if (tapEvent instanceof TapDropFieldEvent) {
+						TapDropFieldEvent param = (TapDropFieldEvent) tapEvent;
+						validEvent = currentConfig.apply(tableId, param.getFieldName(), param, dropFieldOperator);
+					} else if (tapEvent instanceof TapAlterFieldPrimaryKeyEvent) {
+						List<FieldAttrChange<List<String>>> primaryKeyChanges = ((TapAlterFieldPrimaryKeyEvent) tapEvent).getPrimaryKeyChanges();
+						ListIterator<FieldAttrChange<List<String>>> primaryKeyChangesIter = primaryKeyChanges.listIterator();
+						while (primaryKeyChangesIter.hasNext()) {
+							FieldAttrChange<List<String>> fieldAttrChange = primaryKeyChangesIter.next();
+							List<String> before = fieldAttrChange.getBefore();
+							ListIterator<String> fieldsIter = before.listIterator();
 
-						while (fieldsIter.hasNext()) {
-							String fieldName = fieldsIter.next();
-							applyConfig.apply(tableId, fieldName, fieldsIter, alterFieldPrimaryKeyOperator);
+							while (fieldsIter.hasNext()) {
+								String fieldName = fieldsIter.next();
+								currentConfig.apply(tableId, fieldName, fieldsIter, alterFieldPrimaryKeyOperator);
+							}
+							if (before.isEmpty()) {
+								primaryKeyChangesIter.remove();
+							}
 						}
-						if (before.isEmpty()) {
-							primaryKeyChangesIter.remove();
-						}
-					}
-					validEvent = !primaryKeyChanges.isEmpty();
-				} else if (tapEvent instanceof TapCreateIndexEvent) {
-					List<TapIndex> indexList = ((TapCreateIndexEvent) tapEvent).getIndexList();
-					Iterator<TapIndex> indexIterator = indexList.iterator();
-					while (indexIterator.hasNext()) {
-						TapIndex tapIndex = indexIterator.next();
-						List<TapIndexField> indexFields = tapIndex.getIndexFields();
-						ListIterator<TapIndexField> tapIndexFieldListIterator = indexFields.listIterator();
-						while (tapIndexFieldListIterator.hasNext()) {
-							TapIndexField tapIndexField = tapIndexFieldListIterator.next();
-							String fieldName = tapIndexField.getName();
+						validEvent = !primaryKeyChanges.isEmpty();
+					} else if (tapEvent instanceof TapCreateIndexEvent) {
+						List<TapIndex> indexList = ((TapCreateIndexEvent) tapEvent).getIndexList();
+						Iterator<TapIndex> indexIterator = indexList.iterator();
+						while (indexIterator.hasNext()) {
+							TapIndex tapIndex = indexIterator.next();
+							List<TapIndexField> indexFields = tapIndex.getIndexFields();
+							ListIterator<TapIndexField> tapIndexFieldListIterator = indexFields.listIterator();
+							while (tapIndexFieldListIterator.hasNext()) {
+								TapIndexField tapIndexField = tapIndexFieldListIterator.next();
+								String fieldName = tapIndexField.getName();
 
-							applyConfig.apply(tableId, fieldName, tapIndexFieldListIterator, createIndexEventOperator);
+								currentConfig.apply(tableId, fieldName, tapIndexFieldListIterator, createIndexEventOperator);
+							}
+							if (indexFields.isEmpty()) {
+								indexIterator.remove();
+							}
 						}
-						if (indexFields.isEmpty()) {
-							indexIterator.remove();
-						}
+						validEvent = !indexList.isEmpty();
 					}
-					validEvent = !indexList.isEmpty();
+				} finally {
+					if (null != pendingConfig) {
+						this.applyConfig = pendingConfig;
+					}
 				}
 			}
 			if (validEvent) {
@@ -210,6 +259,19 @@ public class HazelcastMigrateFieldRenameProcessorNode extends HazelcastProcessor
 			super(node);
 			this.operationFieldMap = new Object2ObjectOpenHashMap<>();
 			this.needApplyCacheMap = new Object2ObjectOpenHashMap<>();
+		}
+
+		protected String resolveTargetFieldName(String tableName, String fieldName) {
+			String resolved = apply(fieldsOperation, fieldName);
+			TableFieldInfo tableFieldInfo = getTableFieldInfo(tableName);
+			if (null != tableFieldInfo) {
+				resolved = apply(tableFieldInfo.getOperation(), resolved);
+				FieldInfo fieldInfo = getFieldInfo(tableName, fieldName);
+				if (null != fieldInfo && StringUtils.isNotBlank(fieldInfo.getTargetFieldName())) {
+					resolved = fieldInfo.getTargetFieldName();
+				}
+			}
+			return resolved;
 		}
 
 		protected boolean needApply(String tableName) {

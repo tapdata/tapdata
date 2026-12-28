@@ -396,14 +396,14 @@ class MigrateProcessorsSchemaDeductionIT {
     // ==================== TM-02.4-08 ====================
 
     @Test
-    @DisplayName("TM-02.4-08 MigrateFieldRenameProcessorNode#fieldDdlEvent 改名 DDL 回调反向赋值边界")
+    @DisplayName("TM-02.4-08 MigrateFieldRenameProcessorNode#fieldDdlEvent 改名 DDL 回调正向同步与单次命中边界")
     void tm02_4_08_migrateFieldRenameFieldDdlEventReverseAssignmentBoundary() throws Exception {
         MigrateFieldRenameProcessorNode node = new MigrateFieldRenameProcessorNode();
-        FieldInfo firstMatch = new FieldInfo("after_col", "custom_target_1", true, null);
-        FieldInfo secondSameName = new FieldInfo("after_col", "custom_target_2", true, null);
+        FieldInfo firstMatch = new FieldInfo("before_col", "custom_target_1", true, null);
+        FieldInfo secondSameName = new FieldInfo("before_col", "custom_target_2", true, null);
         TableFieldInfo table1 = new TableFieldInfo("qn_t1", "origin_t1", "prev_t1", null,
                 new LinkedList<>(Arrays.asList(firstMatch, secondSameName)));
-        FieldInfo otherTableField = new FieldInfo("after_col", "other_target", true, null);
+        FieldInfo otherTableField = new FieldInfo("before_col", "other_target", true, null);
         TableFieldInfo table2 = new TableFieldInfo("qn_t2", "origin_t2", "prev_t2", null,
                 new LinkedList<>(Collections.singletonList(otherTableField)));
         node.setFieldsMapping(new LinkedList<>(Arrays.asList(table1, table2)));
@@ -414,10 +414,9 @@ class MigrateProcessorsSchemaDeductionIT {
 
         node.fieldDdlEvent(ddl);
 
-        // 固定源码 L224-227 当前行为：匹配 previousTableName 且 sourceFieldName == nameChange.getAfter() 时改为 before 并立即 return
-        assertEquals("before_col", firstMatch.getSourceFieldName());
-        assertEquals("after_col", secondSameName.getSourceFieldName(), "命中第一条后立即 return，不继续修改同表后续条目");
-        assertEquals("after_col", otherTableField.getSourceFieldName(), "不匹配 previousTableName 的表不受影响");
+        assertEquals("after_col", firstMatch.getSourceFieldName());
+        assertEquals("before_col", secondSameName.getSourceFieldName(), "命中第一条后立即 return，不继续修改同表后续条目");
+        assertEquals("before_col", otherTableField.getSourceFieldName(), "不匹配 previousTableName 的表不受影响");
     }
 
     // ==================== TM-02.4-09 ====================

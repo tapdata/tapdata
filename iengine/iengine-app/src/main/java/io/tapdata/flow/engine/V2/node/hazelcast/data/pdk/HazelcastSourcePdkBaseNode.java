@@ -676,16 +676,20 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
     protected boolean checkDDLFilterPredicate(TapDDLEvent tapEvent) {
         final boolean subPartitionCreateTable = Boolean.TRUE.equals(syncSourcePartitionTableEnable)
                 && tapEvent instanceof TapCreateTableEvent
+                && ((TapCreateTableEvent) tapEvent).getTable() != null
                 && ((TapCreateTableEvent) tapEvent).getTable().checkIsSubPartitionTable();
         if (subPartitionCreateTable) return true;
 
+        if (!needDynamicTable()) {
+            return false;
+        }
         final String tableId = tapEvent.getTableId();
         Node<?> node = dataProcessorContext.getNode();
-        if (!(node instanceof DatabaseNode) || StringUtils.isNotEmpty(tableId)) {
-            return true;
+        if (!(node instanceof DatabaseNode) || StringUtils.isEmpty(tableId)) {
+            return false;
         }
         String expression = ((DatabaseNode) node).getTableExpression();
-        if (StringUtils.isEmpty(expression)) return true;
+        if (StringUtils.isEmpty(expression)) return false;
         return ReUtil.isMatch(expression, tableId);
     }
 

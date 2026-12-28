@@ -37,7 +37,6 @@ import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -62,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -70,6 +70,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -101,7 +102,7 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-06.5-01 [v3.3 P0] PG 复合外键两侧分别排序误判等价回归（交叉映射 (a,b)->(x,y) vs (a,b)->(y,x)，锁定 ENG-DEF-71）")
+    @DisplayName("ENG-06.5-01 [v3.3 P0] PG 复合外键交叉映射配对比对回归（(a,b)->(x,y) vs (a,b)->(y,x)）")
     void eng06_5_01_v33P0_compositeForeignKeyCrossMappingRegression() throws Exception {
         // 1. 前置正常对照组（防假 XFAIL）：目标无既有外键时，源端交叉映射 (a,b)->ref(y,x) 真实落盘目标 PG 且精确拦截冲突行
         EngineFeatureHarness.DbPair ctrlPair = newPgPair("fk01_ctrl_c");
@@ -206,23 +207,19 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
             }
 
             boolean finalConflictRejected = conflictRejected;
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#141/ENG-DEF-71",
-                    "HazelcastTargetPdkDataNode:329-346 createForeignKeyConstraints 独立对 foreignKey 与 referenceKey 排序拼接，将交叉映射 (a,b)->(y,x) 误判为与已有 (a,b)->(x,y) 等价而跳过创建",
-                    "必须创建交叉映射复合外键",
-                    () -> assertAll(
-                            () -> assertTrue(actualFks.values().stream().anyMatch(expectedPairs::equals),
-                                    "目标 PG pg_constraint 必须创建交叉映射复合外键 (a->y, b->x)，实际=" + actualFks),
-                            () -> assertTrue(finalConflictRejected,
-                                    "违反源端 (a->y, b->x) 的交叉冲突行 (a=10, b=20) 必须被目标 PG 外键拦截")
-                    ));
+            assertAll(
+                    () -> assertTrue(actualFks.values().stream().anyMatch(expectedPairs::equals),
+                            "目标 PG pg_constraint 必须创建交叉映射复合外键 (a->y, b->x)，实际=" + actualFks),
+                    () -> assertTrue(finalConflictRejected,
+                            "违反源端 (a->y, b->x) 的交叉冲突行 (a=10, b=20) 必须被目标 PG 外键拦截")
+            );
         } finally {
             stopCleanlyAndCleanupPgTables(taskId, pair, child, ref);
         }
     }
 
     @Test
-    @DisplayName("ENG-06.5-02 [v3.3 P0] PG 索引同名异列短路判等缺陷回归（idx_biz(col_a) vs idx_biz(col_b)，锁定 ENG-DEF-72）")
+    @DisplayName("ENG-06.5-02 [v3.3 P0] PG 索引同名异列短路契约校验（保留既有索引不炸任务并输出 WARN 日志）")
     void eng06_5_02_v33P0_sameNameDifferentColumnIndexShortCircuitRegression() throws Throwable {
         FakePdkToPgPair pair = newFakePdkToPgPair("idx02_same");
         String table = pair.table();
@@ -280,33 +277,54 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
             assertEquals("col_a", rawQueried.get(0).getIndexFields().get(0).getName(),
                     "PdkIndexService#queryIndexes 必须忠实返回 col_a 索引且不做名过滤");
 
-            // 3. 触发 v3.3 P0 缺陷：向已有 idx_biz(col_a) 的表发同名异列 idx_biz(col_b)
+            // 3. 验证同名异列短路契约：向已有 idx_biz(col_a) 的表发同名异列 idx_biz(col_b)，
+            //    因 PG 同 schema 严禁重名索引，按既定同名短路契约跳过建索引、保留既有 idx_biz(col_a) 不炸任务，并记录 WARN 日志
             TapCreateIndexEvent sameNameDiffColEv = createIndexEvent(table, sharedIdxName, false, "col_b", true);
             pair.source().emitEvent(sameNameDiffColEv).emitInsert(table, mapOf("id", 3, "col_a", "a3", "col_b", "b3"));
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 3, Duration.ofSeconds(60));
 
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(),
+                    "同名异列索引按契约跳过后任务不应产生 errorEvents: " + harness.tm().getErrorEvents(taskId));
             Map<String, String> finalDefs = pair.targetJdbc().pgIndexDefs(table);
+            String existingDef = getIgnoreCase(finalDefs, sharedIdxName);
             boolean hasColBIndex = finalDefs.values().stream()
                     .anyMatch(def -> def.toLowerCase(Locale.ROOT).contains("(col_b)"));
-            boolean tapEqualsDirect = new TargetIndexAccess().callTapIndexEquals(existsOnA, srcOnB, true);
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#141/ENG-DEF-72",
-                    "HazelcastTargetPdkDataNode:623-628 tapIndexEquals(exists, src, true) 仅因索引同名直接 return true 短路，导致同名异列索引 idx_biz(col_b) 漏建",
-                    "tapIndexEquals 中严禁判等",
-                    () -> assertAll(
-                            () -> assertFalse(tapEqualsDirect,
-                                    "同名异列索引 idx_biz(col_a) 与 idx_biz(col_b) 在 tapIndexEquals 中严禁判等"),
-                            () -> assertTrue(hasColBIndex,
-                                    "目标 PG pg_indexes 必须为 col_b 建出索引（而非被同名旧索引遮蔽静默跳过），实际=" + finalDefs)
-                    ));
+            TargetIndexAccess idxAccess = new TargetIndexAccess();
+            boolean tapEqualsDiffCol = idxAccess.callTapIndexEquals(existsOnA, srcOnB, true);
+            boolean tapEqualsSameDef = idxAccess.callTapIndexEquals(existsOnA, existsOnA, true);
+
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> harness.tm().getMonitoringLogs(taskId).stream().anyMatch(log -> {
+                        String level = String.valueOf(log.get("level"));
+                        String msg = String.valueOf(log.get("message"));
+                        return "WARN".equalsIgnoreCase(level)
+                                && msg.contains(sharedIdxName)
+                                && msg.contains("same name");
+                    }),
+                    "同名异列短路跳过时 MonitoringLogs 必须记录包含索引名与告警说明的 WARN 日志");
+
+            assertAll(
+                    () -> assertTrue(tapEqualsDiffCol,
+                            "同名异列索引 idx_biz(col_a) 与 idx_biz(col_b) 须保留同名短路契约返回 true"),
+                    () -> assertTrue(tapEqualsSameDef,
+                            "同名同定义索引应返回 true"),
+                    () -> verify(idxAccess.obsLoggerMock(), times(1))
+                            .warn(contains("same name"), eq(sharedIdxName), any(), any(), any(), any()),
+                    () -> assertNotNull(existingDef,
+                            "目标 PG pg_indexes 必须保留既有同名索引 " + sharedIdxName + "，实际=" + finalDefs),
+                    () -> assertTrue(existingDef.toLowerCase(Locale.ROOT).contains("(col_a)"),
+                            "既有索引 " + sharedIdxName + " 应保持定义于 (col_a)，实际=" + existingDef),
+                    () -> assertFalse(hasColBIndex,
+                            "同名异列索引按契约跳过，目标 PG 不应覆写或创建 (col_b) 索引，实际=" + finalDefs)
+            );
         } finally {
             stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table);
         }
     }
 
     @Test
-    @DisplayName("ENG-06.5-03 [v3.3 P0] PG 索引同列不同 unique 属性判等漏检回归（普通索引 vs 唯一索引，锁定 ENG-DEF-72）")
+    @DisplayName("ENG-06.5-03 [v3.3 P0] PG 索引同列不同 unique 属性判等回归（普通索引不阻断同列唯一索引创建）")
     void eng06_5_03_v33P0_sameColumnDifferentUniqueIndexRegression() throws Exception {
         // 1. 前置正常对照组（防假 XFAIL）：目标无既有普通索引时，源端唯一索引成功建立且拦截重复 code 行
         FakePdkToPgPair ctrlPair = newFakePdkToPgPair("idx03_ctrl");
@@ -391,16 +409,12 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
             }
             boolean finalDuplicateRejected = duplicateRejected;
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#141/ENG-DEF-72",
-                    "HazelcastTargetPdkDataNode:619-646 tapIndexEquals 未比较 unique 属性，已有普通索引 (code ASC) 遮蔽同列唯一索引 (code ASC, unique=true) 致唯一约束缺失",
-                    "pg_indexes.indexdef 必须包含 UNIQUE (code) 索引",
-                    () -> assertAll(
-                            () -> assertTrue(hasUniqueOnCode,
-                                    "目标 PG pg_indexes.indexdef 必须包含 UNIQUE (code) 索引，实际=" + defs),
-                            () -> assertTrue(finalDuplicateRejected,
-                                    "写入重复 code='DUP_CODE' 必须被目标 PG 唯一索引拒绝")
-                    ));
+            assertAll(
+                    () -> assertTrue(hasUniqueOnCode,
+                            "目标 PG pg_indexes.indexdef 必须包含 UNIQUE (code) 索引，实际=" + defs),
+                    () -> assertTrue(finalDuplicateRejected,
+                            "写入重复 code='DUP_CODE' 必须被目标 PG 唯一索引拒绝")
+            );
         } finally {
             stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table);
         }
@@ -987,6 +1001,10 @@ class DdlForeignKeyAndIndexSyncPostgresIT {
 
         boolean callTapIndexEquals(TapIndex i1, TapIndex i2, boolean compareName) {
             return tapIndexEquals(i1, i2, compareName);
+        }
+
+        ObsLogger obsLoggerMock() {
+            return this.obsLogger;
         }
 
         void callCreateTargetIndex(

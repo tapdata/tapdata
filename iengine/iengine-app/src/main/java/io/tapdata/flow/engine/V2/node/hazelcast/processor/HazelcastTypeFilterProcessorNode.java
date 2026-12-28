@@ -77,10 +77,12 @@ public class HazelcastTypeFilterProcessorNode extends HazelcastProcessorBaseNode
             if (tapEvent instanceof TapNewFieldEvent) {
                 TapNewFieldEvent param = (TapNewFieldEvent) tapEvent;
                 param.getNewFields().removeIf(tapField -> {
-                    FieldInfo fieldInfo = new FieldInfo(tapField.getName(),null,false,tapField.getDataType());
-                    Map<String,FieldInfo> map = fieldTypeFilterMap.get(tableId);
-                    map.put(tapField.getName(),fieldInfo);
-                    return filterTypes.contains(RemoveBracketsUtil.removeBrackets(tapField.getDataType()));
+                    boolean filtered = filterTypes.contains(RemoveBracketsUtil.removeBrackets(tapField.getDataType()));
+                    if (filtered) {
+                        FieldInfo fieldInfo = new FieldInfo(tapField.getName(), null, false, tapField.getDataType());
+                        fieldTypeFilterMap.computeIfAbsent(tableId, k -> new HashMap<>()).put(tapField.getName(), fieldInfo);
+                    }
+                    return filtered;
                 });
                 validEvent = !param.getNewFields().isEmpty();
             }else if (tapEvent instanceof TapAlterFieldAttributesEvent) {
