@@ -2702,6 +2702,90 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.DataSourceCrudAndValidationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/discovery/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.DataSourceCredentialsAndEncryptionMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/modules/**",
+        "manager/tm/src/main/java/com/tapdata/tm/accessToken/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.DataSourceRenameConflictAndExcelMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/discovery/**",
+        "manager/tm/src/main/java/com/tapdata/tm/group/handler/ResourceHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/utils/ExcelUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/impl/TaskScheduleServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/batchup/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ds.DataSourceTestSchemaAndMonitorL2IT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ws/handler/TestConnectionHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/DataSourceSchedule.java",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/ConnectionRecoveryStatusSchedule.java",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/util/LoadSchemaScheduleUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/ds/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ds/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
