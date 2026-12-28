@@ -328,18 +328,28 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 								}
 								List<TapConstraintMapping> existsMappingFields = ec.getMappingFields();
 								List<TapConstraintMapping> mappingFields = tapConstraint.getMappingFields();
-								if (null == existsMappingFields || null == mappingFields) {
+								if (null == existsMappingFields || null == mappingFields || existsMappingFields.size() != mappingFields.size()) {
 									return false;
 								}
-								String existsForeignKeyString = existsMappingFields.stream().map(TapConstraintMapping::getForeignKey).sorted().collect(Collectors.joining(","));
-								String foreignKeyString = mappingFields.stream().map(TapConstraintMapping::getForeignKey).sorted().collect(Collectors.joining(","));
-								if (!existsForeignKeyString.equals(foreignKeyString)) {
-									return false;
-								}
-								String existsReferenceKeyString = existsMappingFields.stream().map(TapConstraintMapping::getReferenceKey).sorted().collect(Collectors.joining(","));
-								String referenceKeyString = mappingFields.stream().map(TapConstraintMapping::getReferenceKey).sorted().collect(Collectors.joining(","));
-								if (!existsReferenceKeyString.equals(referenceKeyString)) {
-									return false;
+								Comparator<TapConstraintMapping> mappingComparator = Comparator.nullsFirst(
+										Comparator.comparing(TapConstraintMapping::getForeignKey, Comparator.nullsFirst(Comparator.naturalOrder()))
+												.thenComparing(TapConstraintMapping::getReferenceKey, Comparator.nullsFirst(Comparator.naturalOrder()))
+								);
+								List<TapConstraintMapping> sortedExists = new ArrayList<>(existsMappingFields);
+								List<TapConstraintMapping> sortedTarget = new ArrayList<>(mappingFields);
+								sortedExists.sort(mappingComparator);
+								sortedTarget.sort(mappingComparator);
+								for (int i = 0; i < sortedExists.size(); i++) {
+									TapConstraintMapping em = sortedExists.get(i);
+									TapConstraintMapping tm = sortedTarget.get(i);
+									if (em == tm) {
+										continue;
+									}
+									if (null == em || null == tm
+											|| !Objects.equals(em.getForeignKey(), tm.getForeignKey())
+											|| !Objects.equals(em.getReferenceKey(), tm.getReferenceKey())) {
+										return false;
+									}
 								}
 								return true;
 							}).findFirst().orElse(null);
@@ -617,32 +627,41 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 	}
 
 	protected boolean tapIndexEquals(TapIndex index1, TapIndex index2, boolean compareIndexName) {
-		if(null == index1 || null == index2) {
+		if (null == index1 || null == index2) {
 			return false;
+		}
+		boolean sameDefinition = Boolean.TRUE.equals(index1.getUnique()) == Boolean.TRUE.equals(index2.getUnique());
+		if (sameDefinition) {
+			List<TapIndexField> indexFields1 = index1.getIndexFields();
+			List<TapIndexField> indexFields2 = index2.getIndexFields();
+			if (null == indexFields1 || null == indexFields2) {
+				sameDefinition = indexFields1 == indexFields2;
+			} else if (indexFields1.size() != indexFields2.size()) {
+				sameDefinition = false;
+			} else {
+				for (int i = 0; i < indexFields1.size(); i++) {
+					TapIndexField tapIndexField1 = indexFields1.get(i);
+					TapIndexField tapIndexField2 = indexFields2.get(i);
+					if (!Objects.equals(tapIndexField1.getName(), tapIndexField2.getName())
+							|| !Objects.equals(tapIndexField1.getFieldAsc(), tapIndexField2.getFieldAsc())) {
+						sameDefinition = false;
+						break;
+					}
+				}
+			}
 		}
 		if (compareIndexName) {
 			String name1 = index1.getName();
 			String name2 = index2.getName();
 			if (null != name1 && name1.equals(name2)) {
+				if (!sameDefinition && null != obsLogger) {
+					obsLogger.warn("Skip creating index [{}] because an existing index with the same name has a different definition (existing: unique={}, fields={}; target: unique={}, fields={})",
+							name1, index1.getUnique(), index1.getIndexFields(), index2.getUnique(), index2.getIndexFields());
+				}
 				return true;
 			}
 		}
-		List<TapIndexField> indexFields1 = index1.getIndexFields();
-		List<TapIndexField> indexFields2 = index2.getIndexFields();
-		if (indexFields1.size() != indexFields2.size()) {
-			return false;
-		}
-		for (int i = 0; i < indexFields1.size(); i++) {
-			TapIndexField tapIndexField1 = indexFields1.get(i);
-			TapIndexField tapIndexField2 = indexFields2.get(i);
-			if (!Objects.equals(tapIndexField1.getName(), tapIndexField2.getName())) {
-				return false;
-			}
-			if (!Objects.equals(tapIndexField1.getFieldAsc(), tapIndexField2.getFieldAsc())) {
-				return false;
-			}
-		}
-		return true;
+		return sameDefinition;
 	}
 
 	protected boolean checkSyncIndexOpen(){
@@ -905,8 +924,18 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 	}
 
 	protected boolean executeAlterFieldNameFunction(TapAlterFieldNameEvent tapAlterFieldNameEvent) {
+		ValueChange<String> fieldNameChange = tapAlterFieldNameEvent.getNameChange();
+		if (null != fieldNameChange && null != fieldNameChange.getBefore()
+				&& Objects.equals(fieldNameChange.getBefore(), fieldNameChange.getAfter())) {
+			if (null != obsLogger) {
+				obsLogger.trace("Skip physical alter field name for table [{}] because target field name [{}] is unchanged",
+						tapAlterFieldNameEvent.getTableId(), fieldNameChange.getAfter());
+			}
+			return true;
+		}
+
 		// 字段名变更
-		Optional.ofNullable(tapAlterFieldNameEvent.getNameChange()
+		Optional.ofNullable(fieldNameChange
 		).ifPresent(nameChange -> {
 			// 修改关联字段配置
 			updateConditionFieldsMap.computeIfPresent(tapAlterFieldNameEvent.getTableId(), (tableId, updateConditionFields) -> executeAlterFieldNameFunction(updateConditionFields, nameChange));
@@ -957,8 +986,10 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		if (MapUtils.isNotEmpty(nameFieldMap)) {
 			if (null != tapAlterFieldAttributesEvent.getDataTypeChange() && StringUtils.isNotBlank(tapAlterFieldAttributesEvent.getDataTypeChange().getAfter())) {
 				String fieldName = tapAlterFieldAttributesEvent.getFieldName();
-				String dataType = nameFieldMap.get(fieldName).getDataType();
-				tapAlterFieldAttributesEvent.getDataTypeChange().setAfter(dataType);
+				TapField tapField = nameFieldMap.get(fieldName);
+				if (null != tapField) {
+					tapAlterFieldAttributesEvent.getDataTypeChange().setAfter(tapField.getDataType());
+				}
 			}
 		}
 		ConnectorNode connectorNode = getConnectorNode();
@@ -1057,6 +1088,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 		}
 		if (CollectionUtils.isNotEmpty(existsIndexes)) {
 			existsIndexes.forEach(tapCreateIndexEvent.getIndexList()::remove);
+		}
+		if (CollectionUtils.isEmpty(tapCreateIndexEvent.getIndexList())) {
+			return true;
 		}
 
 		try {

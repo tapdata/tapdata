@@ -32,7 +32,6 @@ import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -585,7 +584,7 @@ class DdlColumnEvolutionPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-06.1-08 ALTER COLUMN 清空注释（after=\"\"）与移除默认值（after=null）边界钉死（锁定 ENG-DEF-66）")
+    @DisplayName("ENG-06.1-08 ALTER COLUMN 清空注释（after=\"\"）与移除默认值（after=null）回写元数据校验")
     void eng06_1_08_clearCommentAndDropDefaultExposesDdlSchemaHandlerBug() throws Exception {
         // 1. 前置正常对照组（防假 XFAIL）：非空 comment 与 defaultValue 变更正常生效
         DDLSchemaHandler handler = new DDLSchemaHandler();
@@ -665,22 +664,13 @@ class DdlColumnEvolutionPostgresIT {
                     : updatedNameField.get("defaultValue");
             String actualDefaultValue = (defaultNode == null || defaultNode.isNull()) ? null : defaultNode.asText();
 
-            // 锁定本仓缺陷 ENG-DEF-66（DDLSchemaHandler:155-175 忽略 after="" 与 after=null 致真任务回写至 TM 的 MetadataInstances 残留旧值）
-            // 双子项谓词同时钉死“清空注释”与“移除默认值”，防止仅修一半被吞；
-            // 注：目标 PG 物理层 pg_description / column_default 残留系外部 postgres-connector 的 PostgresDDLSqlGenerator#alterColumnAttr 限制
-            ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#137/ENG-DEF-66",
-                    "DDLSchemaHandler:155-175 changeFieldComment 判 StringUtils.isNotBlank(after)、changeFieldDefaultValue 判 null!=after，清空注释/移除默认值被忽略导致真任务回写至 TM 的 MetadataInstances 中字段残留旧值",
-                    AssertionError.class,
-                    err -> err.getMessage() != null
-                            && err.getMessage().contains("清空注释")
-                            && err.getMessage().contains("移除默认值"),
-                    () -> assertAll(
-                            () -> assertTrue(actualComment == null || actualComment.isEmpty(),
-                                    "清空注释（after=\"\"）后回写至 TM MetadataInstances 的 name.comment 不应残留旧值，实际=" + actualComment),
-                            () -> assertNull(actualDefaultValue,
-                                    "移除默认值（after=null）后回写至 TM MetadataInstances 的 name.defaultValue 应为 null，实际=" + actualDefaultValue)
-                    ));
+            // 校验真任务回写至 TM 的 MetadataInstances 已同步清空注释（after=""）并移除默认值（after=null）
+            assertAll(
+                    () -> assertTrue(actualComment == null || actualComment.isEmpty(),
+                            "清空注释（after=\"\"）后回写至 TM MetadataInstances 的 name.comment 不应残留旧值，实际=" + actualComment),
+                    () -> assertNull(actualDefaultValue,
+                            "移除默认值（after=null）后回写至 TM MetadataInstances 的 name.defaultValue 应为 null，实际=" + actualDefaultValue)
+            );
         } finally {
             try {
                 stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), tbl);
@@ -832,7 +822,7 @@ class DdlColumnEvolutionPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-06.1-12 列级 DDL 目标缺表模型/缺字段错误码矩阵（15009/15010/15013）与 executeAlterFieldAttrFunction:960 未判空缺陷（ENG-DEF-67）")
+    @DisplayName("ENG-06.1-12 列级 DDL 目标缺表模型/缺字段错误码矩阵（15009/15010/15013）与 executeAlterFieldAttrFunction 空安全护栏")
     void eng06_1_12_columnDdlMissingTableOrFieldErrorCodeMatrixAndNpeGuard() {
         String existingTable = "orders_err_matrix";
         TapTable tapTable = new TapTable(existingTable);
@@ -901,27 +891,21 @@ class DdlColumnEvolutionPostgresIT {
         assertEquals("VARCHAR(64)", existingFieldAttr.getDataTypeChange().getAfter(),
                 "对照组：目标模型含该字段时应正常回填目标模型 dataType");
 
-        // 6. 锁定本仓缺陷 ENG-DEF-67：当上游（如 JS 脚本）删除该列后，目标表模型不含 deleted_by_js 字段，
-        //    源端对该列发带 dataTypeChange 的 TapAlterFieldAttributesEvent 时，line 960 裸调 nameFieldMap.get(fieldName).getDataType() 抛 NPE
+        // 6. 上游（如 JS 脚本）删除该列后，目标表模型不含 deleted_by_js 字段，
+        //    源端对该列发带 dataTypeChange 的 TapAlterFieldAttributesEvent 时应空安全跳过不抛裸 NPE
         TapAlterFieldAttributesEvent missingTargetFieldAttr = new TapAlterFieldAttributesEvent();
         missingTargetFieldAttr.setTableId(existingTable);
         missingTargetFieldAttr.setFieldName("deleted_by_js");
         missingTargetFieldAttr.setDataTypeChange(new ValueChange<>("VARCHAR(32)", "VARCHAR(128)"));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#137/ENG-DEF-67",
-                "HazelcastTargetPdkDataNode:956-963 executeAlterFieldAttrFunction 对 nameFieldMap.get(fieldName) 未判空直接 .getDataType() 抛出裸 NullPointerException（对比 executeNewFieldFunction:859-867 已判空抛 15010）",
-                "严禁抛出裸 NullPointerException",
-                () -> {
-                    Throwable thrown = null;
-                    try {
-                        targetNode.callAlterFieldAttr(missingTargetFieldAttr);
-                    } catch (Throwable t) {
-                        thrown = t;
-                    }
-                    assertTrue(thrown == null || thrown instanceof TapEventException,
-                            "目标模型缺字段时应安全跳过或抛结构化 TapEventException，严禁抛出裸 NullPointerException，实际=" + thrown);
-                });
+        Throwable thrown = null;
+        try {
+            targetNode.callAlterFieldAttr(missingTargetFieldAttr);
+        } catch (Throwable t) {
+            thrown = t;
+        }
+        assertTrue(thrown == null || thrown instanceof TapEventException,
+                "目标模型缺字段时应安全跳过或抛结构化 TapEventException，严禁抛出裸 NullPointerException，实际=" + thrown);
     }
 
     @Test

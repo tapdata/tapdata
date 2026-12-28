@@ -196,13 +196,13 @@ public class MigrateFieldRenameProcessorNodeTest {
             renameProcessorNode.setFieldsMapping(fieldMapping);
 
             ValueChange<String> nameChange = new ValueChange<>();
-            nameChange.setAfter("name");
-            nameChange.setBefore("name_1");
+            nameChange.setBefore("name");
+            nameChange.setAfter("name_v2");
             event.setNameChange(nameChange);
 
             renameProcessorNode.fieldDdlEvent(event);
 
-            Assertions.assertEquals("name_1", fieldMapping.get(0).getFields().get(0).getSourceFieldName());
+            Assertions.assertEquals("name_v2", fieldMapping.get(0).getFields().get(0).getSourceFieldName());
         });
 
     }

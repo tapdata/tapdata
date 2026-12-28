@@ -155,22 +155,18 @@ public class DDLSchemaHandler {
 	private void changeFieldComment(ValueChange<String> stringValueChange, Object o) {
 		TapField tapField = (TapField) o;
 		String after = stringValueChange.getAfter();
-		if (StringUtils.isNotBlank(after)) {
-			tapField.comment(after);
-			if (logger.isDebugEnabled()) {
-				logger.debug("Change field[" + tapField.getName() + "] comment, " + tapField.getComment() + " to " + after);
-			}
+		tapField.comment(after);
+		if (logger.isDebugEnabled()) {
+			logger.debug("Change field[" + tapField.getName() + "] comment, " + tapField.getComment() + " to " + after);
 		}
 	}
 
 	private void changeFieldDefaultValue(ValueChange<Object> objectValueChange, Object o) {
 		TapField tapField = (TapField) o;
 		Object after = objectValueChange.getAfter();
-		if (null != after) {
-			tapField.defaultValue(after);
-			if (logger.isDebugEnabled()) {
-				logger.debug("Change field[" + tapField.getName() + "] default, " + tapField.getDefaultValue() + " to " + after);
-			}
+		tapField.defaultValue(after);
+		if (logger.isDebugEnabled()) {
+			logger.debug("Change field[" + tapField.getName() + "] default, " + tapField.getDefaultValue() + " to " + after);
 		}
 	}
 

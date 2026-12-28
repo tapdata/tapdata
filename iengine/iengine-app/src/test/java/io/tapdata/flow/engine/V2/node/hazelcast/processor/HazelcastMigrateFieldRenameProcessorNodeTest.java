@@ -6,7 +6,11 @@ import com.tapdata.constant.MapUtil;
 import com.tapdata.entity.TapdataEvent;
 import com.tapdata.tm.commons.dag.process.MigrateFieldRenameProcessorNode;
 import com.tapdata.tm.commons.dag.vo.FieldInfo;
+import com.tapdata.tm.commons.dag.vo.Operation;
+import com.tapdata.tm.commons.dag.vo.TableFieldInfo;
 import io.tapdata.MockTaskUtil;
+import io.tapdata.entity.event.ddl.entity.ValueChange;
+import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -176,6 +180,100 @@ class HazelcastMigrateFieldRenameProcessorNodeTest extends BaseTaskTest {
 			hazelcastMigrateFieldRenameProcessorNode.replaceValueIfNeed("B", newKey, originValueMap, param);
 			assertEquals(1, param.get("A"));
 			assertEquals(2, param.get("B"));
+		}
+	}
+
+	@Nested
+	class updateNodeConfigAndAlterFieldNameTest {
+		@Test
+		@DisplayName("hot-reloads fieldsMapping on rename DDL, preserves explicit targetFieldName, and renames subsequent DML")
+		void shouldHotReloadConfigAndPreserveExplicitTargetFieldName() {
+			String table = "orders";
+			MigrateFieldRenameProcessorNode initialNode = new MigrateFieldRenameProcessorNode();
+			initialNode.setId("proc-mfr");
+			TableFieldInfo initialTfi = new TableFieldInfo();
+			initialTfi.setOriginTableName(table);
+			initialTfi.setPreviousTableName(table);
+			initialTfi.setFields(new LinkedList<>(Collections.singletonList(
+					new FieldInfo("col_src", "col_biz", true, "VARCHAR"))));
+			initialNode.setFieldsMapping(new LinkedList<>(Collections.singletonList(initialTfi)));
+			setupContext(initialNode);
+			HazelcastMigrateFieldRenameProcessorNode runtimeNode = new HazelcastMigrateFieldRenameProcessorNode(processorBaseContext);
+
+			TapAlterFieldNameEvent renameDdl = new TapAlterFieldNameEvent();
+			renameDdl.setTableId(table);
+			renameDdl.setNameChange(new ValueChange<>("col_src", "col_src_v2"));
+			TapdataEvent ddlEvent = new TapdataEvent();
+			ddlEvent.setTapEvent(renameDdl);
+
+			// Simulate DAG#filedDdlEvent updating node config before tryProcess runs
+			MigrateFieldRenameProcessorNode updatedNode = new MigrateFieldRenameProcessorNode();
+			updatedNode.setId("proc-mfr");
+			TableFieldInfo updatedTfi = new TableFieldInfo();
+			updatedTfi.setOriginTableName(table);
+			updatedTfi.setPreviousTableName(table);
+			updatedTfi.setFields(new LinkedList<>(Collections.singletonList(
+					new FieldInfo("col_src_v2", "col_biz", true, "VARCHAR"))));
+			updatedNode.setFieldsMapping(new LinkedList<>(Collections.singletonList(updatedTfi)));
+			when(processorBaseContext.getNode()).thenReturn((com.tapdata.tm.commons.dag.Node) updatedNode);
+			runtimeNode.updateNodeConfig(ddlEvent);
+
+			// Pre-DDL DML still maps old source column name col_src -> col_biz
+			TapInsertRecordEvent preDml = TapInsertRecordEvent.create().init().table(table);
+			preDml.setAfter(new HashMap<>(Map.of("id", 1, "col_src", "v1")));
+			TapdataEvent preEvent = new TapdataEvent();
+			preEvent.setTapEvent(preDml);
+			runtimeNode.tryProcess(preEvent, (ev, pr) -> {
+				Map<String, Object> after = ((TapInsertRecordEvent) ev.getTapEvent()).getAfter();
+				assertEquals("v1", after.get("col_biz"));
+				assertFalse(after.containsKey("col_src"));
+			});
+
+			// DDL resolves before=col_biz, after=col_biz so target preserves physical column col_biz
+			runtimeNode.tryProcess(ddlEvent, (ev, pr) -> {
+				ValueChange<String> nc = ((TapAlterFieldNameEvent) ev.getTapEvent()).getNameChange();
+				assertEquals("col_biz", nc.getBefore());
+				assertEquals("col_biz", nc.getAfter());
+			});
+
+			// Post-DDL DML uses hot-reloaded config col_src_v2 -> col_biz
+			TapInsertRecordEvent postDml = TapInsertRecordEvent.create().init().table(table);
+			postDml.setAfter(new HashMap<>(Map.of("id", 2, "col_src_v2", "v2")));
+			TapdataEvent postEvent = new TapdataEvent();
+			postEvent.setTapEvent(postDml);
+			runtimeNode.tryProcess(postEvent, (ev, pr) -> {
+				Map<String, Object> after = ((TapInsertRecordEvent) ev.getTapEvent()).getAfter();
+				assertEquals("v2", after.get("col_biz"));
+				assertFalse(after.containsKey("col_src_v2"));
+			});
+		}
+
+		@Test
+		@DisplayName("preserves global fieldsOperation transformation on rename DDL (TAP-11275)")
+		void shouldPreserveGlobalFieldsOperationOnRenameDdl() {
+			String table = "orders";
+			MigrateFieldRenameProcessorNode node = new MigrateFieldRenameProcessorNode();
+			node.setId("proc-mfr-global");
+			Operation op = new Operation();
+			op.setPrefix("p_");
+			op.setCapitalized("toLowerCase");
+			op.setSuffix("_t");
+			node.setFieldsOperation(op);
+			setupContext(node);
+			HazelcastMigrateFieldRenameProcessorNode runtimeNode = new HazelcastMigrateFieldRenameProcessorNode(processorBaseContext);
+
+			TapAlterFieldNameEvent renameDdl = new TapAlterFieldNameEvent();
+			renameDdl.setTableId(table);
+			renameDdl.setNameChange(new ValueChange<>("COLUMN", "TEST_COLUMN"));
+			TapdataEvent ddlEvent = new TapdataEvent();
+			ddlEvent.setTapEvent(renameDdl);
+
+			runtimeNode.updateNodeConfig(ddlEvent);
+			runtimeNode.tryProcess(ddlEvent, (ev, pr) -> {
+				ValueChange<String> nc = ((TapAlterFieldNameEvent) ev.getTapEvent()).getNameChange();
+				assertEquals("p_column_t", nc.getBefore());
+				assertEquals("p_test_column_t", nc.getAfter());
+			});
 		}
 	}
 }

@@ -215,13 +215,14 @@ public class MigrateFieldRenameProcessorNode extends MigrateProcessorNode {
 		if (tapEvent instanceof TapAlterFieldNameEvent) {
 			if (null == fieldsMapping) return;
 			ValueChange<String> nameChange = ((TapAlterFieldNameEvent) tapEvent).getNameChange();
+			if (null == nameChange) return;
 			for (TableFieldInfo tableFieldInfo : fieldsMapping) {
-				if (!tapEvent.getTableId().equals(tableFieldInfo.getPreviousTableName())) continue;
+				if (!Objects.equals(tapEvent.getTableId(), tableFieldInfo.getPreviousTableName())) continue;
 				if (null == tableFieldInfo.getFields() || tableFieldInfo.getFields().isEmpty()) continue;
 
 				for (FieldInfo fieldInfo : tableFieldInfo.getFields()) {
-					if (nameChange.getAfter().equals(fieldInfo.getSourceFieldName())) {
-						fieldInfo.setSourceFieldName(nameChange.getBefore());
+					if (Objects.equals(nameChange.getBefore(), fieldInfo.getSourceFieldName())) {
+						fieldInfo.setSourceFieldName(nameChange.getAfter());
 						return;
 					}
 				}

@@ -61,7 +61,6 @@ import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -330,7 +329,7 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-06.4-03 字段编辑节点穿透改名/删列/主键/索引联动与 MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225 反转缺陷（ENG-DEF-69）")
+    @DisplayName("ENG-06.4-03 字段编辑节点穿透改名/删列/主键/索引联动与 MigrateFieldRenameProcessorNode#fieldDdlEvent 热更新闭环")
     void eng06_4_03_fieldRenameProcessorDdlLinkageAndInvertedFieldDdlEventBug() throws Exception {
         String table = "orders_fr";
         TableFieldInfo tfi = new TableFieldInfo();
@@ -433,10 +432,10 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
         assertEquals("col_src_v2", updatedCtrlNode.getOperations().get(0).getField(),
                 "对照组：FieldRenameProcessorNode 经 DAG#filedDdlEvent 应正确将源列名从 col_src 更新为 col_src_v2");
 
-        // 4b. 真 PG → MigrateFieldRenameProcessorNode(fieldsMapping) → 真 PG 端到端链路锁定本仓缺陷 ENG-DEF-69：
+        // 4b. 真 PG → MigrateFieldRenameProcessorNode(fieldsMapping) → 真 PG 端到端链路校验：
         //     源 PG 执行 ALTER TABLE ... RENAME COLUMN col_src TO col_src_v2 后，经 HazelcastSourcePdkBaseNode#handleSchemaChange
-        //     调用 DAG#filedDdlEvent -> MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225，再由目标节点持久化回传至 MockTM；
-        //     由于 MigrateFieldRenameProcessorNode 写反 before/after，回传 DAG 中 fieldsMapping.sourceFieldName 仍停留在 col_src！
+        //     调用 DAG#filedDdlEvent -> MigrateFieldRenameProcessorNode#fieldDdlEvent 更新 sourceFieldName 为 col_src_v2，
+        //     运行时节点热更新 applyConfig 保持目标物理列 col_biz 不变，并将更新后的 DAG 持久化回传至 MockTM
         EngineFeatureHarness.DbPair pgPair = newPgDdlPair("ddl64_03_mfr");
         String pgTable = pgPair.table();
         pgPair.sourceJdbc().execute("CREATE TABLE \"" + pgTable + "\" ("
@@ -479,15 +478,19 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
             assertNull(pgPair.targetJdbc().pgColumnMeta(pgTable, "secret_col"),
                     "初始同步目标 PG 不应存在隐藏列 secret_col");
 
-            // 源 PG 真实执行 RENAME COLUMN col_src TO col_src_v2，再插后续 CDC 哨兵行
+            // 源 PG 真实执行 RENAME COLUMN col_src TO col_src_v2，再插后续 CDC 哨兵行：
+            // 由于字段编辑节点已显式配置 col_src -> col_biz，源改名后映射热更新为 col_src_v2 -> col_biz，
+            // 目标 PG 物理列保持 col_biz 不变且后续 CDC 数据写入 col_biz
             pgPair.sourceJdbc().execute("ALTER TABLE \"" + pgTable + "\" RENAME COLUMN col_src TO col_src_v2");
-            EngineRedLineAssertions.assertDdlColumnApplied(
-                    pgPair.targetJdbc(), pgTable, "col_src_v2", "character varying", Duration.ofSeconds(60));
             pgPair.sourceJdbc().executeUpdate(
                     "INSERT INTO \"" + pgTable + "\" (id, col_src_v2, secret_col) VALUES (?, ?, ?)",
                     2, "v2_after_rename", "sec2");
             EngineFeatureHarness.awaitRowEquals(
-                    pgPair.targetJdbc(), pgTable, "id", 2, Map.of("col_src_v2", "v2_after_rename"), Duration.ofSeconds(60));
+                    pgPair.targetJdbc(), pgTable, "id", 2, Map.of("col_biz", "v2_after_rename"), Duration.ofSeconds(60));
+            assertNotNull(pgPair.targetJdbc().pgColumnMeta(pgTable, "col_biz"),
+                    "源改名后已配置显式目标名的目标 PG 物理列应保持 col_biz");
+            assertNull(pgPair.targetJdbc().pgColumnMeta(pgTable, "col_src_v2"),
+                    "源改名后已配置显式目标名的目标 PG 不应把 col_biz 物理改名为 col_src_v2");
             assertTrue(harness.tm().getErrorEvents(pgTaskId).isEmpty(),
                     "真 PG 源端 RENAME COLUMN 经 MigrateFieldRenameProcessorNode 链路不应产生 errorEvents");
 
@@ -499,13 +502,8 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
             String actualSourceFieldName = findMfrSourceFieldNameInCapturedDag(
                     capturedResults, pgTaskId, "proc-mfr", pgTable, "col_biz");
             assertNotNull(actualSourceFieldName, "MockTM 回传 DAG 中应找到 proc-mfr 节点 col_biz 映射");
-
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#140/ENG-DEF-69",
-                    "MigrateFieldRenameProcessorNode#fieldDdlEvent:223-225 写反 before/after（拿 nameChange.getAfter() 匹配 sourceFieldName 并反向写成 before），导致真 PG 源端 RENAME COLUMN 后回传 DAG 中 fieldsMapping 未随源列名同步更新",
-                    "fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2",
-                    () -> assertEquals("col_src_v2", actualSourceFieldName,
-                            "真 PG 源端 RENAME COLUMN col_src -> col_src_v2 后回传 DAG 中 fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2，实际=" + actualSourceFieldName));
+            assertEquals("col_src_v2", actualSourceFieldName,
+                    "真 PG 源端 RENAME COLUMN col_src -> col_src_v2 后回传 DAG 中 fieldsMapping.sourceFieldName 必须同步更新为 col_src_v2，实际=" + actualSourceFieldName);
         } finally {
             try {
                 stopCleanlyAndCleanupPgDdl(pgTaskId, pgPair, pgTable);
@@ -516,7 +514,7 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-06.4-04 PG 类型过滤节点拦截被过滤类型 ADD COLUMN（纯过滤与混合多列）并锁定允许列值被抹除缺陷（ENG-DEF-70）")
+    @DisplayName("ENG-06.4-04 PG 类型过滤节点拦截被过滤类型 ADD COLUMN（纯过滤与混合多列）且保留允许列 CDC 值")
     void eng06_4_04_pgTypeFilterBlocksFilteredAddColumnAndExposesAllowedColumnDataLossBug() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgDdlPair("ddl64_04_tf");
         String table = pair.table();
@@ -567,7 +565,7 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
                     pair.targetJdbc(), table, "keep_txt", "character varying(64)", Duration.ofSeconds(60));
             EngineRedLineAssertions.assertColumnAbsent(pair.targetJdbc(), table, "drop_bin");
 
-            // 3. 插入带允许新列值的新行：旧列 name 正常落库（前置对照组防假 XFAIL），但锁定 ENG-DEF-70（允许新列值被误抹成 NULL！）
+            // 3. 插入带允许新列值的新行：旧列 name 与新增允许列 keep_txt 均必须准确落库
             pair.sourceJdbc().executeUpdate(
                     "INSERT INTO \"" + table + "\" (id, name, keep_txt, drop_bin) VALUES (?, ?, ?, ?)",
                     3, "mixed_row_ok", "keep_value_must_land", new byte[]{9});
@@ -577,13 +575,8 @@ class DdlProcessorChainAndSchemaEvolutionPostgresIT {
             Map<String, Object> row3 = pair.targetJdbc().queryRowByPk(table, "id", 3);
             assertNotNull(row3);
             assertEquals("mixed_row_ok", String.valueOf(row3.get("name")), "对照组：旧允许列 name 必须正常落库");
-
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#140/ENG-DEF-70",
-                    "HazelcastTypeFilterProcessorNode:77-85 在 TapNewFieldEvent 的 removeIf 回调中无条件先将全部新增列（含未被过滤的允许列）写入 fieldTypeFilterMap，导致后续 DML 经 processFields:143-147 时将允许新列 keep_txt 的值全部抹除为 NULL",
-                    "未被过滤的新增允许列 keep_txt 的 CDC 值必须准确落库",
-                    () -> assertEquals("keep_value_must_land", row3.get("keep_txt"),
-                            "未被过滤的新增允许列 keep_txt 的 CDC 值必须准确落库，严禁被误加入 fieldTypeFilterMap 而抹为 NULL，实际行=" + row3));
+            assertEquals("keep_value_must_land", row3.get("keep_txt"),
+                    "未被过滤的新增允许列 keep_txt 的 CDC 值必须准确落库，严禁被误加入 fieldTypeFilterMap 而抹为 NULL，实际行=" + row3);
         } finally {
             stopCleanlyAndCleanupPgDdl(taskId, pair, table);
         }

@@ -19,7 +19,6 @@ import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -338,7 +337,7 @@ class DdlFilterPoliciesPostgresIT {
         runClearTableControlAndDisable(false);
         runClearTableControlAndDisable(true);
 
-        // 3. create_table_event（非动态表）双向实证：放行对照（disabledEvents=[] 真实建表）vs 单项禁用（锁 ENG-DEF-62）
+        // 3. create_table_event（非动态表）双向实证：放行对照（disabledEvents=[] 真实建表）vs 单项禁用拦截建表
         runCreateTableNonDynamicControlAndDisable(false);
         runCreateTableNonDynamicControlAndDisable(true);
     }
@@ -478,12 +477,8 @@ class DdlFilterPoliciesPostgresIT {
                 }, "放行对照（disabledEvents=[]）下目标 PG 必须真实创建物理表 " + newTable);
             } else {
                 boolean leakedNewTable = pair.targetJdbc().tableExists(newTable);
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#139/ENG-DEF-62",
-                        "HazelcastSourcePdkBaseNode:684-687 checkDDLFilterPredicate 非动态表恒返 true 致 DDLFilter:76-79 绕过 disabledEvents=[create_table_event] 在目标 PG 物理建表",
-                        "create_table_event",
-                        () -> assertFalse(leakedNewTable,
-                                "非动态表且禁用 create_table_event 时目标 PG 严禁创建物理表 " + newTable));
+                assertFalse(leakedNewTable,
+                        "非动态表且禁用 create_table_event 时目标 PG 严禁创建物理表 " + newTable);
             }
         } finally {
             stopCleanlyAndDropTargetTables(taskId, pair.targetJdbc(), table, newTable);

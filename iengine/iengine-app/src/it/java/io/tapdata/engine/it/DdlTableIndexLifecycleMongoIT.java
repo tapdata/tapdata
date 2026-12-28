@@ -30,7 +30,6 @@ import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -222,7 +221,7 @@ class DdlTableIndexLifecycleMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-06.2-07 MongoDB 动态 TapCreateIndexEvent 落集合与全去重后空列表未短路缺陷（锁定 ENG-DEF-68）")
+    @DisplayName("ENG-06.2-07 MongoDB 动态 TapCreateIndexEvent 落集合与全去重后空列表短路保护")
     void eng06_2_07_mongoDynamicCreateIndexAndEmptyListAfterDedupBug() {
         // 1. 端到端真 Mongo 目标：动态新增复合唯一降序索引成功落集合
         EngineFeatureHarness.FakePdkToMongoPair pair = harness.fakePdkToMongoWithGate("ddl62_idx");
@@ -269,8 +268,7 @@ class DdlTableIndexLifecycleMongoIT {
             harness.stopCleanly(taskId);
         }
 
-        // 2. 锁定本仓缺陷 ENG-DEF-68：executeCreateIndexFunction:1058-1070 在全部索引命中 queryExistsIndexes 移除为空后
-        //    缺少 CollectionUtils.isEmpty 短路保护（对比 syncIndex:574-577），仍以空 indexList 冗余调用 createIndexFunction
+        // 2. 验证 executeCreateIndexFunction 在全部索引命中 queryExistsIndexes 移除为空后短路返回，不再以空列表调用 createIndexFunction
         TapTable tapTable = new TapTable(coll);
         TapTableMap<String, TapTable> tapTableMap = TapTableMap.create("mongo-idx-dedup-node");
         tapTableMap.putNew(coll, tapTable, "qn_" + coll);
@@ -328,13 +326,9 @@ class DdlTableIndexLifecycleMongoIT {
                         .indexField(new TapIndexField().name("name").fieldAsc(true)))));
         targetNode.callExecuteCreateIndex(allDupEv);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#138/ENG-DEF-68",
-                "HazelcastTargetPdkDataNode:1058-1070 executeCreateIndexFunction 全去重后未判 CollectionUtils.isEmpty 短路返回（对比 syncIndex:574-577），仍以空 indexList 冗余调用 createIndexFunction",
-                "不应以空列表调用 createIndexFunction",
-                () -> assertEquals(0, createIndexCalls.get(),
-                        "全部索引已存在去重为空后应短路返回，不应以空列表调用 createIndexFunction，实际调用次数="
-                                + createIndexCalls.get() + ", sizes=" + receivedIndexListSizes));
+        assertEquals(0, createIndexCalls.get(),
+                "全部索引已存在去重为空后应短路返回，不应以空列表调用 createIndexFunction，实际调用次数="
+                        + createIndexCalls.get() + ", sizes=" + receivedIndexListSizes);
     }
 
     @Test
