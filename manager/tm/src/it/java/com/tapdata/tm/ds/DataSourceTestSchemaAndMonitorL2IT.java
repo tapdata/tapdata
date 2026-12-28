@@ -24,6 +24,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -101,6 +102,10 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
 
     @AfterEach
     void tearDownSideEffects() {
+        Object settingMap = ReflectionTestUtils.getField(dataSourceSchedule, "settingMap");
+        if (settingMap instanceof Map<?, ?> map) {
+            map.clear();
+        }
         DataSourceItFixture.cleanupUserSideEffects(mongoTemplate, adminA, adminB);
     }
 

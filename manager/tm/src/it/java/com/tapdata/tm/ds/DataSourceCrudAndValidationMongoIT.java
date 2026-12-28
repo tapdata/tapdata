@@ -448,16 +448,38 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
                 browserHeaders(browserTokenA)).body());
         assertEquals("ok", firstPdk.path("code").asText(), "首条 PDK 连接应创建成功: " + firstPdk);
 
-        // 2. 创建完全不同 host/port/database 的第二条 PDK 连接 B：预期允许创建，实测因 checkConn PDK 分支空条件 findOne({}) 误抛 Datasource.DuplicateSource
+        // 2. 创建完全不同 host/port/database 的第二条 PDK 连接 B，以及不同类型/主机的非 Mongo/非 PDK legacy 连接
+        // 预期均允许创建；实测 checkConn 在 PDK 分支空条件 findOne({}) 且 legacy 分支误将 .is 写为 .ne，两条均误抛 Datasource.DuplicateSource
         JsonNode secondPdk = parseJson(httpPostJson("/api/Connections",
                 toJson(mysqlCreatePayload("PdkTwo_" + shortTag(), "10.0.4.2", 3307, "db_b")),
                 browserHeaders(browserTokenA)).body());
+
+        String legacyType = "ItLegacyDb_" + shortTag();
+        String legacyHash = "pdk-legacy-" + shortTag();
+        seedPdkDefinition(seed, "it-legacy-" + shortTag(), legacyHash, legacyType, "Legacy " + shortTag(), null, null, adminA.user());
+        Map<String, Object> legacyPayload = new LinkedHashMap<>();
+        legacyPayload.put("name", "LegacyDiff_" + shortTag());
+        legacyPayload.put("database_type", legacyType);
+        legacyPayload.put("pdkType", "legacy");
+        legacyPayload.put("pdkHash", legacyHash);
+        legacyPayload.put("database_host", "10.0.4.99");
+        legacyPayload.put("database_port", 5432);
+        legacyPayload.put("database_name", "legacy_db");
+        legacyPayload.put("database_username", "legacy_u");
+        legacyPayload.put("connection_type", "source_target");
+        legacyPayload.put("config", Map.of("host", "10.0.4.99", "port", 5432));
+        JsonNode legacyDiff = parseJson(httpPostJson("/api/Connections", toJson(legacyPayload),
+                browserHeaders(browserTokenA)).body());
+
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#31/TM-DEF-TBD-5A-01",
                 "DataSourceServiceImpl#checkConn(L1990-2007) 在 PDK 分支未拼任何条件直接 findOne({})，且非 Mongo 分支误将 .is 写为 .ne，导致 CONNECTIONS_CREAT_DUPLICATE_SOURCE=false 时任意第二条连接均误抛 Datasource.DuplicateSource",
                 "Datasource.DuplicateSource",
-                () -> assertEquals("ok", secondPdk.path("code").asText(),
-                        "不同 host/port/database 的 PDK 连接不应被误判为重复源: " + secondPdk));
+                () -> assertAll("禁重复源开关下不同配置的 PDK 与 legacy 非 Mongo 连接均应允许创建",
+                        () -> assertEquals("ok", secondPdk.path("code").asText(),
+                                "不同 host/port/database 的 PDK 连接不应被误判为重复源: " + secondPdk),
+                        () -> assertEquals("ok", legacyDiff.path("code").asText(),
+                                "不同类型/主机的 legacy 非 Mongo 连接不应因 .ne 误写被判为重复源: " + legacyDiff)));
     }
 
     // ==================== TM-06.1-05 ====================
@@ -505,13 +527,17 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
 
         boolean leakedInFindAll = containsName(findAllResp.path("data"), sysName);
         boolean leakedInListAll = containsName(listAllResp.path("data"), sysName);
+        JsonNode findAllConnItem = findByName(findAllResp.path("data"), connName);
+        assertNotNull(findAllConnItem, "前置哨兵：findAll 必须包含普通连接 " + connName);
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#31/TM-DEF-TBD-5A-02",
                 "DataSourceController#findAll(L247-263) 与 listAll(L280-296) 因 Filter 默认初始化非空 Where 且局部变量未回写至 filter，导致无 filter 查询时 createType.$ne=System 未生效并泄漏 System 内置连接（且 findAll 在 deepCloneList 后才调 buildPdkRealName）",
                 "泄漏了 System 连接",
-                () -> assertAll("findAll/listAll 必须排除 System 连接",
+                () -> assertAll("findAll/listAll 必须排除 System 连接且 findAll VO 保留 pdkRealName",
                         () -> assertFalse(leakedInFindAll, "findAll 泄漏了 System 连接: " + sysName),
-                        () -> assertFalse(leakedInListAll, "listAll 泄漏了 System 连接: " + sysName)));
+                        () -> assertFalse(leakedInListAll, "listAll 泄漏了 System 连接: " + sysName),
+                        () -> assertEquals(mysqlRealName, findAllConnItem.path("pdkRealName").asText(),
+                                "findAll VO 必须包含 buildPdkRealName 填充的 pdkRealName")));
     }
 
     // ==================== TM-06.1-06 ====================
@@ -793,7 +819,7 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#31/TM-DEF-TBD-5A-05",
                 "DataSourceServiceImpl#copy(L1503) 调用 repository.save(entity, user) 执行 encryptConfig 后将 entity.config 置为 null，紧接 L1513 resetWebHookOnCopy(L1569-1570) 直接调用 entity.getConfig().get(key) 抛出 NullPointerException，且非 proxy 置空分支未回写数据库",
-                "复制带 NEW_WEB_HOOK_URL 的连接应成功",
+                "SystemError",
                 () -> {
                     assertEquals("ok", whCopyResp.path("code").asText(), "复制带 NEW_WEB_HOOK_URL 的连接应成功: " + whCopyResp);
                     ObjectId copiedId = new ObjectId(whCopyResp.path("data").path("id").asText());
@@ -964,15 +990,19 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
     }
 
     private static boolean containsName(JsonNode arrayNode, String targetName) {
+        return findByName(arrayNode, targetName) != null;
+    }
+
+    private static JsonNode findByName(JsonNode arrayNode, String targetName) {
         if (arrayNode == null || !arrayNode.isArray()) {
-            return false;
+            return null;
         }
         for (JsonNode item : arrayNode) {
             if (targetName.equals(item.path("name").asText())) {
-                return true;
+                return item;
             }
         }
-        return false;
+        return null;
     }
 
     private static List<String> jsonStringList(JsonNode arrayNode) {

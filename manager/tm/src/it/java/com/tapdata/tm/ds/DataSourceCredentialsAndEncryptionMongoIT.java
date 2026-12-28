@@ -22,9 +22,6 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
-import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -831,6 +828,8 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         ObjectId id1 = createMysqlViaBrowser(name1, "Old1", "KEY-1", "PASS-1");
         Map<String, Object> putBody = new LinkedHashMap<>();
         putBody.put("id", id1.toHexString());
+        putBody.put("userId", adminA.user().getUserId());
+        putBody.put("customId", adminA.tenantId());
         putBody.put("name", name1);
         putBody.put("database_type", mysqlType);
         putBody.put("pdkType", "pdk");
@@ -846,6 +845,11 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         assertEquals("ok", putResp.path("code").asText(), putRespRaw);
         assertEquals("******", putResp.path("data").path("sslKey").asText());
         assertNoSecretLeak(putRespRaw, "PUT-BY-ID-KEY", "PlainSecretPut#10");
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-18",
+                "DataSourceController#replaceById(L401) 经 BaseRepository#replaceById 解密回读 config 后仅做 maskSslSecrets 未做 hiddenMqPasswd，导致 PUT /{id} 响应明文泄露 config.password",
+                "检测到明文凭据泄露",
+                () -> assertNoSecretLeak(putRespRaw, "CfgSecretPut#10"));
 
         Document raw1 = seed.findDocById(TmTestData.COLL_CONNECTIONS, id1);
         assertAll("PUT /{id} 加密 plain_password 并置空且加密 config 落库",
@@ -870,6 +874,11 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         assertEquals("ok", parseJson(postRepRaw).path("code").asText(), postRepRaw);
         assertEquals("******", parseJson(postRepRaw).path("data").path("sslKey").asText());
         assertNoSecretLeak(postRepRaw, "POST-REPLACE-KEY", "PlainSecretPost#10");
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#32/TM-DEF-TBD-5A-18",
+                "DataSourceController#replaceById2(L419) 经 BaseRepository#replaceById 解密回读 config 后仅做 maskSslSecrets 未做 hiddenMqPasswd，导致 POST /{id}/replace 响应明文泄露 config.password",
+                "检测到明文凭据泄露",
+                () -> assertNoSecretLeak(postRepRaw, "CfgSecretPost#10"));
 
         Document raw2 = seed.findDocById(TmTestData.COLL_CONNECTIONS, id2);
         assertAll("POST /{id}/replace 加密 plain_password 并置空且加密 config 落库",

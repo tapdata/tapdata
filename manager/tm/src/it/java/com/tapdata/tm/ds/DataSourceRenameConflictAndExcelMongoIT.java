@@ -34,7 +34,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.ByteArrayInputStream;
@@ -45,7 +44,6 @@ import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -507,7 +505,8 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         ObjectId tConnConflict = seedTaskWithManualAgent("t-conn-conf-" + shortTag(), TaskDto.STATUS_STOP, connId, fixedCPeer, agentA);
         // 4. no_edit_permission: 无任务编辑权限
         ObjectId tNoEdit = seedTaskWithManualAgent("t-noedit-" + shortTag(), TaskDto.STATUS_STOP, connId, autoPeer, agentA);
-        // 5. 无连接查看权时：对 tAuto 不回传 allowedAgentProcessIdSets
+        // 5. policy_conflict: status=error（非 editable 且非 active、有 edit 权且无 connection_conflict）
+        ObjectId tPolicyConflict = seedTaskWithManualAgent("t-err-policy-" + shortTag(), TaskDto.STATUS_ERROR, connId, autoPeer, agentA);
 
         ConnectionAgentConflictService serviceA = newScopedConflictService(
                 Set.of(), Set.of(tNoEdit.toHexString()), Set.of());
@@ -521,6 +520,7 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         ConnectionAgentConflictReport.Item activeItem = items.get(tActive.toHexString());
         ConnectionAgentConflictReport.Item connConflictItem = items.get(tConnConflict.toHexString());
         ConnectionAgentConflictReport.Item noEditItem = items.get(tNoEdit.toHexString());
+        ConnectionAgentConflictReport.Item policyConflictItem = items.get(tPolicyConflict.toHexString());
 
         assertAll("blockedReason 五态与 allowedAgentProcessIdSets 校验",
                 () -> assertNull(autoItem.getBlockedReason()),
@@ -533,7 +533,9 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
                 () -> assertEquals("Task.SourceAgentConflict", connConflictItem.getCode()),
                 () -> assertFalse(connConflictItem.isEditable()),
                 () -> assertEquals("no_edit_permission", noEditItem.getBlockedReason()),
-                () -> assertFalse(noEditItem.isCanEdit())
+                () -> assertFalse(noEditItem.isCanEdit()),
+                () -> assertEquals("policy_conflict", policyConflictItem.getBlockedReason()),
+                () -> assertFalse(policyConflictItem.isEditable())
         );
 
         // 无连接查看权限时不回传 allowedAgentProcessIdSets
