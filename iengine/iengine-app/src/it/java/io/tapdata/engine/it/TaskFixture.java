@@ -166,7 +166,7 @@ public class TaskFixture {
 					.config(config);
 		}
 
-		/** 基于完整 MongoDB URI 构造连接规格（自动注入目标 database 到 URI path，支持 replicaSet=rs0 与本地/动态供应实例）。 */
+		/** 基于完整 MongoDB URI 构造连接规格（自动经 MongoTestGate.withDatabase 注入目标 database，支持本地 rs0 与随机库名隔离）。 */
 		public static ConnSpec mongodbUri(String id, String uri, String database) {
 			String effectiveUri = StringUtils.isNotBlank(database)
 					? io.tapdata.testsupport.MongoTestGate.withDatabase(uri, database)

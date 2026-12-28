@@ -121,6 +121,12 @@ public class MockTM {
 	private record CustomEndpointRule(String method, String resourcePrefix, CustomEndpointHandler handler) {
 	}
 
+	private static final class BadRequestException extends RuntimeException {
+		private BadRequestException(String message) {
+			super(message);
+		}
+	}
+
 	private volatile String accessCode = "it-access-code";
 	private volatile File connectorJarDir;
 
@@ -961,6 +967,30 @@ public class MockTM {
 				}
 			}
 			return ok(matched);
+		}
+		// MetadataInstances/node/tableMap：TapTableUtil.getTableNameQualifiedNameMap(nodeId) 精确查询
+		if ("MetadataInstances".equals(collection) && "node/tableMap".equals(sub)) {
+			JsonNode where = parseCollectionWhere(query);
+			List<Map<String, Object>> docs = find("MetadataInstances/node/tableMap").stream()
+					.filter(doc -> matches(where, doc))
+					.collect(java.util.stream.Collectors.toList());
+			if (docs.isEmpty()) {
+				return ok(Collections.emptyMap());
+			}
+			Object tableMap = docs.get(0).get("tableMap");
+			return ok(tableMap instanceof Map<?, ?> ? tableMap : Collections.emptyMap());
+		}
+		// MetadataInstances/tapTables：TapTableUtil.getTapTableByConnectionId / TapTableMap.findSchema 精确查询
+		if ("MetadataInstances".equals(collection) && "tapTables".equals(sub)) {
+			JsonNode where = parseCollectionWhere(query);
+			List<Map<String, Object>> docs = find("MetadataInstances/tapTables").stream()
+					.filter(doc -> matches(where, doc))
+					.collect(java.util.stream.Collectors.toList());
+			if (docs.isEmpty()) {
+				return ok(null);
+			}
+			Object tapTable = docs.get(0).get("tapTable");
+			return ok(tapTable != null ? tapTable : docs.get(0));
 		}
 		// {collection}/health：心跳集合查询（独立存储于 collection + "/health"）
 		if ("health".equals(sub)) {
@@ -2208,12 +2238,6 @@ public class MockTM {
 			return objectMapper.readTree(json);
 		} catch (JsonProcessingException e) {
 			throw new BadRequestException("Invalid JSON for " + endpoint + ": " + e.getOriginalMessage());
-		}
-	}
-
-	private static final class BadRequestException extends RuntimeException {
-		BadRequestException(String message) {
-			super(message);
 		}
 	}
 

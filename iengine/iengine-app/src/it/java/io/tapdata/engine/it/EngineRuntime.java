@@ -578,6 +578,11 @@ public class EngineRuntime implements AutoCloseable {
 					logger.info("Engine IT: task {} reached status {}", taskId, status);
 					return task;
 				}
+				if ((TaskDto.STATUS_ERROR.equals(status) || "runError".equals(status))
+						&& !expected.contains(TaskDto.STATUS_ERROR) && !expected.contains("runError")) {
+					throw new IllegalStateException("Task " + taskId + " entered unexpected failure status " + status
+							+ " while waiting for " + expected + "; errorEvents=" + mockTM.getErrorEvents(taskId));
+				}
 			}
 			sleepQuietly(1000L);
 		}

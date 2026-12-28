@@ -728,6 +728,184 @@
       "requires_dbforge": true
     },
     {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.OssCommunityGuardFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/iengine-oss/**",
+        "iengine/api/src/main/java/io/tapdata/exception/TapOssNonsupportFunctionException.java",
+        "iengine/api/src/main/java/io/tapdata/error/EngineExCode_33.java",
+        "iengine/api/src/main/java/io/tapdata/factory/InspectFactory.java",
+        "iengine/api/src/main/java/io/tapdata/inspect/InspectService.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/inspect/InspectFactory.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/websocket/handler/DataInspectEventHandler.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/sharecdc/impl/ShareCdcFactory.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkShareCDCNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/OssCommunityGuardFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.TaskSchedulerQueueAndErrorHandleFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/schedule/TapdataTaskScheduler.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/util/TaskOperationQueue.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskClient.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/task/skipError/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/ErrorEvent.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskScheduler*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.TaskSchedulerLifecycleControlMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/schedule/TapdataTaskScheduler.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskClient.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskScheduler*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.TaskInitSchemaAndEnvFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/entity/TaskEnvMap.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/flow/engine/V2/entity/PdkStateMap.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskInitSchemaAndEnvFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.TaskLifecycleAndMilestoneMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskClient.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/schedule/TapdataTaskScheduler.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/modules/milestone-module/src/main/java/io/tapdata/milestone/MilestoneAspectTask.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/TaskLifecycleAndMilestoneMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ShareCacheWriteRekeyInvalidationMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkCacheNode.java",
+        "iengine/iengine-common/src/main/java/com/tapdata/cache/**",
+        "iengine/iengine-common/src/main/java/io/tapdata/construct/constructImpl/DocumentIMap.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/error/ShareCacheExCode_20.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ShareCacheWriteRekeyInvalidationMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ShareCacheKeyCollisionFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-common/src/main/java/com/tapdata/cache/CacheUtil.java",
+        "iengine/iengine-common/src/main/java/com/tapdata/cache/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ShareCacheKeyCollisionFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ShareCacheLookupAndEvictionMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-common/src/main/java/com/tapdata/cache/**",
+        "iengine/iengine-common/src/main/java/io/tapdata/construct/constructImpl/DocumentIMap.java",
+        "iengine/iengine-common/src/main/java/io/tapdata/error/ShareCacheExCode_20.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ShareCacheLookupAndEvictionMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
       "module": "manager/tm",
       "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
       "layer": "tm-l1-lite",
