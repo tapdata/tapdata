@@ -586,13 +586,15 @@ class PatchesRunnerIT {
         MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, obsDb));
         GenericApplicationContext applicationContext = new GenericApplicationContext();
         ApplicationContext previousContext = SpringContextHelper.applicationContext;
-        Map<String, List<Document>> scopedSnapshots = null;
+        Map<String, ScopedCollectionSnapshot> scopedSnapshots = null;
         Set<String> existingScopedCollections = null;
         Throwable failure = null;
         try {
             if (scopedLeaseMode) {
                 existingScopedCollections = new LinkedHashSet<>(defaultTemplate.getCollectionNames());
-                scopedSnapshots = snapshotAndClearTouchedCollections(defaultTemplate, existingScopedCollections);
+                // 先完整只读快照所有受影响集合的文档与原有索引名，赋值后再统一清理，避免中途异常清空共享租约库
+                scopedSnapshots = snapshotTouchedCollections(defaultTemplate, existingScopedCollections);
+                clearTouchedCollections(defaultTemplate, scopedSnapshots.keySet());
             }
             applicationContext.registerBean("mongoTemplate", MongoTemplate.class, () -> defaultTemplate);
             applicationContext.registerBean("obsMongoTemplate", CompletableFuture.class,
@@ -612,7 +614,7 @@ class PatchesRunnerIT {
                 }
             });
             if (scopedLeaseMode) {
-                Map<String, List<Document>> snapshotsToRestore = scopedSnapshots;
+                Map<String, ScopedCollectionSnapshot> snapshotsToRestore = scopedSnapshots;
                 Set<String> preExisting = existingScopedCollections;
                 failure = attemptCleanup(failure, () ->
                         restoreTouchedCollections(defaultTemplate, preExisting, snapshotsToRestore));
@@ -632,38 +634,59 @@ class PatchesRunnerIT {
         }
     }
 
-    private Map<String, List<Document>> snapshotAndClearTouchedCollections(
+    private Map<String, ScopedCollectionSnapshot> snapshotTouchedCollections(
             MongoTemplate template,
             Set<String> existingCollections) {
-        Map<String, List<Document>> snapshots = new LinkedHashMap<>();
+        Map<String, ScopedCollectionSnapshot> snapshots = new LinkedHashMap<>();
         for (String collection : PATCH_TOUCHED_COLLECTIONS) {
             if (existingCollections.contains(collection)) {
                 List<Document> docs = template.getCollection(collection).find().into(new ArrayList<>());
-                snapshots.put(collection, docs);
-                template.getCollection(collection).deleteMany(new Document());
+                Set<String> preIndexes = indexNames(template, collection);
+                snapshots.put(collection, new ScopedCollectionSnapshot(docs, preIndexes));
             }
         }
         return snapshots;
     }
 
+    private void clearTouchedCollections(MongoTemplate template, Set<String> snapshottedCollections) {
+        for (String collection : snapshottedCollections) {
+            template.getCollection(collection).deleteMany(new Document());
+        }
+    }
+
     private void restoreTouchedCollections(
             MongoTemplate template,
             Set<String> preExistingCollections,
-            Map<String, List<Document>> snapshots) {
+            Map<String, ScopedCollectionSnapshot> snapshots) {
+        if (preExistingCollections == null) {
+            return;
+        }
         for (String collection : PATCH_TOUCHED_COLLECTIONS) {
             if (!template.collectionExists(collection)) {
                 continue;
             }
-            if (preExistingCollections != null && preExistingCollections.contains(collection)) {
+            if (preExistingCollections.contains(collection)) {
+                if (snapshots == null || !snapshots.containsKey(collection)) {
+                    continue;
+                }
+                ScopedCollectionSnapshot snapshot = snapshots.get(collection);
                 template.getCollection(collection).deleteMany(new Document());
-                List<Document> originalDocs = snapshots == null ? null : snapshots.get(collection);
-                if (originalDocs != null && !originalDocs.isEmpty()) {
-                    template.getCollection(collection).insertMany(originalDocs);
+                if (snapshot.docs() != null && !snapshot.docs().isEmpty()) {
+                    template.getCollection(collection).insertMany(snapshot.docs());
+                }
+                Set<String> preIndexes = snapshot.indexNames() == null ? Set.of() : snapshot.indexNames();
+                for (String currentIndex : indexNames(template, collection)) {
+                    if (!"_id_".equals(currentIndex) && !preIndexes.contains(currentIndex)) {
+                        template.getCollection(collection).dropIndex(currentIndex);
+                    }
                 }
             } else {
                 template.dropCollection(collection);
             }
         }
+    }
+
+    private record ScopedCollectionSnapshot(List<Document> docs, Set<String> indexNames) {
     }
 
     private Throwable attemptCleanup(Throwable failure, Runnable cleanup) {
