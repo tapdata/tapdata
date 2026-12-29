@@ -54,19 +54,23 @@ public class InspectAgentResolverImpl implements InspectAgentResolver {
     }
 
     @Override
-    public List<String> resolveGroup(String groupId, String priorityProcessId, UserDetail user) {
-        // The cloud picker only returns individual nodes. Resolve membership in the user's scope.
-        List<String> ids;
+    public List<String> groupMembers(String groupId, UserDetail user) {
         try {
-            ids = groups.getProcessNodeListByGroupId(List.of(groupId), user);
+            List<String> ids = groups.getProcessNodeListByGroupId(List.of(groupId), user);
+            return ids == null ? List.of() : ids;
         } catch (BizException failure) {
             if (AgentGroupTag.GROUP_NOT_FUND.equals(failure.getErrorCode())
                     || "group.agent.not.available".equals(failure.getErrorCode())) {
-                throw new BizException("Inspect.AgentGroupUnavailable");
+                return List.of();
             }
             throw failure;
         }
-        if (ids == null || ids.isEmpty()) {
+    }
+
+    @Override
+    public List<String> resolveGroup(String groupId, String priorityProcessId, UserDetail user) {
+        List<String> ids = groupMembers(groupId, user);
+        if (ids.isEmpty()) {
             throw new BizException("Inspect.AgentGroupUnavailable");
         }
         List<String> members = clusters.findAccessNodeInfo(user, ids).stream()
