@@ -327,7 +327,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
 
         // bulkUpsetByWhere L1302/L1312 对 upsert 误调 getInsertedCount()（恒返 0）而非 getUpserts().size()（应返 1002）
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-16",
+                "tapdata/tapdata-baseit#37/TM-DEF-101",
                 "MetadataInstancesServiceImpl#bulkUpsetByWhere L1302/L1312 对 upsert 误取 getInsertedCount() 恒返 0，未统计 getUpserts().size()",
                 "expected: <1002> but was: <0>",
                 () -> assertEquals(1002, counts.getRight(),
@@ -362,7 +362,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         trackedQualifiedNames.add(nonConflicting.getQualifiedName());
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-01",
+                "tapdata/tapdata-baseit#37/TM-DEF-101",
                 "bulkUpsetByWhere 仅 catch DuplicateKeyException，真 Mongo 批量唯一冲突抛 BulkOperationException 导致降级失效",
                 BulkOperationException.class,
                 "E11000 duplicate key error",
@@ -612,7 +612,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
 
         TapTable incoming = tapTable(nullFieldsTbl, 2000L, pkTapField("id", "bigint", 1));
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-02",
+                "tapdata/tapdata-baseit#37/TM-DEF-102",
                 "DataSourceServiceImpl#setDescription L2396 未对真库旧模型 fields==null 判空，经 loadSchema 抛 NPE",
                 NullPointerException.class,
                 "getFields()",
@@ -633,7 +633,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         MetadataUtil.CompareResult compare = MetadataUtil.compare(newMeta, oldMeta);
         assertNotNull(compare);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03A",
+                "tapdata/tapdata-baseit#37/TM-DEF-103",
                 "MetadataUtil#compareProperties L129-138 等值属性误落入 else 标为 add 并写入 Add.property",
                 "等值属性不得误标 add",
                 () -> assertAll("完全相同的模型属性比对必须全部为 eq 且 versionDescription 为空",
@@ -650,7 +650,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         changedMeta.setVersion(null);
         metadataUtil.addHistory(new ObjectId(), changedMeta, oldMeta, admin.user(), false);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03B",
+                "tapdata/tapdata-baseit#37/TM-DEF-103",
                 "MetadataUtil#addHistory(input=false) L349-355 新建列表未调 setHistories 且未调 setVersion",
                 "histories==null 时新建列表必须调用 setHistories",
                 () -> assertAll("addHistory(input=false) 必须把历史快照与新版本号回写至 newMeta",
@@ -684,7 +684,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         Map<String, Object> diff = fieldDiffs.get(0);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-04A",
+                "tapdata/tapdata-baseit#37/TM-DEF-104",
                 "MetadataUtil#compareFields L52-64 6 个蛇形键与 Field 驼峰字段名失配致反射恒返 null",
                 "alias_name 变更未检出",
                 () -> assertAll("蛇形键映射属性变更必须全部检出 mod",
@@ -694,7 +694,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
                         () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出")
                 ));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-04B",
+                "tapdata/tapdata-baseit#37/TM-DEF-104",
                 "MetadataUtil#compareFields L200 仅判定 baseValue != null 致属性置空变更漏判 mod",
                 "columnSize 置空变更未检出",
                 () -> assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出"));

@@ -237,11 +237,11 @@ class SkipErrorEventPersistenceMongoIT {
             Map<String, Map<String, AtomicLong>> syncAndSkipMap =
                     (Map<String, Map<String, AtomicLong>>) ReflectionTestUtils.getField(longAspect, "syncAndSkipMap");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#150/ENG-DEF-TBD-5D-4",
+                    "tapdata/tapdata-baseit#150/ENG-DEF-84",
                     "SkipErrorEventAspectTask.java:188-189 对 Long 类型计数执行 (int) subEn.getValue() 引发 ClassCastException，被 onStart catch 吞掉并静默禁用跳过功能",
-                    "ENG-DEF-TBD-5D-4 Long 计数重启恢复不应禁用跳过切面",
+                    "ENG-DEF-84 Long 计数重启恢复不应禁用跳过切面",
                     () -> {
-                        assertNotNull(longRes, "ENG-DEF-TBD-5D-4 Long 计数重启恢复不应禁用跳过切面，实际返回 null");
+                        assertNotNull(longRes, "ENG-DEF-84 Long 计数重启恢复不应禁用跳过切面，实际返回 null");
                         assertTrue(longRes.isIntercepted());
                         assertNotNull(syncAndSkipMap);
                         Map<String, AtomicLong> restoredCounts = syncAndSkipMap.get("t_long");
@@ -376,7 +376,7 @@ class SkipErrorEventPersistenceMongoIT {
             //    SkipErrorEventAspectTask.java:148 未判空 errorCode 直接 errorCode.isSkippable() 触发 NPE（对照 RetryUtils:85 已有判空）
             TapCodeException unregisteredCodeEx = new TapCodeException("UNREGISTERED_SKIP_CODE_888999", "unregistered");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#150/ENG-DEF-TBD-5D-5",
+                    "tapdata/tapdata-baseit#150/ENG-DEF-85",
                     "SkipErrorEventAspectTask.java:144-151 checkSkipByThrowable 未判空 ErrorCodeConfig#getErrorCode 返回值，顶层未注册错误码时触发 NullPointerException 而非返回 false",
                     "NullPointerException",
                     () -> {

@@ -239,11 +239,11 @@ class ErrorCodeAndClassificationFakePdkIT {
         assertTrue(rendered.contains("dynamicDescriptionCN='en-dynamic-{}'"),
                 "实测现状 ErrorCodeEntity#toString 把 dynamicDescriptionCN 误输出成了 dynamicDescription");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#149/ENG-DEF-TBD-5D-7",
+                "tapdata/tapdata-baseit#149/ENG-DEF-83",
                 "error-code-core ErrorCodeEntity#toString 将 dynamicDescriptionCN 误读取为 this.dynamicDescription 字段",
-                "ENG-DEF-TBD-5D-7 dynamicDescriptionCN 应输出中文值",
+                "ENG-DEF-83 dynamicDescriptionCN 应输出中文值",
                 () -> assertTrue(rendered.contains("dynamicDescriptionCN='cn-dynamic-{}'"),
-                        "ENG-DEF-TBD-5D-7 dynamicDescriptionCN 应输出中文值，实际 toString=" + rendered));
+                        "ENG-DEF-83 dynamicDescriptionCN 应输出中文值，实际 toString=" + rendered));
     }
 
     @Test

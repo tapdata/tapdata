@@ -208,7 +208,7 @@ class ErrorCodeRuntimeAndUnregisteredMongoIT {
         TapCodeException unregistered = new TapCodeException("UNREGISTERED_CUSTOM_CODE_999888", "unregistered code");
         assertTrue(ErrorCodeConfig.getInstance().getErrorCode("UNREGISTERED_CUSTOM_CODE_999888") == null);
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#149/ENG-DEF-TBD-5D-1",
+                "tapdata/tapdata-baseit#149/ENG-DEF-82",
                 "tapdata-common-lib (plugin-kit/tapdata-pdk-runner) RetryUtils#callErrorHandleFunctionIfNeed(L293-294,L312-313) 未判空 ErrorCodeConfig#getErrorCode 返回值，顶层携带未注册码时抛出 NullPointerException",
                 NullPointerException.class,
                 "isRecoverable",

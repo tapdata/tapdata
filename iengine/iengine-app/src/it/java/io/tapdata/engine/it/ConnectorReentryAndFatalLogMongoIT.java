@@ -499,7 +499,7 @@ class ConnectorReentryAndFatalLogMongoIT {
             harness.stopIfRunning(taskId);
         }
 
-        // (b) 经注入的 StopTaskOnErrorLog 输出 fatal 日志 -> 任务确实停机且钩子归零，同时 Strict XFAIL 锁住同根因缺陷 ENG-DEF-TBD-5D-8
+        // (b) 经注入的 StopTaskOnErrorLog 输出 fatal 日志 -> 任务确实停机且钩子归零，同时 Strict XFAIL 锁住同根因缺陷 ENG-DEF-88
         EngineFeatureHarness.DbPair fatalPair = harness.mongoToMongoWithGate("mongo_fatal_only");
         String fatalColl = fatalPair.table();
         fatalPair.sourceMongo().collection(fatalColl).insertOne(new Document("_id", 1).append("name", "seed_fatal"));
@@ -527,11 +527,11 @@ class ConnectorReentryAndFatalLogMongoIT {
 
             List<Map<String, Object>> fatalErrors = harness.tm().getErrorEvents(fatalTaskId);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#172/ENG-DEF-TBD-5D-8",
+                    "tapdata/tapdata-baseit#172/ENG-DEF-88",
                     "StopTaskOnErrorLog.java:68 fatal() 误用单参 new TapCodeException(FormatUtils.format(...)) 致 getMessage()==null，HazelcastBaseNode#saveErrorEvent:1130 判空丢弃 ErrorEvent 致 Task.errorEvents 为空",
-                    "ENG-DEF-TBD-5D-8 fatal 停机后 Task.errorEvents 必须包含致命错误详情",
+                    "ENG-DEF-88 fatal 停机后 Task.errorEvents 必须包含致命错误详情",
                     () -> assertTrue(fatalErrors.stream().anyMatch(e -> String.valueOf(e.get("message")).contains("fatal_cursor_lost")),
-                            "ENG-DEF-TBD-5D-8 fatal 停机后 Task.errorEvents 必须包含致命错误详情，实际=" + fatalErrors));
+                            "ENG-DEF-88 fatal 停机后 Task.errorEvents 必须包含致命错误详情，实际=" + fatalErrors));
         } finally {
             harness.stopIfRunning(fatalTaskId);
         }

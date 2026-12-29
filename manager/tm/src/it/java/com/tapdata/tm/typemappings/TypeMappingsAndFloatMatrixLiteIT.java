@@ -250,7 +250,7 @@ class TypeMappingsAndFloatMatrixLiteIT {
         List<DatabaseTypeResDto> res = service.findByDataType("MySQL");
         assertEquals(1, res.size());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-12",
+                "tapdata/tapdata-baseit#40/TM-DEF-110",
                 "TypeMappingsService#findByDataType L80-91 去重键无分隔符拼接导致 (1,23,0,0) 与 (12,3,0,0) 碰撞丢弃第二条规则",
                 "expected: <2> but was: <1>",
                 () -> assertEquals(2, res.get(0).getRules().size(),
@@ -384,7 +384,7 @@ class TypeMappingsAndFloatMatrixLiteIT {
         // 4. regex 下 dataType == null 触发 DataTypeSupportService#getRegexMatcher L128 空指针
         when(repo.findAll(any(Query.class))).thenReturn(List.of(supportRule(DataTypeOperator.regex.name(), "int.*", false)));
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-13",
+                "tapdata/tapdata-baseit#40/TM-DEF-111",
                 "DataTypeSupportService#getRegexMatcher L128 未判空 dataType 直接 pattern.matcher(null) 抛 NPE",
                 NullPointerException.class,
                 "CharSequence.length()",
@@ -604,7 +604,7 @@ class TypeMappingsAndFloatMatrixLiteIT {
 
             MetadataInstancesDto out = service.multiTransform(req, user);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-15",
+                    "tapdata/tapdata-baseit#40/TM-DEF-113",
                     "MetadataInstancesServiceImpl#multiTransform L2768 无条件执行 field.setDataType(field.getDataTypeTemp()) 致空 dataTypeTemp 清空类型",
                     "dataTypeTemp 为 null 时 multiTransform 不应把已有 dataType 清空为 null",
                     () -> assertNotNull(out.getFields().get(0).getDataType(),

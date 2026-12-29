@@ -270,16 +270,16 @@ class ConnectorReentryAndFatalLogFakePdkIT {
                     () -> !allRetryCleanupHooks().containsKey(taskId),
                     "fatal 停机后 TASK_RETRY_CLEANUP_HOOKS 不得残留该任务条目");
 
-            // 实证本仓生产缺陷 ENG-DEF-TBD-5D-8：StopTaskOnErrorLog.java:68 误用单参 new TapCodeException(String code)
+            // 实证本仓生产缺陷 ENG-DEF-88：StopTaskOnErrorLog.java:68 误用单参 new TapCodeException(String code)
             // 把格式化消息作为 errorCode 传入而 getMessage()==null，随后 HazelcastBaseNode#saveErrorEvent:1130
             // 因 StringUtils.isBlank(event.getMessage()) 直接丢弃 ErrorEvent，导致 Task.errorEvents 为空
             List<Map<String, Object>> errors = harness.tm().getErrorEvents(taskId);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#172/ENG-DEF-TBD-5D-8",
+                    "tapdata/tapdata-baseit#172/ENG-DEF-88",
                     "StopTaskOnErrorLog.java:68 fatal() 误用单参 new TapCodeException(FormatUtils.format(...)) 致 getMessage()==null，HazelcastBaseNode#saveErrorEvent:1130 判空丢弃 ErrorEvent 致 Task.errorEvents 为空",
-                    "ENG-DEF-TBD-5D-8 fatal 停机后 Task.errorEvents 必须包含致命错误详情",
+                    "ENG-DEF-88 fatal 停机后 Task.errorEvents 必须包含致命错误详情",
                     () -> assertTrue(errors.stream().anyMatch(e -> String.valueOf(e.get("message")).contains("fatal error oom")),
-                            "ENG-DEF-TBD-5D-8 fatal 停机后 Task.errorEvents 必须包含致命错误详情，实际=" + errors));
+                            "ENG-DEF-88 fatal 停机后 Task.errorEvents 必须包含致命错误详情，实际=" + errors));
         } finally {
             harness.stopIfRunning(taskId);
         }

@@ -446,19 +446,19 @@ class SkipErrorEventModesAndLoggerFakePdkIT {
 
             // Strict XFAIL 1：SplitFileLogger#debug(Message) L214-216 漏传 marker 被 MarkerFilter DENY 丢弃
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#150/ENG-DEF-TBD-5D-3",
+                    "tapdata/tapdata-baseit#150/ENG-DEF-87",
                     "SplitFileLogger.java:214-216 debug(Message) 调用 this.logger.debug(message) 漏传 this.marker，被 MarkerFilter DENY 导致该日志静默丢失",
-                    "ENG-DEF-TBD-5D-3 debug(Message) 应落盘任务切分日志",
+                    "ENG-DEF-87 debug(Message) 应落盘任务切分日志",
                     () -> assertTrue(contentA.contains("DEBUG_MSG_NO_MARKER_BUG"),
-                            "ENG-DEF-TBD-5D-3 debug(Message) 应落盘任务切分日志，实际内容=" + contentA));
+                            "ENG-DEF-87 debug(Message) 应落盘任务切分日志，实际内容=" + contentA));
 
             // Strict XFAIL 2：SplitFileLogger#exit(R) L639-641 写为 return this.exit(result) 无限自递归抛 StackOverflowError
             SplitFileLogger exitProbe = new SplitFileLogger(Level.INFO, "exit_probe_" + new ObjectId().toHexString());
             try {
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#150/ENG-DEF-TBD-5D-2",
+                        "tapdata/tapdata-baseit#150/ENG-DEF-86",
                         "SplitFileLogger.java:639-641 exit(R result) 误写为 return this.exit(result) 而非 this.logger.exit(result)，调用即无限递归抛出 StackOverflowError",
-                        "ENG-DEF-TBD-5D-2 SplitFileLogger#exit(R) 无限递归 StackOverflowError (fromExit=true)",
+                        "ENG-DEF-86 SplitFileLogger#exit(R) 无限递归 StackOverflowError (fromExit=true)",
                         () -> {
                             try {
                                 String ret = exitProbe.exit("ok");
@@ -467,7 +467,7 @@ class SkipErrorEventModesAndLoggerFakePdkIT {
                                 boolean fromExit = java.util.Arrays.stream(soe.getStackTrace())
                                         .anyMatch(f -> f.getClassName().endsWith("SplitFileLogger") && "exit".equals(f.getMethodName()));
                                 throw new AssertionError(
-                                        "ENG-DEF-TBD-5D-2 SplitFileLogger#exit(R) 无限递归 StackOverflowError (fromExit=" + fromExit + ")",
+                                        "ENG-DEF-86 SplitFileLogger#exit(R) 无限递归 StackOverflowError (fromExit=" + fromExit + ")",
                                         soe);
                             }
                         });

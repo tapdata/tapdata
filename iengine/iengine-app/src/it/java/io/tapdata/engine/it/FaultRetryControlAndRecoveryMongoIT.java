@@ -362,18 +362,18 @@ class FaultRetryControlAndRecoveryMongoIT {
             assertEquals(null, harness.tm().findById(ConnectorConstant.TASK_COLLECTION, deletedTaskId),
                     "已删除任务绝不得被 sendStartTask 复活或伪造任务文档");
 
-            // 实证本仓生产缺陷 ENG-DEF-TBD-5D-9：已删除任务调用 Task/runError/{id} 时 TM 无法找到该任务
+            // 实证本仓生产缺陷 ENG-DEF-81：已删除任务调用 Task/runError/{id} 时 TM 无法找到该任务
             // （真实 TM TaskController:977 抛 "task is empty"，MockTM 返回 successIds=[]），导致 stopTaskCallAssignApi 返回 false，
             // stopTaskAndClear:1413 永不执行 clearTaskCacheAfterStopped/clearTaskRetryCache，已删除任务永久残留于 taskClientMap 与 TaskRetryFactory
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#148/ENG-DEF-TBD-5D-9",
+                    "tapdata/tapdata-baseit#148/ENG-DEF-81",
                     "TapdataTaskScheduler#stopTaskCallAssignApi(L1248-1265)/stopTaskAndClear(L1413) 对已删除任务上报 runError 失败时返回 false，导致已删除任务永久滞留 taskClientMap 与 TaskRetryFactory",
-                    "ENG-DEF-TBD-5D-9 已删除任务应清理本地 TaskClient 与 TaskRetryService",
+                    "ENG-DEF-81 已删除任务应清理本地 TaskClient 与 TaskRetryService",
                     () -> {
                         assertFalse(scheduler.getTaskClientMap().containsKey(deletedTaskId),
-                                "ENG-DEF-TBD-5D-9 已删除任务应清理本地 TaskClient 与 TaskRetryService");
+                                "ENG-DEF-81 已删除任务应清理本地 TaskClient 与 TaskRetryService");
                         assertFalse(factory.getTaskRetryService(deletedTaskId).isPresent(),
-                                "ENG-DEF-TBD-5D-9 已删除任务应清理本地 TaskClient 与 TaskRetryService");
+                                "ENG-DEF-81 已删除任务应清理本地 TaskClient 与 TaskRetryService");
                     });
         } finally {
             scheduler.getTaskClientMap().remove(deletedTaskId);
