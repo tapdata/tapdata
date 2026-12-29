@@ -2951,6 +2951,144 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.MetadataDiscoveryAndHistoryMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/DataSourceServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/utils/SchemaTransformUtils.java",
+        "manager/tm/src/it/java/com/tapdata/tm/metadatainstance/MetadataDiscoveryAndHistoryMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.MetadataTableQueryAndSchemaFidelityMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/MetadataInstancesFilterUtil.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/SchemaUtils.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/PdkSchemaConvert.java",
+        "manager/tm/src/it/java/com/tapdata/tm/metadatainstance/MetadataTableQueryAndSchemaFidelityMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.metadatainstance.MetadataTargetCompareAndMigrateMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/metadataInstancesCompare/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/SchemaUtils.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/DifferenceField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/schema/DifferenceTypeEnum.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/DataParentNode.java",
+        "manager/tm/src/it/java/com/tapdata/tm/metadatainstance/MetadataTargetCompareAndMigrateMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.typemappings.TypeMappingsAndFloatMatrixLiteIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/typemappings/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/FieldChangeRuleGroup.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/PdkSchemaConvert.java",
+        "manager/tm/src/it/java/com/tapdata/tm/typemappings/TypeMappingsAndFloatMatrixLiteIT.java",
+        "manager/tm/src/test/resources/typemappings/ga19-pdk-specs.json"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.typemappings.TypeMappingsAndTransformMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/typemappings/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/FieldChangeRuleGroup.java",
+        "manager/tm/src/it/java/com/tapdata/tm/typemappings/TypeMappingsAndTransformMongoIT.java",
+        "manager/tm/src/test/resources/typemappings/ga19-pdk-specs.json"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.servingindex.ForeignKeyAndServingIndexMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/foreignKeyConstraint/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/foreignKeyConstraint/**",
+        "manager/tm/src/main/java/com/tapdata/tm/servingindex/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/module/dto/**",
+        "manager/tm/src/it/java/com/tapdata/tm/servingindex/ForeignKeyAndServingIndexMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.servingindex.ServingIndexLandingCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/servingindex/**",
+        "manager/tm/src/main/java/com/tapdata/tm/group/service/GroupInfoService.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/module/dto/**",
+        "manager/tm/src/it/java/com/tapdata/tm/servingindex/ServingIndexLandingCrossComponentIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
