@@ -107,7 +107,9 @@ class ServingIndexLandingCrossComponentIT extends AbstractTmIntegrationTest {
         }
         if (!trackedReceivers.isEmpty()) {
             mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE)
-                    .deleteMany(new Document("receiver", new Document("$in", trackedReceivers)));
+                    .deleteMany(new Document("$or", List.of(
+                            new Document("receiver", new Document("$in", trackedReceivers)),
+                            new Document("sender", new Document("$in", trackedReceivers)))));
             trackedReceivers.clear();
         }
         mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE)

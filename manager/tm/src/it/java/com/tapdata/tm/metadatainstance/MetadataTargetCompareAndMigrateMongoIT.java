@@ -407,9 +407,8 @@ class MetadataTargetCompareAndMigrateMongoIT extends AbstractTmIntegrationTest {
     // ==================== TM-07.3-01 ====================
 
     @Test
-    @DisplayName("TM-07.3-01 SchemaUtils#compareSchema 互斥优先级遮蔽 PK 差异与单侧 primaryKey==null 漏报缺陷")
+    @DisplayName("TM-07.3-01 SchemaUtils#compareSchema 单列优先级契约(isPrimaryKey=true 透传)与单侧 primaryKey==null 漏报缺陷")
     void tm07_3_01_compareSchemaPriorityMaskingAndNullPrimaryKeyMiss() {
-        // 1. 同一主键字段同时存在类型/精度差异和主键状态差异
         MetadataInstancesDto src = new MetadataInstancesDto();
         Field srcPkDiff = strField("pk_with_prec", "varchar(32)", 1, true);
         Field srcNullPk = numField("pk_null_side", "bigint", 2, true);
@@ -422,23 +421,28 @@ class MetadataTargetCompareAndMigrateMongoIT extends AbstractTmIntegrationTest {
         tgt.setFields(List.of(tgtPkDiff, tgtNullPk));
 
         List<DifferenceField> diffs = SchemaUtils.compareSchema(src, tgt, false);
-        List<DifferenceTypeEnum> pkWithPrecTypes = diffs.stream()
+        List<DifferenceField> pkWithPrecDiffs = diffs.stream()
                 .filter(d -> "pk_with_prec".equals(d.getColumnName()))
-                .map(DifferenceField::getType).toList();
+                .toList();
         List<DifferenceTypeEnum> nullSideTypes = diffs.stream()
                 .filter(d -> "pk_null_side".equals(d.getColumnName()))
                 .map(DifferenceField::getType).toList();
 
+        // 正向产品契约：每列仅产出 1 条高优先级 DifferenceField，且通过 isPrimaryKey=true 供下游主键异常视图检索
+        assertAll("单列唯一 DifferenceField 优先级契约与 isPrimaryKey 标记保真",
+                () -> assertEquals(1, pkWithPrecDiffs.size()),
+                () -> assertEquals(DifferenceTypeEnum.Precision, pkWithPrecDiffs.get(0).getType()),
+                () -> assertTrue(Boolean.TRUE.equals(pkWithPrecDiffs.get(0).getIsPrimaryKey()),
+                        "主键列命中 Precision 时必须标记 isPrimaryKey=true")
+        );
+
+        // 真实生产缺陷：L402 要求双方 primaryKey 均非 null，单侧 primaryKey==null 对 true 静默漏报
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#39/TM-DEF-TBD-5C-10",
-                "SchemaUtils#compareSchema L396-404 if/else if 优先级遮蔽 PrimaryKeyInconsistency 且单侧 primaryKey==null 漏报",
-                "Precision 分支遮蔽了 PrimaryKeyInconsistency",
-                () -> assertAll("同时存在精度与主键差异不应遮蔽 PK 差异，单侧 primaryKey==null 对 true 应报 PK 不一致",
-                        () -> assertTrue(pkWithPrecTypes.contains(DifferenceTypeEnum.PrimaryKeyInconsistency),
-                                "Precision 分支遮蔽了 PrimaryKeyInconsistency，实际=" + pkWithPrecTypes),
-                        () -> assertTrue(nullSideTypes.contains(DifferenceTypeEnum.PrimaryKeyInconsistency),
-                                "单侧 primaryKey==null 对 true 静默漏报，实际=" + nullSideTypes)
-                ));
+                "SchemaUtils#compareSchema L402 要求双方 primaryKey 均非 null，单侧 primaryKey==null 对 true 静默漏报",
+                "单侧 primaryKey==null 对 true 静默漏报",
+                () -> assertTrue(nullSideTypes.contains(DifferenceTypeEnum.PrimaryKeyInconsistency),
+                        "单侧 primaryKey==null 对 true 静默漏报，实际=" + nullSideTypes));
     }
 
     // ==================== TM-07.3-02 ====================

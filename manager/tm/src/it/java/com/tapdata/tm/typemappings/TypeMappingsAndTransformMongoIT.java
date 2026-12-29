@@ -302,13 +302,13 @@ class TypeMappingsAndTransformMongoIT extends AbstractTmIntegrationTest {
         boolean afterSupportEvict = dataTypeSupportService.supportDataType(srcCacheDb, tgtCacheDb, "GEOMETRY");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-14",
+                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-14A",
                 "TypeMappingsService#clearTypeMappingCache L160 @CacheEvict 缺 allEntries=true 致复合 key 缓存不驱逐",
                 "expected: <2> but was: <1>",
                 () -> assertEquals(2, afterEvictMap.size(),
                         "clearTypeMappingCache 缺少 allEntries=true 导致仍返回陈旧 1 条缓存"));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-14",
+                "tapdata/tapdata-baseit#40/TM-DEF-TBD-5C-14B",
                 "DataTypeSupportService#clearCache L69 @CacheEvict 缺 allEntries=true 致复合 key 缓存不驱逐",
                 "expected: <true> but was: <false>",
                 () -> assertTrue(afterSupportEvict,

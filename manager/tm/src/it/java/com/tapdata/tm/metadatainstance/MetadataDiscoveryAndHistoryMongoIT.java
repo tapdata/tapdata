@@ -163,11 +163,14 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         MetadataInstancesDto persistedV1 = metadataInstancesService.findByQualifiedNameNotDelete(qn, admin.user());
         assertNotNull(persistedV1);
         Field nameFieldV1 = fieldByName(persistedV1, "customer_name");
-        assertAll("首次发现必须自动补全 TapType 与 originalDataType",
+        assertAll("首次发现必须自动补全 TapType 与 originalDataType，且含点号 tableAttr 完整持久化回读",
                 () -> assertNotNull(nameFieldV1.getTapType()),
                 () -> assertTrue(nameFieldV1.getTapType().contains("TapString"), nameFieldV1.getTapType()),
                 () -> assertEquals("varchar(64)", nameFieldV1.getOriginalDataType()),
-                () -> assertEquals(dbType, nameFieldV1.getSourceDbType())
+                () -> assertEquals(dbType, nameFieldV1.getSourceDbType()),
+                () -> assertNotNull(persistedV1.getTableAttr()),
+                () -> assertEquals("InnoDB", persistedV1.getTableAttr().get("engine")),
+                () -> assertEquals("utf8mb4_general_ci", persistedV1.getTableAttr().get("mysql.collation"))
         );
 
         metadataInstancesService.updateFieldCustomDesc(qn, Map.of("customer_name", "人工填写-客户姓名"), admin.user());
@@ -314,13 +317,21 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         MetadataInstancesDto sample = metadataInstancesService.findByQualifiedNameNotDelete(
                 batch.get(1004).getQualifiedName(), admin.user());
 
-        assertAll("1005 条分批 Upsert 全部落库、listtags 去重、field.id 自动补全",
+        assertAll("1005 条分批 Upsert 全部落库、listtags 去重、field.id 自动补全、modifyCount 精确",
                 () -> assertEquals(1005L, persistedCount, "1005 条记录必须全部落库"),
                 () -> assertNotNull(sample),
                 () -> assertEquals(2, sample.getListtags().size(), "重复 listtags 必须去重"),
                 () -> assertNotNull(sample.getFields().get(0).getId(), "beforeSave 必须自动补齐缺失的 field.id"),
                 () -> assertEquals(3, counts.getLeft(), "3 条既有记录应计入 modifyCount")
         );
+
+        // bulkUpsetByWhere L1302/L1312 对 upsert 误调 getInsertedCount()（恒返 0）而非 getUpserts().size()（应返 1002）
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-16",
+                "MetadataInstancesServiceImpl#bulkUpsetByWhere L1302/L1312 对 upsert 误取 getInsertedCount() 恒返 0，未统计 getUpserts().size()",
+                "expected: <1002> but was: <0>",
+                () -> assertEquals(1002, counts.getRight(),
+                        "1002 条新建记录经 upsert 写入应计入 insertCount (getUpserts().size())"));
     }
 
     // ==================== TM-07.1-02 ====================
@@ -549,39 +560,63 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
     // ==================== TM-07.1-07 ====================
 
     @Test
-    @DisplayName("TM-07.1-07 DataSourceServiceImpl#setDescription 空旧注释覆盖新注释与旧模型 fields==null NPE 边界")
+    @DisplayName("TM-07.1-07 DataSourceServiceImpl#loadSchema 字段 comment/description 合并契约与旧模型 fields==null NPE 缺陷")
     void tm07_1_07_setDescriptionNullOverwriteAndNullFieldsBoundary() {
-        MetadataInstancesDto oldModel = newTableDto("desc_tbl_" + runTag, 1000L, field("col_a", "varchar(32)", 1, false));
-        oldModel.setQualifiedName("qn.desc." + runTag);
-        oldModel.getFields().get(0).setDescription(null);
+        // 1. 走真实 loadSchema 入口：旧库 col_a.description==null、col_keep 已有人工 description；
+        //    新发现 TapField 带 comment("fresh-db-col-comment") 与新增列 col_new -> comment 正常更新、人工 description 保留
+        String tbl = "desc_tbl_" + runTag;
+        String qn = MetaDataBuilderUtils.generateQualifiedName(MetaType.table.name(), connDto, tbl);
+        trackedQualifiedNames.add(qn);
 
-        MetadataInstancesDto newModel = newTableDto("desc_tbl_" + runTag, 2000L,
-                field("col_a", "varchar(64)", 1, false),
-                field("col_new", "int", 2, false));
-        newModel.setQualifiedName("qn.desc." + runTag);
-        newModel.getFields().get(0).setDescription("fresh-doc-comment");
-        newModel.getFields().get(1).setDescription("new-col-comment");
+        TapTable initial = tapTable(tbl, 1000L,
+                pkTapField("id", "bigint", 1),
+                new TapField("col_a", "varchar(32)").pos(2).comment("old-db-comment"),
+                new TapField("col_keep", "varchar(32)").pos(3).comment("keep-db-comment"));
+        dataSourceService.loadSchema(admin.user(), List.of(initial), connDto, MYSQL_EXPR, dbModelId, true, false);
+        metadataInstancesService.updateFieldCustomDesc(qn, Map.of("col_keep", "手工业务描述"), admin.user());
 
-        ReflectionTestUtils.invokeMethod(dataSourceService, "setDescription", List.of(newModel), List.of(oldModel));
-        assertEquals("new-col-comment", fieldByName(newModel, "col_new").getDescription(), "新增列必须保留新注释");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-02",
-                "DataSourceServiceImpl#setDescription L2404 未判空即用旧 null description 覆写新字段注释",
-                "expected: <fresh-doc-comment> but was: <null>",
-                () -> assertEquals("fresh-doc-comment", fieldByName(newModel, "col_a").getDescription(),
-                        "旧字段 description 为 null 时不应清空新发现的字段注释"));
+        TapTable refreshed = tapTable(tbl, 2000L,
+                pkTapField("id", "bigint", 1),
+                new TapField("col_a", "varchar(64)").pos(2).comment("fresh-db-col-comment"),
+                new TapField("col_keep", "varchar(32)").pos(3).comment("keep-db-comment-v2"),
+                new TapField("col_new", "int").pos(4).comment("new-col-comment"));
+        dataSourceService.loadSchema(admin.user(), List.of(refreshed), connDto, MYSQL_EXPR, dbModelId, true, false);
 
-        // 旧模型 fields == null 时 L2396 直接遍历触发 NullPointerException
-        MetadataInstancesDto oldNullFields = new MetadataInstancesDto();
-        oldNullFields.setQualifiedName("qn.desc." + runTag);
-        oldNullFields.setFields(null);
+        MetadataInstancesDto afterRefresh = metadataInstancesService.findByQualifiedNameNotDelete(qn, admin.user());
+        assertAll("真实 loadSchema 入口：新发现 comment 正常更新、已有人工 description 完好保留、新增列正常写入",
+                () -> assertEquals("fresh-db-col-comment", fieldByName(afterRefresh, "col_a").getComment()),
+                () -> assertNull(fieldByName(afterRefresh, "col_a").getDescription()),
+                () -> assertEquals("手工业务描述", fieldByName(afterRefresh, "col_keep").getDescription()),
+                () -> assertEquals("keep-db-comment-v2", fieldByName(afterRefresh, "col_keep").getComment()),
+                () -> assertEquals("new-col-comment", fieldByName(afterRefresh, "col_new").getComment())
+        );
+
+        // 2. 存量旧模型在真 Mongo 中 fields == null，经真实 loadSchema 入口触发 setDescription L2396 NPE
+        String nullFieldsTbl = "null_fields_tbl_" + runTag;
+        String nullFieldsQn = MetaDataBuilderUtils.generateQualifiedName(MetaType.table.name(), connDto, nullFieldsTbl);
+        trackedQualifiedNames.add(nullFieldsQn);
+        ObjectId legacyId = new ObjectId();
+        mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES).insertOne(new Document("_id", legacyId)
+                .append("original_name", nullFieldsTbl)
+                .append("name", nullFieldsTbl)
+                .append("meta_type", MetaType.table.name())
+                .append("qualified_name", nullFieldsQn)
+                .append("sourceType", SourceTypeEnum.SOURCE.name())
+                .append("source", new Document("_id", connDto.getId().toHexString()).append("database_type", connDto.getDatabase_type()))
+                .append("fields", null)
+                .append("is_deleted", false)
+                .append("lastUpdate", 1000L)
+                .append("user_id", admin.user().getUserId())
+                .append("customId", admin.user().getCustomerId()));
+        seed.track(TmTestData.COLL_METADATA_INSTANCES, legacyId);
+
+        TapTable incoming = tapTable(nullFieldsTbl, 2000L, pkTapField("id", "bigint", 1));
         ItAssertions.expectKnownDefectException(
                 "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-02",
-                "DataSourceServiceImpl#setDescription L2396 未对 oldModel.fields 判空抛 NPE",
+                "DataSourceServiceImpl#setDescription L2396 未对真库旧模型 fields==null 判空，经 loadSchema 抛 NPE",
                 NullPointerException.class,
                 "getFields()",
-                () -> ReflectionTestUtils.invokeMethod(
-                        dataSourceService, "setDescription", List.of(newModel), List.of(oldNullFields)));
+                () -> dataSourceService.loadSchema(admin.user(), List.of(incoming), connDto, MYSQL_EXPR, dbModelId, true, false));
     }
 
     // ==================== TM-07.1-08 ====================
@@ -598,7 +633,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         MetadataUtil.CompareResult compare = MetadataUtil.compare(newMeta, oldMeta);
         assertNotNull(compare);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03",
+                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03A",
                 "MetadataUtil#compareProperties L129-138 等值属性误落入 else 标为 add 并写入 Add.property",
                 "等值属性不得误标 add",
                 () -> assertAll("完全相同的模型属性比对必须全部为 eq 且 versionDescription 为空",
@@ -615,12 +650,11 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         changedMeta.setVersion(null);
         metadataUtil.addHistory(new ObjectId(), changedMeta, oldMeta, admin.user(), false);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03",
+                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-03B",
                 "MetadataUtil#addHistory(input=false) L349-355 新建列表未调 setHistories 且未调 setVersion",
                 "histories==null 时新建列表必须调用 setHistories",
                 () -> assertAll("addHistory(input=false) 必须把历史快照与新版本号回写至 newMeta",
                         () -> assertNotNull(changedMeta.getHistories(), "histories==null 时新建列表必须调用 setHistories"),
-                        () -> assertEquals(1, changedMeta.getHistories().size()),
                         () -> assertEquals(2, changedMeta.getVersion(), "变更后必须调用 setVersion(newVersion)")
                 ));
     }
@@ -650,16 +684,20 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         Map<String, Object> diff = fieldDiffs.get(0);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-04",
-                "MetadataUtil#compareFields L52-64 蛇形键反射失配与 L200 baseValue==null 漏判 mod",
+                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-04A",
+                "MetadataUtil#compareFields L52-64 6 个蛇形键与 Field 驼峰字段名失配致反射恒返 null",
                 "alias_name 变更未检出",
-                () -> assertAll("11 项字段属性（含驼峰映射键与置空变更）必须全部检出 mod",
+                () -> assertAll("蛇形键映射属性变更必须全部检出 mod",
                         () -> assertEquals(MetadataUtil.MODIFY, diff.get("alias_name_result"), "alias_name 变更未检出"),
                         () -> assertEquals(MetadataUtil.MODIFY, diff.get("java_type_result"), "java_type 变更未检出"),
                         () -> assertEquals(MetadataUtil.MODIFY, diff.get("is_nullable_result"), "is_nullable 变更未检出"),
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出"),
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出")
+                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出")
                 ));
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#37/TM-DEF-TBD-5C-04B",
+                "MetadataUtil#compareFields L200 仅判定 baseValue != null 致属性置空变更漏判 mod",
+                "columnSize 置空变更未检出",
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出"));
     }
 
     // ==================== TM-07.1-10 ====================

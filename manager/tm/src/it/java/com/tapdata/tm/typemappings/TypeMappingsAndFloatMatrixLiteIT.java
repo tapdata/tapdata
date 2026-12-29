@@ -38,7 +38,9 @@ import io.tapdata.entity.mapping.TypeExprResult;
 import io.tapdata.entity.result.TapResult;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.type.TapBinary;
+import io.tapdata.entity.schema.type.TapCoefficientFloat;
 import io.tapdata.entity.schema.type.TapDouble;
+import io.tapdata.entity.schema.type.TapFloat;
 import io.tapdata.entity.schema.type.TapNumber;
 import io.tapdata.entity.schema.type.TapString;
 import io.tapdata.entity.schema.type.TapType;
@@ -196,8 +198,11 @@ class TypeMappingsAndFloatMatrixLiteIT {
 
         for (TapField sf : srcFields.values()) {
             assertNotNull(sf.getTapType(), sourceName + " 源类型 " + sf.getDataType() + " autoFill 后 TapType 不得为 null");
-            assertTrue(sf.getTapType() instanceof TapDouble || sf.getTapType() instanceof TapNumber,
-                    sourceName + " 浮点类型 " + sf.getDataType() + " 应映射为 TapDouble/TapNumber，实际=" + sf.getTapType());
+            assertTrue(sf.getTapType() instanceof TapDouble
+                            || sf.getTapType() instanceof TapFloat
+                            || sf.getTapType() instanceof TapCoefficientFloat
+                            || sf.getTapType() instanceof TapNumber,
+                    sourceName + " 浮点类型 " + sf.getDataType() + " 应映射为 TapFloat/TapCoefficientFloat/TapDouble/TapNumber，实际=" + sf.getTapType());
         }
 
         for (Map.Entry<String, String> targetEntry : GA19_EXPRESSIONS.entrySet()) {
@@ -618,11 +623,11 @@ class TypeMappingsAndFloatMatrixLiteIT {
             Object to = m.get("to");
             String expr = e.getKey();
             String upper = expr.toUpperCase();
-            if ("TapDouble".equals(to) || ("TapNumber".equals(to) && (upper.contains("FLOAT") || upper.contains("DOUBLE") || upper.contains("REAL")))) {
+            if ("TapDouble".equals(to)
+                    || "TapFloat".equals(to)
+                    || "TapCoefficientFloat".equals(to)
+                    || ("TapNumber".equals(to) && (upper.contains("FLOAT") || upper.contains("DOUBLE") || upper.contains("REAL")))) {
                 samples.add(instantiateSample(expr));
-            }
-            if (samples.size() >= 3) {
-                break;
             }
         }
         if (samples.isEmpty()) {
