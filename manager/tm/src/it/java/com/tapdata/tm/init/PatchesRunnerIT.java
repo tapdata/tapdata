@@ -31,7 +31,10 @@ import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -61,6 +64,18 @@ class PatchesRunnerIT {
     private static final String AUDIT_RECOVERY_PATCH_ID = "java:" + V4_25_3_AuditAndRecovery.class.getName() + ":4.25-3";
     private static final String SCRIPT_4254_ID = "script:4.25-4.json";
     private static final String DASHBOARD_PATCH_ID = "java:" + V4_25_3_DashboardMetricsIndexes.class.getName() + ":4.25-5";
+    private static final List<String> PATCH_TOUCHED_COLLECTIONS = List.of(
+            "Version",
+            "UserLogs",
+            "AuditOperations",
+            "Permission",
+            "RoleMapping",
+            "Settings",
+            "AlarmInfo",
+            "ConcurrentPatchAudit",
+            MongoUtils.getCollectionName(ApiMetricsRaw.class),
+            MeasurementEntity.COLLECTION_NAME
+    );
 
     private static String mongoUri() {
         return MongoTestGate.requireMongoUri();
@@ -527,14 +542,21 @@ class PatchesRunnerIT {
     }
 
     private void prepareDashboardCollections(MongoTemplate defaultTemplate, MongoTemplate obsTemplate) {
-        defaultTemplate.createCollection(MongoUtils.getCollectionName(ApiMetricsRaw.class));
-        obsTemplate.createCollection(MeasurementEntity.COLLECTION_NAME);
+        String apiMetricsCollection = MongoUtils.getCollectionName(ApiMetricsRaw.class);
+        if (!defaultTemplate.collectionExists(apiMetricsCollection)) {
+            defaultTemplate.createCollection(apiMetricsCollection);
+        }
+        if (!obsTemplate.collectionExists(MeasurementEntity.COLLECTION_NAME)) {
+            obsTemplate.createCollection(MeasurementEntity.COLLECTION_NAME);
+        }
         obsTemplate.getCollection(MeasurementEntity.COLLECTION_NAME)
                 .insertOne(new Document("date", new Date()).append("tags", new Document()).append("samples", List.of()));
-        obsTemplate.getCollection(MeasurementEntity.COLLECTION_NAME)
-                .createIndex(new Document("date", -1), new IndexOptions()
-                        .name("measurement_date_ttl")
-                        .expireAfter(7L, TimeUnit.DAYS));
+        if (!indexNames(obsTemplate, MeasurementEntity.COLLECTION_NAME).contains("measurement_date_ttl")) {
+            obsTemplate.getCollection(MeasurementEntity.COLLECTION_NAME)
+                    .createIndex(new Document("date", -1), new IndexOptions()
+                            .name("measurement_date_ttl")
+                            .expireAfter(7L, TimeUnit.DAYS));
+        }
     }
 
     private void awaitIndex(MongoTemplate template, String collection, String indexName) throws InterruptedException {
@@ -556,6 +578,7 @@ class PatchesRunnerIT {
 
     private void withIsolatedMongo(MongoCallback callback) throws Exception {
         String uri = mongoUri();
+        boolean scopedLeaseMode = MongoTestGate.scopedDatabase(uri).isPresent();
         String defaultDb = MongoTestGate.resolveDatabaseName(uri, "tap13351_patches_def");
         String obsDb = MongoTestGate.resolveDatabaseName(uri, "tap13351_patches_obs");
         MongoClient client = MongoClients.create(uri);
@@ -563,8 +586,14 @@ class PatchesRunnerIT {
         MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, obsDb));
         GenericApplicationContext applicationContext = new GenericApplicationContext();
         ApplicationContext previousContext = SpringContextHelper.applicationContext;
+        Map<String, List<Document>> scopedSnapshots = null;
+        Set<String> existingScopedCollections = null;
         Throwable failure = null;
         try {
+            if (scopedLeaseMode) {
+                existingScopedCollections = new LinkedHashSet<>(defaultTemplate.getCollectionNames());
+                scopedSnapshots = snapshotAndClearTouchedCollections(defaultTemplate, existingScopedCollections);
+            }
             applicationContext.registerBean("mongoTemplate", MongoTemplate.class, () -> defaultTemplate);
             applicationContext.registerBean("obsMongoTemplate", CompletableFuture.class,
                     () -> CompletableFuture.completedFuture(obsTemplate));
@@ -582,9 +611,16 @@ class PatchesRunnerIT {
                     applicationContext.close();
                 }
             });
-            failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, uri, defaultDb));
-            if (!obsDb.equals(defaultDb)) {
-                failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, uri, obsDb));
+            if (scopedLeaseMode) {
+                Map<String, List<Document>> snapshotsToRestore = scopedSnapshots;
+                Set<String> preExisting = existingScopedCollections;
+                failure = attemptCleanup(failure, () ->
+                        restoreTouchedCollections(defaultTemplate, preExisting, snapshotsToRestore));
+            } else {
+                failure = attemptCleanup(failure, () -> client.getDatabase(defaultDb).drop());
+                if (!obsDb.equals(defaultDb)) {
+                    failure = attemptCleanup(failure, () -> client.getDatabase(obsDb).drop());
+                }
             }
             failure = attemptCleanup(failure, client::close);
             if (failure instanceof Exception exception) {
@@ -592,6 +628,40 @@ class PatchesRunnerIT {
             }
             if (failure instanceof Error error) {
                 throw error;
+            }
+        }
+    }
+
+    private Map<String, List<Document>> snapshotAndClearTouchedCollections(
+            MongoTemplate template,
+            Set<String> existingCollections) {
+        Map<String, List<Document>> snapshots = new LinkedHashMap<>();
+        for (String collection : PATCH_TOUCHED_COLLECTIONS) {
+            if (existingCollections.contains(collection)) {
+                List<Document> docs = template.getCollection(collection).find().into(new ArrayList<>());
+                snapshots.put(collection, docs);
+                template.getCollection(collection).deleteMany(new Document());
+            }
+        }
+        return snapshots;
+    }
+
+    private void restoreTouchedCollections(
+            MongoTemplate template,
+            Set<String> preExistingCollections,
+            Map<String, List<Document>> snapshots) {
+        for (String collection : PATCH_TOUCHED_COLLECTIONS) {
+            if (!template.collectionExists(collection)) {
+                continue;
+            }
+            if (preExistingCollections != null && preExistingCollections.contains(collection)) {
+                template.getCollection(collection).deleteMany(new Document());
+                List<Document> originalDocs = snapshots == null ? null : snapshots.get(collection);
+                if (originalDocs != null && !originalDocs.isEmpty()) {
+                    template.getCollection(collection).insertMany(originalDocs);
+                }
+            } else {
+                template.dropCollection(collection);
             }
         }
     }

@@ -416,7 +416,7 @@ def _glob_step(norm_pat: str, idx: int) -> tuple[str, int]:
 
 def _normalize_rel_path(value: str) -> str:
     norm = value.replace('\\', '/')
-    while norm.startswith('./') or norm.startswith('/'):
+    while norm.startswith(('./', '/')):
         norm = norm[2:] if norm.startswith('./') else norm[1:]
     return norm
 
