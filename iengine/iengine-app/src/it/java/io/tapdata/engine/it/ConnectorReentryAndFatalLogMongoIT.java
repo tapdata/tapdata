@@ -101,6 +101,12 @@ class ConnectorReentryAndFatalLogMongoIT {
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("reentry_hooks");
         String prefix = pair.table() + "_dyn_";
         String initialColl = prefix + "0";
+        harness.onClose(() -> {
+            for (int i = 0; i <= 3; i++) {
+                pair.sourceMongo().dropCollection(prefix + i);
+                pair.targetMongo().dropCollection(prefix + i);
+            }
+        });
         pair.sourceMongo().collection(initialColl).insertOne(new Document("_id", 1).append("name", "init_0"));
 
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
@@ -358,6 +364,12 @@ class ConnectorReentryAndFatalLogMongoIT {
         String prefix = pair.table() + "_rs_";
         String coll0 = prefix + "0";
         String coll1 = prefix + "1";
+        harness.onClose(() -> {
+            pair.sourceMongo().dropCollection(coll0);
+            pair.sourceMongo().dropCollection(coll1);
+            pair.targetMongo().dropCollection(coll0);
+            pair.targetMongo().dropCollection(coll1);
+        });
         pair.sourceMongo().collection(coll0).insertOne(new Document("_id", 1).append("name", "seed_0"));
 
         TaskDto task = TaskDtoBuilder.buildMigrateTask(

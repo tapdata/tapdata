@@ -601,48 +601,48 @@ class SkipErrorTableAndRecoveryPostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("st10_recover");
         String ok = pair.table() + "_ok";
         String bad = pair.table() + "_bad";
-
-        pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.sourceJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        // 首轮目标 bad 窄列导致跳表
-        pair.targetJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
-
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_row_1");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 1, "RECOVER_VAL_1");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 2, "RECOVER_VAL_2");
-
         String taskId = harness.newObjectIdHex();
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                taskId, "it-eng084-10-recover-ok",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(ok, bad));
-        task.setRetryIntervalSecond(1L);
-        task.setMaxRetryTimeMinute(0L);
-        TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
-        TaskDtoBuilder.configureSkipErrorEvent(
-                task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
-                TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
 
-        preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
-                List.of(
-                        TaskFixture.TableModelSpec.table(ok, simplePgFields()),
-                        TaskFixture.TableModelSpec.table(bad, simplePgFields())),
-                "pg-src-" + pair.table());
-
-        // 1. 首轮执行：bad 跳表上报 TM，ok 完整落库，全量结束抛 15025 停机
-        harness.runtime().submitTask(task);
-        harness.trackTask(taskId);
-        harness.awaitTaskError(taskId, 90);
-        assertTrue(harness.tm().getSkippedErrorTables(taskId).containsKey(bad));
-        assertEquals(1L, pair.targetJdbc().count(ok));
-        assertEquals(0L, pair.targetJdbc().count(bad));
-
-        // 2. 修复目标 PG 表结构（扩列至 VARCHAR(64)），在目标 ok 表篡改哨兵值以证明重启绝不重跑已 OVER 的正常表 ok！
-        pair.targetJdbc().execute("ALTER TABLE \"" + bad + "\" ALTER COLUMN name TYPE VARCHAR(64)");
-        pair.targetJdbc().executeUpdate("UPDATE \"" + ok + "\" SET name = ? WHERE id = ?", "KEEP_OVER_NO_RERUN", 1);
-        harness.tm().setSkipErrorTableStatus(taskId, bad, SkipErrorTableStatusEnum.RECOVERING.name());
-
-        // 3. 重启任务：initSkipErrorTable 拉取 RECOVERING 仅将 bad 重置为 RUNNING，重跑 bad 完成后上报 reportTableRecovered 并进 CDC
         try {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            // 首轮目标 bad 窄列导致跳表
+            pair.targetJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
+
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_row_1");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 1, "RECOVER_VAL_1");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 2, "RECOVER_VAL_2");
+
+            TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                    taskId, "it-eng084-10-recover-ok",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(ok, bad));
+            task.setRetryIntervalSecond(1L);
+            task.setMaxRetryTimeMinute(0L);
+            TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
+            TaskDtoBuilder.configureSkipErrorEvent(
+                    task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
+                    TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
+
+            preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
+                    List.of(
+                            TaskFixture.TableModelSpec.table(ok, simplePgFields()),
+                            TaskFixture.TableModelSpec.table(bad, simplePgFields())),
+                    "pg-src-" + pair.table());
+
+            // 1. 首轮执行：bad 跳表上报 TM，ok 完整落库，全量结束抛 15025 停机
+            harness.runtime().submitTask(task);
+            harness.trackTask(taskId);
+            harness.awaitTaskError(taskId, 90);
+            assertTrue(harness.tm().getSkippedErrorTables(taskId).containsKey(bad));
+            assertEquals(1L, pair.targetJdbc().count(ok));
+            assertEquals(0L, pair.targetJdbc().count(bad));
+
+            // 2. 修复目标 PG 表结构（扩列至 VARCHAR(64)），在目标 ok 表篡改哨兵值以证明重启绝不重跑已 OVER 的正常表 ok！
+            pair.targetJdbc().execute("ALTER TABLE \"" + bad + "\" ALTER COLUMN name TYPE VARCHAR(64)");
+            pair.targetJdbc().executeUpdate("UPDATE \"" + ok + "\" SET name = ? WHERE id = ?", "KEEP_OVER_NO_RERUN", 1);
+            harness.tm().setSkipErrorTableStatus(taskId, bad, SkipErrorTableStatusEnum.RECOVERING.name());
+
+            // 3. 重启任务：initSkipErrorTable 拉取 RECOVERING 仅将 bad 重置为 RUNNING，重跑 bad 完成后上报 reportTableRecovered 并进 CDC
             harness.runtime().resubmitExistingTask(taskId);
             harness.trackTask(taskId);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
@@ -675,39 +675,39 @@ class SkipErrorTableAndRecoveryPostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("st11_recov_fail");
         String ok = pair.table() + "_ok";
         String bad = pair.table() + "_bad";
-
-        pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.sourceJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.targetJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
-
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_1");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 1, "STILL_TOO_LONG_FAIL");
-
         String taskId = harness.newObjectIdHex();
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                taskId, "it-eng084-11-recover-fail",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(ok, bad));
-        task.setRetryIntervalSecond(1L);
-        task.setMaxRetryTimeMinute(0L);
-        TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
-        TaskDtoBuilder.configureSkipErrorEvent(
-                task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
-                TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
 
-        preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
-                List.of(
-                        TaskFixture.TableModelSpec.table(ok, simplePgFields()),
-                        TaskFixture.TableModelSpec.table(bad, simplePgFields())),
-                "pg-src-" + pair.table());
-
-        harness.runtime().submitTask(task);
-        harness.trackTask(taskId);
-        harness.awaitTaskError(taskId, 90);
-        assertTrue(harness.tm().getSkippedErrorTables(taskId).containsKey(bad));
-
-        // 不修复目标表结构直接将 bad 置为 RECOVERING 并重启
-        harness.tm().setSkipErrorTableStatus(taskId, bad, SkipErrorTableStatusEnum.RECOVERING.name());
         try {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.targetJdbc().execute("CREATE TABLE \"" + bad + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
+
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_1");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad + "\" (id, name) VALUES (?, ?)", 1, "STILL_TOO_LONG_FAIL");
+
+            TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                    taskId, "it-eng084-11-recover-fail",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(ok, bad));
+            task.setRetryIntervalSecond(1L);
+            task.setMaxRetryTimeMinute(0L);
+            TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
+            TaskDtoBuilder.configureSkipErrorEvent(
+                    task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
+                    TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
+
+            preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
+                    List.of(
+                            TaskFixture.TableModelSpec.table(ok, simplePgFields()),
+                            TaskFixture.TableModelSpec.table(bad, simplePgFields())),
+                    "pg-src-" + pair.table());
+
+            harness.runtime().submitTask(task);
+            harness.trackTask(taskId);
+            harness.awaitTaskError(taskId, 90);
+            assertTrue(harness.tm().getSkippedErrorTables(taskId).containsKey(bad));
+
+            // 不修复目标表结构直接将 bad 置为 RECOVERING 并重启
+            harness.tm().setSkipErrorTableStatus(taskId, bad, SkipErrorTableStatusEnum.RECOVERING.name());
             harness.runtime().resubmitExistingTask(taskId);
             harness.trackTask(taskId);
             harness.awaitTaskError(taskId, 90);
@@ -731,45 +731,45 @@ class SkipErrorTableAndRecoveryPostgresIT {
         String bad1 = pair.table() + "_bad1";
         String bad2 = pair.table() + "_bad2";
         String ok = pair.table() + "_ok";
-
-        pair.sourceJdbc().execute("CREATE TABLE \"" + bad1 + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.sourceJdbc().execute("CREATE TABLE \"" + bad2 + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-        pair.targetJdbc().execute("CREATE TABLE \"" + bad1 + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
-        pair.targetJdbc().execute("CREATE TABLE \"" + bad2 + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
-
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad1 + "\" (id, name) VALUES (?, ?)", 1, "RECOVER_BAD1_OK");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad2 + "\" (id, name) VALUES (?, ?)", 1, "STILL_SKIPPED_BAD2");
-        pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_1");
-
         String taskId = harness.newObjectIdHex();
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                taskId, "it-eng084-12-partial-recov",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(bad1, bad2, ok));
-        task.setRetryIntervalSecond(1L);
-        task.setMaxRetryTimeMinute(0L);
-        TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
-        TaskDtoBuilder.configureSkipErrorEvent(
-                task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
-                TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
-
-        preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
-                List.of(
-                        TaskFixture.TableModelSpec.table(bad1, simplePgFields()),
-                        TaskFixture.TableModelSpec.table(bad2, simplePgFields()),
-                        TaskFixture.TableModelSpec.table(ok, simplePgFields())),
-                "pg-src-" + pair.table());
-
-        harness.runtime().submitTask(task);
-        harness.trackTask(taskId);
-        harness.awaitTaskError(taskId, 90);
-        assertEquals(2, harness.tm().getSkippedErrorTables(taskId).size());
-
-        // 仅修复 bad1 并置为 RECOVERING，bad2 保持 SKIPPED
-        pair.targetJdbc().execute("ALTER TABLE \"" + bad1 + "\" ALTER COLUMN name TYPE VARCHAR(64)");
-        harness.tm().setSkipErrorTableStatus(taskId, bad1, SkipErrorTableStatusEnum.RECOVERING.name());
 
         try {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + bad1 + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + bad2 + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + ok + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.targetJdbc().execute("CREATE TABLE \"" + bad1 + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
+            pair.targetJdbc().execute("CREATE TABLE \"" + bad2 + "\" (id INT PRIMARY KEY, name VARCHAR(5))");
+
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad1 + "\" (id, name) VALUES (?, ?)", 1, "RECOVER_BAD1_OK");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + bad2 + "\" (id, name) VALUES (?, ?)", 1, "STILL_SKIPPED_BAD2");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + ok + "\" (id, name) VALUES (?, ?)", 1, "ok_1");
+
+            TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                    taskId, "it-eng084-12-partial-recov",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(bad1, bad2, ok));
+            task.setRetryIntervalSecond(1L);
+            task.setMaxRetryTimeMinute(0L);
+            TaskDtoBuilder.configureTargetWrite(task, "keepData", null, null, null, 1, null);
+            TaskDtoBuilder.configureSkipErrorEvent(
+                    task, TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
+                    TaskDto.SkipErrorEvent.LimitMode.Disable, 0L, 0);
+
+            preparePgTaskIsolated(task, pair.sourceSpec(), pair.targetSpec(),
+                    List.of(
+                            TaskFixture.TableModelSpec.table(bad1, simplePgFields()),
+                            TaskFixture.TableModelSpec.table(bad2, simplePgFields()),
+                            TaskFixture.TableModelSpec.table(ok, simplePgFields())),
+                    "pg-src-" + pair.table());
+
+            harness.runtime().submitTask(task);
+            harness.trackTask(taskId);
+            harness.awaitTaskError(taskId, 90);
+            assertEquals(2, harness.tm().getSkippedErrorTables(taskId).size());
+
+            // 仅修复 bad1 并置为 RECOVERING，bad2 保持 SKIPPED
+            pair.targetJdbc().execute("ALTER TABLE \"" + bad1 + "\" ALTER COLUMN name TYPE VARCHAR(64)");
+            harness.tm().setSkipErrorTableStatus(taskId, bad1, SkipErrorTableStatusEnum.RECOVERING.name());
+
             harness.runtime().resubmitExistingTask(taskId);
             harness.trackTask(taskId);
             harness.awaitTaskError(taskId, 90);

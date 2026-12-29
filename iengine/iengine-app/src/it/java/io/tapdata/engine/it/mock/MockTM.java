@@ -1184,25 +1184,6 @@ public class MockTM {
 		String collection = parts[0];
 		String sub = parts.length > 1 ? parts[1] : null;
 
-		// task/{taskId}/skip-error-table-status：SkipErrorTableStorage#getAllTableStatus
-		if (("task".equals(collection) || "Task".equals(collection))
-				&& sub != null && sub.endsWith("/skip-error-table-status")) {
-			String taskId = sub.substring(0, sub.length() - "/skip-error-table-status".length());
-			List<Map<String, Object>> statuses = new ArrayList<>();
-			synchronized (storeLock) {
-				Map<String, Map<String, Object>> byTable = skipErrorTables.get(taskId);
-				if (byTable != null) {
-					for (Map<String, Object> rec : byTable.values()) {
-						Map<String, Object> vo = new LinkedHashMap<>();
-						vo.put("sourceTable", rec.get("sourceTable"));
-						vo.put("status", rec.get("status"));
-						statuses.add(vo);
-					}
-				}
-			}
-			return ok(statuses);
-		}
-
 		// Workers/singleton-lock（含 /upsertWithWhere 子路径）：对齐 WorkerController:492-530 原子校验旧 tag/超时/force/startTime
 		if (sub != null && ("singleton-lock".equals(sub) || sub.startsWith("singleton-lock/"))) {
 			JsonNode where = parseWhere(query);
@@ -1757,25 +1738,6 @@ public class MockTM {
 		String[] parts = resource.split("/", 2);
 		String collection = parts[0];
 		String sub = parts.length > 1 ? parts[1] : null;
-
-		// task/{taskId}/skip-error-table-status：SkipErrorTableStorage#getAllTableStatus
-		if (("task".equals(collection) || "Task".equals(collection))
-				&& sub != null && sub.endsWith("/skip-error-table-status")) {
-			String taskId = sub.substring(0, sub.length() - "/skip-error-table-status".length());
-			List<Map<String, Object>> statuses = new ArrayList<>();
-			synchronized (storeLock) {
-				Map<String, Map<String, Object>> byTable = skipErrorTables.get(taskId);
-				if (byTable != null) {
-					for (Map<String, Object> rec : byTable.values()) {
-						Map<String, Object> vo = new LinkedHashMap<>();
-						vo.put("sourceTable", rec.get("sourceTable"));
-						vo.put("status", rec.get("status"));
-						statuses.add(vo);
-					}
-				}
-			}
-			return ok(statuses);
-		}
 		synchronized (storeLock) {
 			List<Map<String, Object>> list = collections.computeIfAbsent(collection, k -> new ArrayList<>());
 			// {collection}/deleteAll：按 where 参数删除（HttpTMIMap.delete 的 DELETE HazelcastPersistence/deleteAll）

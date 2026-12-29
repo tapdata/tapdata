@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -207,7 +208,7 @@ class SkipErrorEventPersistenceMongoIT {
                 longTask, TaskDto.SkipErrorEvent.ErrorMode.SkipData, TaskDto.SkipErrorEvent.LimitMode.SkipByLimit, 10L, null);
         longTask.setAttrs(new LinkedHashMap<>(Map.of(
                 TaskDto.ATTRS_SKIP_ERROR_EVENT,
-                Map.of("t_long", Map.of("sync", Long.valueOf(100L), "skip", Long.valueOf(2L))))));
+                Map.of("t_long", Map.of("sync", Long.valueOf(3_000_000_000L), "skip", Long.valueOf(2L))))));
 
         Log mockLog = mock(Log.class);
         SkipErrorEventAspectTask longAspect = new SkipErrorEventAspectTask();
@@ -224,7 +225,7 @@ class SkipErrorEventPersistenceMongoIT {
             assertTrue(errCaptor.getValue() instanceof ClassCastException,
                     "Long 强转 (int) 必须触发 ClassCastException，实际=" + errCaptor.getValue());
 
-            // Strict XFAIL 锁住本仓生产缺陷：正确行为应为正常恢复 Long 计数并启用跳过切面（返回 intercepted=true）
+            // Strict XFAIL 锁住本仓生产缺陷：正确行为应为正常恢复 64 位 Long 计数（含超过 Integer.MAX_VALUE 的 3_000_000_000L）并启用跳过切面
             AspectInterceptResult longRes = longAspect.skipErrorDataNoeAspectHandle(new SkipErrorDataAspect()
                     .tapTable(new TapTable("t_long"))
                     .tapRecordEvents(List.of(insertEvent("t_long", 1, "bad_after_long")))
@@ -232,6 +233,9 @@ class SkipErrorEventPersistenceMongoIT {
                     .writeOneFunction(evts -> {
                         throw new TapPdkWriteTypeEx("mongodb", "name", "INT", "bad_after_long", new RuntimeException("bad"));
                     }));
+            @SuppressWarnings("unchecked")
+            Map<String, Map<String, AtomicLong>> syncAndSkipMap =
+                    (Map<String, Map<String, AtomicLong>>) ReflectionTestUtils.getField(longAspect, "syncAndSkipMap");
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#150/ENG-DEF-TBD-5D-4",
                     "SkipErrorEventAspectTask.java:188-189 对 Long 类型计数执行 (int) subEn.getValue() 引发 ClassCastException，被 onStart catch 吞掉并静默禁用跳过功能",
@@ -239,6 +243,13 @@ class SkipErrorEventPersistenceMongoIT {
                     () -> {
                         assertNotNull(longRes, "ENG-DEF-TBD-5D-4 Long 计数重启恢复不应禁用跳过切面，实际返回 null");
                         assertTrue(longRes.isIntercepted());
+                        assertNotNull(syncAndSkipMap);
+                        Map<String, AtomicLong> restoredCounts = syncAndSkipMap.get("t_long");
+                        assertNotNull(restoredCounts, "t_long 计数表应已从 attrs.skipErrorEvent 恢复");
+                        assertEquals(3_000_000_000L, restoredCounts.get("sync").get(),
+                                "超过 Integer.MAX_VALUE 的 Long 计数必须无损恢复为 3_000_000_000L，严禁误修为 intValue() 截断溢出");
+                        assertEquals(3L, restoredCounts.get("skip").get(),
+                                "恢复后原 skip=2L 再跳过 1 条应精确累加至 3L");
                     });
         } finally {
             longAspect.onStop(new TaskStopAspect());

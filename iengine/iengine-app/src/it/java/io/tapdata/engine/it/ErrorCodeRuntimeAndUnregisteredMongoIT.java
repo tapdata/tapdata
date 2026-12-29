@@ -204,12 +204,12 @@ class ErrorCodeRuntimeAndUnregisteredMongoIT {
             harness.stopIfRunning(taskId);
         }
 
-        // 3. 未注册错误码（ErrorCodeConfig#getErrorCode 返回 null）在 RetryUtils:245-246 / 264-265 触发 NPE 缺陷边界（Strict XFAIL 锁位）
+        // 3. 未注册错误码（ErrorCodeConfig#getErrorCode 返回 null）在 tapdata-common-lib (plugin-kit/tapdata-pdk-runner) RetryUtils#callErrorHandleFunctionIfNeed(L293-294,L312-313) 触发 NPE 缺陷边界（Strict XFAIL 锁位）
         TapCodeException unregistered = new TapCodeException("UNREGISTERED_CUSTOM_CODE_999888", "unregistered code");
         assertTrue(ErrorCodeConfig.getInstance().getErrorCode("UNREGISTERED_CUSTOM_CODE_999888") == null);
         ItAssertions.expectKnownDefectException(
                 "tapdata/tapdata-baseit#149/ENG-DEF-TBD-5D-1",
-                "tapdata-pdk-runner RetryUtils#callErrorHandleFunctionIfNeed(L245-246,L264-265) 未判空 ErrorCodeConfig#getErrorCode 返回值，顶层携带未注册码时抛出 NullPointerException",
+                "tapdata-common-lib (plugin-kit/tapdata-pdk-runner) RetryUtils#callErrorHandleFunctionIfNeed(L293-294,L312-313) 未判空 ErrorCodeConfig#getErrorCode 返回值，顶层携带未注册码时抛出 NullPointerException",
                 NullPointerException.class,
                 "isRecoverable",
                 () -> RetryUtils.callErrorHandleFunctionIfNeed(unregistered));
