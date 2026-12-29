@@ -17,10 +17,12 @@ import com.tapdata.tm.user.repository.UserRepository;
 import com.tapdata.tm.user.service.UserServiceImpl;
 import com.tapdata.tm.userLog.service.UserLogService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.mockito.MockedStatic;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
@@ -33,13 +35,16 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.*;
 
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
+@Tag("tm-l1")
+@RequiresMongo
 class AuditCredentialUpdateMongoIT {
     @Test
     void list_computes_configuration_in_mongo_without_returning_secrets() throws Exception {
-        try (MongoClient client = MongoClients.create(System.getProperty("audit.it.mongoUri"));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "audit_credential_list");
+        try (MongoClient client = MongoClients.create(mongoUri);
              MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class)) {
-            MongoTemplate mongo = new MongoTemplate(client, "audit_credential_list_" + UUID.randomUUID().toString().replace("-", ""));
+            MongoTemplate mongo = new MongoTemplate(client, dbName);
             try {
                 String collection = mongo.getCollectionName(ApplicationEntity.class);
                 mongo.getCollection(collection).insertMany(List.of(
@@ -105,15 +110,17 @@ class AuditCredentialUpdateMongoIT {
                             assertThat(item.getComputedClientSecretConfigured()).isNotNull();
                         });
             } finally {
-                mongo.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
             }
         }
     }
 
     @Test
     void editing_other_fields_preserves_credentials_and_explicit_replacement_works() {
-        try (MongoClient client = MongoClients.create(System.getProperty("audit.it.mongoUri"))) {
-            MongoTemplate mongo = new MongoTemplate(client, "audit_credential_edit_" + UUID.randomUUID().toString().replace("-", ""));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "audit_credential_edit");
+        try (MongoClient client = MongoClients.create(mongoUri)) {
+            MongoTemplate mongo = new MongoTemplate(client, dbName);
             try {
                 ObjectId clientId = new ObjectId();
                 String appCollection = mongo.getCollectionName(ApplicationEntity.class);
@@ -150,7 +157,7 @@ class AuditCredentialUpdateMongoIT {
                 storedUser = mongo.getCollection(userCollection).find(new Document("_id", userId)).first();
                 assertThat(storedUser.getString("accesscode")).isEqualTo("replacement-access-code");
             } finally {
-                mongo.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
             }
         }
     }

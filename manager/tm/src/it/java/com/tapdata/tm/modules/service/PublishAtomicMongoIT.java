@@ -10,9 +10,11 @@ import com.tapdata.tm.modules.repository.ModulesRepository;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.permissions.IDataPermissionHelper;
 import org.bson.types.ObjectId;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -25,12 +27,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 @Timeout(30)
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
+@Tag("tm-l1")
+@RequiresMongo
 class PublishAtomicMongoIT {
     @Test
     void concurrent_publications_cannot_store_another_operations_configuration() throws Exception {
-        try (var client = MongoClients.create(System.getProperty("audit.it.mongoUri"))) {
-            var mongo = new MongoTemplate(client, "audit_publish_" + UUID.randomUUID().toString().replace("-", ""));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "audit_publish");
+        try (var client = MongoClients.create(mongoUri)) {
+            var mongo = new MongoTemplate(client, dbName);
             var executor = Executors.newFixedThreadPool(2);
             Object previousHelper = ReflectionTestUtils.getField(DataPermissionHelper.class, "iDataPermissionHelper");
             new DataPermissionHelper(mock(IDataPermissionHelper.class));
@@ -61,7 +66,7 @@ class PublishAtomicMongoIT {
             } finally {
                 ReflectionTestUtils.setField(DataPermissionHelper.class, "iDataPermissionHelper", previousHelper);
                 executor.shutdownNow();
-                mongo.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
             }
         }
     }

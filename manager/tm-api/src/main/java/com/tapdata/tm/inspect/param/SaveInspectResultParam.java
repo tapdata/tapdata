@@ -71,4 +71,6 @@ public class SaveInspectResultParam {
     private boolean partStats;   // 标识是否只上报了一部分 stats 信息
 
     private boolean judgeAutomaticCheck;
+
+    private Boolean detailsIncomplete;
 }

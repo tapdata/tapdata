@@ -16,7 +16,10 @@ import io.tapdata.common.sample.request.Sample;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import io.tapdata.testsupport.ItAwait;
+import java.time.Duration;
 import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -197,10 +200,8 @@ class MeasurementAggregationStreamingIT {
 
             releaseAll.countDown();
             // 等待异步任务排空所有队列并清理锁
-            long deadline = System.currentTimeMillis() + 5000;
-            while (executor.getActiveCount() > 0 && System.currentTimeMillis() < deadline) {
-                Thread.sleep(50);
-            }
+            ItAwait.awaitUntil(Duration.ofSeconds(5), () -> executor.getActiveCount() == 0,
+                    "executor should drain all queued aggregation tasks");
 
             assertEquals(1, minuteMaxInFlight.get(), "overlapping minute triggers must never execute concurrently");
             assertEquals(2, minuteExecutions.get(), "bucket1 + deduplicated catch-up bucket2 should execute serially");

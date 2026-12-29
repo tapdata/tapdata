@@ -1,9 +1,11 @@
 package com.tapdata.tm.audit;
 
 import com.mongodb.client.MongoClients;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.util.UUID;
@@ -14,12 +16,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Uses an explicitly configured isolated MongoDB, never application data. */
 @Timeout(30)
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
+@Tag("tm-l1")
+@RequiresMongo
 class AuditRegistryMongoIT {
 	@Test
 	void real_unique_key_and_owned_consumption_preserve_overlapping_operations() throws Exception {
-		try (var client = MongoClients.create(System.getProperty("audit.it.mongoUri"))) {
-			var template = new MongoTemplate(client, "audit_review_" + UUID.randomUUID().toString().replace("-", ""));
+		String mongoUri = MongoTestGate.requireMongoUri();
+		String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "audit_review");
+		try (var client = MongoClients.create(mongoUri)) {
+			var template = new MongoTemplate(client, dbName);
 			var executor = Executors.newFixedThreadPool(2);
 			try {
 				var first = new AuditOperationRegistry(template);
@@ -52,7 +57,7 @@ class AuditRegistryMongoIT {
 				}
 			} finally {
 				executor.shutdownNow();
-				template.getDb().drop();
+				MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
 			}
 		}
 	}

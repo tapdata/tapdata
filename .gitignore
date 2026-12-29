@@ -150,3 +150,6 @@ ll
 
 /docs/proxy-process/
 **/zos-jcc-file
+
+# Local integration test secrets (never commit)
+.env.it.local

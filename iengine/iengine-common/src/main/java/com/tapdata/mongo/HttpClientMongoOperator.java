@@ -43,6 +43,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntConsumer;
 import java.util.function.Predicate;
 
 import static org.springframework.data.mongodb.core.query.Criteria.where;
@@ -459,11 +460,20 @@ public class HttpClientMongoOperator extends ClientMongoOperator {
 
 	@Override
 	public void insertList(List<? extends Object> list, String collection) {
+		insertList(list, collection, null);
+	}
 
+	@Override
+	public void insertList(List<? extends Object> list, String collection, IntConsumer onInserted) {
 		validateToken();
 
+		int inserted = 0;
 		for (Object o : list) {
 			insertOne(o, collection);
+			inserted++;
+			if (onInserted != null) {
+				onInserted.accept(inserted);
+			}
 		}
 	}
 

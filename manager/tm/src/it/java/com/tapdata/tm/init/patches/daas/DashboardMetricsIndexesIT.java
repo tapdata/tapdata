@@ -11,9 +11,11 @@ import com.tapdata.tm.utils.MongoUtils;
 import com.tapdata.tm.utils.SpringContextHelper;
 import com.tapdata.tm.v2.api.monitor.main.entity.ApiMetricsRaw;
 import io.tapdata.utils.AppType;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -29,21 +31,20 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Tag("tm-l1")
+@RequiresMongo
 class DashboardMetricsIndexesIT {
 
     @Test
     @DisplayName("preserves measurement TTL and creates dashboard indexes idempotently")
     void shouldUpgradeDashboardIndexesAgainstMongo() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo database for this integration test");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         MongoClient client = MongoClients.create(mongoUri);
-        String databasePrefix = "tap12023_dashboard_indexes_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-        MongoTemplate defaultTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databasePrefix + "_default"));
-        MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databasePrefix + "_obs"));
+        String defaultDb = MongoTestGate.resolveDatabaseName(mongoUri, "tap12023_dash_def");
+        String obsDb = MongoTestGate.resolveDatabaseName(mongoUri, "tap12023_dash_obs");
+        MongoTemplate defaultTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, defaultDb));
+        MongoTemplate obsTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, obsDb));
         GenericApplicationContext applicationContext = new GenericApplicationContext();
         org.springframework.context.ApplicationContext previousContext = SpringContextHelper.applicationContext;
         Throwable failure = null;
@@ -94,8 +95,10 @@ class DashboardMetricsIndexesIT {
                     applicationContext.close();
                 }
             });
-            failure = attemptCleanup(failure, () -> defaultTemplate.getDb().drop());
-            failure = attemptCleanup(failure, () -> obsTemplate.getDb().drop());
+            failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, mongoUri, defaultDb));
+            if (!obsDb.equals(defaultDb)) {
+                failure = attemptCleanup(failure, () -> MongoTestGate.cleanupDatabase(client, mongoUri, obsDb));
+            }
             failure = attemptCleanup(failure, client::close);
             rethrowFailure(failure);
         }

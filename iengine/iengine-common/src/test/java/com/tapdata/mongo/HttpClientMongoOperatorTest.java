@@ -14,8 +14,14 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collections;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.*;
 
 public class HttpClientMongoOperatorTest {
@@ -150,6 +156,55 @@ public class HttpClientMongoOperatorTest {
             doCallRealMethod().when(httpClientMongoOperator).refreshToken();
             httpClientMongoOperator.refreshToken();
             verify(logger,times(6)).error(anyString(),anyString(),any(Exception.class));
+        }
+    }
+
+    @Nested
+    class InsertListProgressTest {
+        HttpClientMongoOperator httpClientMongoOperator;
+        RestTemplateOperator restTemplateOperator;
+
+        @BeforeEach
+        void init() {
+            ConfigurationCenter configurationCenter = new ConfigurationCenter();
+            LoginResp loginResp = new LoginResp();
+            loginResp.setId("token");
+            loginResp.setTtl(300L);
+            loginResp.setExpiredTimestamp(System.currentTimeMillis() + 300000L);
+            configurationCenter.putConfig(ConfigurationCenter.LOGIN_INFO, loginResp);
+            restTemplateOperator = mock(RestTemplateOperator.class);
+            httpClientMongoOperator = new HttpClientMongoOperator(null, null, restTemplateOperator, configurationCenter);
+        }
+
+        @Test
+        void shouldReportCommittedCountBeforePropagatingFailure() {
+            AtomicInteger committed = new AtomicInteger();
+            RuntimeException failure = new RuntimeException("post failed at 3rd");
+            AtomicInteger calls = new AtomicInteger();
+            doAnswer(inv -> {
+                if (calls.incrementAndGet() == 3) {
+                    throw failure;
+                }
+                return true;
+            }).when(restTemplateOperator).post(any(), eq(ConnectorConstant.INSPECT_DETAILS_COLLECTION), anyMap());
+
+            List<String> items = Arrays.asList("d1", "d2", "d3", "d4", "d5");
+            RuntimeException thrown = assertThrows(RuntimeException.class,
+                    () -> httpClientMongoOperator.insertList(items, ConnectorConstant.INSPECT_DETAILS_COLLECTION, committed::set));
+            assertSame(failure, thrown);
+            assertEquals(2, committed.get());
+            verify(restTemplateOperator, times(3)).post(any(), eq(ConnectorConstant.INSPECT_DETAILS_COLLECTION), anyMap());
+        }
+
+        @Test
+        void shouldReportFullSizeWhenAllItemsSucceed() {
+            List<Integer> progress = new ArrayList<>();
+            when(restTemplateOperator.post(any(), eq(ConnectorConstant.INSPECT_DETAILS_COLLECTION), anyMap())).thenReturn(true);
+
+            httpClientMongoOperator.insertList(Arrays.asList("d1", "d2", "d3"),
+                    ConnectorConstant.INSPECT_DETAILS_COLLECTION, progress::add);
+
+            assertEquals(Arrays.asList(1, 2, 3), progress);
         }
     }
 }

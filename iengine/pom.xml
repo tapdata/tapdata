@@ -22,6 +22,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
+        <tapdata.testsupport.version>1.0.2-SNAPSHOT</tapdata.testsupport.version>
 
         <!-- Kafka and it's dependencies MUST reflect what the Kafka version uses -->
         <version.kafka>3.9.2</version.kafka>
@@ -44,6 +45,13 @@
              com/mongodb/internal/operation/SyncOperations at runtime.
              Keep in sync with manager/pom.xml. -->
         <mongodb.version>5.11.0</mongodb.version>
+        <!-- 引擎集成测试（iengine-app src/it）MockTM 端口基准值（仅非 fork 手工运行参考用；
+             fork 并行时端口由 failsafe 按 ${surefire.forkNumber} 逐 fork 派生，见 iengine-app/pom.xml） -->
+        <engine.it.tm.port>18080</engine.it.tm.port>
+        <!-- 引擎 IT 类级别多进程 fork 并行度：每个 *IT 类独占一个 JVM（reuseForks=false），
+             最多 forkCount 个并行；默认 2（当前 MySqlMongoIT / MySql2PostgresIT 两组合同时跑），
+             可 -Dengine.it.forkCount=N 调整（受单实例引擎 Hazelcast/RocksDB/端口逐 fork 隔离约束，勿过大） -->
+        <engine.it.forkCount>2</engine.it.forkCount>
         <!--        <version.oracle.driver>11.2.0.3</version.oracle.driver>-->
         <!--        <version.oracle.driver>12.1.0.2.0</version.oracle.driver>-->
         <version.oracle.driver>19.3.0.0.0</version.oracle.driver>
@@ -57,6 +65,8 @@
         <!-- Testing -->
         <version.junit>4.12</version.junit>
         <version.fest>1.4</version.fest>
+        <surefireArgLine></surefireArgLine>
+        <failsafeArgLine></failsafeArgLine>
 
         <!-- Maven Plugins -->
         <version.resources.plugin>2.7</version.resources.plugin>
@@ -1037,7 +1047,7 @@
                             --add-opens=java.management/sun.management=ALL-UNNAMED
                             --add-opens=jdk.management/com.sun.management.internal=ALL-UNNAMED
                             --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED
-                            ${surefireArgLine}
+                            @{surefireArgLine}
                         </argLine>
                     </configuration>
                 </plugin>
@@ -1054,6 +1064,7 @@
                             </goals>
                             <configuration>
                                 <propertyName>surefireArgLine</propertyName>
+                                <destFile>${project.build.directory}/jacoco.exec</destFile>
                             </configuration>
                         </execution>
                         <!--second execution : for creating code coverage reports-->
@@ -1064,6 +1075,47 @@
                                 <goal>report</goal>
                             </goals>
                             <configuration>
+                                <formats>XML</formats>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>prepare-agent-integration</id>
+                            <phase>pre-integration-test</phase>
+                            <goals>
+                                <goal>prepare-agent-integration</goal>
+                            </goals>
+                            <configuration>
+                                <propertyName>failsafeArgLine</propertyName>
+                                <destFile>${project.build.directory}/jacoco-it.exec</destFile>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>merge-results</id>
+                            <phase>post-integration-test</phase>
+                            <goals>
+                                <goal>merge</goal>
+                            </goals>
+                            <configuration>
+                                <fileSets>
+                                    <fileSet>
+                                        <directory>${project.build.directory}</directory>
+                                        <includes>
+                                            <include>jacoco.exec</include>
+                                            <include>jacoco-it.exec</include>
+                                        </includes>
+                                    </fileSet>
+                                </fileSets>
+                                <destFile>${project.build.directory}/jacoco-merged.exec</destFile>
+                            </configuration>
+                        </execution>
+                        <execution>
+                            <id>report-merged</id>
+                            <phase>verify</phase>
+                            <goals>
+                                <goal>report</goal>
+                            </goals>
+                            <configuration>
+                                <dataFile>${project.build.directory}/jacoco-merged.exec</dataFile>
                                 <formats>XML</formats>
                             </configuration>
                         </execution>

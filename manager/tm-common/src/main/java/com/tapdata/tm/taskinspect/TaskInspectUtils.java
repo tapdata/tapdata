@@ -5,8 +5,13 @@ import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.entity.utils.ObjectSerializable;
 
 import java.io.*;
+import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -91,9 +96,32 @@ public interface TaskInspectUtils {
 
     static String toRowId(String tableName, LinkedHashMap<String, Object> keys) {
         StringBuilder buf = new StringBuilder(tableName);
-        String serializedKeyStr = keysSerialization(keys);
+        String serializedKeyStr = keysSerialization(normalizeRowIdKeys(keys));
         buf.append("|").append(serializedKeyStr);
         return MD5Utils.toLowerHex(buf.toString());
+    }
+
+    private static LinkedHashMap<String, Object> normalizeRowIdKeys(LinkedHashMap<String, Object> keys) {
+        if (null == keys || keys.isEmpty()) {
+            return keys;
+        }
+        List<Map.Entry<String, Object>> entries = new ArrayList<>(keys.entrySet());
+        entries.sort(Map.Entry.comparingByKey(Comparator.nullsFirst(Comparator.naturalOrder())));
+        LinkedHashMap<String, Object> normalized = new LinkedHashMap<>(entries.size());
+        for (Map.Entry<String, Object> entry : entries) {
+            normalized.put(entry.getKey(), normalizeRowIdValue(entry.getValue()));
+        }
+        return normalized;
+    }
+
+    private static Object normalizeRowIdValue(Object value) {
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            return ((Number) value).longValue();
+        }
+        if (value instanceof BigInteger bigInteger && bigInteger.bitLength() < Long.SIZE) {
+            return bigInteger.longValue();
+        }
+        return value;
     }
 
     @Deprecated(since = "4.10.0")

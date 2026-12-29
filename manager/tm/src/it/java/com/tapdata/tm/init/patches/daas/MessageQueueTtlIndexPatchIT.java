@@ -7,9 +7,11 @@ import com.mongodb.client.model.IndexOptions;
 import com.tapdata.tm.messagequeue.InMemoryMessageQueueMongo;
 import com.tapdata.tm.messagequeue.MessageQueue;
 import com.tapdata.tm.messagequeue.repository.MessageQueueRepository;
+import io.tapdata.testsupport.MongoTestGate;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -37,16 +39,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 当配置 TAPDATA_IT_MONGO_URI / TAPDATA_TEST_MONGO_URI 时直连隔离 MongoDB 库验证；否则在内存 Mongo 契约存储上无条件执行（CI 零跳过）。
  */
 @Timeout(30)
+@Tag("tm-l1-lite")
 class MessageQueueTtlIndexPatchIT {
 
     private static final Instant FIXED_IN_MEMORY_NOW = Instant.parse("2026-12-17T02:00:00Z");
 
     private static String externalMongoUri() {
-        String uri = System.getenv("TAPDATA_IT_MONGO_URI");
-        if (uri == null || uri.isBlank()) {
-            uri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        }
-        return (uri == null || uri.isBlank()) ? null : uri.trim();
+        MongoTestGate.Resolution resolution = MongoTestGate.probeConfigured();
+        return resolution.isPresent() ? MongoTestGate.requireMongoUri() : null;
     }
 
     @Test
@@ -54,13 +54,13 @@ class MessageQueueTtlIndexPatchIT {
     void should_persist_create_time_and_last_updated_and_claim_atomically() {
         String uri = externalMongoUri();
         if (uri != null) {
-            String dbName = "tap13500_mq_repo_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            String dbName = MongoTestGate.resolveDatabaseName(uri, "tap13500_mq_repo");
             try (MongoClient client = MongoClients.create(uri)) {
                 MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, dbName));
                 try {
                     verifyRepositoryContract(mongoTemplate, mongoTemplate.getCollection("MessageQueue"));
                 } finally {
-                    mongoTemplate.getDb().drop();
+                    MongoTestGate.cleanupDatabase(client, uri, dbName);
                 }
             }
         } else {
@@ -113,7 +113,7 @@ class MessageQueueTtlIndexPatchIT {
         if (uri != null) {
             // Use current wall clock on real MongoDB so the background TTL monitor never prematurely deletes recent docs
             Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
-            String dbName = "tap13500_mq_patch_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            String dbName = MongoTestGate.resolveDatabaseName(uri, "tap13500_mq_patch");
             try (MongoClient client = MongoClients.create(uri)) {
                 MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, dbName));
                 try {
@@ -152,7 +152,7 @@ class MessageQueueTtlIndexPatchIT {
                     V4_26_2_MessageQueue_TTL_Index.migrate(mongoTemplate, fixedClock);
                     assertEquals(1L, col.countDocuments());
                 } finally {
-                    mongoTemplate.getDb().drop();
+                    MongoTestGate.cleanupDatabase(client, uri, dbName);
                 }
             }
         } else {

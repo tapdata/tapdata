@@ -8,9 +8,11 @@ import io.tapdata.common.sample.request.Sample;
 import io.tapdata.common.sample.request.SampleRequest;
 import org.bson.Document;
 import org.bson.types.Decimal128;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.math.BigInteger;
@@ -26,13 +28,15 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /** Runs only against an explicitly supplied isolated MongoDB. */
 @Timeout(30)
-@EnabledIfSystemProperty(named = "measurement.it.mongoUri", matches = ".+")
+@Tag("tm-l1")
+@RequiresMongo
 class MeasurementBigIntegerMongoIT {
     @Test
     void writesLegacyUnsignedValueAsDecimalAndReadsItThroughInstantQuery() throws Exception {
-        try (var client = MongoClients.create(System.getProperty("measurement.it.mongoUri"))) {
-            MongoTemplate template = new MongoTemplate(client,
-                    "measurement_review_" + UUID.randomUUID().toString().replace("-", ""));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "measurement_review");
+        try (var client = MongoClients.create(mongoUri)) {
+            MongoTemplate template = new MongoTemplate(client, dbName);
             try {
                 MeasurementServiceV2Impl service = new MeasurementServiceV2Impl(
                         CompletableFuture.completedFuture(template), null, null);
@@ -64,7 +68,7 @@ class MeasurementBigIntegerMongoIT {
                         new BigDecimal(result.values().iterator().next().getVs()
                                 .get(MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL).toString()).toBigIntegerExact());
             } finally {
-                template.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
             }
         }
     }

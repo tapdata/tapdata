@@ -9,9 +9,11 @@ import com.tapdata.tm.monitor.entity.MeasurementEntity;
 import com.tapdata.tm.monitor.vo.TaskMetricsTrendVo;
 import com.tapdata.tm.task.service.TaskService;
 import io.tapdata.common.sample.request.Sample;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -35,19 +37,17 @@ import static org.mockito.Mockito.mock;
  * 真实隔离 MongoDB 下监控流式跨微批（>500 条）普通聚合与归属任务小时汇总集成验证（L1）。
  */
 @Timeout(60)
+@Tag("tm-l1")
+@RequiresMongo
 class MeasurementAggregationStreamingMongoIT {
 
     @Test
     @DisplayName("L1：真实 MongoDB 下 >500 条普通与归属任务分钟指标流式聚合跨批正确、同槽去重且重放幂等")
     void streamsOver500StandardAndAttributedMinuteDocumentsIntoHourlyRollupsOnRealMongo() throws Exception {
-        String mongoUri = System.getenv("TAPDATA_TEST_MONGO_URI");
-        Assumptions.assumeTrue(mongoUri != null && !mongoUri.isBlank(),
-                "TAPDATA_TEST_MONGO_URI must point to an isolated Mongo database for this integration test");
-        Assumptions.assumeTrue("true".equalsIgnoreCase(System.getenv("TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE")),
-                "TAPDATA_TEST_MONGO_ALLOW_TEMP_DATABASE=true is required because the test creates and drops a random database");
+        String mongoUri = MongoTestGate.requireMongoUri();
 
         MongoClient client = MongoClients.create(mongoUri);
-        String databaseName = "tap13499_streaming_agg_" + UUID.randomUUID().toString().replace("-", "");
+        String databaseName = MongoTestGate.resolveDatabaseName(mongoUri, "tap13499_streaming_agg");
         MongoTemplate mongoTemplate = new MongoTemplate(new SimpleMongoClientDatabaseFactory(client, databaseName));
         Throwable failure = null;
         try {
@@ -153,7 +153,7 @@ class MeasurementAggregationStreamingMongoIT {
             throw e;
         } finally {
             try {
-                mongoTemplate.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, databaseName);
             } catch (RuntimeException | Error cleanupError) {
                 if (failure == null) {
                     failure = cleanupError;

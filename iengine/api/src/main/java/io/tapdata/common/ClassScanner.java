@@ -32,6 +32,7 @@ public class ClassScanner {
 	private static final String TARGET_CLASS_NAME = "io.tapdata.Target";
 	private static final String CONVERTER_PACKAGE_NAME = "io.tapdata.converter";
 	private static final String CONVERTER_PROVIDER_CLASS_NAME = "io.tapdata.ConverterProvider";
+	private static final String OPTIONAL_TEST_SUPPORT_PREFIX = "io.tapdata.testsupport.";
 
 	public static final String SOURCE = "source";
 	public static final String TARGET = "target";
@@ -77,10 +78,18 @@ public class ClassScanner {
 		Set<Class<?>> set = new HashSet<>(classMap.size());
 		for (String key : classMap.keySet()) {
 			String className = classMap.get(key);
+			String fqcn = className.replace('/', '.');
 			try {
-				set.add(Class.forName(className.replaceAll("/", ".")));
+				set.add(Class.forName(fqcn));
 			} catch (ClassNotFoundException e) {
 				logger.error("Class[" + className + "] not found Exception");
+			} catch (NoClassDefFoundError e) {
+				if (fqcn.startsWith(OPTIONAL_TEST_SUPPORT_PREFIX)) {
+					logger.debug("Skip optional test-support class[{}] due to missing dependency: {}", fqcn, e.getMessage());
+				} else {
+					logger.warn("Failed to load class[{}] due to missing dependency: {}", fqcn, e.getMessage());
+					throw e;
+				}
 			}
 		}
 		return set;

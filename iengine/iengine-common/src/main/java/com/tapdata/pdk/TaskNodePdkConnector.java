@@ -40,6 +40,8 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
@@ -68,6 +70,8 @@ public class TaskNodePdkConnector implements IPdkConnector {
     @Getter
     private final String databaseType;
     private Map<String, Object> nodeConfig;
+    private volatile boolean stopped;
+    private final Set<PDKMethodInvoker> activeInvokers = ConcurrentHashMap.newKeySet();
 
     public TaskNodePdkConnector(
         ClientMongoOperator clientMongoOperator
@@ -130,34 +134,54 @@ public class TaskNodePdkConnector implements IPdkConnector {
 
     @Override
     public LinkedHashMap<String, Object> findOneByKeys(String tableName, LinkedHashMap<String, Object> keys, List<String> fields) {
+        if (stopped) {
+            throw new FindOneByKeysException(new IllegalStateException("PDK connector is stopped"), tableName, keys);
+        }
         final AtomicReference<Throwable> throwable = new AtomicReference<>();
         final AtomicReference<LinkedHashMap<String, Object>> data = new AtomicReference<>();
+        PDKMethodInvoker invoker = PDKMethodInvoker.create().runnable(() -> {
+                TapTable tapTable = getTapTable(tableName);
+                LinkedHashMap<String, Object> filterKeys = toPdkValueMap(tapTable, keys);
+                TapAdvanceFilter tapAdvanceFilter = createFilter(filterKeys, fields);
 
+                queryByAdvanceFilterFunction.query(connectorNode.getConnectorContext()
+                    , tapAdvanceFilter
+                    , tapTable
+                    , filterResults -> consumerResults(fields, tapTable, filterResults, throwable, data)
+                );
+            })
+            .logTag(TAG)
+            .retryPeriodSeconds(taskRetryConfig.getRetryIntervalSecond())
+            .maxRetryTimeMinute(taskRetryConfig.getMaxRetryTime(TimeUnit.MINUTES));
+
+        activeInvokers.add(invoker);
+        if (stopped) {
+            activeInvokers.remove(invoker);
+            invoker.cancelRetry();
+            throw new FindOneByKeysException(new IllegalStateException("PDK connector is stopped"), tableName, keys);
+        }
         try {
-            PDKInvocationMonitor.invoke(connectorNode
-                , PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER
-                , PDKMethodInvoker.create().runnable(() -> {
-                        TapTable tapTable = getTapTable(tableName);
-                        LinkedHashMap<String, Object> filterKeys = toPdkValueMap(tapTable, keys);
-                        TapAdvanceFilter tapAdvanceFilter = createFilter(filterKeys, fields);
-
-                        queryByAdvanceFilterFunction.query(connectorNode.getConnectorContext()
-                            , tapAdvanceFilter
-                            , tapTable
-                            , filterResults -> consumerResults(fields, tapTable, filterResults, throwable, data)
-                        );
-                    })
-                    .logTag(TAG)
-                    .retryPeriodSeconds(taskRetryConfig.getRetryIntervalSecond())
-                    .maxRetryTimeMinute(taskRetryConfig.getMaxRetryTime(TimeUnit.MINUTES))
-            );
+            PDKInvocationMonitor.invoke(connectorNode, PDKMethod.SOURCE_QUERY_BY_ADVANCE_FILTER, invoker);
         } catch (Exception e) {
             throwable.set(e);
+        } finally {
+            activeInvokers.remove(invoker);
         }
         if (null != throwable.get()) {
             throw new FindOneByKeysException(throwable.get(), tableName, keys);
         }
         return data.get();
+    }
+
+    @Override
+    public void cancelPending() {
+        this.stopped = true;
+        for (PDKMethodInvoker invoker : activeInvokers) {
+            invoker.cancelRetry();
+        }
+        if (null != connectorNode) {
+            PDKInvocationMonitor.stop(connectorNode);
+        }
     }
 
     @Override
@@ -167,6 +191,7 @@ public class TaskNodePdkConnector implements IPdkConnector {
 
     @Override
     public void close() throws Exception {
+        cancelPending();
         if (null != connectorNode) {
             CommonUtils.handleAnyError(() -> {
                 PDKInvocationMonitor.invoke(connectorNode, PDKMethod.STOP, connectorNode::connectorStop, TAG);

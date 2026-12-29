@@ -12,10 +12,12 @@ import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.permissions.DataPermissionHelper;
 import com.tapdata.tm.role.repository.RoleRepository;
 import com.tapdata.tm.utils.SpringContextHelper;
+import io.tapdata.testsupport.MongoTestGate;
+import io.tapdata.testsupport.RequiresMongo;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.mockito.MockedStatic;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Query;
@@ -33,14 +35,17 @@ import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@EnabledIfSystemProperty(named = "audit.it.mongoUri", matches = ".+")
+@Tag("tm-l1")
+@RequiresMongo
 class AuditClientProjectionMongoIT {
     @Test
     void clientProjectionsReportConfigurationWithoutReturningSecret() throws Exception {
-        try (MongoClient client = MongoClients.create(System.getProperty("audit.it.mongoUri"));
+        String mongoUri = MongoTestGate.requireMongoUri();
+        String dbName = MongoTestGate.resolveDatabaseName(mongoUri, "audit_client_projection");
+        try (MongoClient client = MongoClients.create(mongoUri);
              MockedStatic<DataPermissionHelper> permissions = mockStatic(DataPermissionHelper.class);
              MockedStatic<SpringContextHelper> context = mockStatic(SpringContextHelper.class)) {
-            MongoTemplate mongo = new MongoTemplate(client, "audit_client_projection_" + UUID.randomUUID().toString().replace("-", ""));
+            MongoTemplate mongo = new MongoTemplate(client, dbName);
             try {
                 ObjectId configured = new ObjectId();
                 String collection = mongo.getCollectionName(ApplicationEntity.class);
@@ -83,7 +88,7 @@ class AuditClientProjectionMongoIT {
                         .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
                 assertThat(json.readTree(empty).path("data").path("clientSecretConfigured").asBoolean()).isFalse();
             } finally {
-                mongo.getDb().drop();
+                MongoTestGate.cleanupDatabase(client, mongoUri, dbName);
             }
         }
     }
