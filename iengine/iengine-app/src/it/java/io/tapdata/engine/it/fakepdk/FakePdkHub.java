@@ -175,6 +175,11 @@ public final class FakePdkHub {
         private final AtomicReference<Throwable> batchReadError = new AtomicReference<>();
         private final AtomicReference<Throwable> streamReadError = new AtomicReference<>();
         private final AtomicReference<Throwable> writeError = new AtomicReference<>();
+        private final AtomicReference<Throwable> writeErrorPersistent = new AtomicReference<>();
+        private final Map<String, Throwable> writeRowErrors = new ConcurrentHashMap<>();
+        private final AtomicInteger writeAttempts = new AtomicInteger(0);
+        private final AtomicReference<List<Object>> writeLogFatalOnce = new AtomicReference<>();
+        private final AtomicReference<List<Object>> writeLogErrorOnce = new AtomicReference<>();
         private final AtomicReference<Throwable> processControlError = new AtomicReference<>();
         private final AtomicLong writeDelayMs = new AtomicLong(0L);
         private final AtomicLong streamOffset = new AtomicLong(0L);
@@ -218,6 +223,11 @@ public final class FakePdkHub {
             rawState.put("batchReadError", batchReadError);
             rawState.put("streamReadError", streamReadError);
             rawState.put("writeError", writeError);
+            rawState.put("writeErrorPersistent", writeErrorPersistent);
+            rawState.put("writeRowErrors", writeRowErrors);
+            rawState.put("writeAttempts", writeAttempts);
+            rawState.put("writeLogFatalOnce", writeLogFatalOnce);
+            rawState.put("writeLogErrorOnce", writeLogErrorOnce);
             rawState.put("processControlError", processControlError);
             rawState.put("writeDelayMs", writeDelayMs);
             rawState.put("streamOffset", streamOffset);
@@ -498,6 +508,51 @@ public final class FakePdkHub {
 
         public Endpoint injectWriteErrorOnce(Throwable error) {
             writeError.set(error);
+            return this;
+        }
+
+        public Endpoint setWriteErrorPersistent(Throwable error) {
+            writeErrorPersistent.set(error);
+            return this;
+        }
+
+        /** 按记录字段匹配注入写失败（批写含匹配行即抛错，降级逐条写时仅该行抛错、正常行写入）。 */
+        public Endpoint injectWriteErrorForRow(String field, Object matchValue, Throwable error) {
+            writeRowErrors.put(field + "=" + matchValue, error);
+            return this;
+        }
+
+        public Endpoint clearWriteRowErrors() {
+            writeRowErrors.clear();
+            return this;
+        }
+
+        public int writeAttempts() {
+            return writeAttempts.get();
+        }
+
+        public Endpoint resetWriteAttempts() {
+            writeAttempts.set(0);
+            return this;
+        }
+
+        public Endpoint injectLogFatalOnWriteOnce(String message, Object... params) {
+            List<Object> payload = new ArrayList<>();
+            payload.add(message);
+            if (params != null) {
+                Collections.addAll(payload, params);
+            }
+            writeLogFatalOnce.set(payload);
+            return this;
+        }
+
+        public Endpoint injectLogErrorOnWriteOnce(String message, Object... params) {
+            List<Object> payload = new ArrayList<>();
+            payload.add(message);
+            if (params != null) {
+                Collections.addAll(payload, params);
+            }
+            writeLogErrorOnce.set(payload);
             return this;
         }
 

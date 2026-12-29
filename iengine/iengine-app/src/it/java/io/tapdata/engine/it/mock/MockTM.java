@@ -86,6 +86,9 @@ public class MockTM {
 	private final ConcurrentHashMap<String, Integer> partialSchemaUpdateCounts;
 	private final ConcurrentHashMap<String, List<Map<String, Object>>> syncProgressHistory;
 	private final ConcurrentHashMap<String, byte[]> syntheticJars;
+	private final ConcurrentHashMap<String, Map<String, Map<String, Object>>> skipErrorTables;
+	private final ConcurrentHashMap<String, List<List<String>>> recoveredTableRequests;
+	private final ConcurrentHashMap<String, List<Long>> retryAlarmUpdates;
 	/** 严格 SingletonLock 校验开关：>0 时按生产 WorkerController/WorkerServiceImpl 校验同 process_id 防双启与心跳 tag 冲突 */
 	private volatile long strictSingletonLockTimeoutMs = 0L;
 	/** WebSocket 会话（每个 MockTM 实例独立）：agentId -> 连接 */
@@ -108,6 +111,9 @@ public class MockTM {
 		final ConcurrentHashMap<String, Integer> partialSchemaUpdateCounts = new ConcurrentHashMap<>();
 		final ConcurrentHashMap<String, List<Map<String, Object>>> syncProgressHistory = new ConcurrentHashMap<>();
 		final ConcurrentHashMap<String, byte[]> syntheticJars = new ConcurrentHashMap<>();
+		final ConcurrentHashMap<String, Map<String, Map<String, Object>>> skipErrorTables = new ConcurrentHashMap<>();
+		final ConcurrentHashMap<String, List<List<String>>> recoveredTableRequests = new ConcurrentHashMap<>();
+		final ConcurrentHashMap<String, List<Long>> retryAlarmUpdates = new ConcurrentHashMap<>();
 	}
 
 	public record HttpFaultRule(int statusCode, java.util.concurrent.atomic.AtomicInteger remainingHits) {
@@ -151,6 +157,9 @@ public class MockTM {
 		this.partialSchemaUpdateCounts = this.store.partialSchemaUpdateCounts;
 		this.syncProgressHistory = this.store.syncProgressHistory;
 		this.syntheticJars = this.store.syntheticJars;
+		this.skipErrorTables = this.store.skipErrorTables;
+		this.recoveredTableRequests = this.store.recoveredTableRequests;
+		this.retryAlarmUpdates = this.store.retryAlarmUpdates;
 		this.server = Undertow.builder()
 				.addHttpListener(port, "127.0.0.1")
 				.setHandler(rootHandler())
@@ -449,6 +458,61 @@ public class MockTM {
 			}
 		}
 		return filtered;
+	}
+
+	/** 返回指定任务通过 {@code POST task/{taskId}/skip-error-table} 上报的错误表记录（按 sourceTable 索引深拷贝）。 */
+	public Map<String, Map<String, Object>> getSkippedErrorTables(String taskId) {
+		synchronized (storeLock) {
+			Map<String, Map<String, Object>> byTable = skipErrorTables.get(taskId);
+			if (byTable == null || byTable.isEmpty()) {
+				return Collections.emptyMap();
+			}
+			Map<String, Map<String, Object>> copy = new LinkedHashMap<>();
+			byTable.forEach((k, v) -> copy.put(k, deepCopy(v)));
+			return copy;
+		}
+	}
+
+	/** 设置指定任务某张错误表的状态（如 {@code "RECOVERING"} / {@code "SKIPPED"}，对齐 TM {@code changeTable2Recovering}）。 */
+	public void setSkipErrorTableStatus(String taskId, String sourceTable, String status) {
+		synchronized (storeLock) {
+			Map<String, Map<String, Object>> byTable =
+					skipErrorTables.computeIfAbsent(taskId, k -> new LinkedHashMap<>());
+			Map<String, Object> record = byTable.computeIfAbsent(sourceTable, k -> {
+				Map<String, Object> m = new LinkedHashMap<>();
+				m.put("taskId", taskId);
+				m.put("sourceTable", sourceTable);
+				m.put("targetTable", sourceTable);
+				return m;
+			});
+			record.put("status", status);
+		}
+	}
+
+	/** 返回指定任务通过 {@code POST task/{taskId}/skip-error-table-recovered} 上报的恢复表名批次。 */
+	public List<List<String>> getRecoveredTableRequests(String taskId) {
+		synchronized (storeLock) {
+			List<List<String>> list = recoveredTableRequests.get(taskId);
+			if (list == null) {
+				return Collections.emptyList();
+			}
+			List<List<String>> copy = new ArrayList<>(list.size());
+			for (List<String> item : list) {
+				copy.add(new ArrayList<>(item));
+			}
+			return copy;
+		}
+	}
+
+	/** 返回指定任务经 {@code MilestoneAspectTask#taskRetryAlarm} 上报的 {@code retryTimes} 序列。 */
+	public List<Long> getRetryAlarmUpdates(String taskId) {
+		List<Long> list = retryAlarmUpdates.get(taskId);
+		if (list == null) {
+			return Collections.emptyList();
+		}
+		synchronized (list) {
+			return new ArrayList<>(list);
+		}
 	}
 
 	/** 查询引擎通过 {@code POST alarm/task-alerts} 上报的数据完整性风险告警（服务 {@code TAP-12467} / {@code ENG-03-11}）。 */
@@ -904,6 +968,25 @@ public class MockTM {
 		String collection = parts[0];
 		String sub = parts.length > 1 ? parts[1] : null;
 
+		// task/{taskId}/skip-error-table-status：SkipErrorTableStorage#getAllTableStatus
+		if (("task".equals(collection) || "Task".equals(collection))
+				&& sub != null && sub.endsWith("/skip-error-table-status")) {
+			String taskId = sub.substring(0, sub.length() - "/skip-error-table-status".length());
+			List<Map<String, Object>> statuses = new ArrayList<>();
+			synchronized (storeLock) {
+				Map<String, Map<String, Object>> byTable = skipErrorTables.get(taskId);
+				if (byTable != null) {
+					for (Map<String, Object> rec : byTable.values()) {
+						Map<String, Object> vo = new LinkedHashMap<>();
+						vo.put("sourceTable", rec.get("sourceTable"));
+						vo.put("status", rec.get("status"));
+						statuses.add(vo);
+					}
+				}
+			}
+			return ok(statuses);
+		}
+
 		// {collection}/count
 		if ("count".equals(sub)) {
 			JsonNode where = parseCollectionWhere(query);
@@ -1252,6 +1335,49 @@ public class MockTM {
 				history.add(new LinkedHashMap<>(progress));
 			}
 			return ok(progress);
+		}
+		// task/{taskId}/skip-error-table & skip-error-table-recovered：对齐 TaskSkipErrorTableController
+		if (("task".equals(collection) || "Task".equals(collection)) && sub != null) {
+			if (sub.endsWith("/skip-error-table")) {
+				String taskId = sub.substring(0, sub.length() - "/skip-error-table".length());
+				JsonNode bodyNode = parseStrictJson(body, "task/" + taskId + "/skip-error-table");
+				if (bodyNode == null || !bodyNode.isObject()) {
+					throw new BadRequestException("POST task/" + taskId + "/skip-error-table requires a JSON object");
+				}
+				Map<String, Object> doc = objectMapper.convertValue(
+						bodyNode, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+				doc.put("taskId", taskId);
+				doc.put("status", "SKIPPED");
+				doc.putIfAbsent("id", UUID.randomUUID().toString().replace("-", ""));
+				String srcTable = String.valueOf(doc.get("sourceTable"));
+				synchronized (storeLock) {
+					skipErrorTables.computeIfAbsent(taskId, k -> new LinkedHashMap<>()).put(srcTable, deepCopy(doc));
+				}
+				return ok(doc);
+			}
+			if (sub.endsWith("/skip-error-table-recovered")) {
+				String taskId = sub.substring(0, sub.length() - "/skip-error-table-recovered".length());
+				JsonNode bodyNode = parseStrictJson(body, "task/" + taskId + "/skip-error-table-recovered");
+				List<String> tables = new ArrayList<>();
+				if (bodyNode != null && bodyNode.has("sourceTables") && bodyNode.get("sourceTables").isArray()) {
+					for (JsonNode n : bodyNode.get("sourceTables")) {
+						tables.add(n.asText());
+					}
+				}
+				boolean modified = false;
+				synchronized (storeLock) {
+					recoveredTableRequests.computeIfAbsent(taskId, k -> new ArrayList<>()).add(new ArrayList<>(tables));
+					Map<String, Map<String, Object>> byTable = skipErrorTables.get(taskId);
+					if (byTable != null) {
+						for (String t : tables) {
+							if (byTable.remove(t) != null) {
+								modified = true;
+							}
+						}
+					}
+				}
+				return ok(modified);
+			}
 		}
 		// Task 专项子端点（errorEvents / saveMergeTableCacheInfo / mergeTablePropertiesRebuildStatus）
 		if ("Task".equals(collection) && sub != null) {
@@ -1653,6 +1779,14 @@ public class MockTM {
 	}
 
 	private byte[] handleUpdate(String collection, JsonNode where, JsonNode update, boolean upsert) {
+		if ("alarm".equals(collection) && where != null && update != null && update.isObject()) {
+			String alarmTaskId = where.has("taskId") && !where.get("taskId").isNull() ? where.get("taskId").asText() : null;
+			JsonNode setNode = update.has("$set") && update.get("$set").isObject() ? update.get("$set") : update;
+			if (alarmTaskId != null && setNode.has("retryTimes") && setNode.get("retryTimes").isNumber()) {
+				retryAlarmUpdates.computeIfAbsent(alarmTaskId, k -> Collections.synchronizedList(new ArrayList<>()))
+						.add(setNode.get("retryTimes").asLong());
+			}
+		}
 		int matched = 0;
 		synchronized (storeLock) {
 			List<Map<String, Object>> list = collections.computeIfAbsent(collection, k -> new ArrayList<>());
