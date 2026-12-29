@@ -3355,6 +3355,292 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotBasicAndGuardFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/progress/SnapshotProgressManager.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotBasicAnd*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotBasicAndProgressMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/progress/SnapshotProgressManager.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/task/skiperrortable/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotBasicAnd*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotBasicAndProgressPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/progress/SnapshotProgressManager.java",
+        "iengine/modules/observable-module/src/main/java/io/tapdata/observable/metric/handler/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotBasicAnd*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotConcurrentReadFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "release-only",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourceConcurrentReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exception/TapConcurrentReadTableExCode_36.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotConcurrentRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotConcurrentReadMongoIT",
+      "layer": "engine-l1",
+      "policy": "release-only",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourceConcurrentReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotConcurrentRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotConcurrentReadPostgresIT",
+      "layer": "engine-l1",
+      "policy": "release-only",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourceConcurrentReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotConcurrentRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotPartitionReadFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePartitionReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/partition/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/ReadPartitionOptions.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotPartitionRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotPartitionReadMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePartitionReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/partition/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/ReadPartitionOptions.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotPartitionRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotPartitionReadPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePartitionReadDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/partition/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/task/impl/HazelcastTaskService.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/vo/ReadPartitionOptions.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotPartitionRead*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotCustomQueryAndFilterMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotCustomQueryAndFilter*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotCustomQueryAndFilterPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/utils/TimeTransFormationUtil.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotCustomQueryAndFilter*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotViewPollingPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotViewPolling*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotRawDataProxyFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/modules/proxy-client-module/**",
+        "iengine/api/src/main/java/io/tapdata/aspect/StreamReadFuncAspect.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotRawDataProxy*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.SnapshotRawDataProxyMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/modules/proxy-client-module/**",
+        "iengine/api/src/main/java/io/tapdata/aspect/StreamReadFuncAspect.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotRawDataProxy*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
