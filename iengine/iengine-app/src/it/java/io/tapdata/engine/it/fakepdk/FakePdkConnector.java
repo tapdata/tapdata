@@ -1049,11 +1049,58 @@ public class FakePdkConnector implements TapConnector {
             TapTable table,
             Consumer<WriteListResult<TapRecordEvent>> writeListResultConsumer) throws Throwable {
         Map<String, Object> state = stateOf(ctx);
+        Object attemptsObj = state.get("writeAttempts");
+        if (attemptsObj instanceof AtomicInteger ai) {
+            ai.incrementAndGet();
+        }
         AtomicLong delayMs = (AtomicLong) state.get("writeDelayMs");
         if (delayMs != null && delayMs.get() > 0) {
             Thread.sleep(delayMs.get());
         }
+        @SuppressWarnings("unchecked")
+        AtomicReference<List<Object>> fatalOnce = (AtomicReference<List<Object>>) state.get("writeLogFatalOnce");
+        if (fatalOnce != null) {
+            List<Object> payload = fatalOnce.getAndSet(null);
+            if (payload != null && !payload.isEmpty() && ctx != null && ctx.getLog() != null) {
+                String msg = String.valueOf(payload.get(0));
+                Object[] args = payload.size() > 1 ? payload.subList(1, payload.size()).toArray() : new Object[0];
+                ctx.getLog().fatal(msg, args);
+            }
+        }
+        @SuppressWarnings("unchecked")
+        AtomicReference<List<Object>> errLogOnce = (AtomicReference<List<Object>>) state.get("writeLogErrorOnce");
+        if (errLogOnce != null) {
+            List<Object> payload = errLogOnce.getAndSet(null);
+            if (payload != null && !payload.isEmpty() && ctx != null && ctx.getLog() != null) {
+                String msg = String.valueOf(payload.get(0));
+                Object[] args = payload.size() > 1 ? payload.subList(1, payload.size()).toArray() : new Object[0];
+                ctx.getLog().error(msg, args);
+            }
+        }
         maybeThrowOnce(state, "writeError");
+        maybeThrowPersistent(state, "writeErrorPersistent");
+        @SuppressWarnings("unchecked")
+        Map<String, Throwable> rowErrors = (Map<String, Throwable>) state.get("writeRowErrors");
+        if (rowErrors != null && !rowErrors.isEmpty() && tapRecordEvents != null) {
+            for (TapRecordEvent ev : tapRecordEvents) {
+                Map<String, Object> payload = null;
+                if (ev instanceof TapInsertRecordEvent ins) {
+                    payload = ins.getAfter();
+                } else if (ev instanceof TapUpdateRecordEvent upd) {
+                    payload = upd.getAfter();
+                } else if (ev instanceof TapDeleteRecordEvent del) {
+                    payload = del.getBefore();
+                }
+                if (payload != null) {
+                    for (Map.Entry<String, Object> fieldEntry : payload.entrySet()) {
+                        Throwable rowErr = rowErrors.get(fieldEntry.getKey() + "=" + fieldEntry.getValue());
+                        if (rowErr != null) {
+                            throw rowErr;
+                        }
+                    }
+                }
+            }
+        }
 
         @SuppressWarnings("unchecked")
         List<TapRecordEvent> written = (List<TapRecordEvent>) state.get("writtenRecords");

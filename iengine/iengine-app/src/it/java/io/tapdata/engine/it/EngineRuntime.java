@@ -7,7 +7,9 @@ import com.tapdata.constant.BeanUtil;
 import com.tapdata.constant.ConfigurationCenter;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.Application;
+import io.tapdata.aspect.LoggerInitAspect;
 import io.tapdata.aspect.task.AspectTaskManager;
+import io.tapdata.aspect.utils.AspectUtils;
 import io.tapdata.common.MonitorConfigListener;
 import io.tapdata.engine.it.mock.MockTM;
 import io.tapdata.entity.utils.InstanceFactory;
@@ -130,7 +132,20 @@ public class EngineRuntime implements AutoCloseable {
 			mockTM.setAccessCode(DEFAULT_ACCESS_CODE);
 			mockTM.setConnectorJarDir(effective.connectorJarDir);
 			seedBaseData(mockTM, instanceNo, effective);
-			mockTM.start();
+			try {
+				mockTM.start();
+			} catch (IllegalStateException bindErr) {
+				if (effective.port > 0 || bindErr.getMessage() == null || !bindErr.getMessage().contains("已被占用")) {
+					throw bindErr;
+				}
+				logger.warn("Engine IT: default MockTM port {} in use, falling back to ephemeral port", port);
+				mockTM = new MockTM(0);
+				mockTM.setAccessCode(DEFAULT_ACCESS_CODE);
+				mockTM.setConnectorJarDir(effective.connectorJarDir);
+				seedBaseData(mockTM, instanceNo, effective);
+				mockTM.start();
+				port = mockTM.getPort();
+			}
 			logger.info("Engine IT: MockTM started at {}", mockTM.getBaseUrl());
 		} else {
 			mockTM = effective.existingMockTM;
@@ -174,8 +189,11 @@ public class EngineRuntime implements AutoCloseable {
 		ConfigurationCenter configurationCenter = context.getBean(ConfigurationCenter.class);
 		configurationCenter.putConfig("version", "-");
 		configurationCenter.putConfig("gitCommitId", "-");
-		// 激活引擎任务切面（MilestoneAspectTask 等），与 Application.main 保持一致
+		// 激活引擎任务切面（MilestoneAspectTask / SkipErrorEventAspectTask 等），与 Application.main 保持一致
 		InstanceFactory.instance(AspectTaskManager.class);
+		AspectUtils.executeAspect(LoggerInitAspect.class, () -> new LoggerInitAspect()
+				.defaultLogLevel(org.apache.logging.log4j.Level.INFO)
+				.workDir(System.getProperty("user.dir")));
 
 		// 4. 引擎就绪后，显式启动 HTTP 轮询调度（模拟真实部署中 WS 断连后的 fallback），
 		//    使 wait_run 任务可被引擎轮询认领。
