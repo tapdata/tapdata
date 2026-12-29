@@ -6,12 +6,15 @@ import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.DataParentNode;
 import com.tapdata.tm.commons.function.ThrowableFunction;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.event.dml.TapRecordEvent;
 import io.tapdata.exception.TapPdkViolateUniqueEx;
 import io.tapdata.node.pdk.ConnectorNodeService;
 import io.tapdata.observable.logging.ObsLogger;
 import io.tapdata.observable.logging.ObsLoggerFactory;
 import io.tapdata.pdk.apis.entity.ConnectionOptions;
+import io.tapdata.pdk.apis.entity.merge.MergeInfo;
+import io.tapdata.pdk.apis.entity.merge.MergeTableProperties;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.utils.CommonUtils;
 import org.apache.commons.collections.CollectionUtils;
@@ -57,7 +60,10 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 		}
 		WriteRecordTableResult writeRecordTableResult = writeRecordTableResultMap.computeIfAbsent(tableId, k -> new WriteRecordTableResult());
 		ConnectorNode connectorNode = ConnectorNodeService.getInstance().getConnectorNode(associateId);
-		DmlPolicyEnum currentInsertPolicy = DmlPolicyEnum.just_insert;
+		// A guarded array append skips existing keys without raising a duplicate-key error.
+		// Keep mixed batches ordered: splitting them could reorder parent and child writes.
+		DmlPolicyEnum currentInsertPolicy = tapRecordEvents.stream().anyMatch(PDkNodeInsertRecordPolicyService::isArrayMergeInsert)
+				? settingInsertPolicy : DmlPolicyEnum.just_insert;
 		if (writeRecordTableResult.getContinuousDuplicateKeyErrorOverLimit().get() ||
 				writeRecordTableResult.getDuplicateKeyErrorCounter() > writeDuplicateKeyErrorThreshold) {
 			if (writeRecordTableResult.getContinuousDuplicateKeyErrorOverLimit().compareAndSet(false, true)) {
@@ -70,12 +76,10 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 
 		try {
 			writePolicyRunner.apply(tapRecordEvents);
-			if (DmlPolicyEnum.just_insert.equals(currentInsertPolicy)) {
-				writeRecordTableResult.resetDuplicateKeyErrorCounter();
-			}
+			writeRecordTableResult.resetDuplicateKeyErrorCounter();
 		} catch (Throwable e) {
 			Throwable matchThrowable = CommonUtils.matchThrowable(e, TapPdkViolateUniqueEx.class);
-			if (null != matchThrowable) {
+			if (null != matchThrowable && DmlPolicyEnum.just_insert.equals(currentInsertPolicy)) {
 				connectorNode.getConnectorContext().getConnectorCapabilities().alternative(ConnectionOptions.DML_INSERT_POLICY, settingInsertPolicy.name());
 				writePolicyRunner.apply(tapRecordEvents);
 				Optional.ofNullable(obsLogger).ifPresent(log -> log.trace("Table '{}' has duplicate key error, switch the insert policy to {} and retry writing, continuous error time: {}",
@@ -85,5 +89,18 @@ public class PDkNodeInsertRecordPolicyService extends NodeWritePolicyService {
 				throw e;
 			}
 		}
+	}
+
+	private static boolean isArrayMergeInsert(TapRecordEvent event) {
+		if (!(event instanceof TapInsertRecordEvent) || event.getInfo() == null) {
+			return false;
+		}
+		Object info = event.getInfo().get(MergeInfo.EVENT_INFO_KEY);
+		if (!(info instanceof MergeInfo)) {
+			return false;
+		}
+		MergeTableProperties property = ((MergeInfo) info).getCurrentProperty();
+		return property != null && property.getMergeType() == MergeTableProperties.MergeType.updateIntoArray
+				&& !property.getIsArray();
 	}
 }
