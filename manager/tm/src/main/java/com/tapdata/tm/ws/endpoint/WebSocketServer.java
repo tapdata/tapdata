@@ -87,7 +87,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 					WebSocketManager.removeSession(webSocketInfo.getId());
 					return false;
 				}
-				webSocketInfo.getSession().sendMessage(new PingMessage());
+				WebSocketManager.sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new PingMessage());
 			} catch (IOException e) {
 				log.error("Send ping message to client failed: userId {}, agentId {}, sessionId {}",
 						webSocketInfo.getUserId(), webSocketInfo.getAgentId(), webSocketInfo.getId(), e);
@@ -135,7 +135,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 			}
 		}
 		try {
-			session.sendMessage(new PingMessage());
+			WebSocketManager.sendWebSocketMessage(session.getId(), session, new PingMessage());
 		} catch (IOException e) {
 			// ignore
 		}
@@ -386,7 +386,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 				MessageInfoBuilder.returnMessage(messageInfo)
 						.body(JsonUtil.toJson(resultWrap)).build();
 		try {
-			webSocketInfo.getSession().sendMessage(new TextMessage(returnMessageInfo.toTextMessage()));
+			WebSocketManager.sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new TextMessage(returnMessageInfo.toTextMessage()));
 		} catch (Exception e1) {
 			log.error("Failed to reply to message", e1);
 		}
@@ -418,9 +418,10 @@ public class WebSocketServer extends TextWebSocketHandler {
 				return id;
 			}
 			if (session.getUri() != null){
-				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getQuery());
-				session.getAttributes().putAll(queryStrMap);
-				return queryStrMap.get("agentId");
+				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getRawQuery());
+				putQueryAttributesSafely(session, queryStrMap);
+				String parsed = queryStrMap.get("agentId");
+				return StringUtils.isNotBlank(parsed) ? parsed : null;
 			}
 		}catch (Exception e){
 			log.error("WebSocket get agentId error,message: {}", e.getMessage());
@@ -435,9 +436,10 @@ public class WebSocketServer extends TextWebSocketHandler {
 				return id;
 			}
 			if (session.getUri() != null) {
-				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getQuery());
-				session.getAttributes().putAll(queryStrMap);
-				return queryStrMap.get("singletonTag");
+				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getRawQuery());
+				putQueryAttributesSafely(session, queryStrMap);
+				String parsed = queryStrMap.get("singletonTag");
+				return StringUtils.isNotBlank(parsed) ? parsed : null;
 			}
 		} catch (Exception e) {
 			log.error("WebSocket get singletonTag error,message: {}", e.getMessage());
@@ -445,9 +447,18 @@ public class WebSocketServer extends TextWebSocketHandler {
 		return null;
 	}
 
+	private void putQueryAttributesSafely(WebSocketSession session, Map<String, String> queryStrMap) {
+		Map<String, Object> attrs = session.getAttributes();
+		queryStrMap.forEach((k, v) -> {
+			if (!WebSocketAuthHandshakeInterceptor.ACCESS_TOKEN_ATTRIBUTE.equals(k) && !"access_token".equals(k)) {
+				attrs.putIfAbsent(k, v);
+			}
+		});
+	}
+
 	private String getAttr(WebSocketSession session, String attrName) {
 		if (session != null && session.getAttributes().containsKey(attrName)) {
-			Object val = session.getAttributes().get("agentId");
+			Object val = session.getAttributes().get(attrName);
 			if ( val != null) {
 				return val.toString();
 			}
@@ -514,7 +525,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 		if (session.getUri() == null) {
 			return null;
 		}
-		return queryStr2Map(session.getUri().getQuery()).get("access_token");
+		return queryStr2Map(session.getUri().getRawQuery()).get("access_token");
 	}
 
 	private String bearerToken(WebSocketSession session) {
@@ -546,11 +557,26 @@ public class WebSocketServer extends TextWebSocketHandler {
 			return result;
 		}
 
-		result = Arrays.stream(queryStr.split("&"))
-				.map(kv -> kv.split("="))
-				.collect(Collectors.toMap(split -> split[0], split -> split[1], (a, b) -> b));
+		for (String kv : queryStr.split("&")) {
+			if (StringUtils.isBlank(kv)) {
+				continue;
+			}
+			String[] split = kv.split("=", 2);
+			String key = decodeQueryPart(split[0]);
+			if (StringUtils.isNotBlank(key)) {
+				result.put(key, split.length > 1 ? decodeQueryPart(split[1]) : "");
+			}
+		}
 
 		return result;
+	}
+
+	private String decodeQueryPart(String raw) {
+		try {
+			return java.net.URLDecoder.decode(raw, java.nio.charset.StandardCharsets.UTF_8);
+		} catch (IllegalArgumentException e) {
+			return raw;
+		}
 	}
 
 }

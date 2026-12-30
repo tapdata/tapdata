@@ -57,6 +57,7 @@ public class WebSocketInfo {
 		this.userId = userId;
 		this.session = session;
 		this.ip = ip;
+		this.lastKeepAliveTimestamp = System.currentTimeMillis();
 	}
 
 	@Override

@@ -106,19 +106,8 @@ public class LogsHandler implements WebSocketHandler {
 	}
 
 	public void handleMessageMongo(WebSocketContext context, Map<String, Object> filter, String dataFlowId) {
-		if (!logsMap.containsKey(dataFlowId)){
-			logsMap.putIfAbsent(dataFlowId, new ArrayList<>());
-		}
 		LogsCache logsCache = new LogsCache(context.getSessionId(), context.getSender());
-		List<LogsCache> logsCaches = logsMap.get(dataFlowId);
-		boolean isExist = logsCaches.stream().anyMatch(logsCach -> context.getSessionId().equals(logsCach.getSessionId()));
-		if (isExist){
-			log.info("LogsCache always exists,sender: {},dataFlowId: {}, sessionId: {}", context.getSender(), dataFlowId, context.getSessionId());
-			logsMap.values().stream()
-					.filter(CollectionUtils::isNotEmpty)
-					.forEach(value -> value.removeIf(cache -> context.getSessionId().equals(cache.getSessionId())));
-		}
-		logsCaches.add(logsCache);
+		registerLogsCache(dataFlowId, logsCache);
 		startChangeStream();
 
 		try {
@@ -196,19 +185,8 @@ public class LogsHandler implements WebSocketHandler {
 	public void handleMessageElastic(WebSocketContext context, Map<String, Object> filter, String dataFlowId) {
 
 		// add log cache for client
-		if (!logsMap.containsKey(dataFlowId)) {
-			logsMap.put(dataFlowId, new ArrayList<>());
-		}
 		LogsCache logsCache = new LogsCache(context.getSessionId(), context.getSender());
-		List<LogsCache> logsCaches = logsMap.get(dataFlowId);
-		boolean isExist = logsCaches.stream().anyMatch(logsCache1 -> context.getSessionId().equals(logsCache1.getSessionId()));
-		if (isExist){
-			log.info("LogsCache always exists,sender: {},dataFlowId: {}, sessionId: {}", context.getSender(), dataFlowId, context.getSessionId());
-			logsMap.values().stream()
-					.filter(CollectionUtils::isNotEmpty)
-					.forEach(value -> value.removeIf(cache -> context.getSessionId().equals(cache.getSessionId())));
-		}
-		logsCaches.add(logsCache);
+		registerLogsCache(dataFlowId, logsCache);
 
 		// start polling query logs in es
 		startPollingQueryES();
@@ -360,19 +338,41 @@ public class LogsHandler implements WebSocketHandler {
 		}
 	}
 
+	private static void registerLogsCache(String dataFlowId, LogsCache logsCache) {
+		String sessionId = logsCache.getSessionId();
+		logsMap.compute(dataFlowId, (k, existing) -> {
+			List<LogsCache> list = existing != null ? existing : new java.util.concurrent.CopyOnWriteArrayList<>();
+			list.removeIf(cache -> sessionId.equals(cache.getSessionId()));
+			list.add(logsCache);
+			return list;
+		});
+		for (String key : new ArrayList<>(logsMap.keySet())) {
+			if (!dataFlowId.equals(key)) {
+				logsMap.computeIfPresent(key, (k, value) -> {
+					value.removeIf(cache -> sessionId.equals(cache.getSessionId()));
+					return value.isEmpty() ? null : value;
+				});
+			}
+		}
+	}
+
 	public static void removeSession(String id){
 		if (MapUtils.isNotEmpty(logsMap) && StringUtils.isNotBlank(id)){
-			logsMap.values().stream()
-					.filter(CollectionUtils::isNotEmpty)
-					.forEach(value -> value.removeIf(logsCache -> id.equals(logsCache.getSessionId())));
-			logsMap.entrySet().removeIf(entry -> CollectionUtils.isEmpty(entry.getValue()));
+			for (String key : new ArrayList<>(logsMap.keySet())) {
+				logsMap.computeIfPresent(key, (k, value) -> {
+					value.removeIf(logsCache -> id.equals(logsCache.getSessionId()));
+					return value.isEmpty() ? null : value;
+				});
+			}
 		}
 
 		if (MapUtils.isNotEmpty(esLogsMap) && StringUtils.isNotBlank(id)){
-			esLogsMap.values().stream()
-					.filter(CollectionUtils::isNotEmpty)
-					.forEach(value -> value.removeIf(id::equals));
-			esLogsMap.entrySet().removeIf(entry -> CollectionUtils.isEmpty(entry.getValue()));
+			for (String key : new ArrayList<>(esLogsMap.keySet())) {
+				esLogsMap.computeIfPresent(key, (k, value) -> {
+					value.removeIf(id::equals);
+					return value.isEmpty() ? null : value;
+				});
+			}
 		}
 
 		if (MapUtils.isEmpty(logsMap)){
