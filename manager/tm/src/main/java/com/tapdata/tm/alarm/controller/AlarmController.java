@@ -35,7 +35,10 @@ import com.tapdata.tm.commons.task.dto.alarm.LegacyEmailReceivers;
 import com.tapdata.tm.commons.task.dto.alarm.PreviewEmailMask;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.TaskAlertRequest;
+import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.ds.service.impl.DataSourceService;
+import com.tapdata.tm.ds.utils.DataSourceServiceUtil;
 import com.tapdata.tm.inspect.dto.InspectDto;
 import com.tapdata.tm.inspect.service.InspectService;
 import com.tapdata.tm.permissions.DataPermissionHelper;
@@ -47,6 +50,7 @@ import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.utils.MongoUtils;
+import jakarta.servlet.http.HttpServletResponse;
 import org.bson.types.ObjectId;
 import com.tapdata.tm.message.dto.MessageDto;
 import com.tapdata.tm.utils.WebUtils;
@@ -92,6 +96,7 @@ import java.util.stream.Collectors;
 public class AlarmController extends BaseController {
     private AlarmService alarmService;
     private TaskService taskService;
+    private DataSourceService dataSourceService;
     private AlarmReceiverAccess alarmReceiverAccess;
     private AlarmSettingService alarmSettingService;
     private InspectService inspectService;
@@ -185,10 +190,31 @@ public class AlarmController extends BaseController {
 
     @Operation(summary = "新增数据源监控消息")
     @PostMapping("addDatasourceMsg")
-    public ResponseMessage<MessageDto> addMsg(@RequestBody AlarmDatasourceDto alarmDatasourceDto) {
+    public ResponseMessage<MessageDto> addMsg(@RequestBody AlarmDatasourceDto alarmDatasourceDto, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (user == null) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
+        String authoritativeOwnerId = null;
+        if (!user.isRoot()) {
+            authoritativeOwnerId = resolveAuthorizedAlarmOwner(
+                    user,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getTaskId() : null,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getConnectionId() : null,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getUserId() : null);
+            if (authoritativeOwnerId == null) {
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                return failed("NotAuthorized");
+            }
+        }
         log.info("接收到新增信息请求  ,  alarmDatasourceDto:{}", JSON.toJSONString(alarmDatasourceDto));
         AlarmInfo alarmInfo = new AlarmInfo();
-        BeanUtils.copyProperties(alarmDatasourceDto, alarmInfo);
+        BeanUtils.copyProperties(alarmDatasourceDto, alarmInfo, "id");
+        if (!user.isRoot()) {
+            alarmInfo.setUserId(authoritativeOwnerId);
+            alarmInfo.setCustomId(user.getCustomerId());
+        }
         alarmService.save(alarmInfo);
         return success();
     }
@@ -516,12 +542,64 @@ public class AlarmController extends BaseController {
 
     @Operation(summary = "add Task Retry Message")
     @PostMapping("update")
-    public ResponseMessage<Void> updateByWhere(@RequestParam("where") String whereJson, @RequestBody String reqBody) {
+    public ResponseMessage<Void> updateByWhere(@RequestParam("where") String whereJson, @RequestBody String reqBody, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (user == null || (!DataSourceServiceUtil.isAccessCodeSession(user) && !user.isRoot())) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
         Where where = parseWhere(whereJson);
+        String taskId = where != null && where.get("taskId") instanceof String s && StringUtils.isNotBlank(s) ? s : null;
+        if (!user.isRoot() && resolveAuthorizedAlarmOwner(user, taskId, null, null) == null) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
+        if (StringUtils.isBlank(reqBody)) {
+            return success();
+        }
         Document update = Document.parse(reqBody);
-        if(where.containsKey("taskId")){
-            alarmService.taskRetryAlarm((String) where.get("taskId"),(Document)update.get("$set"));
+        Document setDoc = update != null ? update.get("$set", Document.class) : null;
+        if (taskId != null && setDoc != null) {
+            alarmService.taskRetryAlarm(taskId, setDoc);
         }
         return success();
+    }
+
+    private String resolveAuthorizedAlarmOwner(UserDetail user, String taskId, String connectionId, String requestedUserId) {
+        if (!DataSourceServiceUtil.isAccessCodeSession(user)) {
+            return null;
+        }
+        boolean hasTaskId = StringUtils.isNotBlank(taskId);
+        boolean hasConnectionId = StringUtils.isNotBlank(connectionId);
+        if (!hasTaskId && !hasConnectionId) {
+            return null;
+        }
+        String taskOwner = null;
+        if (hasTaskId) {
+            ObjectId oid = MongoUtils.toObjectId(taskId);
+            TaskDto task = oid != null ? taskService.findById(oid, user) : null;
+            if (task == null) {
+                return null;
+            }
+            taskOwner = task.getUserId();
+        }
+        String connOwner = null;
+        if (hasConnectionId) {
+            ObjectId oid = MongoUtils.toObjectId(connectionId);
+            DataSourceConnectionDto conn = oid != null ? dataSourceService.findById(oid, user) : null;
+            if (conn == null) {
+                return null;
+            }
+            connOwner = conn.getUserId();
+        }
+        String ownerUserId = StringUtils.isNotBlank(taskOwner) ? taskOwner
+                : (StringUtils.isNotBlank(connOwner) ? connOwner : user.getUserId());
+        if (StringUtils.isNotBlank(requestedUserId)
+                && !Objects.equals(requestedUserId, user.getUserId())
+                && !Objects.equals(requestedUserId, taskOwner)
+                && !Objects.equals(requestedUserId, connOwner)) {
+            return null;
+        }
+        return ownerUserId;
     }
 }

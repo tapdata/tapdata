@@ -1,8 +1,11 @@
 package com.tapdata.tm.index;
 
 import com.tapdata.tm.base.annotation.IgnoreLogin;
+import com.tapdata.tm.base.controller.BaseController;
 import com.tapdata.tm.base.dto.ResponseMessage;
+import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.utils.WebUtils;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -25,8 +28,7 @@ import java.util.Collection;
  */
 @Controller
 @Slf4j
-@IgnoreLogin
-public class IndexController {
+public class IndexController extends BaseController {
 
     @Value("${application.title}")
     private String name;
@@ -41,21 +43,25 @@ public class IndexController {
     @Qualifier("memoryCache")
     private CacheManager memoryCache;
 
+    @IgnoreLogin
     @GetMapping
     public String index() {
         return "forward:/index.html";
     }
 
+    @IgnoreLogin
     @GetMapping({"/docs", "/docs/"})
     public String forwardDocs() {
         return "forward:/docs/index.html";
     }
 
+    @IgnoreLogin
     @GetMapping({"/docs/en", "/docs/en/"})
     public String forwardDocsEn() {
         return "forward:/docs/en/index.html";
     }
 
+    @IgnoreLogin
     @GetMapping("/docs/**/{path:[^\\.]*}")
     public String deepForwardDocs(HttpServletRequest request) {
         String requestPath = request.getRequestURI();
@@ -67,6 +73,7 @@ public class IndexController {
         return "forward:" + requestPath + "index.html";
     }
 
+    @IgnoreLogin
     @GetMapping("/version")
     @ResponseBody
     public String version(HttpServletRequest request){
@@ -76,6 +83,7 @@ public class IndexController {
                 name, mainVersion, commitVersion, build, ip);
     }
 
+    @IgnoreLogin
     @GetMapping("/health")
     @ResponseBody
     public ResponseMessage<Boolean> health() {
@@ -84,7 +92,12 @@ public class IndexController {
 
     @GetMapping("/cache/{name}")
     @ResponseBody
-    public ResponseMessage<String> cache(@PathVariable String name) {
+    public ResponseMessage<String> cache(@PathVariable String name, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (user == null || !user.isRoot()) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
 
         Collection<String> cacheNames = "all".equalsIgnoreCase(name) ?
                 memoryCache.getCacheNames() : Arrays.asList(name.split(","));

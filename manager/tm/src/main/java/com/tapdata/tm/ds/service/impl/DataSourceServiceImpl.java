@@ -2552,6 +2552,8 @@ public class DataSourceServiceImpl extends DataSourceService{
      * @param connectionId
      * @return
      */
+    @Override
+    @Deprecated
     public ValidateTableVo validateTable(String connectionId, List<String> tableList) {
         ValidateTableVo validateTableVo = new ValidateTableVo();
         //通过管理metaInstance source.id来判断表是否存在
@@ -2567,6 +2569,35 @@ public class DataSourceServiceImpl extends DataSourceService{
             tableList.removeAll(originalNameList);
         }
         validateTableVo.setTableNotExist(tableList);
+        return validateTableVo;
+    }
+
+    @Override
+    public ValidateTableVo validateTable(String connectionId, List<String> tableList, UserDetail user) {
+        ValidateTableVo validateTableVo = new ValidateTableVo();
+        List<String> remaining = CollectionUtils.isEmpty(tableList) ? Lists.newArrayList() : new ArrayList<>(tableList);
+        if (remaining.isEmpty() || user == null || StringUtils.isBlank(connectionId)) {
+            validateTableVo.setTableNotExist(remaining);
+            return validateTableVo;
+        }
+        ObjectId connOid = MongoUtils.toObjectId(connectionId);
+        if (connOid == null || findById(connOid, user) == null) {
+            validateTableVo.setTableNotExist(remaining);
+            return validateTableVo;
+        }
+        Criteria criteria = Criteria
+                .where("meta_type").in("table", "collection", "view")
+                .and("source._id").is(connectionId)
+                .and("is_deleted").is(false);
+        List<MetadataInstancesDto> metadataInstances = metadataInstancesService.findAllDto(Query.query(criteria), user);
+        if (CollectionUtils.isNotEmpty(metadataInstances)) {
+            List<String> originalNameList = metadataInstances.stream()
+                    .filter(metadataInstancesDto -> StringUtils.isNotEmpty(metadataInstancesDto.getOriginalName()))
+                    .map(MetadataInstancesDto::getOriginalName)
+                    .collect(Collectors.toList());
+            remaining.removeAll(originalNameList);
+        }
+        validateTableVo.setTableNotExist(remaining);
         return validateTableVo;
     }
 

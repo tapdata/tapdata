@@ -137,16 +137,10 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
                 .countDocuments(new Document("sourceId", dfId.toHexString()));
 
         try {
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-91",
-                    "DataFlowController#updateByWhere(L249,L274,L326) 调用无 userDetail 的 findById 导致跨租户 0 匹配更新仍触发 Behavior 日志与告警 Message 副作用",
-                    "DataFlowController#updateByWhere",
-                    () -> {
-                        assertEquals(behaviorBefore, behaviorAfter,
-                                "DataFlowController#updateByWhere 跨租户 0 匹配时不得写入 Behavior 日志");
-                        assertEquals(messageBefore, messageAfter,
-                                "DataFlowController#updateByWhere 跨租户 0 匹配时不得写入 Message 告警");
-                    });
+            assertEquals(behaviorBefore, behaviorAfter,
+                    "DataFlowController#updateByWhere 跨租户 0 匹配时不得写入 Behavior 日志");
+            assertEquals(messageBefore, messageAfter,
+                    "DataFlowController#updateByWhere 跨租户 0 匹配时不得写入 Message 告警");
         } finally {
             mongoTemplate.getCollection(TmTestData.COLL_BEHAVIOR).deleteMany(new Document("dataFlowId", dfId.toHexString()));
             mongoTemplate.getCollection("Message").deleteMany(new Document("sourceId", dfId.toHexString()));
@@ -307,27 +301,38 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
                 "/api/alarm/update?where=" + enc("{\"taskId\":\"" + taskA.toHexString() + "\"}"),
                 "{\"$set\":{\"status\":\"ING\",\"metric\":\"TASK_RETRY\"}}", headersB);
 
-        try {
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-95",
-                    "DatabaseTagsController#cacheEvict(L34-39) 缺少管理员/模块权限校验，普通用户可直接清空全局标签缓存",
-                    "cacheEvict",
-                    () -> assertTrue(evictResp.statusCode() == 401 || evictResp.statusCode() == 403,
-                            "普通用户调 /api/DatabaseTags/cacheEvict 必须越权拒绝(401/403)，实际=" + evictResp.statusCode()));
+        // 4. 租户 B 非 root ACCESS_CODE 混传本租户 connectionId + 租户 A userId
+        ObjectId srcB = seed.seedConnection(seed.uniqueName("al-src-b"), "Mysql", "mysql-hash", Map.of(), tenants.tenantB().user());
+        String mixedSummary = "mixed-ds-alarm-" + tag;
+        String mixedAlarmJson = MAPPER.writeValueAsString(Map.of(
+                "name", mixedSummary,
+                "summary", mixedSummary,
+                "status", "ING",
+                "level", "ERROR",
+                "connectionId", srcB.toHexString(),
+                "userId", userA.getUserId()
+        ));
+        HttpResponse<String> mixedAlarmResp = httpPostJson("/api/alarm/addDatasourceMsg", mixedAlarmJson, headersB);
+        long injectedMixedAlarms = mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO)
+                .countDocuments(new Document("summary", mixedSummary));
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#104/TM-DEF-96",
-                    "AlarmController#addDatasourceMsg(L181) 与 updateByWhere(L517-526) 缺少管理员/模块权限校验，普通用户请求直接穿透至服务层",
-                    "AlarmController",
-                    () -> assertAll("AlarmController 遗留写入接口越权防线",
-                            () -> assertTrue(dsAlarmResp.statusCode() == 401 || dsAlarmResp.statusCode() == 403,
-                                    "普通用户调 /api/alarm/addDatasourceMsg 必须越权拒绝(401/403)，实际=" + dsAlarmResp.statusCode()),
-                            () -> assertEquals(0L, injectedAlarms, "普通用户越权调用不得向 AlarmInfo 写入伪造告警"),
-                            () -> assertTrue(retryAlarmResp.statusCode() == 401 || retryAlarmResp.statusCode() == 403,
-                                    "普通用户调 /api/alarm/update 必须越权拒绝(401/403)，实际=" + retryAlarmResp.statusCode())
-                    ));
+        try {
+            assertEquals(403, evictResp.statusCode(),
+                    "普通用户调 /api/DatabaseTags/cacheEvict 必须返回 403，实际=" + evictResp.statusCode());
+
+            assertAll("AlarmController 遗留写入接口越权防线",
+                    () -> assertEquals(403, dsAlarmResp.statusCode(),
+                            "普通用户调 /api/alarm/addDatasourceMsg 必须返回 403，实际=" + dsAlarmResp.statusCode()),
+                    () -> assertEquals(0L, injectedAlarms, "普通用户越权调用不得向 AlarmInfo 写入伪造告警"),
+                    () -> assertEquals(403, retryAlarmResp.statusCode(),
+                            "普通用户调 /api/alarm/update 必须返回 403，实际=" + retryAlarmResp.statusCode()),
+                    () -> assertEquals(403, mixedAlarmResp.statusCode(),
+                            "非 root ACCESS_CODE 混传本租户 connectionId 与他人 userId 必须返回 403，实际=" + mixedAlarmResp.statusCode()),
+                    () -> assertEquals(0L, injectedMixedAlarms, "混传 userId 越权调用不得向 AlarmInfo 写入伪造告警")
+            );
         } finally {
             mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO).deleteMany(new Document("summary", forgedSummary));
+            mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO).deleteMany(new Document("summary", mixedSummary));
         }
     }
 
@@ -461,32 +466,33 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         assertEquals("TenantB-Corp", MAPPER.readTree(getB.body()).path("data").path("companyName").asText());
         assertFalse(getB.body().contains("TenantA-Corp"));
 
-        // 2. 租户 B PATCH /api/Customer 显式伪造租户 A 的 id/customId -> 真 MongoDB 租户 A 文档完好不变
+        // 2. 租户 B 管理员 PATCH /api/Customer 显式伪造租户 A 的 id/customId -> 真 MongoDB 租户 A 文档完好不变
+        MultiTenantAuthFixture.Identity adminB = auth.admin(tenantBOid);
         String forgedPatchB = MAPPER.writeValueAsString(Map.of(
                 "id", tenantAOid,
                 "customId", tenantAOid,
                 "companyName", "Hacked-By-B"
         ));
-        httpPatchJson("/api/Customer", forgedPatchB, userB.bearerHeaders());
+        httpPatchJson("/api/Customer", forgedPatchB, adminB.bearerHeaders());
         Document tenantAAfterB = seed.findDocById("Customer", new ObjectId(tenantAOid));
         assertEquals("TenantA-Corp", tenantAAfterB.getString("companyName"),
-                "租户 B 伪造租户 A id/customId 严禁修改租户 A Customer 文档");
+                "租户 B 管理员伪造租户 A id/customId 严禁修改租户 A Customer 文档");
 
         // 3. 同租户普通非管理员成员 memberA 调 PATCH /api/Customer 越权修改本租户企业配置
         HttpResponse<String> memberPatchResp = httpPatchJson("/api/Customer",
                 "{\"companyName\":\"Mutated-By-Regular-Member\"}", memberA.bearerHeaders());
         Document tenantAAfterMember = seed.findDocById("Customer", new ObjectId(tenantAOid));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-97",
-                "CustomerController#update(L52-71) 缺少企业管理/管理员角色权限校验，普通非管理员成员可直接篡改本租户企业信息",
-                "普通成员越权",
-                () -> {
-                    assertTrue(memberPatchResp.statusCode() == 401 || memberPatchResp.statusCode() == 403,
-                            "普通成员越权修改企业信息必须返回 401/403，实际=" + memberPatchResp.statusCode());
-                    assertEquals("TenantA-Corp", tenantAAfterMember.getString("companyName"),
-                            "普通成员越权调用不得修改本租户企业名称");
-                });
+        assertEquals(403, memberPatchResp.statusCode(),
+                "普通成员越权修改企业信息必须返回 403，实际=" + memberPatchResp.statusCode());
+        assertEquals("TenantA-Corp", tenantAAfterMember.getString("companyName"),
+                "普通成员越权调用不得修改本租户企业名称");
+
+        // 4. 同租户管理员 adminA 正常更新本租户企业配置应返回 200 并落库
+        HttpResponse<String> adminPatchResp = httpPatchJson("/api/Customer",
+                "{\"companyName\":\"TenantA-Updated\"}", adminA.bearerHeaders());
+        assertEquals(200, adminPatchResp.statusCode(), adminPatchResp.body());
+        assertEquals("TenantA-Updated", seed.findDocById("Customer", new ObjectId(tenantAOid)).getString("companyName"));
     }
 
     @Test

@@ -107,7 +107,15 @@ public abstract class DataSourceService extends BaseService<DataSourceConnection
 
     public abstract List<String> databaseType(UserDetail user);
 
+    /**
+     * @deprecated use {@link #validateTable(String, List, UserDetail)} to enforce tenant isolation
+     */
+    @Deprecated
     public abstract ValidateTableVo validateTable(String connectionId, List<String> tableList);
+
+    public ValidateTableVo validateTable(String connectionId, List<String> tableList, UserDetail user) {
+        throw new UnsupportedOperationException("validateTable with UserDetail must be implemented");
+    }
 
     public abstract DataSourceConnectionDto findOne(Filter filter, UserDetail user, Boolean noSchema);
 
