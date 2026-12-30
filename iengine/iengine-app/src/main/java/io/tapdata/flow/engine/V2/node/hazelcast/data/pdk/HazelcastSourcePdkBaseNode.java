@@ -525,13 +525,26 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
         obsLogger.trace("Source node \"{}\" read batch size: {}", getNode().getName(), readBatchSize);
     }
 
+    @Override
+    protected Map<String, Object> generateNodeConfig(Node<?> node, TaskDto taskDto) {
+        Map<String, Object> config = super.generateNodeConfig(node, taskDto);
+        if (node instanceof DataParentNode) {
+            config.put("ddlConfiguration", effectiveDdlConfiguration((DataParentNode<?>) node).name());
+        }
+        return config;
+    }
+
+    private static DDLConfiguration effectiveDdlConfiguration(DataParentNode<?> node) {
+        // Legacy tasks without an explicit policy filter ordinary DDL.
+        return Optional.ofNullable(node.getDdlConfiguration()).orElse(DDLConfiguration.FILTER);
+    }
+
     protected void initDDLFilter() {
         Node<?> node = dataProcessorContext.getNode();
         if (node.isDataNode()) {
-            List<String> disabledEvents = ((DataParentNode<?>) node).getDisabledEvents();
-            DDLConfiguration ddlConfiguration = ((DataParentNode<?>) node).getDdlConfiguration();
-            String ignoreDDLRules = ((DataParentNode<?>) node).getIgnoredDDLRules();
-            this.ddlFilter = DDLFilter.create(disabledEvents, ddlConfiguration, ignoreDDLRules, obsLogger)
+            DataParentNode<?> dataNode = (DataParentNode<?>) node;
+            this.ddlFilter = DDLFilter.create(dataNode.getDisabledEvents(), effectiveDdlConfiguration(dataNode),
+                    dataNode.getIgnoredDDLRules(), obsLogger)
                     .dynamicTableTest(this::checkDDLFilterPredicate);
         }
     }

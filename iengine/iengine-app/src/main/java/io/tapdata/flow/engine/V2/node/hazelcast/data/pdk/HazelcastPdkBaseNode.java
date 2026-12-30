@@ -9,7 +9,6 @@ import com.tapdata.constant.MapUtil;
 import com.tapdata.entity.DatabaseTypeEnum;
 import com.tapdata.entity.dataflow.SyncProgress;
 import com.tapdata.entity.task.context.DataProcessorContext;
-import com.tapdata.tm.commons.dag.DDLConfiguration;
 import com.tapdata.tm.commons.dag.DmlPolicy;
 import com.tapdata.tm.commons.dag.DmlPolicyEnum;
 import com.tapdata.tm.commons.dag.Node;
@@ -115,7 +114,6 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 	private static final String DOUBLE_ACTIVE = "doubleActive";
 	private static final String DATA_SAVING = "dataSaving";
 	private static final String FILE_LOG = "fileLog";
-	private static final String DDL_CONFIGURATION = "ddlConfiguration";
 	private static final String WRITE_THREAD_SIZE = "writeThreadSize";
 	protected TapRecordSkipDetector skipDetector;
 	protected PdkStateMap pdkStateMap;
@@ -335,11 +333,6 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 		// Source and target processors can share the same persisted settings.
 		nodeConfig = nodeConfig == null ? new HashMap<>() : new HashMap<>(nodeConfig);
         if (node instanceof DataParentNode) {
-            if (this instanceof HazelcastSourcePdkBaseNode) {
-                // DDLFilter also filters ordinary DDL when legacy tasks have no explicit policy.
-                DDLConfiguration ddl = ((DataParentNode<?>) node).getDdlConfiguration();
-                nodeConfig.put(DDL_CONFIGURATION, (ddl == null ? DDLConfiguration.FILTER : ddl).name());
-            }
             Integer initialConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getInitialConcurrentWriteNum()).orElse(1);
 			Integer cdcConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getCdcConcurrentWriteNum()).orElse(1);
             nodeConfig.put(WRITE_THREAD_SIZE, Math.max(initialConcurrentWriteNum, cdcConcurrentWriteNum));
