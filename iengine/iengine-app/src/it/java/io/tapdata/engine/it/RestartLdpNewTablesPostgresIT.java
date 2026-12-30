@@ -327,11 +327,11 @@ class RestartLdpNewTablesPostgresIT {
             long yCount = pair.targetJdbc().count(tY);
 
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#132/ENG-DEF-TBD-7A-04",
-                    "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 将 this.newTables 直接传入 doSnapshot(newTables)，doSnapshot:533-536 执行 tableList.clear() 导致并发追加的新表 Y 被连带清空漏读",
-                    "ENG-DEF-TBD-7A-04 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读",
+                    "tapdata/tapdata-baseit#129/ENG-DEF-TBD-7A-03",
+                    "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 与 startSourceRunner:330-333 同源：将 this.newTables 直接传入 doSnapshot(newTables)，doSnapshot:533-536 执行 tableList.clear() 导致并发追加的新表 Y 被连带清空漏读",
+                    "ENG-DEF-TBD-7A-03 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读",
                     () -> assertEquals(1L, yCount,
-                            "ENG-DEF-TBD-7A-04 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读"));
+                            "ENG-DEF-TBD-7A-03 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读"));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -472,6 +472,12 @@ class RestartLdpNewTablesPostgresIT {
             Stage7ADynTableSupport.stampTaskForMetrics(task1);
             submitAndWaitCdc(taskId, task1, pair, srcNodeId, List.of(tOld), srcUrl, srcUser, srcPwd);
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tOld, 1L, Duration.ofSeconds(45));
+            pair.sourceJdbc().execute("INSERT INTO \"" + tOld + "\" VALUES (10, 'lsn_r1')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tOld, "id", 10, Map.of("name", "lsn_r1"), Duration.ofSeconds(45));
+            Long lsnBeforeR2 = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null, "r1 停机前 PG LSN 不得为 null");
+            int r1MilestoneCount = harness.tm().getMilestoneSnapshots(taskId).size();
             harness.stopCleanly(taskId);
 
             Map<String, Object> attrs = copyAttrs(taskId);
@@ -482,6 +488,8 @@ class RestartLdpNewTablesPostgresIT {
             submitAndWaitCdc(taskId, task2, pair, srcNodeId, List.of(tOld, tNew), srcUrl, srcUser, srcPwd);
 
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tNew, "id", 2, Map.of("name", "new"), Duration.ofSeconds(60));
+            pair.sourceJdbc().execute("INSERT INTO \"" + tOld + "\" VALUES (11, 'lsn_r2')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tOld, "id", 11, Map.of("name", "lsn_r2"), Duration.ofSeconds(45));
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> harness.tm().getMilestoneSnapshots(taskId).stream().anyMatch(ms -> {
                         Object e = ms.get("CDC");
@@ -492,6 +500,21 @@ class RestartLdpNewTablesPostgresIT {
                         return "RUNNING".equals(st) || "FINISH".equals(st);
                     }),
                     "任务 " + taskId + " 里程碑 CDC 应推进至 RUNNING/FINISH");
+            // 审查 r2 期间新增里程碑快照中 SNAPSHOT 不得倒退回 RUNNING
+            List<Map<String, Object>> allMs = harness.tm().getMilestoneSnapshots(taskId);
+            List<Map<String, Object>> r2Ms = allMs.size() > r1MilestoneCount ? allMs.subList(r1MilestoneCount, allMs.size()) : List.of();
+            for (Map<String, Object> ms : r2Ms) {
+                Object snap = ms.get("SNAPSHOT");
+                if (snap instanceof Map<?, ?> sm) {
+                    assertFalse("RUNNING".equals(String.valueOf(sm.get("status"))),
+                            "补扫 ldpNewTables 期间 SNAPSHOT 里程碑不得倒退回 RUNNING，实际=" + ms);
+                }
+            }
+            Long lsnAfterR2 = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null && v > lsnBeforeR2,
+                    "r2 消费增量后 LSN 必须严格前移，lsnBeforeR2=" + lsnBeforeR2);
+            assertTrue(lsnAfterR2 > lsnBeforeR2);
             HazelcastSourcePdkDataNode srcNode = Stage7ADynTableSupport.awaitSourceNode(taskId, srcNodeId, Duration.ofSeconds(30));
             assertEquals(Boolean.TRUE, ReflectionTestUtils.getField(srcNode, "addLdpNewTables"),
                     "补扫 ldpNewTables 时 addLdpNewTables 标志必须为 true");
@@ -569,10 +592,12 @@ class RestartLdpNewTablesPostgresIT {
         Stage7ADynTableSupport.CleanupScope cleanup = new Stage7ADynTableSupport.CleanupScope();
         EngineFeatureHarness.DbPair pair = harness.postgresToPostgres("l08");
         String prefix = "l08_" + pair.table().substring(Math.max(0, pair.table().length() - 6));
-        String tOld = prefix + "_old";
+        List<String> oldTables = tableNames(prefix + "_o", 5);
         String tNew1 = prefix + "_new1";
         String tNew2 = prefix + "_new2";
-        List<String> allTables = List.of(tOld, tNew1, tNew2);
+        List<String> allTables = new ArrayList<>(oldTables);
+        allTables.add(tNew1);
+        allTables.add(tNew2);
         String taskId = harness.newObjectIdHex();
         String srcNodeId = "pg04508-src-" + taskId.substring(16);
         String srcUrl = Stage7ADynTableSupport.pgJdbcUrl(pair.sourceSpec());
@@ -582,18 +607,20 @@ class RestartLdpNewTablesPostgresIT {
         registerPgCleanup(cleanup, pair, taskId, srcUrl, srcUser, srcPwd, allTables);
         Throwable primary = null;
         try {
-            pair.sourceJdbc().execute("CREATE TABLE \"" + tOld + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-            pair.sourceJdbc().execute("INSERT INTO \"" + tOld + "\" VALUES (1, 'old')");
+            // r1：旧 5 表进 CDC 插哨兵行停机
+            createAndSeed(pair.sourceJdbc(), oldTables, 1, "old");
             TaskDto task1 = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng045-08-r1",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(tOld));
+                    pair.sourceSpec().id, pair.targetSpec().id, oldTables);
             Stage7ADynTableSupport.isolateSourceNodeId(task1, srcNodeId);
             Stage7ADynTableSupport.stampTaskForMetrics(task1);
-            submitAndWaitCdc(taskId, task1, pair, srcNodeId, List.of(tOld), srcUrl, srcUser, srcPwd);
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tOld, 1L, Duration.ofSeconds(45));
-            pair.targetJdbc().execute("INSERT INTO \"" + tOld + "\" VALUES (-1, 'sent_old')");
+            submitAndWaitCdc(taskId, task1, pair, srcNodeId, oldTables, srcUrl, srcUser, srcPwd);
+            for (String t : oldTables) {
+                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t, 1L, Duration.ofSeconds(45));
+                pair.targetJdbc().execute("INSERT INTO \"" + t + "\" VALUES (-1, 'sent_" + t + "')");
+            }
             harness.stopCleanly(taskId);
 
-            // 第 1 次加表重启仅携带 [tNew1] 补完，模拟 tNew1 OVER 而 tNew2 尚未补完的临界态
+            // r2：同时携带 ldpNewTables=[tNew1, tNew2]，用 PG LOCK TABLE tNew2 阻塞在读取 tNew2 中途，待 tNew1 补完并插哨兵后停机
             Map<String, Object> attrs1 = copyAttrs(taskId);
             pair.sourceJdbc().execute("CREATE TABLE \"" + tNew1 + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             pair.sourceJdbc().execute("INSERT INTO \"" + tNew1 + "\" VALUES (10, 'n1_init')");
@@ -601,21 +628,44 @@ class RestartLdpNewTablesPostgresIT {
             pair.sourceJdbc().execute("INSERT INTO \"" + tNew2 + "\" VALUES (20, 'n2_a'), (21, 'n2_b')");
 
             TaskDto task2 = buildRestartWithLdp(taskId, "it-eng045-08-r2", pair, srcNodeId,
-                    List.of(tOld, tNew1), List.of(tNew1), attrs1, "dropTable");
-            submitAndWaitCdc(taskId, task2, pair, srcNodeId, List.of(tOld, tNew1), srcUrl, srcUser, srcPwd);
-            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tNew1, "id", 10, Map.of("name", "n1_init"), Duration.ofSeconds(60));
-            pair.targetJdbc().execute("INSERT INTO \"" + tNew1 + "\" VALUES (-2, 'sent_n1')");
-            harness.stopCleanly(taskId);
+                    allTables, List.of(tNew1, tNew2), attrs1, "dropTable");
+            List<TaskFixture.TableModelSpec> allSpecs = allTables.stream()
+                    .map(t -> TaskFixture.TableModelSpec.table(t, Stage7ADynTableSupport.pgIntPkFields())).toList();
+            TaskFixture.prepareCustom(harness.runtime(), task2, List.of(pair.sourceSpec(), pair.targetSpec()), Map.of(srcNodeId, allSpecs));
 
-            // 第 2 次携带未完 [tNew2] 重启续补：tOld 与 tNew1 哨兵存活不重扫，tNew2 补齐全部 2 行
+            try (Connection lockConn = DriverManager.getConnection(srcUrl, srcUser, srcPwd)) {
+                lockConn.setAutoCommit(false);
+                try (Statement st = lockConn.createStatement()) {
+                    st.execute("LOCK TABLE \"" + tNew2 + "\" IN ACCESS EXCLUSIVE MODE");
+                }
+                harness.trackTask(taskId);
+                harness.runtime().submitTask(task2);
+                harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+                // 等待 tNew1 补完落库且 r2 真实卡在读取 tNew2 的 PG 锁上
+                EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tNew1, "id", 10, Map.of("name", "n1_init"), Duration.ofSeconds(60));
+                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(150),
+                        () -> hasWaitingQueryOnTable(srcUrl, srcUser, srcPwd, tNew2),
+                        "r2 应卡在读取 " + tNew2 + " 的 PG ACCESS EXCLUSIVE 锁上形成真实中途停机临界态");
+                pair.targetJdbc().execute("INSERT INTO \"" + tNew1 + "\" VALUES (-2, 'sent_n1')");
+                // 在中途阻塞态发起停机并释放锁让停机完成
+                harness.runtime().requestStopTask(taskId);
+                lockConn.commit();
+            }
+            harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
+
+            // r3：携带真实中途停机的 attrs2，仅未完表 tNew2 续补（旧 5 表与已完 tNew1 哨兵存活不重扫）
             Map<String, Object> attrs2 = copyAttrs(taskId);
             TaskDto task3 = buildRestartWithLdp(taskId, "it-eng045-08-r3", pair, srcNodeId,
                     allTables, List.of(tNew2), attrs2, "dropTable");
             submitAndWaitRunningCdcLog(taskId, task3, pair, srcNodeId, allTables, srcUrl, srcUser, srcPwd);
 
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tNew2, 2L, Duration.ofSeconds(60));
-            assertEquals("sent_old", pair.targetJdbc().queryRowByPk(tOld, "id", -1).get("name"));
-            assertEquals("sent_n1", pair.targetJdbc().queryRowByPk(tNew1, "id", -2).get("name"));
+            for (String t : oldTables) {
+                assertEquals("sent_" + t, pair.targetJdbc().queryRowByPk(t, "id", -1).get("name"),
+                        "旧表哨兵必须存活不重扫: " + t);
+            }
+            assertEquals("sent_n1", pair.targetJdbc().queryRowByPk(tNew1, "id", -2).get("name"),
+                    "已完新表 tNew1 哨兵必须存活不重扫");
             pair.sourceJdbc().execute("INSERT INTO \"" + tNew2 + "\" VALUES (22, 'n2_cdc')");
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tNew2, "id", 22, Map.of("name", "n2_cdc"), Duration.ofSeconds(45));
             harness.stopCleanly(taskId);
@@ -730,9 +780,19 @@ class RestartLdpNewTablesPostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tKeep, "id", 10, Map.of("name", "keep_ok"), Duration.ofSeconds(45));
             harness.stopCleanly(taskId);
 
-            // 重新加回 tToggle（以 ldpNewTables=[tToggle] + dropTable 恢复）
+            // 边界说明：TM 侧可通过 TAP-13760 / cleanRemoveTableBatchOffset 清理已移出旧表 batchOffset；
+            // 本用例先验证清理残留 batchOffset 后正向加回可完整恢复历史与间隔变更，再验证残留 OVER 下 Engine 防御兜底缺陷 ENG-DEF-TBD-7A-06。
             Map<String, Object> attrs2 = copyAttrs(taskId);
-            TaskDto task3 = buildRestartWithLdp(taskId, "it-eng045-10-r3", pair, srcNodeId,
+            Map<String, Object> cleanedAttrs = removeTableFromBatchOffset(attrs2, tToggle);
+            TaskDto task3Clean = buildRestartWithLdp(taskId, "it-eng045-10-r3-clean", pair, srcNodeId,
+                    List.of(tKeep, tToggle), List.of(tToggle), cleanedAttrs, "dropTable");
+            submitAndWaitRunningCdcLog(taskId, task3Clean, pair, srcNodeId, List.of(tKeep, tToggle), srcUrl, srcUser, srcPwd);
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tToggle, "id", 1, Map.of("name", "v2_gap"), Duration.ofSeconds(60));
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tToggle, "id", 2, Map.of("name", "new_gap"), Duration.ofSeconds(60));
+            harness.stopCleanly(taskId);
+
+            // 再验证未清理残留 OVER（Engine 单独防御兜底路径）重新加回 tToggle 时的缺陷 ENG-DEF-TBD-7A-06
+            TaskDto task3 = buildRestartWithLdp(taskId, "it-eng045-10-r3-stale", pair, srcNodeId,
                     List.of(tKeep, tToggle), List.of(tToggle), attrs2, "dropTable");
             boolean skippedDueToStaleOver;
             try (io.tapdata.testsupport.LogCapture logs =
@@ -747,7 +807,7 @@ class RestartLdpNewTablesPostgresIT {
             Map<String, Object> row2 = pair.targetJdbc().queryRowByPk(tToggle, "id", 2);
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#132/ENG-DEF-TBD-7A-06",
-                    "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 未清除 syncProgress.batchOffsetObj 中已移出旧表残留的 OVER 状态，停机删表再加回时目标端 initTargetDB 执行 DROP+CREATE 清空表，源端 doSnapshot:501-509 却误判 OVER 跳过全量，导致历史与间隔变更 100% 静默丢失",
+                    "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 未清除 syncProgress.batchOffsetObj 中已移出旧表残留的 OVER 状态（Engine 防御兜底缺失，需与 TM TAP-13760/cleanRemoveTableBatchOffset 协同），停机删表再加回时目标端 initTargetDB 执行 DROP+CREATE 清空表，源端 doSnapshot:501-509 却误判 OVER 跳过全量，导致历史与间隔变更 100% 静默丢失",
                     "ENG-DEF-TBD-7A-06 停机删旧表再加回 " + tToggle + " 时因残留 OVER 跳过全量丢失历史与间隔数据",
                     () -> {
                         if (skippedDueToStaleOver && row1 == null && row2 == null) {
@@ -1038,6 +1098,40 @@ class RestartLdpNewTablesPostgresIT {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> removeTableFromBatchOffset(Map<String, Object> attrs, String tableName) {
+        Map<String, Object> copy = new HashMap<>(attrs);
+        Object rawSp = copy.get("syncProgress");
+        if (!(rawSp instanceof Map<?, ?> spMap)) {
+            return copy;
+        }
+        com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        Map<String, Object> newSp = new HashMap<>();
+        for (Map.Entry<?, ?> entry : spMap.entrySet()) {
+            String key = String.valueOf(entry.getKey());
+            String val = entry.getValue() == null ? null : String.valueOf(entry.getValue());
+            try {
+                Map<String, Object> obj = mapper.readValue(val, new com.fasterxml.jackson.core.type.TypeReference<>() {});
+                Object rawBo = obj.get("batchOffset");
+                if (rawBo instanceof String bo && !bo.isBlank()) {
+                    byte[] bytes = EngineFeatureHarness.decodeStreamOffsetBytes(bo);
+                    Object decoded = io.tapdata.entity.utils.InstanceFactory.instance(
+                            io.tapdata.entity.utils.ObjectSerializable.class).toObject(bytes);
+                    if (decoded instanceof Map<?, ?> bm) {
+                        Map<Object, Object> filtered = new HashMap<>(bm);
+                        filtered.remove(tableName);
+                        obj.put("batchOffset", io.tapdata.flow.engine.V2.util.PdkUtil.encodeOffset(filtered));
+                    }
+                }
+                newSp.put(key, mapper.writeValueAsString(obj));
+            } catch (Exception e) {
+                throw new IllegalStateException("清理 syncProgress.batchOffset 中的表 " + tableName + " 失败", e);
+            }
+        }
+        copy.put("syncProgress", newSp);
+        return copy;
     }
 
     @SuppressWarnings("unchecked")

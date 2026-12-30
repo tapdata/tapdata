@@ -891,6 +891,7 @@ public final class Stage7ADynTableSupport {
         private final AtomicInteger streamReadCalls = new AtomicInteger(0);
         private final AtomicReference<Throwable> getTableNamesErrorOnce = new AtomicReference<>();
         private final AtomicReference<Throwable> getTableNamesErrorPersistent = new AtomicReference<>();
+        private final AtomicReference<Runnable> getTableNamesHookOnce = new AtomicReference<>();
         private final Object streamSignal = new Object();
 
         private DynEndpoint(String hubKey) {
@@ -906,6 +907,7 @@ public final class Stage7ADynTableSupport {
             state.put("streamReadCalls", streamReadCalls);
             state.put("getTableNamesErrorOnce", getTableNamesErrorOnce);
             state.put("getTableNamesErrorPersistent", getTableNamesErrorPersistent);
+            state.put("getTableNamesHookOnce", getTableNamesHookOnce);
             state.put("streamSignal", streamSignal);
         }
 
@@ -942,6 +944,11 @@ public final class Stage7ADynTableSupport {
 
         public DynEndpoint injectGetTableNamesErrorOnce(Throwable error) {
             getTableNamesErrorOnce.set(error);
+            return this;
+        }
+
+        public DynEndpoint injectGetTableNamesHookOnce(Runnable hook) {
+            getTableNamesHookOnce.set(hook);
             return this;
         }
 

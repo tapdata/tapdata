@@ -222,7 +222,11 @@ class DynamicAddTablePostgresIT {
 
             HazelcastSourcePdkDataNode srcNode = Stage7ADynTableSupport.awaitSourceNode(taskId, srcNodeId, Duration.ofSeconds(30));
             String oldAssoc = Stage7ADynTableSupport.extractAssociateId(srcNode);
-            Long lsnBefore = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+            pair.sourceJdbc().execute("INSERT INTO \"" + tBase + "\" VALUES (10, 'lsn_seed')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tBase, "id", 10, Map.of("name", "lsn_seed"), Duration.ofSeconds(45));
+            Long lsnBefore = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null, "动态建表前 PG streamOffset LSN 不得为 null");
 
             pair.sourceJdbc().execute("CREATE TABLE \"" + tNew + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             pair.sourceJdbc().execute("INSERT INTO \"" + tNew + "\" VALUES (100, 'snap_1'), (101, 'snap_2')");
@@ -238,10 +242,13 @@ class DynamicAddTablePostgresIT {
             pair.sourceJdbc().execute("INSERT INTO \"" + tNew + "\" VALUES (102, 'new_cdc')");
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tBase, "id", 2, Map.of("name", "old_cdc"), Duration.ofSeconds(45));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tNew, "id", 102, Map.of("name", "new_cdc"), Duration.ofSeconds(45));
-            Long lsnAfter = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID);
-            if (lsnBefore != null && lsnAfter != null) {
-                assertTrue(lsnAfter >= lsnBefore, "streamOffset LSN 必须持续前移");
-            }
+            Long lsnAfter = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null && v > lsnBefore,
+                    "动态建表切回 CDC 后 streamOffset LSN 必须严格前移，lsnBefore=" + lsnBefore);
+            assertNotNull(lsnBefore);
+            assertNotNull(lsnAfter);
+            assertTrue(lsnAfter > lsnBefore, "streamOffset LSN 必须严格前移: " + lsnBefore + " -> " + lsnAfter);
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -454,15 +461,24 @@ class DynamicAddTablePostgresIT {
         String tPk = prefix + "_pk";
         String tUk = prefix + "_uk";
         String tNone = prefix + "_none";
+        String nkPrefix = "a05nk_" + pair.table().substring(Math.max(0, pair.table().length() - 6));
+        String nkBase = nkPrefix + "_base";
+        String nkPk = nkPrefix + "_pk";
+        String nkUk = nkPrefix + "_uk";
+        String nkNone = nkPrefix + "_none";
         String taskId = harness.newObjectIdHex();
+        String nkTaskId = harness.newObjectIdHex();
         String srcNodeId = "pg04205-src-" + taskId.substring(16);
+        String nkSrcNodeId = "pg04205nk-src-" + nkTaskId.substring(16);
         String srcUrl = Stage7ADynTableSupport.pgJdbcUrl(pair.sourceSpec());
         String srcUser = Stage7ADynTableSupport.pgUser(pair.sourceSpec());
         String srcPwd = Stage7ADynTableSupport.pgPassword(pair.sourceSpec());
 
-        cleanup.register(() -> Stage7ADynTableSupport.dropPgTablesStrict(pair.targetJdbc(), tBase, tPk, tUk, tNone));
-        cleanup.register(() -> Stage7ADynTableSupport.dropPgTablesStrict(pair.sourceJdbc(), tBase, tPk, tUk, tNone));
+        cleanup.register(() -> Stage7ADynTableSupport.dropPgTablesStrict(pair.targetJdbc(), tBase, tPk, tUk, tNone, nkBase, nkPk, nkUk, nkNone));
+        cleanup.register(() -> Stage7ADynTableSupport.dropPgTablesStrict(pair.sourceJdbc(), tBase, tPk, tUk, tNone, nkBase, nkPk, nkUk, nkNone));
+        cleanup.register(() -> Stage7ADynTableSupport.cleanupPgSlotsForTaskStrict(pair.sourceJdbc(), harness.tm(), nkTaskId, srcUrl, srcUser, srcPwd));
         cleanup.register(() -> Stage7ADynTableSupport.cleanupPgSlotsForTaskStrict(pair.sourceJdbc(), harness.tm(), taskId, srcUrl, srcUser, srcPwd));
+        cleanup.register(() -> harness.stopIfRunning(nkTaskId));
         cleanup.register(() -> harness.stopIfRunning(taskId));
 
         Throwable primary = null;
@@ -490,6 +506,26 @@ class DynamicAddTablePostgresIT {
             assertFalse(pair.targetJdbc().tableExists(tNone));
             assertFalse(Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId).contains("table models no longer exist"));
             harness.stopCleanly(taskId);
+
+            // NoKeys 模式对照：仅纯无主键表 nkNone 建表同步，nkPk 与 nkUk 被精确拦截
+            pair.sourceJdbc().execute("CREATE TABLE \"" + nkBase + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            TaskDto nkTask = buildDynamicTask(nkTaskId, pair, nkSrcNodeId, nkBase, nkPrefix, NoPrimaryKeyTableSelectType.NoKeys);
+            startAndWaitCdc(nkTaskId, nkTask, pair, nkSrcNodeId, nkBase, srcUrl, srcUser, srcPwd);
+            HazelcastSourcePdkDataNode nkSrcNode = Stage7ADynTableSupport.awaitSourceNode(nkTaskId, nkSrcNodeId, Duration.ofSeconds(30));
+            pair.sourceJdbc().execute("CREATE TABLE \"" + nkPk + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + nkUk + "\" (id INT, code VARCHAR(64) UNIQUE)");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + nkNone + "\" (id INT, name VARCHAR(64))");
+            Stage7ADynTableSupport.triggerDynamicTableScanOnce(nkSrcNode);
+            ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
+                    () -> {
+                        try { return pair.targetJdbc().tableExists(nkNone); } catch (Exception e) { return false; }
+                    }, "NoKeys 策略下目标表必须建表: " + nkNone);
+            pair.sourceJdbc().execute("INSERT INTO \"" + nkNone + "\" VALUES (3, 'nk_only')");
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), nkNone, 1L, Duration.ofSeconds(60));
+            assertFalse(pair.targetJdbc().tableExists(nkPk), "NoKeys 必须拦截有主键表");
+            assertFalse(pair.targetJdbc().tableExists(nkUk), "NoKeys 必须拦截仅唯一索引表");
+            assertFalse(Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), nkTaskId).contains("table models no longer exist"));
+            harness.stopCleanly(nkTaskId);
         } catch (Throwable t) {
             primary = t;
             throw t;
@@ -734,6 +770,15 @@ class DynamicAddTablePostgresIT {
 
             com.tapdata.entity.dataflow.SyncProgress sp = (com.tapdata.entity.dataflow.SyncProgress) ReflectionTestUtils.getField(srcNode, "syncProgress");
             BatchOffsetUtil.updateBatchOffset(sp, tBase, "marker_val", com.tapdata.entity.dataflow.TableBatchReadStatus.OVER.name());
+            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset pto =
+                    new io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset()
+                            .table(tBase + "_part")
+                            .tableCompleted(false);
+            pto.partitionCompleted("p0", 10L);
+            @SuppressWarnings("unchecked")
+            Map<Object, Object> liveRef = (Map<Object, Object>) sp.getBatchOffsetObj();
+            liveRef.put(tBase + "_part", pto);
+
             Method snapMethod = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("snapshotEntireBatchOffset");
             snapMethod.setAccessible(true);
             Object snapshot = snapMethod.invoke(srcNode);
@@ -742,11 +787,24 @@ class DynamicAddTablePostgresIT {
             Map<Object, Object> snapMap = (Map<Object, Object>) snapshot;
             snapMap.put("injected_dirty_key", "dirty_val");
             snapMap.remove(tBase);
+            Object snapPtoObj = snapMap.get(tBase + "_part");
+            assertTrue(snapPtoObj instanceof io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset,
+                    "快照内应保留 PartitionTableOffset 副本");
+            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset snapPto =
+                    (io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset) snapPtoObj;
+            snapPto.partitionCompleted("p_mutated", 999L);
+            snapPto.tableCompleted(true);
 
             assertTrue(sp.getBatchOffsetObj() instanceof Map<?, ?>);
             Map<?, ?> liveMap = (Map<?, ?>) sp.getBatchOffsetObj();
             assertFalse(liveMap.containsKey("injected_dirty_key"), "修改返回快照不得污染源端 syncProgress.batchOffsetObj");
             assertTrue(liveMap.containsKey(tBase), "移除返回快照键不得影响源端 syncProgress.batchOffsetObj");
+            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset livePto =
+                    (io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTableOffset) liveMap.get(tBase + "_part");
+            assertFalse(livePto.getCompletedPartitions().containsKey("p_mutated"),
+                    "修改快照 PartitionTableOffset.completedPartitions 不得污染源端");
+            assertEquals(Boolean.FALSE, livePto.getTableCompleted(),
+                    "修改快照 PartitionTableOffset.tableCompleted 不得污染源端");
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;

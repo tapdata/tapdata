@@ -117,6 +117,14 @@ public class Stage7ADynTablePdkConnector implements TapConnector {
             calls.incrementAndGet();
         }
         @SuppressWarnings("unchecked")
+        AtomicReference<Runnable> hookRef = (AtomicReference<Runnable>) state.get("getTableNamesHookOnce");
+        if (hookRef != null) {
+            Runnable hook = hookRef.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
+        }
+        @SuppressWarnings("unchecked")
         AtomicReference<Throwable> errorOnce = (AtomicReference<Throwable>) state.get("getTableNamesErrorOnce");
         if (errorOnce != null) {
             Throwable err = errorOnce.getAndSet(null);

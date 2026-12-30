@@ -76,12 +76,59 @@ public class Stage7ADynTableNoGetPdkConnector implements TapConnector {
 
     @Override
     public void registerCapabilities(ConnectorFunctions functions, TapCodecsRegistry codecRegistry) {
-        // 故意不注册 GetTableNamesFunction，仅注册 batchRead/batchCount/writeRecord 满足 TapConnectorAnnotationHandler 加载要求。
-        functions.supportBatchCount((ctx, table) -> 0L);
-        functions.supportBatchRead((ctx, table, offset, batchSize, consumer) -> {
+        // 故意不注册 GetTableNamesFunction，其余数据面能力均调用 requireState(ctx) 严守非空校验。
+        functions.supportBatchCount((ctx, table) -> {
+            requireState(ctx);
+            return 0L;
         });
-        functions.supportWriteRecord((ctx, records, table, consumer) ->
-                consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<>()));
+        functions.supportBatchRead((ctx, table, offset, batchSize, consumer) -> {
+            Map<String, Object> state = requireState(ctx);
+            @SuppressWarnings("unchecked")
+            Map<String, List<Map<String, Object>>> rowsByTable =
+                    (Map<String, List<Map<String, Object>>>) state.get("batchRows");
+            if (rowsByTable == null || table == null) {
+                return;
+            }
+            List<Map<String, Object>> rows = rowsByTable.get(table.getId());
+            if (rows == null || rows.isEmpty()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            List<io.tapdata.entity.event.TapEvent> batch = new ArrayList<>();
+            for (Map<String, Object> row : rows) {
+                io.tapdata.entity.event.dml.TapInsertRecordEvent ev =
+                        io.tapdata.entity.event.dml.TapInsertRecordEvent.create()
+                                .table(table.getId())
+                                .after(new java.util.LinkedHashMap<>(row))
+                                .referenceTime(now);
+                ev.setTime(now);
+                batch.add(ev);
+            }
+            consumer.accept(batch, rows.size());
+        });
+        functions.supportTimestampToStreamOffset((ctx, offsetStartTime) -> {
+            requireState(ctx);
+            Map<String, Object> offset = new java.util.LinkedHashMap<>();
+            offset.put("seq", 0L);
+            return offset;
+        });
+        functions.supportStreamRead((ctx, tableList, offsetState, recordSize, consumer) -> {
+            Map<String, Object> state = requireState(ctx);
+            consumer.streamReadStarted();
+            Object signal = state.get("streamSignal");
+            if (signal != null) {
+                while (!Thread.currentThread().isInterrupted()) {
+                    synchronized (signal) {
+                        signal.wait(500L);
+                    }
+                }
+            }
+        });
+        functions.supportWriteRecord((ctx, records, table, consumer) -> {
+            requireState(ctx);
+            consumer.accept(new io.tapdata.pdk.apis.entity.WriteListResult<io.tapdata.entity.event.dml.TapRecordEvent>()
+                    .insertedCount(records == null ? 0 : records.size()));
+        });
     }
 
     @SuppressWarnings("unchecked")

@@ -107,11 +107,12 @@ class DynamicTableMonitorMongoIT {
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("m14");
         String prefix = "dyn_idemp_" + pair.table().substring(Math.max(0, pair.table().length() - 6));
         String initCol = prefix + "_init";
+        String autoNewCol = prefix + "_auto_alive";
         String taskId = harness.newObjectIdHex();
         String srcNodeId = "mg14-src-" + taskId.substring(16);
 
-        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.targetMongo(), initCol));
-        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.sourceMongo(), initCol));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.targetMongo(), initCol, autoNewCol));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.sourceMongo(), initCol, autoNewCol));
         cleanup.register(() -> harness.stopIfRunning(taskId));
 
         Throwable primary = null;
@@ -138,26 +139,50 @@ class DynamicTableMonitorMongoIT {
             assertEquals(assocBefore, Stage7ADynTableSupport.extractAssociateId(srcNode),
                     "重复扫描已有集合必须幂等，不得重复触发 restartPdkConnector");
 
-            // 验证消费端异常上报链路抛错时，外层 catch 捕获而不取消定时调度
+            // 真正注入错误上报链路异常（临时替换 obsLogger 使 errorHandle:776 obsLogger.error(...) 抛错并包装为 ErrorHandleException），
+            // 由 tableMonitorResultHandler 周期线程自动触发并命中 L1188-L1192 外层 catch 而不取消 ScheduledFuture 或停任务
             TableMonitor monitor = Stage7ADynTableSupport.getTableMonitor(srcNode);
             assertNotNull(monitor);
+            Object savedObsLogger = ReflectionTestUtils.getField(srcNode, "obsLogger");
+            assertNotNull(savedObsLogger);
+            io.tapdata.observable.logging.ObsLogger failingObsLogger = org.mockito.Mockito.mock(
+                    io.tapdata.observable.logging.ObsLogger.class,
+                    inv -> {
+                        if ("error".equals(inv.getMethod().getName())) {
+                            throw new RuntimeException("obs_report_boom_injected");
+                        }
+                        if (inv.getMethod().getReturnType().equals(boolean.class)) {
+                            return false;
+                        }
+                        return null;
+                    });
             TableMonitor.MetadataQueryException fakeErr =
                     new TableMonitor.MetadataQueryException(new RuntimeException("report_boom"));
-            ReflectionTestUtils.setField(monitor, "metadataFailure", fakeErr);
-            ReflectionTestUtils.setField(monitor, "metadataFailureAssociateId", assocBefore);
-            ScheduledExecutorService handlerPool =
-                    (ScheduledExecutorService) ReflectionTestUtils.getField(srcNode, "tableMonitorResultHandler");
-            assertNotNull(handlerPool);
-            AtomicBoolean savedRunning = (AtomicBoolean) ReflectionTestUtils.getField(srcNode, "running");
-            assertNotNull(savedRunning);
-            // 临时让 errorHandle 路径抛错（清空 mock 的 handler 或验证异常被 handleTableMonitorResult 吞掉保活）
-            Stage7ADynTableSupport.triggerHandleTableMonitorResult(srcNode);
-            assertFalse(handlerPool.isShutdown(), "消费端错误处理后 tableMonitorResultHandler 调度线程池必须保持存活");
+            try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.start(
+                    io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode.class)) {
+                try {
+                    ReflectionTestUtils.setField(srcNode, "obsLogger", failingObsLogger);
+                    ReflectionTestUtils.setField(monitor, "metadataFailure", fakeErr);
+                    ReflectionTestUtils.setField(monitor, "metadataFailureAssociateId", assocBefore);
+                    ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200),
+                            () -> logs.contains("Failed to report table monitor error"),
+                            "tableMonitorResultHandler 周期线程应捕获上报异常并记录 'Failed to report table monitor error'");
+                } finally {
+                    ReflectionTestUtils.setField(srcNode, "obsLogger", savedObsLogger);
+                    ReflectionTestUtils.setField(srcNode, "error", null);
+                    monitor.acknowledgeMetadataFailure(fakeErr);
+                }
+            }
 
-            // 验证增量依然正常
+            // 恢复故障后仅触发 monitor 扫描写入 tableResult（不手调 handleTableMonitorResult），
+            // 由 tableMonitorResultHandler 周期线程自动消费完成新集合建表与数据同步，实证 ScheduledFuture 仍存活
+            pair.sourceMongo().collection(autoNewCol).insertOne(new Document("_id", 10).append("name", "auto_consumed"));
+            Stage7ADynTableSupport.triggerMonitorScanOnly(monitor, srcNode.getConnectorNode());
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), autoNewCol, 1L, Duration.ofSeconds(45));
+
             pair.sourceMongo().collection(initCol).insertOne(new Document("_id", 2).append("name", "still_alive"));
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), initCol, 2L, Duration.ofSeconds(45));
-            harness.stopIfRunning(taskId);
+            harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
             throw t;

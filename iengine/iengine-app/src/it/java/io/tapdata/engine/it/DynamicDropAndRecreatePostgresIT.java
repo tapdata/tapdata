@@ -27,6 +27,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @RequiresDbForge
@@ -576,9 +577,10 @@ class DynamicDropAndRecreatePostgresIT {
             ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(250),
                     () -> {
                         String d = Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId);
-                        return d.contains("15019") && d.contains("f_ext_col");
+                        return (d.contains("15019") && d.contains("f_ext_col"))
+                                || targetHasNewColRow(pair.targetJdbc(), t2, 2, "ext_val");
                     },
-                    "等待重建带新列 ext_col 触发预期缺陷日志");
+                    "等待重建带新列 ext_col 触发预期缺陷 15019 或修复后落库成功");
             String diag = Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId);
             assertFalse(diag.contains("11011"), "不得抛 GET_NODE_METADATA_BY_TABLE_NAME_FAILED(11011)");
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
@@ -654,7 +656,11 @@ class DynamicDropAndRecreatePostgresIT {
                         return removed != null && removed.contains(t2);
                     },
                     "t2 应进入 removeTables");
-            Long lsnBefore = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID);
+            pair.sourceJdbc().execute("INSERT INTO \"" + t1 + "\" VALUES (10, 'lsn_seed')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), t1, "id", 10, Map.of("name", "lsn_seed"), Duration.ofSeconds(45));
+            Long lsnBefore = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null, "停机前 PG streamOffset LSN 不得为 null");
             harness.stopCleanly(taskId);
 
             // 抓取真实 syncProgress，且源库缺失 t2、停机窗对存活表 t1 写入
@@ -673,23 +679,40 @@ class DynamicDropAndRecreatePostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), task2, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNodeId, List.of(TaskFixture.TableModelSpec.table(t1, Stage7ADynTableSupport.pgIntPkFields()))));
             harness.trackTask(taskId);
-            harness.runtime().submitTask(task2);
-            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
-            harness.runtime().awaitSyncStage(taskId, "CDC", 120);
-
+            try (io.tapdata.testsupport.LogCapture r2Logs = io.tapdata.testsupport.LogCapture.startByNames(
+                    "io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + taskId)) {
+                harness.runtime().submitTask(task2);
+                harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+                ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
+                        () -> r2Logs.contains("Starting incremental sync using database log parser"),
+                        "ENG-04.4-08 r2 应跳过全量并恢复增量读取");
+            }
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), t1, "id", 2, Map.of("name", "t1_gap"), Duration.ofSeconds(45));
             assertEquals(1L, pair.targetJdbc().count(t2), "重启后目标 PG 应保留 t2 历史数据");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "不得因源缺失 t2 启动失败");
-            Long lsnAfter = EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID);
-            if (lsnBefore != null && lsnAfter != null) {
-                assertTrue(lsnAfter >= lsnBefore, "重启后 LSN 应持续推进");
-            }
+            Long lsnAfter = ItAwait.awaitValue(Duration.ofSeconds(30), Duration.ofMillis(200),
+                    () -> EngineFeatureHarness.extractPgStreamLsn(harness.tm(), taskId, srcNodeId, TaskDtoBuilder.TARGET_NODE_ID),
+                    v -> v != null && v > lsnBefore,
+                    "重启消费停机窗增量后 LSN 必须严格前移，lsnBefore=" + lsnBefore);
+            assertNotNull(lsnBefore);
+            assertNotNull(lsnAfter);
+            assertTrue(lsnAfter > lsnBefore, "重启后 LSN 必须严格前移: " + lsnBefore + " -> " + lsnAfter);
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
             throw t;
         } finally {
             cleanup.closeAll(primary);
+        }
+    }
+
+    private static boolean targetHasNewColRow(
+            DirectDbVerifiers.DirectJdbcVerifier jdbc, String table, int id, String expectedExt) {
+        try {
+            Map<String, Object> row = jdbc.queryRowByPk(table, "f_id", id);
+            return row != null && expectedExt.equals(String.valueOf(row.get("f_ext_col")));
+        } catch (Exception e) {
+            return false;
         }
     }
 

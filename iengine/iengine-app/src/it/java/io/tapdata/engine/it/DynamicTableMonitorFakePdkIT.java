@@ -131,25 +131,15 @@ class DynamicTableMonitorFakePdkIT {
                 io.tapdata.node.pdk.ConnectorNodeService.getInstance().removeConnectorNode(dynAssoc);
             }
 
-            // 3. 真实端到端任务：无 GetTableNamesFunction 连接器下 needDynamicTable() 返回 false，不启动 TableMonitor
-            TaskDto fullTask = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng041-05-e2e", srcConnId, tgtConnId, List.of(initTable));
-            TaskDtoBuilder.configureDynamicExpressionTable(fullTask, "^" + initTable + ".*", true, "All");
-            Stage7ADynTableSupport.stampTaskForMetrics(fullTask);
-            // 仅验证 needDynamicTable 门控：使用 dyn 源节点创建但临时替换为无 getTableNamesFunction 源连接
+            // 3. 真实端到端任务：直接使用无 GetTableNamesFunction 的 noGetConnSpec 提交 INITIAL_SYNC_CDC 正则动态表任务，走真实 initTableMonitor 门控
             String e2eTaskId = harness.newObjectIdHex();
-            String e2eSrcNode = "e2e-src-" + e2eTaskId.substring(16);
-            Stage7ADynTableSupport.DynEndpoint e2eSrcEp = Stage7ADynTableSupport.DynEndpoint.create("s7a_noget_e2e");
-            cleanup.register(e2eSrcEp::close);
+            String e2eSrcNode = "e2e-noget-" + e2eTaskId.substring(16);
             cleanup.register(() -> harness.stopIfRunning(e2eTaskId));
-            e2eSrcEp.putTable(Stage7ADynTableSupport.simpleTapTable(initTable, true, false, "table"));
-            e2eSrcEp.seedRow(initTable, Map.of("id", 1, "name", "init"));
-            TaskFixture.ConnSpec e2eSrcSpec = Stage7ADynTableSupport.dynConnSpec(harness.newObjectIdHex(), "e2e-dyn-src", e2eSrcEp.hubKey());
-            Stage7ADynTableSupport.registerConnectionDoc(harness.tm(), e2eSrcSpec);
-            TaskDto e2eTask = TaskDtoBuilder.buildMigrateTask(e2eTaskId, "it-eng041-05-gate", e2eSrcSpec.id, tgtConnId, List.of(initTable));
+            TaskDto e2eTask = TaskDtoBuilder.buildMigrateTask(e2eTaskId, "it-eng041-05-gate", srcConnId, tgtConnId, List.of(initTable));
             TaskDtoBuilder.configureDynamicExpressionTable(e2eTask, "^" + initTable + ".*", true, "All");
             Stage7ADynTableSupport.isolateSourceNodeId(e2eTask, e2eSrcNode);
             Stage7ADynTableSupport.stampTaskForMetrics(e2eTask);
-            TaskFixture.prepareCustom(harness.runtime(), e2eTask, List.of(e2eSrcSpec, tgtSpec),
+            TaskFixture.prepareCustom(harness.runtime(), e2eTask, List.of(srcSpec, tgtSpec),
                     Map.of(e2eSrcNode, List.of(TaskFixture.TableModelSpec.table(initTable, Stage7ADynTableSupport.pgIntPkFields()))));
             Stage7ADynTableSupport.registerSyntheticPdks(harness.tm());
             harness.trackTask(e2eTaskId);
@@ -158,15 +148,12 @@ class DynamicTableMonitorFakePdkIT {
             harness.runtime().awaitSyncStage(e2eTaskId, "CDC", 60);
 
             HazelcastSourcePdkDataNode srcNode = Stage7ADynTableSupport.awaitSourceNode(e2eTaskId, e2eSrcNode, Duration.ofSeconds(30));
-            io.tapdata.pdk.apis.functions.ConnectorFunctions origFns = srcNode.getConnectorNode().getConnectorFunctions();
-            io.tapdata.pdk.apis.functions.connection.GetTableNamesFunction origGet = origFns.getGetTableNamesFunction();
-            try {
-                ReflectionTestUtils.setField(origFns, "getTableNamesFunction", null);
-                Boolean need = ReflectionTestUtils.invokeMethod(srcNode, "needDynamicTable");
-                assertEquals(Boolean.FALSE, need, "缺少 GetTableNamesFunction 时 needDynamicTable() 必须返回 false");
-            } finally {
-                ReflectionTestUtils.setField(origFns, "getTableNamesFunction", origGet);
-            }
+            assertEquals(Boolean.FALSE, ReflectionTestUtils.invokeMethod(srcNode, "needDynamicTable"),
+                    "缺少 GetTableNamesFunction 时 needDynamicTable() 必须返回 false");
+            assertNull(Stage7ADynTableSupport.getTableMonitor(srcNode),
+                    "无 GetTableNamesFunction 源连接器不得启动 TableMonitor");
+            assertNull(ReflectionTestUtils.getField(srcNode, "tableMonitorResultHandler"),
+                    "无 GetTableNamesFunction 源连接器不得创建 tableMonitorResultHandler 线程");
             harness.stopCleanly(e2eTaskId);
         } catch (Throwable t) {
             primary = t;
@@ -387,20 +374,55 @@ class DynamicTableMonitorFakePdkIT {
             assertNotNull(restarting);
             String assocId = Stage7ADynTableSupport.extractAssociateId(srcNode);
 
+            java.util.function.BooleanSupplier origRestarting =
+                    (java.util.function.BooleanSupplier) ReflectionTestUtils.getField(monitor, "connectorRestarting");
             try {
-                // 1. restarting=true 时 start() 跳过扫描，且 consume() 直接返回不抛已存在的 metadataFailure
+                // 1. restarting=true 时 start() 跳过扫描，等待调度线程实际调用 isConnectorRestarting() 后再断言未扫描
                 restarting.set(true);
+                java.util.concurrent.atomic.AtomicInteger restartChecks = new java.util.concurrent.atomic.AtomicInteger(0);
+                monitor.setConnectorRestarting(() -> {
+                    restartChecks.incrementAndGet();
+                    return restarting.get();
+                });
                 int callsBefore = srcEp.getTableNamesCalls();
                 ScheduledExecutorService oldPool = (ScheduledExecutorService) ReflectionTestUtils.getField(monitor, "threadPool");
                 assertNotNull(oldPool);
                 oldPool.shutdownNow();
                 ReflectionTestUtils.setField(monitor, "threadPool", new java.util.concurrent.ScheduledThreadPoolExecutor(1));
                 monitor.start();
-                ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(100),
-                        () -> Thread.activeCount() > 0 && srcEp.getTableNamesCalls() == callsBefore,
-                        "restarting=true 期间不得发起新的 getTableNames 扫描");
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                        () -> restartChecks.get() >= 1,
+                        "调度线程必须实际检查过 isConnectorRestarting()");
+                assertEquals(callsBefore, srcEp.getTableNamesCalls(), "restarting=true 期间不得发起新的 getTableNames 扫描");
 
-                // 模拟在途故障已写入，consume() 在 restarting=true 期间必须直接返回不抛异常
+                // 2. 在途 getTableNames 执行期间进入重启窗口并抛 TapCodeException，验证 TableMonitor#start:L253-L259 忽略不落 metadataFailure
+                restarting.set(false);
+                int callsBeforeInflight = srcEp.getTableNamesCalls();
+                srcEp.injectGetTableNamesHookOnce(() -> restarting.set(true));
+                srcEp.injectGetTableNamesErrorOnce(new TapCodeException("INFLIGHT_RESTART_ERR", "conn stopped mid-scan"));
+                ScheduledExecutorService oldPool2 = (ScheduledExecutorService) ReflectionTestUtils.getField(monitor, "threadPool");
+                assertNotNull(oldPool2);
+                oldPool2.shutdownNow();
+                ReflectionTestUtils.setField(monitor, "threadPool", new java.util.concurrent.ScheduledThreadPoolExecutor(1));
+                monitor.start();
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                        () -> srcEp.getTableNamesCalls() > callsBeforeInflight && restarting.get(),
+                        "在途扫描应实际执行并置 restarting=true 抛错");
+                // 等待扫描线程退出锁后再断言 metadataFailure 为 null
+                java.util.concurrent.locks.ReentrantLock lock =
+                        (java.util.concurrent.locks.ReentrantLock) ReflectionTestUtils.getField(monitor, "lock");
+                assertNotNull(lock);
+                ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(50), () -> {
+                    if (lock.tryLock()) {
+                        lock.unlock();
+                        return true;
+                    }
+                    return false;
+                }, "等待在途扫描线程释放 monitor 锁");
+                assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"),
+                        "在途扫描遇重启窗口抛出的 TapCodeException 必须被忽略不写入 metadataFailure");
+
+                // 3. 模拟在途故障已写入，consume() 在 restarting=true 期间必须直接返回不抛异常
                 TableMonitor.MetadataQueryException inFlight =
                         new TableMonitor.MetadataQueryException(new TapCodeException("RESTART_ERR", "conn stopped"));
                 ReflectionTestUtils.setField(monitor, "metadataFailure", inFlight);
@@ -409,10 +431,10 @@ class DynamicTableMonitorFakePdkIT {
                 monitor.consume(r -> consumed.set(true));
                 assertFalse(consumed.get(), "restarting=true 期间 consume() 必须直接返回跳过消费");
 
-                // 清理模拟字段并复归 false，验证重启窗口结束自动恢复
                 ReflectionTestUtils.setField(monitor, "metadataFailure", null);
                 ReflectionTestUtils.setField(monitor, "metadataFailureAssociateId", null);
             } finally {
+                monitor.setConnectorRestarting(origRestarting);
                 restarting.set(false);
             }
 
@@ -569,51 +591,68 @@ class DynamicTableMonitorFakePdkIT {
                 assertFalse(tgtEp.createdTables().contains(np), "HasKeys 模式下无主键表不得建表: " + np);
             }
 
-            // 对照：migrateTableSelectType='custom' 时 filterTableByNoPrimaryKey 恒返回 false，
-            // 但默认 ddlConfiguration=null 下 wrapTapdataEvent 返回 null，HazelcastSourcePdkBaseNode#handleNewTables:1286
-            // 在 L1289 判空前直接调用 tapdataEvent.setBatchOffset(...) 触发 NPE（ENG-DEF-TBD-7A-01）
+            // 对照：migrateTableSelectType='custom' 时 filterTableByNoPrimaryKey 恒返回 false；
+            // 同源覆盖 tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01（与 Stage 7A #130 ENG-04.3-10 合并去重）：
+            // 默认 ddlConfiguration=null 下 wrapTapdataEvent 返回 null，HazelcastSourcePdkBaseNode#handleNewTables:1324-1333
+            // 在判空 if (null == tapdataEvent) 之前调用 tapdataEvent.setBatchOffset(...) 触发 NullPointerException。
             DatabaseNode node = (DatabaseNode) srcNode.getNode();
             String prevSelect = node.getMigrateTableSelectType();
             List<String> bypassList = List.of(prefix + "_bypass_nopk_1", prefix + "_bypass_nopk_2");
             for (String bn : bypassList) {
                 srcEp.putTable(Stage7ADynTableSupport.simpleTapTable(bn, false, false, "table"));
             }
+            srcEp.clearDiscoverBatches();
             try {
                 node.setMigrateTableSelectType("custom");
+                Throwable thrown;
+                boolean loggedIgnoreBypass;
+                try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.start(HazelcastSourcePdkBaseNode.class)) {
+                    Throwable t = null;
+                    try {
+                        handleNewTables.invoke(srcNode, new CopyOnWriteArrayList<>(bypassList));
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        t = ite.getTargetException();
+                    } catch (Throwable other) {
+                        t = other;
+                    }
+                    thrown = t;
+                    loggedIgnoreBypass = logs.contains("Ignore DDL no primary key table");
+                }
+                List<List<String>> bypassBatches = srcEp.discoverBatches();
+                assertTrue(bypassBatches.stream().flatMap(List::stream).toList().containsAll(bypassList),
+                        "custom 模式下 pdkDiscoverSchema 必须包含全部 bypassList，实际=" + bypassBatches);
+                assertFalse(loggedIgnoreBypass, "非 expression 模式不得命中主键策略过滤日志");
+
                 io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#130/ENG-DEF-TBD-7A-01",
-                        "HazelcastSourcePdkBaseNode#handleNewTables:1286 在 L1289 if (null == tapdataEvent) 判空之前调用 tapdataEvent.setBatchOffset(snapshotEntireBatchOffset()) 触发 NullPointerException",
-                        "ENG-DEF-TBD-7A-01 handleNewTables:1286 应在判空后调用 setBatchOffset，不得抛 NullPointerException",
+                        "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
+                        "HazelcastSourcePdkBaseNode#handleNewTables:1324-1333 在 if (null == tapdataEvent) 判空之前调用 tapdataEvent.setBatchOffset(snapshotEntireBatchOffset()) 触发 NullPointerException（同源覆盖 #130 ENG-04.3-10 与 #136）",
+                        "ENG-DEF-TBD-7B-01 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException",
                         () -> {
-                            Throwable thrown = null;
-                            try {
-                                handleNewTables.invoke(srcNode, new CopyOnWriteArrayList<>(bypassList));
-                            } catch (java.lang.reflect.InvocationTargetException ite) {
-                                thrown = ite.getTargetException();
-                            } catch (Throwable t) {
-                                thrown = t;
-                            }
                             if (thrown instanceof NullPointerException npe
                                     && String.valueOf(npe.getMessage()).contains("setBatchOffset")
                                     && java.util.Arrays.stream(npe.getStackTrace())
                                     .anyMatch(f -> f.getClassName().endsWith("HazelcastSourcePdkBaseNode")
                                             && "handleNewTables".equals(f.getMethodName()))) {
                                 org.junit.jupiter.api.Assertions.fail(
-                                        "ENG-DEF-TBD-7A-01 handleNewTables:1286 应在判空后调用 setBatchOffset，不得抛 NullPointerException: " + npe.getMessage());
+                                        "ENG-DEF-TBD-7B-01 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException: " + npe.getMessage());
                             }
                             if (thrown != null) {
                                 throw new AssertionError("非预期异常（非已知 NPE）", thrown);
                             }
+                            // 兼容两种合法修复：errorHandle 异步落错 或 DDLFilter 返回 null 跳过 / 放行建表
                             String diag = Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId);
-                            boolean filteredHandled = diag.contains("Wrap create table tapdata event failed");
+                            boolean errorHandled = diag.contains("Wrap create table tapdata event failed")
+                                    || !harness.tm().getErrorEvents(taskId).isEmpty();
                             boolean createdAll = tgtEp.createdTables().containsAll(bypassList);
-                            assertTrue(filteredHandled || createdAll,
-                                    "修复 L1286 判空顺序后，非 expression 模式必须优雅处理 null tapdataEvent 或放行建表，diag=" + diag);
+                            boolean filteredCleanly = !diag.contains("NullPointerException")
+                                    && TaskDto.STATUS_RUNNING.equals(harness.runtime().getTaskStatus(taskId));
+                            assertTrue(errorHandled || createdAll || filteredCleanly,
+                                    "修复 L1324-L1333 判空顺序后必须无 NPE 且优雅处理 null tapdataEvent/跳过/建表，diag=" + diag);
                         });
             } finally {
                 node.setMigrateTableSelectType(prevSelect);
             }
-            harness.stopCleanly(taskId);
+            harness.stopIfRunning(taskId);
         } catch (Throwable t) {
             primary = t;
             throw t;

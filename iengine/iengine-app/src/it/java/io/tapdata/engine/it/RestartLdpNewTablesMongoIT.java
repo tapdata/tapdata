@@ -270,41 +270,76 @@ class RestartLdpNewTablesMongoIT {
 
         Throwable primary = null;
         try {
-            for (String c : allCols) {
+            // 阶段一：3 个旧集合同步进 CDC，写 _id=-1 哨兵文档后停机，持久化真实 attrs.syncProgress
+            for (String c : oldCols) {
                 pair.sourceMongo().collection(c).insertOne(new Document("_id", 1).append("name", "init_" + c));
             }
-            TaskDto task = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng045-15",
+            TaskDto task1 = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng045-15-r1",
+                    pair.sourceSpec().id, pair.targetSpec().id, oldCols);
+            TaskDtoBuilder.configureTargetWrite(task1, "dropTable", "updateOrInsert", null, false, 1, false);
+            Stage7ADynTableSupport.isolateSourceNodeId(task1, srcNodeId);
+            Stage7ADynTableSupport.stampTaskForMetrics(task1);
+            List<TaskFixture.TableModelSpec> oldSpecs = oldCols.stream()
+                    .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList();
+            TaskFixture.prepareCustom(harness.runtime(), task1, List.of(pair.sourceSpec(), pair.targetSpec()), Map.of(srcNodeId, oldSpecs));
+            harness.trackTask(taskId);
+            harness.runtime().submitTask(task1);
+            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(taskId, "CDC", 120);
+            for (String c : oldCols) {
+                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), c, 1L, Duration.ofSeconds(45));
+                pair.targetMongo().collection(c).insertOne(new Document("_id", -1).append("name", "sentinel_" + c));
+            }
+            harness.stopCleanly(taskId);
+            Map<String, Object> savedAttrs = copyAttrs(taskId);
+
+            // 停机窗写入新集合初始数据
+            for (String c : newCols) {
+                pair.sourceMongo().collection(c).insertOne(new Document("_id", 1).append("name", "new_" + c));
+            }
+
+            // 阶段二：携带 savedAttrs + shareCdcEnable=true + ldpNewTables=newCols 重启（杜绝冷启动退化）
+            TaskDto task2 = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng045-15-r2",
                     pair.sourceSpec().id, pair.targetSpec().id, allCols);
-            TaskDtoBuilder.configureShareCdc(task, true, false);
-            TaskDtoBuilder.configureLdpNewTables(task, newCols);
+            TaskDtoBuilder.configureTargetWrite(task2, "dropTable", "updateOrInsert", null, false, 1, false);
+            TaskDtoBuilder.configureShareCdc(task2, true, false);
+            TaskDtoBuilder.configureLdpNewTables(task2, newCols);
             Map<String, String> rel = new LinkedHashMap<>();
             for (String c : allCols) {
                 rel.put(c, c);
             }
-            Stage7ADynTableSupport.configureTargetTableNameRelation(task, rel);
-            Stage7ADynTableSupport.isolateSourceNodeId(task, srcNodeId);
-            Stage7ADynTableSupport.stampTaskForMetrics(task);
+            Stage7ADynTableSupport.configureTargetTableNameRelation(task2, rel);
+            task2.setAttrs(savedAttrs);
+            Stage7ADynTableSupport.isolateSourceNodeId(task2, srcNodeId);
+            Stage7ADynTableSupport.stampTaskForMetrics(task2);
             List<TaskFixture.TableModelSpec> allSpecs = allCols.stream()
                     .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList();
-            TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()), Map.of(srcNodeId, allSpecs));
+            TaskFixture.prepareCustom(harness.runtime(), task2, List.of(pair.sourceSpec(), pair.targetSpec()), Map.of(srcNodeId, allSpecs));
             harness.trackTask(taskId);
-            harness.runtime().submitTask(task);
-            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.startByNames(
+                    "io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + taskId)) {
+                harness.runtime().submitTask(task2);
+                ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(200),
+                        () -> ensureHits.get() >= 1,
+                        "共享挖掘停机加表必须调用 logcollector/ensureTables");
+                String payloadJoined = String.join("\n", ensuredPayloads);
+                for (String c : allCols) {
+                    assertTrue(payloadJoined.contains(c), "ensureTables 请求体必须包含全部 5 集合，缺少=" + c + ", actual=" + payloadJoined);
+                }
+                assertTrue(payloadJoined.contains("\"waitReady\":true"),
+                        "ensureTables 请求体必须包含 waitReady=true，实际=" + payloadJoined);
 
-            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
-                    () -> ensureHits.get() >= 1,
-                    "共享挖掘停机加表必须调用 logcollector/ensureTables");
-            String payloadJoined = String.join("\n", ensuredPayloads);
-            assertTrue(payloadJoined.contains(newCols.get(0)) && payloadJoined.contains(newCols.get(1)),
-                    "ensureTables 请求体必须包含新增集合，实际=" + payloadJoined);
-            assertTrue(payloadJoined.contains("\"waitReady\":true"),
-                    "ensureTables 请求体必须包含 waitReady=true，实际=" + payloadJoined);
-
-            // OSS 开源版无商业版 ShareCdc 模块，ensureTables 成功后 ShareCdcFactory 按设计报 33001 且拒绝静默降级普通 CDC
-            harness.awaitTaskError(taskId, 60);
-            String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
-            assertTrue(errors.contains(io.tapdata.error.EngineExCode_33.UNABLE_SUPPORT_FUNCTION_EXCEPTION),
-                    "OSS 装配下共享挖掘必须报 33001 且拒绝静默降级，实际=" + errors);
+                // OSS 开源版无商业版 ShareCdc 模块，ensureTables 成功后 ShareCdcFactory 按设计报 33001 且拒绝静默降级普通 CDC
+                harness.awaitTaskError(taskId, 60);
+                String errors = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+                assertTrue(errors.contains(io.tapdata.error.EngineExCode_33.UNABLE_SUPPORT_FUNCTION_EXCEPTION),
+                        "OSS 装配下共享挖掘必须报 33001 且拒绝静默降级，实际=" + errors);
+                assertTrue(!logs.contains("Starting batch read from 5 tables"),
+                        "阶段二携带 syncProgress 重启绝不得退化为冷启动全表扫描 5 张集合");
+            }
+            for (String c : oldCols) {
+                assertNotNull(pair.targetMongo().findFirstByField(c, "_id", -1), "旧集合哨兵文档必须 100% 存活: " + c);
+            }
             harness.stopIfRunning(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -320,65 +355,146 @@ class RestartLdpNewTablesMongoIT {
         Stage7ADynTableSupport.CleanupScope cleanup = new Stage7ADynTableSupport.CleanupScope();
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("ldp16");
         String prefix = "ldp16_" + pair.table().substring(Math.max(0, pair.table().length() - 6));
-        String fbCol = prefix + "_fb";
-        String enfCol = prefix + "_enf";
+        List<String> fbOldCols = List.of(prefix + "_fb_o1", prefix + "_fb_o2", prefix + "_fb_o3");
+        String fbNewCol = prefix + "_fb_n1";
+        List<String> fbAllCols = List.of(fbOldCols.get(0), fbOldCols.get(1), fbOldCols.get(2), fbNewCol);
+        List<String> enfOldCols = List.of(prefix + "_enf_o1", prefix + "_enf_o2", prefix + "_enf_o3");
+        String enfNewCol = prefix + "_enf_n1";
+        List<String> enfAllCols = List.of(enfOldCols.get(0), enfOldCols.get(1), enfOldCols.get(2), enfNewCol);
         String fbTaskId = harness.newObjectIdHex();
         String enfTaskId = harness.newObjectIdHex();
         String fbSrcNode = "mgldp16-fb-" + fbTaskId.substring(16);
         String enfSrcNode = "mgldp16-enf-" + enfTaskId.substring(16);
 
         cleanup.register(() -> harness.tm().clearHttpFaults());
-        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.targetMongo(), fbCol, enfCol));
-        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.sourceMongo(), fbCol, enfCol));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.targetMongo(), fbAllCols.toArray(new String[0])));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.sourceMongo(), fbAllCols.toArray(new String[0])));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.targetMongo(), enfAllCols.toArray(new String[0])));
+        cleanup.register(() -> Stage7ADynTableSupport.dropMongoCollectionsStrict(pair.sourceMongo(), enfAllCols.toArray(new String[0])));
         cleanup.register(() -> harness.stopIfRunning(enfTaskId));
         cleanup.register(() -> harness.stopIfRunning(fbTaskId));
 
         Throwable primary = null;
         try {
-            pair.sourceMongo().collection(fbCol).insertOne(new Document("_id", 1).append("name", "fb_init"));
-            pair.sourceMongo().collection(enfCol).insertOne(new Document("_id", 1).append("name", "enf_init"));
-            harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
-
-            // 1. enforceShareCdc=false 回落普通 CDC 继续同步新旧集合
-            TaskDto fbTask = TaskDtoBuilder.buildMigrateTask(fbTaskId, "it-eng045-16-fb",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(fbCol));
-            TaskDtoBuilder.configureShareCdc(fbTask, true, false);
-            TaskDtoBuilder.configureLdpNewTables(fbTask, List.of(fbCol));
-            Stage7ADynTableSupport.configureTargetTableNameRelation(fbTask, Map.of(fbCol, fbCol));
-            Stage7ADynTableSupport.isolateSourceNodeId(fbTask, fbSrcNode);
-            Stage7ADynTableSupport.stampTaskForMetrics(fbTask);
-            TaskFixture.prepareCustom(harness.runtime(), fbTask, List.of(pair.sourceSpec(), pair.targetSpec()),
-                    Map.of(fbSrcNode, List.of(TaskFixture.TableModelSpec.table(fbCol, Stage7ADynTableSupport.mongoIntPkFields()))));
+            // 1. enforceShareCdc=false：先跑阶段一同步 3 旧集合并插哨兵停机，再携 savedAttrs + ldpNewTables 故障回落普通 CDC
+            for (String c : fbOldCols) {
+                pair.sourceMongo().collection(c).insertOne(new Document("_id", 1).append("name", "fb_old_init"));
+            }
+            TaskDto fbTask1 = TaskDtoBuilder.buildMigrateTask(fbTaskId, "it-eng045-16-fb-r1",
+                    pair.sourceSpec().id, pair.targetSpec().id, fbOldCols);
+            TaskDtoBuilder.configureTargetWrite(fbTask1, "dropTable", "updateOrInsert", null, false, 1, false);
+            Stage7ADynTableSupport.isolateSourceNodeId(fbTask1, fbSrcNode);
+            Stage7ADynTableSupport.stampTaskForMetrics(fbTask1);
+            TaskFixture.prepareCustom(harness.runtime(), fbTask1, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(fbSrcNode, fbOldCols.stream()
+                            .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList()));
             harness.trackTask(fbTaskId);
-            harness.runtime().submitTask(fbTask);
+            harness.runtime().submitTask(fbTask1);
             harness.runtime().awaitTaskStatus(fbTaskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(fbTaskId, "CDC", 120);
-            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), fbCol, 1L, Duration.ofSeconds(60));
-            // 等待 ensureTables HTTP 400 重试耗尽并真正回落普通 CDC Change Stream 就绪后再写入增量文档
-            ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300),
-                    () -> Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), fbTaskId)
-                            .contains("Starting incremental sync using database log parser"),
-                    "enforceShareCdc=false 应在 ensureTables 400 重试耗尽后回落普通 CDC 并启动 Change Stream");
-            pair.sourceMongo().collection(fbCol).insertOne(new Document("_id", 2).append("name", "fb_cdc"));
-            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), fbCol, 2L, Duration.ofSeconds(60));
+            for (String c : fbOldCols) {
+                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), c, 1L, Duration.ofSeconds(45));
+                pair.targetMongo().collection(c).insertOne(new Document("_id", -1).append("name", "fb_sent"));
+            }
+            harness.stopCleanly(fbTaskId);
+            Map<String, Object> fbAttrs = copyAttrs(fbTaskId);
+
+            pair.sourceMongo().collection(fbNewCol).insertOne(new Document("_id", 10).append("name", "fb_new_init"));
+            harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
+
+            TaskDto fbTask2 = TaskDtoBuilder.buildMigrateTask(fbTaskId, "it-eng045-16-fb-r2",
+                    pair.sourceSpec().id, pair.targetSpec().id, fbAllCols);
+            TaskDtoBuilder.configureTargetWrite(fbTask2, "dropTable", "updateOrInsert", null, false, 1, false);
+            TaskDtoBuilder.configureShareCdc(fbTask2, true, false);
+            TaskDtoBuilder.configureLdpNewTables(fbTask2, List.of(fbNewCol));
+            Map<String, String> fbRel = new LinkedHashMap<>();
+            for (String c : fbAllCols) {
+                fbRel.put(c, c);
+            }
+            Stage7ADynTableSupport.configureTargetTableNameRelation(fbTask2, fbRel);
+            fbTask2.setAttrs(fbAttrs);
+            Stage7ADynTableSupport.isolateSourceNodeId(fbTask2, fbSrcNode);
+            Stage7ADynTableSupport.stampTaskForMetrics(fbTask2);
+            TaskFixture.prepareCustom(harness.runtime(), fbTask2, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(fbSrcNode, fbAllCols.stream()
+                            .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList()));
+            harness.trackTask(fbTaskId);
+            try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.startByNames(
+                    "io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + fbTaskId)) {
+                harness.runtime().submitTask(fbTask2);
+                harness.runtime().awaitTaskStatus(fbTaskId, 90, TaskDto.STATUS_RUNNING);
+                // 仅匹配 fb-r2 新产生的日志，避免误命中 fb-r1 阶段一的历史日志
+                ItAwait.awaitUntil(Duration.ofSeconds(90), Duration.ofMillis(300),
+                        () -> logs.contains("Starting incremental sync using database log parser")
+                                && logs.contains("incremental start succeed"),
+                        "enforceShareCdc=false 应在 ensureTables 400 重试耗尽后回落普通 CDC 并启动 Change Stream");
+                assertTrue(!logs.contains("Starting batch read from 4 tables"),
+                        "阶段二携 syncProgress 重启绝不得退化为冷启动全表扫描 4 集合");
+            }
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), fbNewCol, 1L, Duration.ofSeconds(60));
+            for (String c : fbOldCols) {
+                assertNotNull(pair.targetMongo().findFirstByField(c, "_id", -1), "旧集合哨兵文档必须存活: " + c);
+                pair.sourceMongo().collection(c).insertOne(new Document("_id", 2).append("name", "fb_fallback_cdc"));
+            }
+            pair.sourceMongo().collection(fbNewCol).insertOne(new Document("_id", 11).append("name", "fb_new_cdc"));
+            for (String c : fbOldCols) {
+                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), c, 3L, Duration.ofSeconds(60));
+            }
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), fbNewCol, 2L, Duration.ofSeconds(60));
             harness.stopCleanly(fbTaskId);
 
-            // 2. enforceShareCdc=true 硬拦截报 ShareCdcReaderExCode_13.UNKNOWN_ERROR (13001)
-            TaskDto enfTask = TaskDtoBuilder.buildMigrateTask(enfTaskId, "it-eng045-16-enf",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(enfCol));
-            TaskDtoBuilder.configureShareCdc(enfTask, true, true);
-            TaskDtoBuilder.configureLdpNewTables(enfTask, List.of(enfCol));
-            Stage7ADynTableSupport.configureTargetTableNameRelation(enfTask, Map.of(enfCol, enfCol));
-            Stage7ADynTableSupport.isolateSourceNodeId(enfTask, enfSrcNode);
-            Stage7ADynTableSupport.stampTaskForMetrics(enfTask);
-            TaskFixture.prepareCustom(harness.runtime(), enfTask, List.of(pair.sourceSpec(), pair.targetSpec()),
-                    Map.of(enfSrcNode, List.of(TaskFixture.TableModelSpec.table(enfCol, Stage7ADynTableSupport.mongoIntPkFields()))));
+            // 2. enforceShareCdc=true：先跑阶段一再阶段二硬拦截报 ShareCdcReaderExCode_13.UNKNOWN_ERROR (13001)
+            harness.tm().clearHttpFaults();
+            for (String c : enfOldCols) {
+                pair.sourceMongo().collection(c).insertOne(new Document("_id", 1).append("name", "enf_old_init"));
+            }
+            TaskDto enfTask1 = TaskDtoBuilder.buildMigrateTask(enfTaskId, "it-eng045-16-enf-r1",
+                    pair.sourceSpec().id, pair.targetSpec().id, enfOldCols);
+            TaskDtoBuilder.configureTargetWrite(enfTask1, "dropTable", "updateOrInsert", null, false, 1, false);
+            Stage7ADynTableSupport.isolateSourceNodeId(enfTask1, enfSrcNode);
+            Stage7ADynTableSupport.stampTaskForMetrics(enfTask1);
+            TaskFixture.prepareCustom(harness.runtime(), enfTask1, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(enfSrcNode, enfOldCols.stream()
+                            .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList()));
             harness.trackTask(enfTaskId);
-            harness.runtime().submitTask(enfTask);
+            harness.runtime().submitTask(enfTask1);
+            harness.runtime().awaitTaskStatus(enfTaskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(enfTaskId, "CDC", 120);
+            for (String c : enfOldCols) {
+                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), c, 1L, Duration.ofSeconds(45));
+                pair.targetMongo().collection(c).insertOne(new Document("_id", -1).append("name", "enf_sent"));
+            }
+            harness.stopCleanly(enfTaskId);
+            Map<String, Object> enfAttrs = copyAttrs(enfTaskId);
+
+            pair.sourceMongo().collection(enfNewCol).insertOne(new Document("_id", 10).append("name", "enf_new_init"));
+            harness.tm().injectHttpFault(ConnectorConstant.LOG_COLLECTOR_ENSURE_TABLES, 400, 100_000);
+
+            TaskDto enfTask2 = TaskDtoBuilder.buildMigrateTask(enfTaskId, "it-eng045-16-enf-r2",
+                    pair.sourceSpec().id, pair.targetSpec().id, enfAllCols);
+            TaskDtoBuilder.configureTargetWrite(enfTask2, "dropTable", "updateOrInsert", null, false, 1, false);
+            TaskDtoBuilder.configureShareCdc(enfTask2, true, true);
+            TaskDtoBuilder.configureLdpNewTables(enfTask2, List.of(enfNewCol));
+            Map<String, String> enfRel = new LinkedHashMap<>();
+            for (String c : enfAllCols) {
+                enfRel.put(c, c);
+            }
+            Stage7ADynTableSupport.configureTargetTableNameRelation(enfTask2, enfRel);
+            enfTask2.setAttrs(enfAttrs);
+            Stage7ADynTableSupport.isolateSourceNodeId(enfTask2, enfSrcNode);
+            Stage7ADynTableSupport.stampTaskForMetrics(enfTask2);
+            TaskFixture.prepareCustom(harness.runtime(), enfTask2, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(enfSrcNode, enfAllCols.stream()
+                            .map(c -> TaskFixture.TableModelSpec.table(c, Stage7ADynTableSupport.mongoIntPkFields())).toList()));
+            harness.trackTask(enfTaskId);
+            harness.runtime().submitTask(enfTask2);
             harness.awaitTaskError(enfTaskId, 90);
             String errors = String.valueOf(harness.awaitErrorEvents(enfTaskId, Duration.ofSeconds(15)));
             assertTrue(errors.contains(ShareCdcReaderExCode_13.UNKNOWN_ERROR),
                     "enforceShareCdc=true 时必须报 13001，实际=" + errors);
+            for (String c : enfOldCols) {
+                assertNotNull(pair.targetMongo().findFirstByField(c, "_id", -1), "旧集合哨兵文档必须存活: " + c);
+            }
         } catch (Throwable t) {
             primary = t;
             throw t;

@@ -151,6 +151,28 @@ class DynamicAddTableMongoIT {
             assertNotNull(restarting);
             try {
                 restarting.set(true);
+                // 在重启窗口内实际触发一次 TableMonitor 扫描，验证 start() 跳过且不写入 metadataFailure
+                java.util.function.BooleanSupplier origRestarting =
+                        (java.util.function.BooleanSupplier) ReflectionTestUtils.getField(monitor, "connectorRestarting");
+                java.util.concurrent.atomic.AtomicInteger restartChecks = new java.util.concurrent.atomic.AtomicInteger(0);
+                monitor.setConnectorRestarting(() -> {
+                    restartChecks.incrementAndGet();
+                    return restarting.get();
+                });
+                try {
+                    ScheduledExecutorService oldPool = (ScheduledExecutorService) ReflectionTestUtils.getField(monitor, "threadPool");
+                    if (oldPool != null) {
+                        oldPool.shutdownNow();
+                    }
+                    ReflectionTestUtils.setField(monitor, "threadPool", new java.util.concurrent.ScheduledThreadPoolExecutor(1));
+                    monitor.start();
+                    ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                            () -> restartChecks.get() >= 1,
+                            "Mongo 重启窗口内调度线程必须实际检查 isConnectorRestarting()");
+                } finally {
+                    monitor.setConnectorRestarting(origRestarting);
+                }
+                assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"), "重启窗口扫描不得写入 metadataFailure");
                 TableMonitor.MetadataQueryException err = new TableMonitor.MetadataQueryException(
                         new TapCodeException("MONGO_RESTART_META", "old assoc invalid"));
                 ReflectionTestUtils.setField(monitor, "metadataFailure", err);
@@ -195,6 +217,8 @@ class DynamicAddTableMongoIT {
             TaskDto task = TaskDtoBuilder.buildMigrateTask(taskId, "it-eng042-13",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(initCol));
             TaskDtoBuilder.configureDynamicExpressionTable(task, "^" + prefix + "_.*", true, "All");
+            task.setRetryIntervalSecond(1L);
+            task.setMaxRetryTimeMinute(1L);
             Stage7ADynTableSupport.isolateSourceNodeId(task, srcNodeId);
             Stage7ADynTableSupport.stampTaskForMetrics(task);
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
@@ -217,17 +241,27 @@ class DynamicAddTableMongoIT {
             Stage7ADynTableSupport.triggerHandleTableMonitorResult(srcNode);
             assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"),
                     "handleTableMonitorResult 处理完成后必须通过 acknowledgeMetadataFailure 清空故障");
-            // 若默认重试窗未启用导致任务异步停机，确认已发出重试/错误事件且 acknowledge 清空逻辑生效
-            if (srcNode.getConnectorNode() != null && TaskDto.STATUS_RUNNING.equals(harness.runtime().getTaskStatus(taskId))) {
-                pair.sourceMongo().collection(newCol).insertOne(new Document("_id", 2).append("name", "after_ack"));
-                Stage7ADynTableSupport.triggerDynamicTableScanOnce(srcNode);
-                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), newCol, 1L, Duration.ofSeconds(60));
-            } else {
-                String diag = Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId);
-                assertTrue(diag.contains("MONGO_META_FAIL_13") || diag.contains("simulated mongo meta failure"),
-                        "handleTableMonitorResult 必须将 MetadataQueryException 上报至任务重试/错误链路，diag=" + diag);
-            }
-            harness.stopIfRunning(taskId);
+            // 配置了重试窗口后，等待引擎重试拉起新的运行态节点（associateId 变更且 connectorNode 非空），绝不命中停机前旧状态
+            HazelcastSourcePdkDataNode recoveredNode = ItAwait.awaitValue(Duration.ofSeconds(60), Duration.ofMillis(200), () -> {
+                if (!TaskDto.STATUS_RUNNING.equals(harness.runtime().getTaskStatus(taskId))) {
+                    return null;
+                }
+                io.tapdata.pdk.core.api.ConnectorNode cn = Stage7ADynTableSupport.findConnectorNode(taskId, srcNodeId);
+                if (cn == null || assocId.equals(cn.getAssociateId()) || cn.getConnectorContext() == null) {
+                    return null;
+                }
+                if (cn.getConnectorContext().getLog() instanceof io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.StopTaskOnErrorLog stopLog) {
+                    Object baseNode = ReflectionTestUtils.getField(stopLog, "hazelcastBaseNode");
+                    if (baseNode instanceof HazelcastSourcePdkDataNode node && node.getConnectorNode() != null) {
+                        return node;
+                    }
+                }
+                return null;
+            }, n -> n != null, "等待任务重试拉起新的运行态源节点与非空 connectorNode");
+            pair.sourceMongo().collection(newCol).insertOne(new Document("_id", 2).append("name", "after_ack"));
+            Stage7ADynTableSupport.triggerDynamicTableScanOnce(recoveredNode);
+            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), newCol, 1L, Duration.ofSeconds(60));
+            harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
             throw t;

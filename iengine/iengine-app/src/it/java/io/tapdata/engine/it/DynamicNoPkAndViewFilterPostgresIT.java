@@ -72,25 +72,28 @@ class DynamicNoPkAndViewFilterPostgresIT {
             startAndWaitCdc(taskId, task, pair, srcNodeId, initTbl, srcUrl, srcUser, srcPwd);
             HazelcastSourcePdkDataNode srcNode = Stage7ADynTableSupport.awaitSourceNode(taskId, srcNodeId, Duration.ofSeconds(30));
 
-            // 先建空表并扫表建好目标表进 CDC，再插入数据断言精确行数（避免旧 LSN WAL 重放致无唯一约束表双写）
+            // 先建空表并扫表建好目标表进 CDC；有主键表预置 1 行验证全量同步，无唯一约束新表在建表后插行避免旧 LSN WAL 重放双写
             createFourKeyShapeTables(pair.sourceJdbc(), tPk, tUk, tPkUk, tNone, false);
-            Stage7ADynTableSupport.triggerDynamicTableScanOnce(srcNode);
-            for (String tbl : List.of(tPk, tUk, tPkUk, tNone)) {
-                ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
-                        () -> {
-                            try { return pair.targetJdbc().tableExists(tbl); } catch (Exception e) { return false; }
-                        }, "All 策略下目标表必须建表: " + tbl);
-            }
             pair.sourceJdbc().execute("INSERT INTO \"" + tPk + "\" VALUES (1, 'pk')");
-            pair.sourceJdbc().execute("INSERT INTO \"" + tUk + "\" VALUES (2, 'uk')");
             pair.sourceJdbc().execute("INSERT INTO \"" + tPkUk + "\" VALUES (3, 'pkuk')");
+            try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.start(
+                    io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode.class)) {
+                Stage7ADynTableSupport.triggerDynamicTableScanOnce(srcNode);
+                for (String tbl : List.of(tPk, tUk, tPkUk, tNone)) {
+                    ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
+                            () -> {
+                                try { return pair.targetJdbc().tableExists(tbl); } catch (Exception e) { return false; }
+                            }, "All 策略下目标表必须建表: " + tbl);
+                }
+                assertFalse(logs.contains("Ignore DDL no primary key table"),
+                        "All 策略下不得记录 Ignore DDL no primary key table 日志");
+            }
+            pair.sourceJdbc().execute("INSERT INTO \"" + tUk + "\" VALUES (2, 'uk')");
             pair.sourceJdbc().execute("INSERT INTO \"" + tNone + "\" VALUES (4, 'none')");
 
             for (String tbl : List.of(tPk, tUk, tPkUk, tNone)) {
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tbl, 1L, Duration.ofSeconds(60));
             }
-            assertFalse(Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId)
-                    .contains("Ignore DDL no primary key table"));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -130,19 +133,30 @@ class DynamicNoPkAndViewFilterPostgresIT {
             HazelcastSourcePdkDataNode srcNode = Stage7ADynTableSupport.awaitSourceNode(taskId, srcNodeId, Duration.ofSeconds(30));
 
             pair.sourceJdbc().execute("CREATE TABLE \"" + tPk + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("INSERT INTO \"" + tPk + "\" VALUES (1, 'pk')");
             pair.sourceJdbc().execute("CREATE TABLE \"" + tUk + "\" (id INT, code VARCHAR(64) UNIQUE)");
             pair.sourceJdbc().execute("CREATE TABLE \"" + tIdx + "\" (id INT, name VARCHAR(64))");
             pair.sourceJdbc().execute("CREATE INDEX \"idx_" + tIdx + "_name\" ON \"" + tIdx + "\" (name)");
             pair.sourceJdbc().execute("CREATE TABLE \"" + tNone + "\" (id INT, name VARCHAR(64))");
 
-            Stage7ADynTableSupport.triggerDynamicTableScanOnce(srcNode);
-            for (String tbl : List.of(tPk, tUk)) {
-                ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
-                        () -> {
-                            try { return pair.targetJdbc().tableExists(tbl); } catch (Exception e) { return false; }
-                        }, "HasKeys 策略下目标表必须建表: " + tbl);
+            try (io.tapdata.testsupport.LogCapture logs = io.tapdata.testsupport.LogCapture.start(
+                    io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode.class)) {
+                Stage7ADynTableSupport.triggerDynamicTableScanOnce(srcNode);
+                for (String tbl : List.of(tPk, tUk)) {
+                    ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250),
+                            () -> {
+                                try { return pair.targetJdbc().tableExists(tbl); } catch (Exception e) { return false; }
+                            }, "HasKeys 策略下目标表必须建表: " + tbl);
+                }
+                assertTrue(logs.contains("Ignore DDL no primary key table '" + tIdx + "'"),
+                        "HasKeys 必须记录拦截普通索引表日志: " + tIdx);
+                assertTrue(logs.contains("Ignore DDL no primary key table '" + tNone + "'"),
+                        "HasKeys 必须记录拦截无键堆表日志: " + tNone);
+                assertFalse(logs.contains("Ignore DDL no primary key table '" + tPk + "'"),
+                        "HasKeys 不得拦截主键表: " + tPk);
+                assertFalse(logs.contains("Ignore DDL no primary key table '" + tUk + "'"),
+                        "HasKeys 不得拦截唯一索引表: " + tUk);
             }
-            pair.sourceJdbc().execute("INSERT INTO \"" + tPk + "\" VALUES (1, 'pk')");
             pair.sourceJdbc().execute("INSERT INTO \"" + tUk + "\" VALUES (2, 'uk')");
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tPk, 1L, Duration.ofSeconds(60));
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tUk, 1L, Duration.ofSeconds(60));
@@ -265,7 +279,7 @@ class DynamicNoPkAndViewFilterPostgresIT {
             boolean onlyPkExists = pair.targetJdbc().tableExists(tOnlyPk);
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#130/ENG-DEF-TBD-7A-02",
-                    "HazelcastSourcePdkBaseNode#handleNewTables:1185-1186 的 OnlyPrimaryKey 分支未排除 primary=true 的主键自身索引，PG 主键索引同时标 primary=true,unique=true，导致纯主键表也被全部误杀",
+                    "HazelcastSourcePdkBaseNode#handleNewTables:1225-1226 的 OnlyPrimaryKey 分支未排除 primary=true 的主键自身索引，PG 主键索引同时标 primary=true,unique=true，导致纯主键表也被全部误杀",
                     "ENG-DEF-TBD-7A-02 OnlyPrimaryKey 策略在 PG 上误杀了纯主键表 " + tOnlyPk,
                     () -> {
                         if (!onlyPkExists && loggedIgnore) {
