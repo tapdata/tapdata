@@ -438,7 +438,7 @@ class DoubleActivePostgresIT {
                     "非默认 schema watch(Map) 出现非预期结果: " + nonDefaultMap);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-05",
+                    "tapdata/tapdata-baseit#147/ENG-DEF-119",
                     "tapdata-connectors PostgresCdcRunner#watch(Map) (L161-L167) 使用 computeIfPresent(postgresConfig.getSchema(), ...) 追加 _tap_double_active，schemaTableMap 仅含非默认 schema 时未监听心跳表导致双活过滤失效",
                     "非默认 schema 场景 watch(Map) 后必须监听 _tap_double_active",
                     () -> assertTrue(watchedAny,

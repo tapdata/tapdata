@@ -667,7 +667,7 @@ class ExactlyOncePostgresIT {
                                 + ", nonTxCalls=" + nonTxProcessCalls.get() + ", eoCacheCount=" + eoCacheCount);
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#146/ENG-DEF-TBD-6D-01",
+                        "tapdata/tapdata-baseit#146/ENG-DEF-118",
                         "HazelcastTargetPdkBaseNode#skipExactlyOnceEvent (L1597) 使用 hasExactlyOnceWriteCache.set(...) 覆盖而非累加，同批末条事件非白名单表时整批退回非事务 processEvents，前条数据失去与缓存表的原子事务保障",
                         "hasExactlyOnceWriteCache 必须保持 true",
                         () -> assertAll("batch containing whitelisted table event must stay transactional",
@@ -825,20 +825,20 @@ class ExactlyOncePostgresIT {
 
             assertAll("ENG-07.5-09 three confirmed cleaner defects",
                     () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#146/ENG-DEF-TBD-6D-02",
+                            "tapdata/tapdata-baseit#146/ENG-DEF-125",
                             "HazelcastTargetPdkBaseNode (L568-L573) 对 TableNode 构造 ExactlyOnceWriteCleanerEntity 时传入 (tableNode.getId(), tableName)，与构造器签名 (tableName, nodeId) 颠倒",
                             "tableName 应为业务表名而非 nodeId",
                             () -> assertAll(
                                     () -> assertEquals(tableName, registered.getTableName(), "tableName 应为业务表名而非 nodeId"),
                                     () -> assertEquals(nodeId, registered.getNodeId(), "nodeId 应为节点 ID 而非 tableName"))),
                     () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#146/ENG-DEF-TBD-6D-03",
+                            "tapdata/tapdata-baseit#146/ENG-DEF-126",
                             "ExactlyOnceWriteCleaner (L111) 硬编码 ExactlyOnceUtil.generateExactlyOnceTable(connectorNode)，仅清理共用表 _TAP_EXACTLY_ONCE_CACHE 而漏清分表",
                             "应查询分表 " + shardedTable,
                             () -> assertTrue(queriedTables.contains(shardedTable),
                                     "应查询分表 " + shardedTable + "，实际查询=" + queriedTables)),
                     () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#146/ENG-DEF-TBD-6D-04",
+                            "tapdata/tapdata-baseit#146/ENG-DEF-127",
                             "ExactlyOnceWriteCleanerEntity#timeWindowDay (L54-L57) 缺少 > 0 防护，传入 0/null 会覆盖构造器默认值导致过期窗失效或 NPE",
                             "timeWindowDay(0) 应保持正数默认窗口",
                             () -> assertAll(

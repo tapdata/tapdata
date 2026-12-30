@@ -217,7 +217,7 @@ class DoubleActiveMongoIT {
                     "出现非预期结果: writeErr=" + writeErr.get() + ", persistedCount=" + persistedCount);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-06",
+                    "tapdata/tapdata-baseit#147/ENG-DEF-114",
                     "tapdata-connectors MongodbWriter#writeRecord (L114-L125) 在无外层 clientSession 自建事务分支 catch (Exception) 后仅 abortTransaction() 而未重新抛出，导致校验/写冲突异常被吞、整批静默丢失且返回成功",
                     "DocumentValidationFailure 后 writeRecord 必须向上抛出校验异常，不得静默吞没返回成功",
                     () -> {
@@ -323,7 +323,7 @@ class DoubleActiveMongoIT {
                     "出现非预期结果: doc90=" + doc90 + ", doc91=" + doc91);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-07",
+                    "tapdata/tapdata-baseit#147/ENG-DEF-120",
                     "tapdata-connectors MongodbV4StreamReader#emit (L261-L271) 仅按 lsid.id UUID 过滤而忽略 txnNumber，同一 ClientSession 复用后的后续独立业务事务记录被静默误滤丢数",
                     "复用同一 ClientSession 后续独立事务 _id=91 不得被误滤",
                     () -> assertNotNull(doc91, "复用同一 ClientSession 后续独立事务 _id=91 不得被误滤"));

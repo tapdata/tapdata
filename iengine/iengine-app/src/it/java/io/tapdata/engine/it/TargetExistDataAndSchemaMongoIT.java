@@ -155,7 +155,7 @@ class TargetExistDataAndSchemaMongoIT {
 
             Document sentinelDoc = rmPair.targetMongo().findFirstByField(cRm, "_id", -1);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#143/ENG-DEF-TBD-6C-05",
+                    "tapdata/tapdata-baseit#143/ENG-DEF-116",
                     "与 DdlTableIndexLifecycleMongoIT:198-216 同根因：mongodb-connector-2.12.0 未注册 ClearTableFunction，HazelcastTargetPdkDataNode#clearData 静默跳过导致旧哨兵残留",
                     "removeData 旧哨兵文档 _id=-1 残留",
                     () -> {
@@ -271,7 +271,7 @@ class TargetExistDataAndSchemaMongoIT {
 
             // 专用建表（initExactlyOnceWriteIfNeed）仅应调用 1 次；若 >=2 说明 initTargetDB 一般建表也漏滤
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#143/ENG-DEF-TBD-6C-03",
+                    "tapdata/tapdata-baseit#143/ENG-DEF-122",
                     "MQ_MODE 下 createTable(276) 与 discoverTargetPhysicalFields(277) 仅硬编码过滤 _TAP_EXACTLY_ONCE_CACHE，未过滤分表名 _TAP_EXACTLY_ONCE_CACHE_<nodeId>",
                     "MQ_MODE exactly-once 分表名漏滤",
                     () -> {

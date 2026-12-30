@@ -236,7 +236,7 @@ class TargetBatchWriteAndCleanMongoIT {
                     .after(Stage6CWriteSupport.row("_id", 2, "dt_null_inner", new TapDateTimeValue(null)));
             nullDtEvent.setContainsIllegalDate(true);
             ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#144/ENG-DEF-TBD-6C-04",
+                    "tapdata/tapdata-baseit#144/ENG-DEF-123",
                     "HazelcastTargetPdkBaseNode#replaceIllegalDateTime2Null 未判空 DateTime 对象，内部 DateTime 为 null 时抛 NullPointerException",
                     NullPointerException.class,
                     npe -> npe.getStackTrace().length > 0

@@ -476,7 +476,7 @@ class TargetExistDataAndSchemaPostgresIT {
                     && npe.getStackTrace().length > 0
                     && "getUpdateConditionFields".equals(npe.getStackTrace()[0].getMethodName());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#143/ENG-DEF-TBD-6C-07",
+                    "tapdata/tapdata-baseit#143/ENG-DEF-124",
                     "HazelcastTargetPdkDataNode#createTable 在判空 tapTable==null 之前调用 getUpdateConditionFields(node, tapTable)，导致 DatabaseNode 下直接抛 NPE 而无法抛出 15002",
                     "NPE_AT_getUpdateConditionFields",
                     () -> {

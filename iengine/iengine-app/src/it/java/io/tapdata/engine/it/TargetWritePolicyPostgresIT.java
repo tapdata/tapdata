@@ -202,7 +202,7 @@ class TargetWritePolicyPostgresIT {
 
             assertAll(
                     () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#142/ENG-DEF-TBD-6C-06",
+                            "tapdata/tapdata-baseit#142/ENG-DEF-117",
                             "同构唯一键正对照 updateOrInsert 均通过，而 appendWrite 调用 ignorePksAndIndices 清空索引元数据，导致 PG ignore_on_exists 退化为裸 INSERT 并撞 code 唯一约束报 10008",
                             "10008_APPEND_IGNORE_CODE_DUP",
                             () -> {
@@ -214,7 +214,7 @@ class TargetWritePolicyPostgresIT {
                                 assertEquals("new_src", pairIgn.targetJdbc().queryRowByPk(tIgn, "code", "NEW").get("name"));
                             }),
                     () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#142/ENG-DEF-TBD-6C-06",
+                            "tapdata/tapdata-baseit#142/ENG-DEF-117",
                             "同构唯一键正对照 updateOrInsert 均通过，而 appendWrite 调用 ignorePksAndIndices 清空索引元数据，导致 PG update_on_exists 退化为裸 INSERT 并撞 code 唯一约束报 10008",
                             "10008_APPEND_UPDATE_CODE_DUP",
                             () -> {

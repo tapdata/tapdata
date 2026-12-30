@@ -4303,7 +4303,7 @@
       "class": "io.tapdata.engine.it.DoubleActivePostgresIT",
       "layer": "engine-l1",
       "policy": "pr-on-change",
-      "note": "ENG-DEF-TBD-6D-05 归属外仓 tapdata-connectors (PostgresCdcRunner#watch(Map) L161-L167)，本仓仅以 Hazelcast*Pdk* 节点透传 doubleActive 与辅助文件作为触发源。",
+      "note": "ENG-DEF-119 归属外仓 tapdata-connectors (PostgresCdcRunner#watch(Map) L161-L167)，本仓仅以 Hazelcast*Pdk* 节点透传 doubleActive 与辅助文件作为触发源。",
       "triggers": [
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastPdkBaseNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
@@ -4326,7 +4326,7 @@
       "class": "io.tapdata.engine.it.DoubleActiveMongoIT",
       "layer": "engine-l1",
       "policy": "pr-on-change",
-      "note": "ENG-DEF-TBD-6D-06 (MongodbWriter#writeRecord L114-L125) 与 ENG-DEF-TBD-6D-07 (MongodbV4StreamReader#emit L261-L271) 均归属外仓 tapdata-connectors，本仓仅以 Hazelcast*Pdk* 节点与辅助文件作为触发源。",
+      "note": "ENG-DEF-114 (MongodbWriter#writeRecord L114-L125) 与 ENG-DEF-120 (MongodbV4StreamReader#emit L261-L271) 均归属外仓 tapdata-connectors，本仓仅以 Hazelcast*Pdk* 节点与辅助文件作为触发源。",
       "triggers": [
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastPdkBaseNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",

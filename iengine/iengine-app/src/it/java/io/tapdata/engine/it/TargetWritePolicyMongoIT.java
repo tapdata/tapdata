@@ -126,7 +126,7 @@ class TargetWritePolicyMongoIT {
 
             // Strict XFAIL 仅锁定 extra 字段被 $unset 误删（修复后需严格保留 extra=keep_me）
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#142/ENG-DEF-TBD-6C-01",
+                    "tapdata/tapdata-baseit#142/ENG-DEF-115",
                     "mongodb-connector-2.12.0 MongodbWriter#normalWriteMode 在 insertPolicy=ignore_on_exists 时仍对已存在文档追加 $unset 误删字段",
                     "已存在文档字段 extra 被 $unset 误删",
                     () -> {
@@ -298,7 +298,7 @@ class TargetWritePolicyMongoIT {
 
             // Strict XFAIL：核查真实 writeRecord 线程最终看到的 dml_insert_policy 仍为 update_on_exists
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#142/ENG-DEF-TBD-6C-02",
+                    "tapdata/tapdata-baseit#142/ENG-DEF-121",
                     "HazelcastTargetPdkBaseNode#doInit 先执行 createPdkAndInit(initDmlPolicy) 后执行 checkUnwindConfiguration，导致 writeRecord 线程上的 connectorCapabilities 仍残留 update_on_exists",
                     "Unwind 下游 writeRecord 线程 dml_insert_policy 仍为 update_on_exists",
                     () -> {
