@@ -35,6 +35,7 @@ import com.tapdata.tm.commons.task.dto.alarm.LegacyEmailReceivers;
 import com.tapdata.tm.commons.task.dto.alarm.PreviewEmailMask;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.TaskAlertRequest;
+import com.tapdata.tm.commons.schema.DataSourceConnectionDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.ds.utils.DataSourceServiceUtil;
@@ -191,15 +192,29 @@ public class AlarmController extends BaseController {
     @PostMapping("addDatasourceMsg")
     public ResponseMessage<MessageDto> addMsg(@RequestBody AlarmDatasourceDto alarmDatasourceDto, HttpServletResponse response) {
         UserDetail user = getLoginUser();
-        if (!isAuthorizedAlarmReporter(user,
-                alarmDatasourceDto != null ? alarmDatasourceDto.getTaskId() : null,
-                alarmDatasourceDto != null ? alarmDatasourceDto.getConnectionId() : null)) {
+        if (user == null) {
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             return failed("NotAuthorized");
         }
+        String authoritativeOwnerId = null;
+        if (!user.isRoot()) {
+            authoritativeOwnerId = resolveAuthorizedAlarmOwner(
+                    user,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getTaskId() : null,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getConnectionId() : null,
+                    alarmDatasourceDto != null ? alarmDatasourceDto.getUserId() : null);
+            if (authoritativeOwnerId == null) {
+                response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                return failed("NotAuthorized");
+            }
+        }
         log.info("接收到新增信息请求  ,  alarmDatasourceDto:{}", JSON.toJSONString(alarmDatasourceDto));
         AlarmInfo alarmInfo = new AlarmInfo();
-        BeanUtils.copyProperties(alarmDatasourceDto, alarmInfo);
+        BeanUtils.copyProperties(alarmDatasourceDto, alarmInfo, "id");
+        if (!user.isRoot()) {
+            alarmInfo.setUserId(authoritativeOwnerId);
+            alarmInfo.setCustomId(user.getCustomerId());
+        }
         alarmService.save(alarmInfo);
         return success();
     }
@@ -534,45 +549,57 @@ public class AlarmController extends BaseController {
             return failed("NotAuthorized");
         }
         Where where = parseWhere(whereJson);
-        String taskId = where != null && where.get("taskId") instanceof String s ? s : null;
-        if (!isAuthorizedAlarmReporter(user, taskId, null)) {
+        String taskId = where != null && where.get("taskId") instanceof String s && StringUtils.isNotBlank(s) ? s : null;
+        if (!user.isRoot() && resolveAuthorizedAlarmOwner(user, taskId, null, null) == null) {
             response.setStatus(HttpServletResponse.SC_FORBIDDEN);
             return failed("NotAuthorized");
         }
+        if (StringUtils.isBlank(reqBody)) {
+            return success();
+        }
         Document update = Document.parse(reqBody);
-        if (taskId != null) {
-            alarmService.taskRetryAlarm(taskId, (Document) update.get("$set"));
+        Document setDoc = update != null ? update.get("$set", Document.class) : null;
+        if (taskId != null && setDoc != null) {
+            alarmService.taskRetryAlarm(taskId, setDoc);
         }
         return success();
     }
 
-    private boolean isAuthorizedAlarmReporter(UserDetail user, String taskId, String connectionId) {
-        if (user == null) {
-            return false;
-        }
-        if (user.isRoot()) {
-            return true;
-        }
+    private String resolveAuthorizedAlarmOwner(UserDetail user, String taskId, String connectionId, String requestedUserId) {
         if (!DataSourceServiceUtil.isAccessCodeSession(user)) {
-            return false;
+            return null;
         }
         boolean hasTaskId = StringUtils.isNotBlank(taskId);
         boolean hasConnectionId = StringUtils.isNotBlank(connectionId);
         if (!hasTaskId && !hasConnectionId) {
-            return false;
+            return null;
         }
+        String taskOwner = null;
         if (hasTaskId) {
             ObjectId oid = MongoUtils.toObjectId(taskId);
-            if (oid == null || taskService.findById(oid, user) == null) {
-                return false;
+            TaskDto task = oid != null ? taskService.findById(oid, user) : null;
+            if (task == null) {
+                return null;
             }
+            taskOwner = task.getUserId();
         }
+        String connOwner = null;
         if (hasConnectionId) {
             ObjectId oid = MongoUtils.toObjectId(connectionId);
-            if (oid == null || dataSourceService.findById(oid, user) == null) {
-                return false;
+            DataSourceConnectionDto conn = oid != null ? dataSourceService.findById(oid, user) : null;
+            if (conn == null) {
+                return null;
             }
+            connOwner = conn.getUserId();
         }
-        return true;
+        String ownerUserId = StringUtils.isNotBlank(taskOwner) ? taskOwner
+                : (StringUtils.isNotBlank(connOwner) ? connOwner : user.getUserId());
+        if (StringUtils.isNotBlank(requestedUserId)
+                && !Objects.equals(requestedUserId, user.getUserId())
+                && !Objects.equals(requestedUserId, taskOwner)
+                && !Objects.equals(requestedUserId, connOwner)) {
+            return null;
+        }
+        return ownerUserId;
     }
 }

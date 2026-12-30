@@ -7,6 +7,9 @@ import lombok.Setter;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.servlet.ModelAndView;
 import org.thymeleaf.spring6.SpringTemplateEngine;
 
 import java.io.IOException;
@@ -18,27 +21,31 @@ public class CacheController extends BaseController {
     private SpringTemplateEngine templateEngine;
 
     @RequestMapping
-    public String cacheIndex(HttpServletResponse response) throws IOException {
-        if (!isAdminAuthorized(response)) {
+    public ModelAndView cacheIndex() throws IOException {
+        if (!isAdminAuthorized()) {
             return null;
         }
         templateEngine.clearTemplateCache();
-        return "cache/index";
+        return new ModelAndView("cache/index");
     }
 
     @RequestMapping("/clear")
-    public String clear(HttpServletResponse response) throws IOException {
-        if (!isAdminAuthorized(response)) {
+    public ModelAndView clear() throws IOException {
+        if (!isAdminAuthorized()) {
             return null;
         }
         templateEngine.clearTemplateCache();
-        return "redirect:/cache";
+        return new ModelAndView("redirect:/cache");
     }
 
-    private boolean isAdminAuthorized(HttpServletResponse response) throws IOException {
+    private boolean isAdminAuthorized() throws IOException {
         UserDetail user = getLoginUser();
         if (user == null || !user.isRoot()) {
-            response.sendError(HttpServletResponse.SC_FORBIDDEN, "NotAuthorized");
+            ServletRequestAttributes attrs = (ServletRequestAttributes) RequestContextHolder.currentRequestAttributes();
+            HttpServletResponse response = attrs.getResponse();
+            if (response != null) {
+                response.sendError(HttpServletResponse.SC_FORBIDDEN, "NotAuthorized");
+            }
             return false;
         }
         return true;

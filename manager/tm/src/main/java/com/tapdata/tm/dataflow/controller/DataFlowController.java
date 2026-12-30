@@ -244,11 +244,11 @@ public class DataFlowController extends BaseController {
         String pendingBehaviorId = null;
         Date date = new Date();
         String dataFlowStatus = null;
-        if (document.containsKey("status") && where != null && (where.containsKey("_id") || where.containsKey("id"))) {
-            String status = document.getString("status");
-            Object id = where.get("_id");
-            String idString = id != null ? id.toString() : null;
-            oldDataFlowDto = idString != null ? dataFlowService.findById(MongoUtils.toObjectId(idString), userDetail) : null;
+        if (document != null && document.get("status") instanceof String status && where != null && (where.containsKey("_id") || where.containsKey("id"))) {
+            Object id = where.get("_id") != null ? where.get("_id") : where.get("id");
+            ObjectId oid = (id instanceof String || id instanceof ObjectId) ? MongoUtils.toObjectId(id.toString()) : null;
+            String idString = oid != null ? oid.toHexString() : null;
+            oldDataFlowDto = oid != null ? dataFlowService.findById(oid, userDetail) : null;
             switch (status) {
                 case "scheduled":  //  scheduled对应startTime和scheduledTime
                     ((Document) body.get("$set")).put("startTime", date);
@@ -298,28 +298,18 @@ public class DataFlowController extends BaseController {
             if (pendingBehavior != null && pendingBehaviorId != null) {
                 behaviorService.trace(pendingBehaviorId, userDetail, pendingBehavior);
             }
-            if (StringUtils.isNotBlank(dataFlowStatus) && oldDataFlowDto != null && !Objects.equals(oldDataFlowDto.getStatus(), document.getString("status"))) {
+            if (StringUtils.isNotBlank(dataFlowStatus) && oldDataFlowDto != null && document != null && !Objects.equals(oldDataFlowDto.getStatus(), document.getString("status"))) {
                 dataFlowRecordService.saveRecord(oldDataFlowDto, dataFlowStatus, userDetail);
             }
-        }
-
-        // dataflow ping
-        if (document.size() == 1 && document.containsKey("pingTime") &&
-                where != null && where.size() == 1 && where.containsKey("_id")) {
-            long size = 0;
-
-            if (where.get("_id") instanceof Map) {
-                Map pingIds = (Map) where.get("_id");
-                if (pingIds.containsKey("$in") && pingIds.get("$in") instanceof List) {
-                    size = ((List) pingIds.get("$in")).size();
-                }
+            // dataflow ping
+            if (document != null && document.size() == 1 && document.containsKey("pingTime") &&
+                    where != null && where.size() == 1 && where.containsKey("_id")) {
+                dataFlowPing.increment(count);
             }
-
-            dataFlowPing.increment(size);
         }
 
         //更新完任务，addMessage
-        if (count > 0) {
+        if (count > 0 && document != null) {
             try {
                 String status = document.getString("status");
                 if (StringUtils.isNotEmpty(status) && null != oldDataFlowDto) {

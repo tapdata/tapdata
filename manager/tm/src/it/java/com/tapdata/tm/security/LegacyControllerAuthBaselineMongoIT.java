@@ -208,16 +208,32 @@ class LegacyControllerAuthBaselineMongoIT extends AbstractTmIntegrationTest {
         String localHostName = InetAddress.getLocalHost().getHostName();
         boolean sentinelSurvived = cache.get(sentinelKey) != null;
         boolean leakedHost = indexCacheResp.body() != null && indexCacheResp.body().contains(localHostName);
-        cache.evict(sentinelKey);
 
         assertEquals(401, indexCacheResp.statusCode(), "IndexController GET /cache/{name} 匿名访问必须返回 401");
         assertTrue(sentinelSurvived, "IndexController 匿名请求不得清空全局 memoryCache");
         assertFalse(leakedHost, "IndexController 匿名请求不得泄露服务器主机名");
 
-        // 3. CacheController GET /clear：移除类级 @IgnoreLogin 后匿名访问返回 401
+        MultiTenantAuthFixture.Identity regularUser = auth.regularUser("idx-cache-user-" + shortTag());
+        HttpResponse<String> indexCacheUserResp = httpGet("/cache/" + sentinelCacheName, regularUser.bearerHeaders());
+        assertEquals(403, indexCacheUserResp.statusCode(), "IndexController GET /cache/{name} 普通用户访问必须返回 403");
+        assertNotNull(cache.get(sentinelKey), "IndexController 普通用户请求不得清空全局 memoryCache");
+        assertFalse(indexCacheUserResp.body() != null && indexCacheUserResp.body().contains(localHostName),
+                "IndexController 普通用户请求不得泄露服务器主机名");
+        cache.evict(sentinelKey);
+
+        // 3. CacheController GET /clear：匿名 401，普通用户 403，管理员 302 正常重定向
         HttpResponse<String> cacheClearResp = httpGet("/clear", Map.of());
         assertEquals(401, cacheClearResp.statusCode(),
                 "CacheController /clear 匿名访问必须返回 401 而非 " + cacheClearResp.statusCode());
+        HttpResponse<String> cacheClearUserResp = httpGet("/clear", regularUser.bearerHeaders());
+        assertEquals(403, cacheClearUserResp.statusCode(),
+                "CacheController /clear 普通用户访问必须返回 403 而非 " + cacheClearUserResp.statusCode());
+        MultiTenantAuthFixture.Identity adminUser = auth.admin("idx-cache-admin-" + shortTag());
+        HttpResponse<String> cacheClearAdminResp = httpGet("/clear", adminUser.bearerHeaders());
+        assertEquals(302, cacheClearAdminResp.statusCode(),
+                "CacheController /clear 管理员访问必须保留 302 重定向而非 " + cacheClearAdminResp.statusCode());
+        assertTrue(cacheClearAdminResp.headers().firstValue("location").orElse("").contains("/cache"),
+                "CacheController /clear 重定向目标应包含 /cache");
 
         // 4. InitController GET /api/init：类级 @IgnoreLogin 在非云版无 Token 以 admin@admin.com 创建 FDM/MDM/ADM 与 LDP 文档
         List<Document> existingLdp = new ArrayList<>();
