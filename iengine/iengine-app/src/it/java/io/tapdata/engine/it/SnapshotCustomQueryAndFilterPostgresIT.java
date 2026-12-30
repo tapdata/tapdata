@@ -6,12 +6,15 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.aspect.TableCountFuncAspect;
 import io.tapdata.entity.aspect.AspectManager;
 import io.tapdata.entity.aspect.AspectObserver;
+import io.tapdata.entity.schema.TapTable;
+import io.tapdata.entity.schema.value.DateTime;
 import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.pdk.apis.entity.QueryOperator;
 import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
 import io.tapdata.pdk.apis.entity.TapTimeForm;
 import io.tapdata.pdk.apis.entity.TapTimeUnit;
+import io.tapdata.pdk.apis.functions.connector.source.BatchCountFunction;
 import io.tapdata.pdk.apis.functions.connector.target.QueryByAdvanceFilterFunction;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.ItTags;
@@ -26,8 +29,10 @@ import org.junit.jupiter.api.Test;
 
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -238,60 +243,101 @@ class SnapshotCustomQueryAndFilterPostgresIT {
     void eng02_4_03_pgFastQueryTimeRangeExpansionOffsetHoursAndEmptyTimeListBoundary() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("cq03_fast");
         String srcTable = pair.table();
-        String tgtFast = srcTable + "_fast";
+        String tgtOffset = srcTable + "_off";
+        String tgtNoOffset = srcTable + "_nooff";
         String tgtEmptyTime = srcTable + "_empty";
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .sourceTable(srcTable).targetTable(tgtFast).targetTable(tgtEmptyTime)) {
+                .sourceTable(srcTable).targetTable(tgtOffset).targetTable(tgtNoOffset).targetTable(tgtEmptyTime)) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, score INT, status VARCHAR(32), created_at TIMESTAMP)");
-            // 使用 offsetHours = -8L（使 timeTransformation 将当前本地时间平移 -8 小时），配合 BEFORE 1 DAY 生成昨天完整窗口
+            // 构造跨 offsetHours 边界的小时级时间窗口（TapTimeUnit.HOUR + BEFORE 1 HOUR），
+            // 使 offsetHours=-8 与无偏移 offsetHours=0 的命中行严格互斥，杜绝忽略时区偏移也能碰巧命中的假绿：
+            //   - id=1 落在 (now - 8h) 的前 1 小时整点窗口中点 -> 仅 offsetHours=-8 命中
+            //   - id=2 落在 (now + 0h) 的前 1 小时整点窗口中点 -> 仅 offsetHours=0 命中
+            //   - id=3 落在 10 天前 -> 两组均不命中
+            // 注意：HazelcastSourcePdkDataNode#timeTransformation 使用 LocalDateTime.now()，PG TIMESTAMP WITHOUT TIME ZONE
+            // 存纯本地 wall-clock 时间，须使用 Timestamp.valueOf(...) 写入避免 JVM 时区二次偏移。
             long offsetHours = -8L;
-            LocalDateTime shiftedNow = LocalDateTime.now().plusHours(offsetHours);
-            LocalDateTime insideWindow = shiftedNow.minusDays(1).withHour(12).withMinute(0).withSecond(0).withNano(0);
-            LocalDateTime outsideOld = shiftedNow.minusDays(10).withHour(12).withMinute(0).withSecond(0).withNano(0);
-            LocalDateTime outsideFuture = shiftedNow.plusDays(2).withHour(12).withMinute(0).withSecond(0).withNano(0);
+            LocalDateTime nowLocal = LocalDateTime.now();
+            LocalDateTime inOffsetWindow = nowLocal.plusHours(offsetHours).minusHours(1).withMinute(30).withSecond(0).withNano(0);
+            LocalDateTime inZeroOffsetWindow = nowLocal.minusHours(1).withMinute(30).withSecond(0).withNano(0);
+            LocalDateTime outsideOld = nowLocal.minusDays(10).withHour(12).withMinute(0).withSecond(0).withNano(0);
 
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?, ?)",
-                    1, 10, "IN_WIN", Timestamp.from(insideWindow.toInstant(ZoneOffset.UTC)));
+                    1, 10, "IN_OFFSET_WIN", Timestamp.valueOf(inOffsetWindow));
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?, ?)",
-                    2, 20, "OLD", Timestamp.from(outsideOld.toInstant(ZoneOffset.UTC)));
+                    2, 20, "IN_ZERO_WIN", Timestamp.valueOf(inZeroOffsetWindow));
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?, ?)",
-                    3, 30, "FUTURE", Timestamp.from(outsideFuture.toInstant(ZoneOffset.UTC)));
+                    3, 30, "OLD", Timestamp.valueOf(outsideOld));
 
             List<Field> fields = filterPgFields();
 
-            // 1. isFastQuery=true + BEFORE 1 DAY + offsetHours=-8L -> 展开为 GTE/LTE 两个 QueryOperator
+            // 1A. isFastQuery=true + BEFORE 1 HOUR + offsetHours=-8L -> 仅命中 id=1
             String t1Hex = harness.newObjectIdHex();
+            cleanup.task(t1Hex);
             String n1Id = "pg-cq03a-" + Stage6BSnapshotSupport.randomSuffix();
-            QueryOperator fastCond = Stage6BSnapshotSupport.fastOp("created_at", TapTimeForm.BEFORE, TapTimeUnit.DAY, 1L);
+            QueryOperator fastCond = Stage6BSnapshotSupport.fastOp("created_at", TapTimeForm.BEFORE, TapTimeUnit.HOUR, 1L);
             TaskDto fastTask = TaskDtoBuilder.buildTableSyncTask(
-                    t1Hex, "it-eng024-03-fast-query",
-                    pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtFast, ParentTaskDto.TYPE_INITIAL_SYNC);
+                    t1Hex, "it-eng024-03-fast-query-offset",
+                    pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtOffset, ParentTaskDto.TYPE_INITIAL_SYNC);
             Stage6BSnapshotSupport.configureTableFilter(fastTask, true, List.of(fastCond), null, offsetHours);
 
-            AtomicReference<TapAdvanceFilter> captured = new AtomicReference<>();
+            AtomicReference<TapAdvanceFilter> capturedOffset = new AtomicReference<>();
             try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(t1Hex, n1Id, cn -> {
                 QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
                 cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, filter, tbl, consumer) -> {
-                    captured.set(filter);
+                    capturedOffset.set(filter);
                     orig.query(ctx, filter, tbl, consumer);
                 });
             })) {
                 String id1 = Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), fastTask,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n1Id, 90);
-                cleanup.task(id1);
 
-                assertNotNull(captured.get());
-                assertEquals(2, captured.get().getOperators().size(), "isFastQuery=true 必须展开为 GTE + LTE 两个 QueryOperator");
-                assertEquals(QueryOperator.GTE, captured.get().getOperators().get(0).getOperator());
-                assertEquals(QueryOperator.LTE, captured.get().getOperators().get(1).getOperator());
-                assertEquals(1L, pair.targetJdbc().count(tgtFast), "仅窗口内的 id=1 应被拉取落库");
-                assertNotNull(pair.targetJdbc().queryRowByPk(tgtFast, "id", 1));
+                assertNotNull(capturedOffset.get());
+                assertEquals(2, capturedOffset.get().getOperators().size(), "isFastQuery=true 必须展开为 GTE + LTE 两个 QueryOperator");
+                assertEquals(QueryOperator.GTE, capturedOffset.get().getOperators().get(0).getOperator());
+                assertEquals(QueryOperator.LTE, capturedOffset.get().getOperators().get(1).getOperator());
+                assertEquals(1L, pair.targetJdbc().count(tgtOffset), "offsetHours=-8 窗口仅应命中 id=1");
+                assertNotNull(pair.targetJdbc().queryRowByPk(tgtOffset, "id", 1));
+                assertNull(pair.targetJdbc().queryRowByPk(tgtOffset, "id", 2), "offsetHours=-8 不得命中无偏移窗口行 id=2");
                 assertTrue(harness.tm().getErrorEvents(id1).isEmpty());
+            }
+
+            // 1B. 无偏移对照（offsetHours=0L）-> 仅命中 id=2，且下发 GTE 时间值与 offsetHours=-8L 存在 8 小时精确差值
+            String tZeroHex = harness.newObjectIdHex();
+            cleanup.task(tZeroHex);
+            String nZeroId = "pg-cq03z-" + Stage6BSnapshotSupport.randomSuffix();
+            QueryOperator zeroOffsetCond = Stage6BSnapshotSupport.fastOp("created_at", TapTimeForm.BEFORE, TapTimeUnit.HOUR, 1L);
+            TaskDto zeroOffsetTask = TaskDtoBuilder.buildTableSyncTask(
+                    tZeroHex, "it-eng024-03-fast-query-no-offset",
+                    pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtNoOffset, ParentTaskDto.TYPE_INITIAL_SYNC);
+            Stage6BSnapshotSupport.configureTableFilter(zeroOffsetTask, true, List.of(zeroOffsetCond), null, 0L);
+
+            AtomicReference<TapAdvanceFilter> capturedNoOffset = new AtomicReference<>();
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tZeroHex, nZeroId, cn -> {
+                QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, filter, tbl, consumer) -> {
+                    capturedNoOffset.set(filter);
+                    orig.query(ctx, filter, tbl, consumer);
+                });
+            })) {
+                String idZero = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), zeroOffsetTask,
+                        List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), nZeroId, 90);
+                assertNotNull(capturedNoOffset.get());
+                Instant offsetStart = extractOperatorInstant(capturedOffset.get().getOperators().get(0).getValue());
+                Instant noOffsetStart = extractOperatorInstant(capturedNoOffset.get().getOperators().get(0).getValue());
+                assertEquals(8L, Duration.between(offsetStart, noOffsetStart).toHours(),
+                        "offsetHours=-8 与无偏移对照下发的 GTE 起点必须严格相差 8 小时，offset=" + offsetStart + ", noOffset=" + noOffsetStart);
+                assertEquals(1L, pair.targetJdbc().count(tgtNoOffset), "无偏移（offsetHours=0）窗口仅应命中 id=2");
+                assertNotNull(pair.targetJdbc().queryRowByPk(tgtNoOffset, "id", 2));
+                assertNull(pair.targetJdbc().queryRowByPk(tgtNoOffset, "id", 1), "无偏移不得命中 offsetHours=-8 窗口行 id=1");
+                assertTrue(harness.tm().getErrorEvents(idZero).isEmpty());
             }
 
             // 2. isFastQuery=true 但 unit==null 导致 timeList 为空 -> 该条件被剔除，同步全部 3 行
             String t2Hex = harness.newObjectIdHex();
+            cleanup.task(t2Hex);
             String n2Id = "pg-cq03b-" + Stage6BSnapshotSupport.randomSuffix();
             QueryOperator emptyTimeCond = Stage6BSnapshotSupport.fastOp("created_at", TapTimeForm.BEFORE, null, 1L);
             TaskDto emptyTimeTask = TaskDtoBuilder.buildTableSyncTask(
@@ -307,10 +353,9 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                     orig.query(ctx, filter, tbl, consumer);
                 });
             })) {
-                String id2 = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), emptyTimeTask,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n2Id, 90);
-                cleanup.task(id2);
 
                 assertNotNull(capturedEmpty.get());
                 assertTrue(capturedEmpty.get().getOperators() == null || capturedEmpty.get().getOperators().isEmpty(),
@@ -337,70 +382,141 @@ class SnapshotCustomQueryAndFilterPostgresIT {
             List<Field> fields = filterPgFields();
             List<QueryOperator> impossibleCond = List.of(Stage6BSnapshotSupport.op("score", 999999, QueryOperator.GT));
 
-            // 对照 A：真 PG 原生具备 CountByPartitionFilterFunction -> 零命中过滤，目标 0 行，且 doBatchCountFunction 返回过滤计数 0
+            // 对照 A：真 PG 原生具备 CountByPartitionFilterFunction
+            //   1) 零命中过滤任务正常完结且目标 0 行；
+            //   2) 在活源节点上调用 HazelcastSourcePdkDataNode#doBatchCountFunction 验证具备 CountByPartitionFilterFunction 时精确返回过滤计数 0；
+            //   3) 端到端全量主链路中，HazelcastSourcePdkDataNode:588 改调 doTableNameSynchronously 后，
+            //      HazelcastSourcePdkBaseNode:2029 doCountSynchronously 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，
+            //      导致真实任务从未调用 CountByPartitionFilterFunction 且上报全表未过滤数 6 而非 0 -> 以独立 Strict XFAIL 6B-17 锁定该真实回归缺陷！
             String t1Hex = harness.newObjectIdHex();
+            cleanup.task(t1Hex);
             String n1Id = "pg-cq04a-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto taskA = TaskDtoBuilder.buildTableSyncTask(
                     t1Hex, "it-eng024-04-with-filter-count",
                     pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtWithCnt, ParentTaskDto.TYPE_INITIAL_SYNC);
             Stage6BSnapshotSupport.configureTableFilter(taskA, true, impossibleCond, null, null);
 
-            AtomicLong filterCountObserved = new AtomicLong(-1L);
+            ThreadLocal<Boolean> inDirectProbeA = ThreadLocal.withInitial(() -> Boolean.FALSE);
+            AtomicLong pipelineFilterCountA = new AtomicLong(-1L);
+            AtomicLong directDoBatchCountA = new AtomicLong(-1L);
+            AtomicLong pipelineReportedCountA = new AtomicLong(-1L);
+            AspectManager am = InstanceFactory.instance(AspectManager.class);
+            AspectObserver<TableCountFuncAspect> cntObsA = aspect -> {
+                if (aspect != null && aspect.getDataProcessorContext() != null
+                        && aspect.getDataProcessorContext().getTaskDto() != null
+                        && t1Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
+                    aspect.tableCountConsumer((tbl, cr) -> {
+                        if (!Boolean.TRUE.equals(inDirectProbeA.get()) && srcTable.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
+                            pipelineReportedCountA.set(cr.getCount());
+                        }
+                    });
+                }
+            };
+            am.registerAspectObserver(TableCountFuncAspect.class, 1, cntObsA);
             try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(t1Hex, n1Id, cn -> {
                 var origCnt = cn.getConnectorFunctions().getCountByPartitionFilterFunction();
+                BatchCountFunction origBatchCnt = cn.getConnectorFunctions().getBatchCountFunction();
+                QueryByAdvanceFilterFunction origQuery = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+                assertNotNull(origCnt, "真 PG 连接器必须注册 CountByPartitionFilterFunction");
                 cn.getConnectorFunctions().supportCountByPartitionFilterFunction((ctx, tbl, flt) -> {
                     long c = origCnt.countByPartitionFilter(ctx, tbl, flt);
-                    filterCountObserved.set(c);
+                    if (!Boolean.TRUE.equals(inDirectProbeA.get())) {
+                        pipelineFilterCountA.set(c);
+                    }
                     return c;
+                });
+                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
+                    if (directDoBatchCountA.get() < 0L) {
+                        var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(t1Hex);
+                        assertNotNull(liveSrc, "对照 A 必须获取到运行中真实 HazelcastSourcePdkDataNode");
+                        inDirectProbeA.set(Boolean.TRUE);
+                        try {
+                            Long directCount = (Long) Stage6BSnapshotSupport.invokePrivate(
+                                    liveSrc, "doBatchCountFunction",
+                                    new Class<?>[]{BatchCountFunction.class, TapTable.class}, origBatchCnt, tbl);
+                            directDoBatchCountA.set(directCount == null ? -2L : directCount);
+                        } finally {
+                            inDirectProbeA.remove();
+                        }
+                    }
+                    origQuery.query(ctx, flt, tbl, consumer);
                 });
             })) {
                 String idA = Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), taskA,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n1Id, 90);
-                cleanup.task(idA);
                 assertFalse(pair.targetJdbc().tableExists(tgtWithCnt) && pair.targetJdbc().count(tgtWithCnt) > 0, "零命中过滤目标应为 0 行");
                 assertTrue(harness.tm().getErrorEvents(idA).isEmpty());
-
-                // 直接调用该源连接器的 countByPartitionFilter 与 doBatchCountFunction 核验精确返回值=0 vs 缺失时回落=6
-                TaskDto probeDto = TaskDtoBuilder.buildTableSyncTask(
-                        harness.newObjectIdHex(), "it-cq04-cnt-probe",
-                        pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtNoCnt, ParentTaskDto.TYPE_INITIAL_SYNC);
-                Stage6BSnapshotSupport.configureTableFilter(probeDto, true, impossibleCond, null, null);
-                // 对照 B：经 PDKNodeInitAspect 置空 CountByPartitionFilterFunction -> doBatchCountFunction 静默回落全表 batchCount 返回 6
-                String t2Hex = harness.newObjectIdHex();
-                String n2Id = "pg-cq04b-" + Stage6BSnapshotSupport.randomSuffix();
-                TaskDto taskB = TaskDtoBuilder.buildTableSyncTask(
-                        t2Hex, "it-eng024-04-without-filter-count",
-                        pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtNoCnt, ParentTaskDto.TYPE_INITIAL_SYNC);
-                Stage6BSnapshotSupport.configureTableFilter(taskB, true, impossibleCond, null, null);
-
-                AtomicLong asyncCountB = new AtomicLong(-1L);
-                AspectManager am = InstanceFactory.instance(AspectManager.class);
-                AspectObserver<TableCountFuncAspect> cntObs = aspect -> {
-                    if (aspect != null && aspect.getDataProcessorContext() != null
-                            && aspect.getDataProcessorContext().getTaskDto() != null
-                            && t2Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
-                        aspect.tableCountConsumer((tbl, cr) -> {
-                            if (srcTable.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
-                                asyncCountB.set(cr.getCount());
-                            }
+                assertEquals(0L, directDoBatchCountA.get(),
+                        "对照 A 具备 CountByPartitionFilterFunction 时 HazelcastSourcePdkDataNode#doBatchCountFunction 必须精确返回过滤计数 0");
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                        () -> pipelineFilterCountA.get() == 0L || pipelineReportedCountA.get() == 6L,
+                        "等待对照 A 全量主链路异步表计数完成");
+                ItAssertions.expectKnownDefectAssertion(
+                        "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-17",
+                        "HazelcastSourcePdkDataNode#initDoSnapshotFunctions:588 改调 doTableNameSynchronously 后，HazelcastSourcePdkBaseNode#doCountSynchronously:2029 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，导致开启 isFilter=true 且连接器支持 CountByPartitionFilterFunction 的真实全量任务从未调用过滤计数并误报全表未过滤总数 6 而非 0",
+                        "对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0",
+                        () -> {
+                            assertEquals(0L, pipelineFilterCountA.get(),
+                                    "对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0，实际未调用="
+                                            + pipelineFilterCountA.get() + "，主链路误报全表总数=" + pipelineReportedCountA.get());
+                            assertEquals(-1L, pipelineReportedCountA.get(),
+                                    "对照 A 真实全量主链路不应上报未过滤全表总数 6");
                         });
-                    }
-                };
-                am.registerAspectObserver(TableCountFuncAspect.class, 1, cntObs);
-                try (AutoCloseable hookB = Stage6BSnapshotSupport.hookSourceConnectorOnInit(t2Hex, n2Id, cn ->
-                        cn.getConnectorFunctions().supportCountByPartitionFilterFunction(null))) {
-                    String idB = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                            harness, pair.sourceSpec(), pair.targetSpec(), taskB,
-                            List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n2Id, 90);
-                    cleanup.task(idB);
-                    assertFalse(pair.targetJdbc().tableExists(tgtNoCnt) && pair.targetJdbc().count(tgtNoCnt) > 0, "零命中过滤目标仍应为 0 行");
-                    ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
-                            () -> asyncCountB.get() == 6L,
-                            "缺 CountByPartitionFilterFunction 时异步计数应回落全表总数 6，实际=" + asyncCountB.get());
-                } finally {
-                    am.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
+            } finally {
+                am.unregisterAspectObserver(TableCountFuncAspect.class, cntObsA);
+            }
+
+            // 对照 B：经 PDKNodeInitAspect 置空 CountByPartitionFilterFunction -> doBatchCountFunction 与主链路均静默回落全表 batchCount 返回 6
+            String t2Hex = harness.newObjectIdHex();
+            cleanup.task(t2Hex);
+            String n2Id = "pg-cq04b-" + Stage6BSnapshotSupport.randomSuffix();
+            TaskDto taskB = TaskDtoBuilder.buildTableSyncTask(
+                    t2Hex, "it-eng024-04-without-filter-count",
+                    pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtNoCnt, ParentTaskDto.TYPE_INITIAL_SYNC);
+            Stage6BSnapshotSupport.configureTableFilter(taskB, true, impossibleCond, null, null);
+
+            AtomicLong asyncCountB = new AtomicLong(-1L);
+            AtomicLong directFallbackCountB = new AtomicLong(-1L);
+            AspectObserver<TableCountFuncAspect> cntObs = aspect -> {
+                if (aspect != null && aspect.getDataProcessorContext() != null
+                        && aspect.getDataProcessorContext().getTaskDto() != null
+                        && t2Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
+                    aspect.tableCountConsumer((tbl, cr) -> {
+                        if (srcTable.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
+                            asyncCountB.set(cr.getCount());
+                        }
+                    });
                 }
+            };
+            am.registerAspectObserver(TableCountFuncAspect.class, 1, cntObs);
+            try (AutoCloseable hookB = Stage6BSnapshotSupport.hookSourceConnectorOnInit(t2Hex, n2Id, cn -> {
+                cn.getConnectorFunctions().supportCountByPartitionFilterFunction(null);
+                BatchCountFunction origBatchCnt = cn.getConnectorFunctions().getBatchCountFunction();
+                QueryByAdvanceFilterFunction origQuery = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
+                    if (directFallbackCountB.get() < 0L) {
+                        var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(t2Hex);
+                        assertNotNull(liveSrc, "对照 B 必须获取到运行中真实 HazelcastSourcePdkDataNode");
+                        Long directCount = (Long) Stage6BSnapshotSupport.invokePrivate(
+                                liveSrc, "doBatchCountFunction",
+                                new Class<?>[]{BatchCountFunction.class, TapTable.class}, origBatchCnt, tbl);
+                        directFallbackCountB.set(directCount == null ? -2L : directCount);
+                    }
+                    origQuery.query(ctx, flt, tbl, consumer);
+                });
+            })) {
+                Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), taskB,
+                        List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n2Id, 90);
+                assertFalse(pair.targetJdbc().tableExists(tgtNoCnt) && pair.targetJdbc().count(tgtNoCnt) > 0, "零命中过滤目标仍应为 0 行");
+                assertEquals(6L, directFallbackCountB.get(),
+                        "对照 B 缺 CountByPartitionFilterFunction 时 doBatchCountFunction 必须静默回落全表 batchCount 返回 6");
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                        () -> asyncCountB.get() == 6L,
+                        "对照 B 缺 CountByPartitionFilterFunction 时异步计数应回落全表总数 6，实际=" + asyncCountB.get());
+            } finally {
+                am.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
             }
         }
     }
@@ -411,12 +527,12 @@ class SnapshotCustomQueryAndFilterPostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("cq05_nonpe");
         String srcTable = pair.table();
         String tgtTable = srcTable + "_tgt";
+        String taskIdHex = harness.newObjectIdHex();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .sourceTable(srcTable).targetTable(tgtTable)) {
+                .sourceTable(srcTable).targetTable(tgtTable).task(taskIdHex).taskRetry(taskIdHex)) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, score INT, status VARCHAR(32), created_at TIMESTAMP)");
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?, ?)", 1, 90, "ACTIVE", Timestamp.valueOf("2025-07-01 00:00:00"));
 
-            String taskIdHex = harness.newObjectIdHex();
             String srcNodeId = "pg-cq05-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildTableSyncTask(
                     taskIdHex, "it-eng024-05-missing-advance-filter",
@@ -430,23 +546,29 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                 String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
                         harness, pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, filterPgFields())), srcNodeId);
-                cleanup.task(taskId);
-                try {
-                    harness.awaitTaskError(taskId, 60);
-                    List<Map<String, Object>> errs = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
-                    String errText = String.valueOf(errs);
-                    assertFalse(errs.isEmpty(), "缺 QueryByAdvanceFilterFunction 时必须进入 error 态而非假完成");
+                harness.awaitTaskError(taskId, 60);
+                List<Map<String, Object>> errs = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
+                String errText = String.valueOf(errs);
+                assertFalse(errs.isEmpty(), "缺 QueryByAdvanceFilterFunction 时必须进入 error 态而非假完成");
+                assertTrue(errText.contains("doSnapshotInvoke") || errText.contains("batchFilterRead")
+                                || errText.contains("QueryByAdvanceFilter") || errText.contains("query by advance filter"),
+                        "异常必须定位在过滤全量读路径而非无关位置，实际=" + errText);
 
-                    // Strict XFAIL 锁住真实缺陷：doSnapshotInvoke:735 未做类似 doPollingCDC:1707 的判空校验，直接裸抛 NullPointerException
-                    ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-11",
-                            "HazelcastSourcePdkDataNode#doSnapshotInvoke:735 未校验 queryByAdvanceFilterFunction==null，直接裸抛 NullPointerException 而非明确能力不支持异常",
-                            "不得裸抛 NullPointerException",
-                            () -> assertFalse(errText.contains("NullPointerException"),
-                                    "缺 QueryByAdvanceFilterFunction 应抛出明确能力不支持异常，不得裸抛 NullPointerException，实际=" + errText));
-                } finally {
-                    TaskRetryFactory.getInstance().removeTaskRetryService(taskId);
-                }
+                // Strict XFAIL 锁住真实缺陷：doSnapshotInvoke:735 未判空 queryByAdvanceFilterFunction，
+                // 裸抛 NullPointerException（且绑定精确堆栈 doSnapshotInvoke + queryByAdvanceFilterFunction，杜绝吞任意 NPE）
+                ItAssertions.expectKnownDefectAssertion(
+                        "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-11",
+                        "HazelcastSourcePdkDataNode#doSnapshotInvoke:735 未校验 queryByAdvanceFilterFunction==null，直接裸抛 NullPointerException 而非明确能力不支持异常",
+                        "缺 QueryByAdvanceFilterFunction 应抛出明确能力不支持异常",
+                        () -> {
+                            boolean isNullPointerAtFilterInvoke = errText.contains("NullPointerException")
+                                    && (errText.contains("queryByAdvanceFilterFunction") || errText.contains("doSnapshotInvoke"));
+                            assertFalse(isNullPointerAtFilterInvoke,
+                                    "缺 QueryByAdvanceFilterFunction 应抛出明确能力不支持异常，不得在 doSnapshotInvoke 裸抛 NullPointerException，实际=" + errText);
+                            String lower = errText.toLowerCase(java.util.Locale.ROOT);
+                            assertTrue(lower.contains("not support") || lower.contains("advance filter") || lower.contains("querybyadvancefilter"),
+                                    "修复后必须给出明确的能力不支持异常信息，实际=" + errText);
+                        });
             }
         }
     }
@@ -455,6 +577,14 @@ class SnapshotCustomQueryAndFilterPostgresIT {
         EngineFeatureHarness.DbPair pair = harness.postgresToPostgres(prefix);
         pair.sourceSpec().config.put("logPluginName", "pgoutput");
         return pair;
+    }
+
+    private static Instant extractOperatorInstant(Object value) {
+        if (value instanceof DateTime dt) {
+            return dt.toInstant();
+        }
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        return LocalDateTime.parse(String.valueOf(value), fmt).toInstant(ZoneOffset.UTC);
     }
 
     private static List<Field> filterPgFields() {

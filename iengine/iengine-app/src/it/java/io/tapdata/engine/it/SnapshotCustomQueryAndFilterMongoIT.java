@@ -4,15 +4,20 @@ import com.tapdata.tm.commons.dag.vo.ReadPartitionOptions;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import io.tapdata.aspect.GetReadPartitionsFuncAspect;
 import io.tapdata.aspect.TableCountFuncAspect;
+import io.tapdata.aspect.taskmilestones.SnapshotReadEndAspect;
 import io.tapdata.entity.aspect.AspectManager;
 import io.tapdata.entity.aspect.AspectObserver;
 import io.tapdata.entity.utils.InstanceFactory;
 import io.tapdata.pdk.apis.entity.ExecuteResult;
 import io.tapdata.pdk.apis.entity.QueryOperator;
 import io.tapdata.pdk.apis.entity.TapExecuteCommand;
+import io.tapdata.pdk.apis.functions.connector.source.BatchCountFunction;
 import io.tapdata.pdk.apis.functions.connector.source.ExecuteCommandFunction;
+import io.tapdata.pdk.apis.functions.connector.source.GetReadPartitionsFunction;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
@@ -72,14 +77,15 @@ class SnapshotCustomQueryAndFilterMongoIT {
 
     @Test
     @DisplayName("ENG-02-09 MongoDB 6/7 分片统计优化回归（全量+增量字段内容与分片路径保真）")
-    void eng02_09_mongo67PartitionStatsAndFullPlusCdcFidelity() {
+    void eng02_09_mongo67PartitionStatsAndFullPlusCdcFidelity() throws Exception {
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("cq09_m67");
         String coll = pair.table();
 
-        ObjectId oid1 = new ObjectId();
-        ObjectId oid2 = new ObjectId();
         Date ts1 = Date.from(Instant.parse("2025-05-01T10:00:00Z"));
         Date ts2 = Date.from(Instant.parse("2025-06-15T12:30:00Z"));
+        // 构造跨越不同秒级时间戳的 ObjectId，确保 MongoDB ObjectIdSplitter 按 SPLIT_TYPE_BY_COUNT 切出 >=2 个真实分片
+        ObjectId oid1 = new ObjectId(new Date(ts1.getTime()));
+        ObjectId oid2 = new ObjectId(new Date(ts1.getTime() + 60_000L));
         pair.sourceMongo().collection(coll).insertMany(List.of(
                 new Document("_id", oid1).append("code", "A1").append("amount", new Decimal128(new BigDecimal("9876.5432")))
                         .append("createdAt", ts1).append("tags", List.of("v1", "sharded"))
@@ -89,53 +95,119 @@ class SnapshotCustomQueryAndFilterMongoIT {
                         .append("meta", new Document("region", "us").append("score", 80))
         ));
         for (int i = 0; i < 20; i++) {
-            pair.sourceMongo().collection(coll).insertOne(new Document("_id", new ObjectId())
+            ObjectId spreadOid = new ObjectId(new Date(ts1.getTime() + (i + 2L) * 60_000L));
+            pair.sourceMongo().collection(coll).insertOne(new Document("_id", spreadOid)
                     .append("code", "P_" + i).append("amount", new Decimal128(new BigDecimal(i + ".25")))
                     .append("createdAt", ts1).append("tags", List.of("batch"))
                     .append("meta", new Document("region", "eu").append("score", i)));
         }
 
+        String taskIdHex = harness.newObjectIdHex();
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng024-eng02-09-mongo67",
+                taskIdHex, "it-eng024-eng02-09-mongo67",
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
         Stage6BSnapshotSupport.configureReadPartition(
-                task, true, ReadPartitionOptions.SPLIT_TYPE_BY_COUNT, 8, 3, 2, 100, true);
+                task, true, ReadPartitionOptions.SPLIT_TYPE_BY_COUNT, 5, 4, 2, 100, true);
 
-        String taskId = harness.prepareAndStartCdc(pair, task, mongoRichFields());
-        try {
-            EngineRedLineAssertions.assertNodeRuntimeClass(
-                    taskId, TaskDtoBuilder.SOURCE_NODE_ID, "HazelcastSourcePartitionReadDataNode");
-            EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 22L, Duration.ofSeconds(60));
+        AtomicInteger partitionPieces = new AtomicInteger(0);
+        AtomicInteger capturedSplitType = new AtomicInteger(-1);
+        AtomicInteger batchCountCalls = new AtomicInteger(0);
+        AtomicLong observedTableCount = new AtomicLong(-1L);
+        AspectManager aspectManager = InstanceFactory.instance(AspectManager.class);
+        AspectObserver<GetReadPartitionsFuncAspect> partObs = aspect -> {
+            if (aspect != null && aspect.getDataProcessorContext() != null
+                    && aspect.getDataProcessorContext().getTaskDto() != null
+                    && taskIdHex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
+                    && aspect.getState() == GetReadPartitionsFuncAspect.STATE_START) {
+                aspect.readCompleteConsumer(rp -> partitionPieces.incrementAndGet());
+            }
+        };
+        AspectObserver<TableCountFuncAspect> cntObs = aspect -> {
+            if (aspect != null && aspect.getDataProcessorContext() != null
+                    && aspect.getDataProcessorContext().getTaskDto() != null
+                    && taskIdHex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
+                aspect.tableCountConsumer((tbl, cr) -> {
+                    if (coll.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
+                        observedTableCount.set(cr.getCount());
+                    }
+                });
+            }
+        };
+        aspectManager.registerAspectObserver(GetReadPartitionsFuncAspect.class, 1, partObs);
+        aspectManager.registerAspectObserver(TableCountFuncAspect.class, 1, cntObs);
+        try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
+                taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
+                    // MongoDB 连接器原生注册 CountByPartitionFilterFunction + GetReadPartitionsFunction + BatchCountFunction
+                    assertNotNull(cn.getConnectorFunctions().getCountByPartitionFilterFunction(),
+                            "MongoDB 连接器必须原生注册 CountByPartitionFilterFunction");
+                    GetReadPartitionsFunction origPart = cn.getConnectorFunctions().getGetReadPartitionsFunction();
+                    assertNotNull(origPart, "MongoDB 连接器必须原生注册 GetReadPartitionsFunction");
+                    cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tbl, opts) -> {
+                        capturedSplitType.set(opts.getSplitType());
+                        origPart.getReadPartitions(ctx, tbl, opts);
+                    });
+                    BatchCountFunction origBc = cn.getConnectorFunctions().getBatchCountFunction();
+                    assertNotNull(origBc, "MongoDB 连接器必须原生注册 BatchCountFunction");
+                    cn.getConnectorFunctions().supportBatchCount((ctx, tbl) -> {
+                        batchCountCalls.incrementAndGet();
+                        return origBc.count(ctx, tbl);
+                    });
+                })) {
+            String taskId = harness.prepareAndStartCdc(pair, task, mongoRichFields());
+            try {
+                EngineRedLineAssertions.assertNodeRuntimeClass(
+                        taskId, TaskDtoBuilder.SOURCE_NODE_ID, "HazelcastSourcePartitionReadDataNode");
+                EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 22L, Duration.ofSeconds(60));
 
-            // 核验全量复杂 BSON 保真
-            Document t1 = pair.targetMongo().findFirstByField(coll, "_id", oid1);
-            assertNotNull(t1);
-            assertEquals("A1", t1.getString("code"));
-            assertEquals(new BigDecimal("9876.5432"), new BigDecimal(t1.get("amount").toString()));
-            assertEquals(ts1, t1.getDate("createdAt"));
-            assertEquals(List.of("v1", "sharded"), t1.getList("tags", String.class));
-            assertEquals("cn", ((Document) t1.get("meta")).getString("region"));
+                // 核验 Mongo 6/7 分片统计优化路径哨兵（保留 SPLIT_TYPE_BY_COUNT 不退化、调用 BatchCount 返回 22、切出 >=2 片）
+                assertEquals(ReadPartitionOptions.SPLIT_TYPE_BY_COUNT, capturedSplitType.get(),
+                        "具备 CountByPartitionFilterFunction 时必须保持 SPLIT_TYPE_BY_COUNT 不静默退化");
+                assertTrue(batchCountCalls.get() >= 1,
+                        "MongoDB 分片全量必须触发 BatchCountFunction（collStats/estimatedDocumentCount 统计路径）");
+                assertTrue(partitionPieces.get() >= 2,
+                        "22 条文档按 maxRecordInPartition=8 应切出 >=2 个分片，实际=" + partitionPieces.get());
+                assertEquals(22L, observedTableCount.get(), "表统计计数应精确返回 22");
 
-            // 增量 I/U/D 保真
-            ObjectId oid3 = new ObjectId();
-            pair.sourceMongo().collection(coll).insertOne(new Document("_id", oid3).append("code", "C3")
-                    .append("amount", new Decimal128(new BigDecimal("55.55")))
-                    .append("createdAt", ts2).append("tags", List.of("cdc"))
-                    .append("meta", new Document("region", "jp").append("score", 99)));
-            pair.sourceMongo().collection(coll).updateOne(new Document("_id", oid1),
-                    new Document("$set", new Document("meta.score", 100).append("code", "A1_UPD")));
-            pair.sourceMongo().collection(coll).deleteOne(new Document("_id", oid2));
+                // 核验全量复杂 BSON Schema 运行时类型与值保真（ObjectId/String/Decimal/Date/Array/Document）
+                Document t1 = pair.targetMongo().findFirstByField(coll, "_id", oid1);
+                assertNotNull(t1);
+                assertEquals(ObjectId.class, t1.get("_id").getClass(), "_id 必须保持 ObjectId 类型");
+                assertEquals("A1", t1.getString("code"));
+                assertEquals(new BigDecimal("9876.5432"), new BigDecimal(t1.get("amount").toString()));
+                assertEquals(Date.class, t1.get("createdAt").getClass(), "createdAt 必须保持 BSON Date 类型");
+                assertEquals(ts1, t1.getDate("createdAt"));
+                assertEquals(List.of("v1", "sharded"), t1.getList("tags", String.class));
+                assertTrue(t1.get("meta") instanceof Document, "meta 必须保持嵌套 Document 类型");
+                assertEquals("cn", ((Document) t1.get("meta")).getString("region"));
+                assertEquals(95, ((Document) t1.get("meta")).getInteger("score"));
 
-            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
-                    () -> pair.targetMongo().findFirstByField(coll, "_id", oid3) != null
-                            && pair.targetMongo().findFirstByField(coll, "_id", oid2) == null
-                            && "A1_UPD".equals(pair.targetMongo().findFirstByField(coll, "_id", oid1).getString("code")),
-                    "MongoDB 分片后增量 I/U/D 必须全部保真同步");
-            assertEquals(22L, pair.targetMongo().count(coll));
-            assertEquals(100, ((Document) pair.targetMongo().findFirstByField(coll, "_id", oid1).get("meta")).getInteger("score"));
-            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                // 增量 I/U/D 保真
+                ObjectId oid3 = new ObjectId();
+                pair.sourceMongo().collection(coll).insertOne(new Document("_id", oid3).append("code", "C3")
+                        .append("amount", new Decimal128(new BigDecimal("55.55")))
+                        .append("createdAt", ts2).append("tags", List.of("cdc"))
+                        .append("meta", new Document("region", "jp").append("score", 99)));
+                pair.sourceMongo().collection(coll).updateOne(new Document("_id", oid1),
+                        new Document("$set", new Document("meta.score", 100).append("code", "A1_UPD")));
+                pair.sourceMongo().collection(coll).deleteOne(new Document("_id", oid2));
+
+                ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
+                        () -> pair.targetMongo().findFirstByField(coll, "_id", oid3) != null
+                                && pair.targetMongo().findFirstByField(coll, "_id", oid2) == null
+                                && "A1_UPD".equals(pair.targetMongo().findFirstByField(coll, "_id", oid1).getString("code")),
+                        "MongoDB 分片后增量 I/U/D 必须全部保真同步");
+                assertEquals(22L, pair.targetMongo().count(coll));
+                Document t3 = pair.targetMongo().findFirstByField(coll, "_id", oid3);
+                assertEquals(ObjectId.class, t3.get("_id").getClass());
+                assertEquals(Date.class, t3.get("createdAt").getClass());
+                assertEquals(100, ((Document) pair.targetMongo().findFirstByField(coll, "_id", oid1).get("meta")).getInteger("score"));
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            } finally {
+                harness.stopCleanly(taskId);
+            }
         } finally {
-            harness.stopCleanly(taskId);
+            aspectManager.unregisterAspectObserver(GetReadPartitionsFuncAspect.class, partObs);
+            aspectManager.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
         }
     }
 
@@ -210,64 +282,102 @@ class SnapshotCustomQueryAndFilterMongoIT {
         Stage6BSnapshotSupport.configureCustomCommand(task, true, customCommand);
         io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory.getInstance()
                 .getTaskRetryService(task, 0L, 1_000L, 0L);
-
-        try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
-                taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
-                    ExecuteCommandFunction orig = cn.getConnectorFunctions().getExecuteCommandFunction();
-                    cn.getConnectorFunctions().supportExecuteCommandFunction((ctx, cmd, consumer) -> {
-                        try {
-                            orig.execute(ctx, cmd, consumer);
-                        } catch (Throwable t) {
-                            consumer.accept(new ExecuteResult<>().error(t));
-                        }
-                    });
-                })) {
-            String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
-                    harness, pair.sourceSpec(), pair.targetSpec(), task,
-                    List.of(TaskFixture.TableModelSpec.table(coll, mongoDateFilterFields())),
-                    TaskDtoBuilder.SOURCE_NODE_ID);
-            try {
-                harness.awaitTaskError(taskId, 60);
-                List<Map<String, Object>> errors = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
-                String errText = String.valueOf(errors);
-                assertTrue(errText.contains("Execute error:"),
-                        "executeResult.getError()!=null 必须触发包含 'Execute error: ' 的 NodeException，实际 errorEvents=" + errText);
-                assertEquals(0L, pair.targetMongo().count(coll));
-            } finally {
-                harness.stopIfRunning(taskId);
-                io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory.getInstance().removeTaskRetryService(taskId);
+        try {
+            AtomicReference<String> capturedMongoErr = new AtomicReference<>();
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
+                    taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
+                        ExecuteCommandFunction orig = cn.getConnectorFunctions().getExecuteCommandFunction();
+                        cn.getConnectorFunctions().supportExecuteCommandFunction((ctx, cmd, consumer) -> {
+                            try {
+                                orig.execute(ctx, cmd, consumer);
+                            } catch (RuntimeException re) {
+                                // 仅精确拦截 MongoDB 40324 非法聚合管道异常封装为 ExecuteResult.error 验证引擎 Execute error 路径，其余异常原样抛出
+                                if (re.getMessage() != null && re.getMessage().contains("$invalidUnknownStage")
+                                        && re.getMessage().contains("40324")) {
+                                    capturedMongoErr.set(re.getMessage());
+                                    consumer.accept(new ExecuteResult<>().error(re));
+                                } else {
+                                    throw re;
+                                }
+                            }
+                        });
+                    })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(TaskFixture.TableModelSpec.table(coll, mongoDateFilterFields())),
+                        TaskDtoBuilder.SOURCE_NODE_ID);
+                try {
+                    harness.awaitTaskError(taskId, 60);
+                    List<Map<String, Object>> errors = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
+                    String errText = String.valueOf(errors);
+                    assertNotNull(capturedMongoErr.get(), "必须捕获到 MongoDB 40324 非法管道阶段异常");
+                    assertTrue(errText.contains("Execute error:") && errText.contains("$invalidUnknownStage") && errText.contains("40324"),
+                            "executeResult.getError()!=null 必须触发含 'Execute error:'、'40324' 与 '$invalidUnknownStage' 的 NodeException，实际=" + errText);
+                    assertEquals(0L, pair.targetMongo().count(coll));
+                } finally {
+                    harness.stopIfRunning(taskId);
+                }
             }
+        } finally {
+            io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory.getInstance().removeTaskRetryService(taskIdHex);
         }
     }
 
     @Test
     @DisplayName("ENG-02.4-08 Mongo 自定义命令返回 null 或非 List 结果时静默忽略并正常结束快照")
     void eng02_4_08_mongoCustomCommandNullAndNonListResultIgnoredCleanly() throws Exception {
-        // 1. 非 List 结果：真 MongoDB ExecuteCommandFunction 执行 command="count" 返回 Long（非 List）
+        // 1. 非 List 结果：返回指定 Map（非 List），验证打 trace 日志忽略、正常发完成事件收口且目标 0 行
         EngineFeatureHarness.DbPair pair1 = harness.mongoToMongoWithGate("cq08_nonlist");
         String coll1 = pair1.table();
         pair1.sourceMongo().collection(coll1).insertOne(new Document("_id", "n1").append("status", "ACTIVE").append("amount", 10));
 
-        Map<String, Object> countParams = new LinkedHashMap<>();
-        countParams.put("database", pair1.sourceMongo().database().getName());
-        countParams.put("collection", coll1);
-        Map<String, Object> countCmd = new LinkedHashMap<>();
-        countCmd.put("command", "count");
-        countCmd.put("params", countParams);
+        String taskId1Hex = harness.newObjectIdHex();
+        Map<String, Object> mapCmd = new LinkedHashMap<>();
+        mapCmd.put("command", "aggregate");
+        mapCmd.put("params", new LinkedHashMap<>(Map.of(
+                "database", pair1.sourceMongo().database().getName(),
+                "collection", coll1)));
 
         TaskDto nonListTask = TaskDtoBuilder.buildTableSyncTask(
-                harness.newObjectIdHex(), "it-eng024-08-nonlist",
+                taskId1Hex, "it-eng024-08-nonlist-map",
                 pair1.sourceSpec().id, coll1,
                 pair1.targetSpec().id, coll1,
                 ParentTaskDto.TYPE_INITIAL_SYNC);
-        Stage6BSnapshotSupport.configureCustomCommand(nonListTask, true, countCmd);
+        Stage6BSnapshotSupport.configureCustomCommand(nonListTask, true, mapCmd);
 
-        String taskId1 = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                harness, pair1.sourceSpec(), pair1.targetSpec(), nonListTask,
-                List.of(TaskFixture.TableModelSpec.table(coll1, mongoDateFilterFields())),
-                TaskDtoBuilder.SOURCE_NODE_ID, 90);
-        assertEquals(0L, pair1.targetMongo().count(coll1), "非 List 结果（Long）应静默忽略，目标保持 0 行");
-        assertTrue(harness.tm().getErrorEvents(taskId1).isEmpty());
+        AtomicInteger nonListCalls = new AtomicInteger();
+        AtomicReference<Boolean> snapEnd1 = new AtomicReference<>(false);
+        AspectManager aspectManager = InstanceFactory.instance(AspectManager.class);
+        AspectObserver<SnapshotReadEndAspect> endObs1 = aspect -> {
+            if (aspect != null && aspect.getDataProcessorContext() != null
+                    && aspect.getDataProcessorContext().getTaskDto() != null
+                    && taskId1Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
+                snapEnd1.set(true);
+            }
+        };
+        aspectManager.registerAspectObserver(SnapshotReadEndAspect.class, 1, endObs1);
+        try (LogCapture jobLogs = LogCapture.startByNames("job-file-log-" + taskId1Hex);
+             AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
+                taskId1Hex, TaskDtoBuilder.SOURCE_NODE_ID, cn ->
+                        cn.getConnectorFunctions().supportExecuteCommandFunction((ctx, cmd, consumer) -> {
+                            nonListCalls.incrementAndGet();
+                            consumer.accept(new ExecuteResult<>().result(Map.of("summary", "non-list-map", "count", 1)));
+                        }))) {
+            String taskId1 = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                    harness, pair1.sourceSpec(), pair1.targetSpec(), nonListTask,
+                    List.of(TaskFixture.TableModelSpec.table(coll1, mongoDateFilterFields())),
+                    TaskDtoBuilder.SOURCE_NODE_ID, 90);
+            assertEquals(1, nonListCalls.get());
+            assertEquals(0L, pair1.targetMongo().count(coll1), "非 List 结果（Map）应静默忽略，目标保持 0 行");
+            assertTrue(snapEnd1.get(), "非 List 结果忽略后必须正常发出快照完成事件");
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(100),
+                    () -> jobLogs.contains("TRACE", "because the result is not a list it will be ignored"),
+                    "非 List 结果（Map）必须在任务 TRACE 日志中记录 'because the result is not a list it will be ignored'");
+            assertTrue(jobLogs.contains("TRACE", "non-list-map"), "TRACE 日志应包含指定 Map 返回对象内容");
+            assertTrue(harness.tm().getErrorEvents(taskId1).isEmpty());
+        } finally {
+            aspectManager.unregisterAspectObserver(SnapshotReadEndAspect.class, endObs1);
+        }
 
         // 2. result == null：通过 PDKNodeInitAspect 让 ExecuteCommandFunction 返回 ExecuteResult.result(null)
         EngineFeatureHarness.DbPair pair2 = harness.mongoToMongoWithGate("cq08_null");
@@ -286,6 +396,15 @@ class SnapshotCustomQueryAndFilterMongoIT {
         Stage6BSnapshotSupport.configureCustomCommand(nullTask, true, nullCmd);
 
         AtomicInteger nullExecCalls = new AtomicInteger();
+        AtomicReference<Boolean> snapEnd2 = new AtomicReference<>(false);
+        AspectObserver<SnapshotReadEndAspect> endObs2 = aspect -> {
+            if (aspect != null && aspect.getDataProcessorContext() != null
+                    && aspect.getDataProcessorContext().getTaskDto() != null
+                    && taskId2Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
+                snapEnd2.set(true);
+            }
+        };
+        aspectManager.registerAspectObserver(SnapshotReadEndAspect.class, 1, endObs2);
         try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
                 taskId2Hex, TaskDtoBuilder.SOURCE_NODE_ID, cn ->
                         cn.getConnectorFunctions().supportExecuteCommandFunction((ctx, cmd, consumer) -> {
@@ -298,7 +417,10 @@ class SnapshotCustomQueryAndFilterMongoIT {
                     TaskDtoBuilder.SOURCE_NODE_ID, 90);
             assertEquals(1, nullExecCalls.get());
             assertEquals(0L, pair2.targetMongo().count(coll2), "result==null 应静默忽略并正常结束，目标保持 0 行");
+            assertTrue(snapEnd2.get(), "result==null 忽略后必须正常发出快照完成事件");
             assertTrue(harness.tm().getErrorEvents(taskId2).isEmpty());
+        } finally {
+            aspectManager.unregisterAspectObserver(SnapshotReadEndAspect.class, endObs2);
         }
     }
 
@@ -391,25 +513,33 @@ class SnapshotCustomQueryAndFilterMongoIT {
         String coll1 = pair1.table();
         pair1.sourceMongo().collection(coll1).insertOne(new Document("_id", "x1").append("status", "A").append("amount", 1));
 
+        String taskId1Hex = harness.newObjectIdHex();
         TaskDto nullCmdTask = TaskDtoBuilder.buildTableSyncTask(
-                harness.newObjectIdHex(), "it-eng024-10-null-cmd",
+                taskId1Hex, "it-eng024-10-null-cmd",
                 pair1.sourceSpec().id, coll1,
                 pair1.targetSpec().id, coll1,
                 ParentTaskDto.TYPE_INITIAL_SYNC);
         Stage6BSnapshotSupport.configureCustomCommand(nullCmdTask, true, null);
+        io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory.getInstance()
+                .getTaskRetryService(nullCmdTask, 0L, 1_000L, 0L);
 
-        String taskId1 = Stage6BSnapshotSupport.prepareAndSubmit(
-                harness, pair1.sourceSpec(), pair1.targetSpec(), nullCmdTask,
-                List.of(TaskFixture.TableModelSpec.table(coll1, mongoDateFilterFields())),
-                TaskDtoBuilder.SOURCE_NODE_ID);
         try {
-            harness.awaitTaskError(taskId1, 60);
-            List<Map<String, Object>> errs = harness.awaitErrorEvents(taskId1, Duration.ofSeconds(15));
-            String errText = String.valueOf(errs);
-            assertTrue(errText.contains("NullPointerException") || !errs.isEmpty(),
-                    "customCommand==null 必须进入错误态而非假完成，实际=" + errText);
+            String taskId1 = Stage6BSnapshotSupport.prepareAndSubmit(
+                    harness, pair1.sourceSpec(), pair1.targetSpec(), nullCmdTask,
+                    List.of(TaskFixture.TableModelSpec.table(coll1, mongoDateFilterFields())),
+                    TaskDtoBuilder.SOURCE_NODE_ID);
+            try {
+                harness.awaitTaskError(taskId1, 60);
+                List<Map<String, Object>> errs = harness.awaitErrorEvents(taskId1, Duration.ofSeconds(15));
+                String errText = String.valueOf(errs);
+                assertTrue(errText.contains("NullPointerException")
+                                && errText.contains("doSnapshotInvoke"),
+                        "customCommand==null 必须在 doSnapshotInvoke 触发 NullPointerException 并进入错误态，实际=" + errText);
+            } finally {
+                harness.stopIfRunning(taskId1);
+            }
         } finally {
-            harness.stopIfRunning(taskId1);
+            io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory.getInstance().removeTaskRetryService(taskId1Hex);
         }
 
         // 2. customCommand 非空：检查 readBatchSize 写入外层 Map 但未透传到 TapExecuteCommand.params，且 doBatchCountFunction 返回全表未过滤总数

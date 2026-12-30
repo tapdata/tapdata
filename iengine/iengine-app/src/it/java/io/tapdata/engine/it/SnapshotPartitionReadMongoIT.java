@@ -159,7 +159,7 @@ class SnapshotPartitionReadMongoIT {
             }
         }
 
-        // 单独验证 ReadPartitionUnKVStorageHandler#deleteFromPartition:235-237 空实现导致跨分片主键变更不删旧键的真实缺陷
+        // 单独直达验证 ReadPartitionUnKVStorageHandler#deleteFromPartition:235-237 空实现缺陷（不外推真实 Mongo _id 改键）
         List<TapEvent> forwardedEvents = new CopyOnWriteArrayList<>();
         HazelcastSourcePartitionReadDataNode mockNode = mock(HazelcastSourcePartitionReadDataNode.class);
         doAnswer(inv -> {
@@ -183,16 +183,22 @@ class SnapshotPartitionReadMongoIT {
                 pdkSrcCtx, intPkTapTable(coll), rp, mockNode);
         assertInstanceOf(ReadPartitionUnKVStorageHandler.class, handler);
 
-        TapDeleteRecordEvent oldKeyDelete = TapDeleteRecordEvent.create().table(coll).before(Map.of("_id", 10)).referenceTime(System.currentTimeMillis());
+        TapDeleteRecordEvent oldKeyDelete = TapDeleteRecordEvent.create().table(coll)
+                .before(new LinkedHashMap<>(Map.of("_id", 10)))
+                .referenceTime(System.currentTimeMillis());
         oldKeyDelete.setTime(System.currentTimeMillis());
-        handler.deleteFromPartition(oldKeyDelete, Map.of("_id", 10));
+        handler.deleteFromPartition(oldKeyDelete, new LinkedHashMap<>(Map.of("_id", 10)));
 
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-03",
-                "ReadPartitionUnKVStorageHandler#deleteFromPartition:235-237 为空实现，跨分片主键变更时静默丢弃旧主键 DELETE",
+                "ReadPartitionUnKVStorageHandler#deleteFromPartition:235-237 为空实现，调用旧键删除时静默丢弃 TapDeleteRecordEvent",
                 "旧主键 DELETE 事件必须转发清理旧键",
-                () -> assertEquals(1, forwardedEvents.size(),
-                        "旧主键 DELETE 事件必须转发清理旧键，实际转发数=" + forwardedEvents.size()));
+                () -> {
+                    assertEquals(1, forwardedEvents.size(),
+                            "旧主键 DELETE 事件必须转发清理旧键，实际转发数=" + forwardedEvents.size());
+                    TapDeleteRecordEvent forwardedDel = assertInstanceOf(TapDeleteRecordEvent.class, forwardedEvents.get(0));
+                    assertEquals(10, forwardedDel.getBefore().get("_id"), "转发事件必须携带旧主键 _id=10");
+                });
     }
 
     @Test
@@ -262,16 +268,185 @@ class SnapshotPartitionReadMongoIT {
             }
         }
 
-        // 2. 精确三阶段 KV 存储契约核验：
-        // Phase A (partitionCDCStorage): _id=1 UPDATE 覆盖, _id=2 DELETE 写 __tapdata_record_deleted__ 墓碑, _id=3 新 INSERT
-        // Phase B (handleSendingDataFromPartition): 发送期间到达 _id=4 的 TapRecordEvent 落入 kvStorageDuringSending
-        // Phase C (handleFinishedPartition): 全量补发 kvStorageDuringSending 中的 _id=4，且 _id=2 因墓碑绝不误发
+        // 2. 精确三阶段 KV 存储契约核验（含发送期间 UPDATE / INSERT 真实窗口注入与目标终态校验，及全窗口 KV/目录 finally 兜底）：
+        TapTable tapTable = intPkTapTable(coll);
+        runKvThreeStageInsertAndUpdateDuringSending(coll, tapTable);
+
+        // 3. 独立复现发送期间 DELETE 窗口缺陷（6B-16，严禁并入 6B-03 或 6B-10）：
+        //    ReadPartitionKVStorageHandler#handleDeleteRecordEvent:361-366 -> deleteFromKVStorage:82-86 将墓碑 Map 写入
+        //    kvStorageDuringSending，但 handleFinishedPartition:273-276 无条件强转为 TapRecordEvent 抛出 ClassCastException
+        runKvDeleteDuringSendingClassCastDefect(coll, tapTable);
+    }
+
+    private void runKvThreeStageInsertAndUpdateDuringSending(String coll, TapTable tapTable) throws Exception {
         List<TapEvent> snapshotSent = new CopyOnWriteArrayList<>();
         List<TapEvent> duringSendingReplayed = new CopyOnWriteArrayList<>();
 
-        TapTable tapTable = intPkTapTable(coll);
         String probeNodeId = "kv-3stage-" + Stage6BSnapshotSupport.randomSuffix();
         String probeTaskId = new ObjectId().toHexString();
+        File probeDir = new File("./partition_storage/" + probeNodeId);
+        ReadPartition rp = ReadPartition.create().id("p_kv_3stage_" + Stage6BSnapshotSupport.randomSuffix())
+                .partitionFilter(TapPartitionFilter.create());
+        io.tapdata.modules.api.storage.TapStorageFactory storageFactory =
+                io.tapdata.entity.utils.InstanceFactory.instance(io.tapdata.modules.api.storage.TapStorageFactory.class);
+        String kvId = "stream_" + probeTaskId + "_" + rp.getId();
+        String kvDuringId = kvId + "_during_sending";
+        String seqId = "batch_" + probeTaskId + "_" + rp.getId();
+
+        try {
+            HazelcastSourcePartitionReadDataNode kvNode = buildKvProbeNode(
+                    probeNodeId, probeTaskId, snapshotSent, duringSendingReplayed);
+            PDKSourceContext pdkCtx = PDKSourceContext.create().sourcePdkDataNode(kvNode);
+            ReadPartitionKVStorageHandler kvHandler = new ReadPartitionKVStorageHandler(pdkCtx, tapTable, rp, kvNode);
+            JobContext jc = JobContext.create().context(
+                    ReadPartitionContext.create().pdkSourceContext(pdkCtx).table(tapTable).readPartition(rp));
+
+            // 阶段 1：开启缓存流数据 + 读取分片进入 partitionSequenceStorage
+            kvHandler.handleStartCachingStreamData(jc);
+            kvHandler.handleReadPartition(jc);
+
+            // 读取期（partitionCDCStorage）：_id=1 UPDATE 覆盖，_id=2 DELETE 墓碑，_id=3 新 INSERT
+            TapUpdateRecordEvent u1 = TapUpdateRecordEvent.create().table(coll)
+                    .before(new LinkedHashMap<>(Map.of("_id", 1, "name", "snap_1")))
+                    .after(new LinkedHashMap<>(Map.of("_id", 1, "name", "cdc_merged_1"))).referenceTime(System.currentTimeMillis());
+            TapDeleteRecordEvent d2 = TapDeleteRecordEvent.create().table(coll)
+                    .before(new LinkedHashMap<>(Map.of("_id", 2, "name", "snap_2_deleted"))).referenceTime(System.currentTimeMillis());
+            TapInsertRecordEvent i3 = TapInsertRecordEvent.create().table(coll)
+                    .after(new LinkedHashMap<>(Map.of("_id", 3, "name", "cdc_new_3"))).referenceTime(System.currentTimeMillis());
+            kvHandler.handleUpdateRecordEvent(u1, new LinkedHashMap<>(Map.of("_id", 1, "name", "cdc_merged_1")), new LinkedHashMap<>(Map.of("_id", 1)));
+            kvHandler.handleDeleteRecordEvent(d2, new LinkedHashMap<>(Map.of("_id", 2)));
+            kvHandler.handleInsertRecordEvent(i3, new LinkedHashMap<>(Map.of("_id", 3, "name", "cdc_new_3")), new LinkedHashMap<>(Map.of("_id", 3)));
+
+            // 阶段 2：发送分片数据（已创建 kvStorageDuringSending，handleFinishedPartition 尚未执行）
+            kvHandler.handleSendingDataFromPartition(jc);
+
+            // 发送窗口内同时注入 UPDATE(_id=1) 与 INSERT(_id=4)
+            TapUpdateRecordEvent duringUpd1 = TapUpdateRecordEvent.create().table(coll)
+                    .before(new LinkedHashMap<>(Map.of("_id", 1, "name", "cdc_merged_1")))
+                    .after(new LinkedHashMap<>(Map.of("_id", 1, "name", "during_sending_upd_1"))).referenceTime(System.currentTimeMillis());
+            duringUpd1.setTime(System.currentTimeMillis());
+            kvHandler.handleUpdateRecordEvent(duringUpd1,
+                    new LinkedHashMap<>(Map.of("_id", 1, "name", "during_sending_upd_1")),
+                    new LinkedHashMap<>(Map.of("_id", 1)));
+
+            TapInsertRecordEvent duringIns4 = TapInsertRecordEvent.create().table(coll)
+                    .after(new LinkedHashMap<>(Map.of("_id", 4, "name", "during_sending_ins_4"))).referenceTime(System.currentTimeMillis());
+            duringIns4.setTime(System.currentTimeMillis());
+            kvHandler.handleInsertRecordEvent(duringIns4,
+                    new LinkedHashMap<>(Map.of("_id", 4, "name", "during_sending_ins_4")),
+                    new LinkedHashMap<>(Map.of("_id", 4)));
+
+            // 阶段 3：结束分片，补发 kvStorageDuringSending 中的事件并清理存储
+            kvHandler.handleFinishedPartition(jc);
+
+            // 将全量发送事件 + 发送期间补发事件依次合算至目标终态表，校验精确一致
+            Map<Object, Map<String, Object>> targetFinalState = new LinkedHashMap<>();
+            for (TapEvent ev : snapshotSent) {
+                if (ev instanceof TapInsertRecordEvent ins) {
+                    targetFinalState.put(ins.getAfter().get("_id"), new LinkedHashMap<>(ins.getAfter()));
+                }
+            }
+            assertEquals("cdc_merged_1", targetFinalState.get(1).get("name"), "全量发送阶段 _id=1 应体现读取期 CDC UPDATE");
+            assertNull(targetFinalState.get(2), "_id=2 命中 __tapdata_record_deleted__ 墓碑严禁误发");
+            assertEquals("cdc_new_3", targetFinalState.get(3).get("name"), "仅存在于读取期 CDC 的 _id=3 应随分片发出");
+
+            assertEquals(2, duringSendingReplayed.size(), "handleFinishedPartition 必须全量补发发送期 UPDATE 与 INSERT 共 2 条");
+            for (TapEvent ev : duringSendingReplayed) {
+                if (ev instanceof TapInsertRecordEvent ins) {
+                    targetFinalState.put(ins.getAfter().get("_id"), new LinkedHashMap<>(ins.getAfter()));
+                } else if (ev instanceof TapUpdateRecordEvent upd) {
+                    targetFinalState.put(upd.getAfter().get("_id"), new LinkedHashMap<>(upd.getAfter()));
+                }
+            }
+            assertEquals(3, targetFinalState.size(), "目标终态应精确包含 _id=1,3,4 共 3 行");
+            assertEquals("during_sending_upd_1", targetFinalState.get(1).get("name"), "发送期 UPDATE 补发后 _id=1 应收敛为 during_sending_upd_1");
+            assertEquals("cdc_new_3", targetFinalState.get(3).get("name"));
+            assertEquals("during_sending_ins_4", targetFinalState.get(4).get("name"), "发送期 INSERT 补发后 _id=4 应收敛为 during_sending_ins_4");
+            assertNull(targetFinalState.get(2));
+        } finally {
+            storageFactory.deleteKVStorage(kvDuringId);
+            storageFactory.deleteKVStorage(kvId);
+            storageFactory.deleteKVStorage(seqId);
+            if (probeDir.exists()) {
+                org.apache.commons.io.FileUtils.deleteDirectory(probeDir);
+            }
+        }
+    }
+
+    private void runKvDeleteDuringSendingClassCastDefect(String coll, TapTable tapTable) throws Exception {
+        List<TapEvent> snapshotSent = new CopyOnWriteArrayList<>();
+        List<TapEvent> duringSendingReplayed = new CopyOnWriteArrayList<>();
+
+        String probeNodeId = "kv-del-send-" + Stage6BSnapshotSupport.randomSuffix();
+        String probeTaskId = new ObjectId().toHexString();
+        File probeDir = new File("./partition_storage/" + probeNodeId);
+        ReadPartition rp = ReadPartition.create().id("p_kv_delsend_" + Stage6BSnapshotSupport.randomSuffix())
+                .partitionFilter(TapPartitionFilter.create());
+        io.tapdata.modules.api.storage.TapStorageFactory storageFactory =
+                io.tapdata.entity.utils.InstanceFactory.instance(io.tapdata.modules.api.storage.TapStorageFactory.class);
+        String kvId = "stream_" + probeTaskId + "_" + rp.getId();
+        String kvDuringId = kvId + "_during_sending";
+        String seqId = "batch_" + probeTaskId + "_" + rp.getId();
+
+        try {
+            HazelcastSourcePartitionReadDataNode kvNode = buildKvProbeNode(
+                    probeNodeId, probeTaskId, snapshotSent, duringSendingReplayed);
+            PDKSourceContext pdkCtx = PDKSourceContext.create().sourcePdkDataNode(kvNode);
+            ReadPartitionKVStorageHandler kvHandler = new ReadPartitionKVStorageHandler(pdkCtx, tapTable, rp, kvNode);
+            JobContext jc = JobContext.create().context(
+                    ReadPartitionContext.create().pdkSourceContext(pdkCtx).table(tapTable).readPartition(rp));
+
+            kvHandler.handleStartCachingStreamData(jc);
+            kvHandler.handleReadPartition(jc);
+            // 发送已开始（kvStorageDuringSending != null），handleFinishedPartition 尚未执行
+            kvHandler.handleSendingDataFromPartition(jc);
+
+            // 确认全量发送阶段已发出 _id=1 与 _id=2
+            Map<Object, Map<String, Object>> targetFinalState = new LinkedHashMap<>();
+            for (TapEvent ev : snapshotSent) {
+                if (ev instanceof TapInsertRecordEvent ins) {
+                    targetFinalState.put(ins.getAfter().get("_id"), new LinkedHashMap<>(ins.getAfter()));
+                }
+            }
+            assertNotNull(targetFinalState.get(1), "全量阶段已发送 _id=1");
+
+            // 发送窗口内注入 DELETE(_id=1) -> 触发 deleteFromKVStorage:82-86 写入墓碑 Map 至 kvStorageDuringSending
+            TapDeleteRecordEvent duringDel1 = TapDeleteRecordEvent.create().table(coll)
+                    .before(new LinkedHashMap<>(Map.of("_id", 1, "name", "snap_1")))
+                    .referenceTime(System.currentTimeMillis());
+            duringDel1.setTime(System.currentTimeMillis());
+            kvHandler.handleDeleteRecordEvent(duringDel1, new LinkedHashMap<>(Map.of("_id", 1)));
+
+            // 独立 Strict XFAIL (6B-16)：handleFinishedPartition:273-276 将墓碑 Map 无条件强转为 TapRecordEvent 抛 ClassCastException
+            ItAssertions.expectKnownDefectException(
+                    "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-16",
+                    "ReadPartitionKVStorageHandler#deleteFromKVStorage:82-86 在发送期间将墓碑 Map 写入 kvStorageDuringSending，但 handleFinishedPartition:273-276 无条件强转为 TapRecordEvent 抛出 ClassCastException",
+                    ClassCastException.class,
+                    "TapRecordEvent",
+                    () -> {
+                        kvHandler.handleFinishedPartition(jc);
+                        for (TapEvent ev : duringSendingReplayed) {
+                            if (ev instanceof TapDeleteRecordEvent del && del.getBefore() != null) {
+                                targetFinalState.remove(del.getBefore().get("_id"));
+                            }
+                        }
+                        assertNull(targetFinalState.get(1), "发送期 DELETE 补发后目标终态必须移除 _id=1");
+                    });
+        } finally {
+            storageFactory.deleteKVStorage(kvDuringId);
+            storageFactory.deleteKVStorage(kvId);
+            storageFactory.deleteKVStorage(seqId);
+            if (probeDir.exists()) {
+                org.apache.commons.io.FileUtils.deleteDirectory(probeDir);
+            }
+        }
+    }
+
+    private HazelcastSourcePartitionReadDataNode buildKvProbeNode(
+            String probeNodeId,
+            String probeTaskId,
+            List<TapEvent> snapshotSent,
+            List<TapEvent> duringSendingReplayed) {
         DatabaseNode dbNode = org.mockito.Mockito.spy(new DatabaseNode());
         dbNode.setId(probeNodeId);
         doReturn(probeTaskId).when(dbNode).getTaskId();
@@ -346,57 +521,7 @@ class SnapshotPartitionReadMongoIT {
         com.tapdata.entity.dataflow.SyncProgress sp = new com.tapdata.entity.dataflow.SyncProgress();
         sp.setBatchOffsetObj(new java.util.concurrent.ConcurrentHashMap<>());
         ReflectionTestUtils.setField(kvNode, "syncProgress", sp);
-
-        PDKSourceContext pdkCtx = PDKSourceContext.create().sourcePdkDataNode(kvNode);
-        ReadPartition rp = ReadPartition.create().id("p_kv_3stage_" + Stage6BSnapshotSupport.randomSuffix())
-                .partitionFilter(TapPartitionFilter.create());
-        ReadPartitionKVStorageHandler kvHandler = new ReadPartitionKVStorageHandler(pdkCtx, tapTable, rp, kvNode);
-
-        JobContext jc = JobContext.create().context(
-                ReadPartitionContext.create().pdkSourceContext(pdkCtx).table(tapTable).readPartition(rp));
-
-        // 阶段 1：开启缓存流数据 + 读取分片进入 partitionSequenceStorage
-        kvHandler.handleStartCachingStreamData(jc);
-        kvHandler.handleReadPartition(jc);
-
-        // 在发送前向 partitionCDCStorage 注入并发 UPDATE(_id=1)、DELETE(_id=2 墓碑)、INSERT(_id=3)
-        // 注意：必须使用与 PartitionFieldParentHandler#getKeyFromData 相同的 LinkedHashMap 作为 KV 序列化 key
-        TapUpdateRecordEvent u1 = TapUpdateRecordEvent.create().table(coll)
-                .before(new LinkedHashMap<>(Map.of("_id", 1, "name", "snap_1")))
-                .after(new LinkedHashMap<>(Map.of("_id", 1, "name", "cdc_merged_1"))).referenceTime(System.currentTimeMillis());
-        TapDeleteRecordEvent d2 = TapDeleteRecordEvent.create().table(coll)
-                .before(new LinkedHashMap<>(Map.of("_id", 2, "name", "snap_2_deleted"))).referenceTime(System.currentTimeMillis());
-        TapInsertRecordEvent i3 = TapInsertRecordEvent.create().table(coll)
-                .after(new LinkedHashMap<>(Map.of("_id", 3, "name", "cdc_new_3"))).referenceTime(System.currentTimeMillis());
-        kvHandler.handleUpdateRecordEvent(u1, new LinkedHashMap<>(Map.of("_id", 1, "name", "cdc_merged_1")), new LinkedHashMap<>(Map.of("_id", 1)));
-        kvHandler.handleDeleteRecordEvent(d2, new LinkedHashMap<>(Map.of("_id", 2)));
-        kvHandler.handleInsertRecordEvent(i3, new LinkedHashMap<>(Map.of("_id", 3, "name", "cdc_new_3")), new LinkedHashMap<>(Map.of("_id", 3)));
-
-        // 阶段 2：发送分片数据（合并 partitionSequenceStorage 与 partitionCDCStorage）
-        kvHandler.handleSendingDataFromPartition(jc);
-
-        // 发送期间（handleSendingDataFromPartition 已创建 kvStorageDuringSending，handleFinishedPartition 尚未执行）写入新事件 _id=4
-        TapInsertRecordEvent during4 = TapInsertRecordEvent.create().table(coll)
-                .after(new LinkedHashMap<>(Map.of("_id", 4, "name", "during_sending_4"))).referenceTime(System.currentTimeMillis());
-        during4.setTime(System.currentTimeMillis());
-        kvHandler.handleInsertRecordEvent(during4, new LinkedHashMap<>(Map.of("_id", 4, "name", "during_sending_4")), new LinkedHashMap<>(Map.of("_id", 4)));
-
-        // 阶段 3：结束分片，补发 kvStorageDuringSending 中的事件并清理存储
-        kvHandler.handleFinishedPartition(jc);
-
-        Map<Object, Map<String, Object>> sentById = new LinkedHashMap<>();
-        for (TapEvent ev : snapshotSent) {
-            if (ev instanceof TapInsertRecordEvent ins) {
-                sentById.put(ins.getAfter().get("_id"), ins.getAfter());
-            }
-        }
-        assertEquals("cdc_merged_1", sentById.get(1).get("name"), "_id=1 应被 CDC UPDATE 合并覆盖");
-        assertNull(sentById.get(2), "_id=2 命中 __tapdata_record_deleted__ 墓碑严禁误发");
-        assertEquals("cdc_new_3", sentById.get(3).get("name"), "仅存在于 CDC 的 _id=3 应随分片补发");
-
-        assertEquals(1, duringSendingReplayed.size(), "handleFinishedPartition 必须全量补发 kvStorageDuringSending 中记录");
-        assertEquals(4, ((TapInsertRecordEvent) duringSendingReplayed.get(0)).getAfter().get("_id"));
-        assertEquals("during_sending_4", ((TapInsertRecordEvent) duringSendingReplayed.get(0)).getAfter().get("name"));
+        return kvNode;
     }
 
     private static List<Field> mongoIntIdFields() {

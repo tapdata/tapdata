@@ -3587,6 +3587,7 @@
       "policy": "pr-on-change",
       "triggers": [
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkBaseNode.java",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/SnapshotViewPolling*",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6BSnapshotSupport.java",

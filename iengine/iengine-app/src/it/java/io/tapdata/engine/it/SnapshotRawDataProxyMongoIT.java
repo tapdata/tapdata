@@ -198,31 +198,50 @@ class SnapshotRawDataProxyMongoIT {
             TaskDto task2 = TaskDtoBuilder.buildTableSyncTask(
                     task2IdHex, "it-eng026-08-fanout-2", sharedConnId, coll2, pair1.targetSpec().id, coll2, ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
 
-            // 构造尚未进入 streamRead（streamReadConsumer == null）的第三条 SubscriptionAspectTask，验证收到通知安全忽略不报错
+            // 构造已完成 PDKNodeInitAspect（进入 ProxySubscriptionManager 订阅扇出列表）但尚未进入 streamRead（streamReadConsumer==null）
+            // 的第三条 SubscriptionAspectTask，证明同一 subId 下共有 3 个订阅者但仅 2 个有效拉取者
             SubscriptionAspectTask notReadyTask = new SubscriptionAspectTask();
             ReflectionTestUtils.setField(notReadyTask, "proxySubscriptionManager", manager);
             TaskDto notReadyDto = TaskDtoBuilder.buildTableSyncTask(
                     harness.newObjectIdHex(), "it-eng026-08-not-ready", sharedConnId, coll1, pair1.targetSpec().id, coll1, ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
-            notReadyTask.onStart(new TaskStartAspect().task(notReadyDto));
+            String notReadyAssocId = "it_raw08_notready_" + Stage6BSnapshotSupport.randomSuffix();
+            ConnectorNode notReadyCn = mock(ConnectorNode.class);
+            when(notReadyCn.getAssociateId()).thenReturn(notReadyAssocId);
+            ConnectorNodeService.getInstance().putConnectorNode(notReadyCn);
 
-            try (AutoCloseable hook1 = registerRawDmlFilter(task1IdHex, TaskDtoBuilder.SOURCE_NODE_ID, coll1);
-                 AutoCloseable hook2 = registerRawDmlFilter(task2IdHex, TaskDtoBuilder.SOURCE_NODE_ID, coll2)) {
-                String t1 = Stage6BSnapshotSupport.prepareAndSubmit(
-                        harness, pair1.sourceSpec(), pair1.targetSpec(), task1,
-                        List.of(TaskFixture.TableModelSpec.table(coll1, rawFields())),
-                        TaskDtoBuilder.SOURCE_NODE_ID);
-                harness.runtime().awaitTaskStatus(t1, 90, TaskDto.STATUS_RUNNING);
-                String t2 = Stage6BSnapshotSupport.prepareAndSubmit(
-                        harness, pair1.sourceSpec(), pair1.targetSpec(), task2,
-                        List.of(TaskFixture.TableModelSpec.table(coll2, rawFields())),
-                        TaskDtoBuilder.SOURCE_NODE_ID);
-                harness.runtime().awaitTaskStatus(t2, 90, TaskDto.STATUS_RUNNING);
-                try {
+            String t1 = null;
+            String t2 = null;
+            try {
+                notReadyTask.onStart(new TaskStartAspect().task(notReadyDto));
+                DataProcessorContext notReadyCtx = mock(DataProcessorContext.class);
+                when(notReadyCtx.getTaskDto()).thenReturn(notReadyDto);
+                when(notReadyCtx.getNode()).thenReturn((Node) notReadyDto.getDag().getNode(TaskDtoBuilder.SOURCE_NODE_ID));
+                when(notReadyCtx.getPdkAssociateId()).thenReturn(notReadyAssocId);
+                Stage6BSnapshotSupport.invokePrivate(notReadyTask, "handlePDKNodeInit",
+                        new Class<?>[]{PDKNodeInitAspect.class},
+                        new PDKNodeInitAspect().dataProcessorContext(notReadyCtx));
+
+                try (AutoCloseable hook1 = registerRawDmlFilter(task1IdHex, TaskDtoBuilder.SOURCE_NODE_ID, coll1);
+                     AutoCloseable hook2 = registerRawDmlFilter(task2IdHex, TaskDtoBuilder.SOURCE_NODE_ID, coll2)) {
+                    t1 = Stage6BSnapshotSupport.prepareAndSubmit(
+                            harness, pair1.sourceSpec(), pair1.targetSpec(), task1,
+                            List.of(TaskFixture.TableModelSpec.table(coll1, rawFields())),
+                            TaskDtoBuilder.SOURCE_NODE_ID);
+                    harness.runtime().awaitTaskStatus(t1, 90, TaskDto.STATUS_RUNNING);
+                    t2 = Stage6BSnapshotSupport.prepareAndSubmit(
+                            harness, pair1.sourceSpec(), pair1.targetSpec(), task2,
+                            List.of(TaskFixture.TableModelSpec.table(coll2, rawFields())),
+                            TaskDtoBuilder.SOURCE_NODE_ID);
+                    harness.runtime().awaitTaskStatus(t2, 90, TaskDto.STATUS_RUNNING);
+
                     ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(100), () -> {
                         broker.triggerSyncSubscribeIdsNow();
                         List<?> list = manager.getTypeConnectionIdSubscribeInfosMap().get(subId);
-                        return list != null && list.size() >= 2 && broker.client().fetchRequests().size() >= 2;
-                    }, "同一 subId 应同时映射到两条运行中任务并触发同步订阅");
+                        return list != null && list.size() == 3 && broker.client().fetchRequests().size() >= 2;
+                    }, "同一 subId 必须同时包含 3 个订阅者（2 运行任务 + 1 未就绪节点）且仅 2 个有效拉取者发起初始拉取");
+
+                    assertEquals(3, manager.getTypeConnectionIdSubscribeInfosMap().get(subId).size(),
+                            "扇出列表必须包含全部 3 个订阅者");
 
                     // 验证 syncSubscribeIds 同时上报了 processId_<id>
                     boolean hasProcessIdKey = broker.client().subscribeInfos().stream()
@@ -231,7 +250,8 @@ class SnapshotRawDataProxyMongoIT {
                                     && info.getSubscribeIds().contains(subId));
                     assertTrue(hasProcessIdKey, "NodeSubscribeInfo 必须包含 processId_<id> 与共享 subId");
 
-                    // 单次 NewDataReceived 唤醒双任务各自拉取并落库各自 MongoDB 集合
+                    int fetchesBeforeFanout = broker.client().fetchRequests().size();
+                    // 单次 NewDataReceived 唤醒：3 订阅者收到扇出通知，仅 2 个有效消费者拉取并落库各自 MongoDB 集合，第 3 个安全忽略
                     broker.client().enqueueMessages(subId, List.of(
                             Stage6BSnapshotSupport.rawMessage(subId, dmlPayload("I", 101, "fanout_1", 1)),
                             Stage6BSnapshotSupport.rawMessage(subId, dmlPayload("I", 102, "fanout_2", 2))
@@ -242,13 +262,26 @@ class SnapshotRawDataProxyMongoIT {
                     EngineFeatureHarness.awaitMongoCount(pair1.targetMongo(), coll2, 2L, Duration.ofSeconds(45));
                     assertEquals("fanout_1", pair1.targetMongo().findFirstByField(coll1, "id", 101).getString("name"));
                     assertEquals("fanout_2", pair1.targetMongo().findFirstByField(coll2, "id", 102).getString("name"));
+                    // 仅 2 个有效拉取者各拉 1 非空批 + 1 空批收口（共 4 次），未就绪第三订阅者不触发任何拉取
+                    ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                            () -> broker.client().fetchRequests().size() == fetchesBeforeFanout + 4,
+                            "2 个有效拉取者应各发起 1 非空批 + 1 空批共 4 次拉取，未就绪第 3 订阅者不发请求");
+                    assertFalse(((AtomicBoolean) ReflectionTestUtils.getField(notReadyTask, "isFetchingNewData")).get(),
+                            "未就绪第 3 订阅者不得保留 isFetchingNewData=true");
                     assertTrue(harness.tm().getErrorEvents(t1).isEmpty());
                     assertTrue(harness.tm().getErrorEvents(t2).isEmpty());
-                } finally {
-                    notReadyTask.onStop(new io.tapdata.aspect.TaskStopAspect());
+                }
+            } finally {
+                notReadyTask.onStop(new io.tapdata.aspect.TaskStopAspect());
+                ConnectorNodeService.getInstance().removeConnectorNode(notReadyAssocId);
+                if (t1 != null) {
                     harness.stopCleanly(t1);
+                }
+                if (t2 != null) {
                     harness.stopCleanly(t2);
                 }
+                pair1.targetMongo().dropCollection(coll1);
+                pair1.targetMongo().dropCollection(coll2);
             }
         }
     }
@@ -552,9 +585,18 @@ class SnapshotRawDataProxyMongoIT {
                     AtomicBoolean isFetching = (AtomicBoolean) ReflectionTestUtils.getField(aspectTask, "isFetchingNewData");
                     assertFalse(isFetching.get(), "第 4 次空批收口后 isFetchingNewData 必须归位 false");
 
-                    assertEquals("item_1", pair.targetMongo().findFirstByField(coll, "id", 1).getString("name"));
-                    assertEquals("item_1250", pair.targetMongo().findFirstByField(coll, "id", 1250).getString("name"));
-                    assertEquals("item_2500", pair.targetMongo().findFirstByField(coll, "id", 2500).getString("name"));
+                    // 全量拉回目标 MongoDB 全部 2500 条文档，逐条校验顺序与全部字段内容零漏零错
+                    List<Document> allTargetDocs = pair.targetMongo().collection(coll)
+                            .find()
+                            .sort(new Document("id", 1))
+                            .into(new ArrayList<>(2500));
+                    assertEquals(2500, allTargetDocs.size(), "目标 MongoDB 必须精确落库 2500 条文档");
+                    for (int i = 1; i <= 2500; i++) {
+                        Document d = allTargetDocs.get(i - 1);
+                        assertEquals(i, ((Number) d.get("id")).intValue(), "第 " + i + " 条文档 id 顺序错位");
+                        assertEquals("item_" + i, d.getString("name"), "第 " + i + " 条文档 name 不符");
+                        assertEquals(i, ((Number) d.get("qty")).intValue(), "第 " + i + " 条文档 qty 不符");
+                    }
                     ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
                         String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
                         return "off_2500".equals(EngineFeatureHarness.decodeJdkStreamOffset(encoded));

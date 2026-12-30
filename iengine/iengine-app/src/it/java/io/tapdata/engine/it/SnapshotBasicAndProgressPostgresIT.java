@@ -51,6 +51,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -127,47 +128,85 @@ class SnapshotBasicAndProgressPostgresIT {
             long expectedTotalRows = 120 + 85 + 45;
 
             List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
+            String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
             String srcNodeId = "pg-stat-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng021-eng02-03-stats",
+                    taskIdHex, "it-eng021-eng02-03-stats",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(t1, t2, t3));
             task.setTaskRecordId(harness.newObjectIdHex());
             task.setStartTime(new java.util.Date());
             TaskDtoBuilder.configureBatchAndConcurrency(task, 50, null, null, null, null);
 
-            String taskId = harness.prepareAndStartCdc(
-                    pair.sourceSpec(), pair.targetSpec(), task,
-                    List.of(
-                            TaskFixture.TableModelSpec.table(t1, fields),
-                            TaskFixture.TableModelSpec.table(t2, fields),
-                            TaskFixture.TableModelSpec.table(t3, fields)),
-                    srcNodeId);
-            cleanup.task(taskId);
+            java.util.Set<String> observedProcessingTables = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            AspectManager am = InstanceFactory.instance(AspectManager.class);
+            AspectObserver<io.tapdata.aspect.taskmilestones.SnapshotReadTableBeginAspect> tblBeginObs = aspect -> {
+                if (aspect != null && aspect.getDataProcessorContext() != null
+                        && aspect.getDataProcessorContext().getTaskDto() != null
+                        && taskIdHex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
+                        && aspect.getTableName() != null) {
+                    observedProcessingTables.add(aspect.getTableName());
+                }
+            };
+            am.registerAspectObserver(io.tapdata.aspect.taskmilestones.SnapshotReadTableBeginAspect.class, 1, tblBeginObs);
+            try {
+                String taskId = harness.prepareAndStartCdc(
+                        pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(
+                                TaskFixture.TableModelSpec.table(t1, fields),
+                                TaskFixture.TableModelSpec.table(t2, fields),
+                                TaskFixture.TableModelSpec.table(t3, fields)),
+                        srcNodeId);
 
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t1, 120L, Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t2, 85L, Duration.ofSeconds(60));
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t3, 45L, Duration.ofSeconds(60));
+                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t1, 120L, Duration.ofSeconds(60));
+                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t2, 85L, Duration.ofSeconds(60));
+                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), t3, 45L, Duration.ofSeconds(60));
 
-            // 轮询等待 TaskSampleReporter 上报 measurement/points/v2 收敛，验证表数、完成表数与总行数 100% 精确一致
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(300), () -> {
-                List<Map<String, Object>> taskVs = extractTaskSampleValues(reportedSamples, taskId);
-                long maxTableTotal = maxLongField(taskVs, MetricCons.SS.VS.F_TABLE_TOTAL);
-                long maxSnapTableTotal = maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_TABLE_TOTAL);
-                long maxSnapRowTotal = maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL);
-                long maxSnapInsertTotal = maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_INSERT_ROW_TOTAL);
-                return maxTableTotal == 3L && maxSnapTableTotal == 3L
-                        && maxSnapRowTotal == expectedTotalRows
-                        && maxSnapInsertTotal == expectedTotalRows;
-            }, "measurement/points/v2 应上报精确全量进度统计 (tableTotal=3, snapshotTableTotal=3, rows="
-                    + expectedTotalRows + "), actual=" + extractTaskSampleValues(reportedSamples, taskId));
+                // 轮询等待 TaskSampleReporter 上报 measurement/points/v2 收敛：
+                // (1) 同一终态 TASK 样本同时满足 tableTotal=3, snapshotTableTotal=3, snapshotRowTotal=250, snapshotInsertRowTotal=250
+                // (2) 全部 3 张表的 TABLE 级样本（对应 MeasurementServiceV2Impl:1952 full_statistics）终态行数与完成率精确一致
+                Map<String, Long> expectedPerTable = Map.of(t1, 120L, t2, 85L, t3, 45L);
+                ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(300), () -> {
+                    boolean taskTerminalMatched = extractTaskSampleValues(reportedSamples, taskId).stream()
+                            .anyMatch(vs -> longField(vs, MetricCons.SS.VS.F_TABLE_TOTAL) == 3L
+                                    && longField(vs, MetricCons.SS.VS.F_SNAPSHOT_TABLE_TOTAL) == 3L
+                                    && longField(vs, MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL) == expectedTotalRows
+                                    && longField(vs, MetricCons.SS.VS.F_SNAPSHOT_INSERT_ROW_TOTAL) == expectedTotalRows);
+                    if (!taskTerminalMatched) {
+                        return false;
+                    }
+                    Map<String, List<Map<String, Object>>> tableSamples = extractTableSampleValues(reportedSamples, taskId);
+                    for (Map.Entry<String, Long> entry : expectedPerTable.entrySet()) {
+                        List<Map<String, Object>> tblVs = tableSamples.getOrDefault(entry.getKey(), List.of());
+                        boolean matched = tblVs.stream().anyMatch(vs ->
+                                longField(vs, MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL) == entry.getValue()
+                                        && longField(vs, MetricCons.SS.VS.F_SNAPSHOT_INSERT_ROW_TOTAL) == entry.getValue()
+                                        && doubleField(vs, MetricCons.SS.VS.F_SNAPSHOT_SYNC_RATE) >= 1.0d);
+                        if (!matched) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }, "measurement/points/v2 应上报同一终态 TASK 样本与 3 张表 TABLE 级 full_statistics 精确统计, taskVs="
+                        + extractTaskSampleValues(reportedSamples, taskId)
+                        + ", tableVs=" + extractTableSampleValues(reportedSamples, taskId));
 
-            List<Map<String, Object>> taskVs = extractTaskSampleValues(reportedSamples, taskId);
-            assertEquals(3L, maxLongField(taskVs, MetricCons.SS.VS.F_TABLE_TOTAL));
-            assertEquals(3L, maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_TABLE_TOTAL));
-            assertEquals(expectedTotalRows, maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL));
-            assertEquals(expectedTotalRows, maxLongField(taskVs, MetricCons.SS.VS.F_SNAPSHOT_INSERT_ROW_TOTAL));
-            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-            harness.stopCleanly(taskId);
+                assertEquals(java.util.Set.of(t1, t2, t3), observedProcessingTables,
+                        "全量过程必须依次上报全部 3 张当前处理表");
+                Map<String, List<Map<String, Object>>> tableSamples = extractTableSampleValues(reportedSamples, taskId);
+                for (Map.Entry<String, Long> entry : expectedPerTable.entrySet()) {
+                    List<Map<String, Object>> tblVs = tableSamples.getOrDefault(entry.getKey(), List.of());
+                    assertTrue(tblVs.stream().anyMatch(vs ->
+                                    longField(vs, MetricCons.SS.VS.F_SNAPSHOT_ROW_TOTAL) == entry.getValue()
+                                            && longField(vs, MetricCons.SS.VS.F_SNAPSHOT_INSERT_ROW_TOTAL) == entry.getValue()
+                                            && doubleField(vs, MetricCons.SS.VS.F_SNAPSHOT_SYNC_RATE) >= 1.0d),
+                            "TABLE 级样本 " + entry.getKey() + " 必须精确匹配行数 " + entry.getValue() + " 且完成率=1.0，实际=" + tblVs);
+                }
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                harness.stopCleanly(taskId);
+            } finally {
+                am.unregisterAspectObserver(io.tapdata.aspect.taskmilestones.SnapshotReadTableBeginAspect.class, tblBeginObs);
+            }
         }
     }
 
@@ -201,42 +240,47 @@ class SnapshotBasicAndProgressPostgresIT {
             }
             insertWideRow(pgPair.sourceJdbc(), wideTable, 1, "snap", largeText1, largeBlob1);
 
+            String wideTaskHex = harness.newObjectIdHex();
+            cleanup.task(wideTaskHex);
             String srcNodeId = "pg-wide-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto wideTask = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng021-13-pg-wide-200",
+                    wideTaskHex, "it-eng021-13-pg-wide-200",
                     pgPair.sourceSpec().id, pgPair.targetSpec().id, List.of(wideTable));
             String wideTaskId = harness.prepareAndStartCdc(
                     pgPair.sourceSpec(), pgPair.targetSpec(), wideTask,
                     List.of(TaskFixture.TableModelSpec.table(wideTable, wideFields)),
                     srcNodeId);
-            cleanup.task(wideTaskId);
 
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), wideTable, 1L, Duration.ofSeconds(60));
             assertEquals(200, pgPair.targetJdbc().columnOrder(wideTable).size(), "目标宽表必须精确建出 200 列");
             Map<String, Object> snapRow = pgPair.targetJdbc().queryRowByPk(wideTable, "id", 1);
-            assertEquals("snap_1", snapRow.get("c_1"));
-            assertEquals("snap_100", snapRow.get("c_100"));
-            assertEquals("snap_197", snapRow.get("c_197"));
+            assertEquals(1, ((Number) snapRow.get("id")).intValue());
+            for (int c = 1; c <= 197; c++) {
+                assertEquals("snap_" + c, snapRow.get("c_" + c), "全量宽表第 c_" + c + " 列值错位或丢失");
+            }
             assertEquals(largeText1, snapRow.get("big_text"), "32KB 大 TEXT 全量落库不得截断或乱码");
             assertArrayEquals(largeBlob1, (byte[]) snapRow.get("big_blob"), "16KB 大 BYTEA 全量落库不得截断或失真");
 
-            // 增量写入第 2 行宽表记录验证 CDC 保真
+            // 增量写入第 2 行宽表记录验证全部 200 列 CDC 保真
             String largeText2 = "增量宽表_" + "C".repeat(24_000) + "_END2";
             byte[] largeBlob2 = "CDC_BINARY_PAYLOAD_".repeat(512).getBytes(StandardCharsets.UTF_8);
             insertWideRow(pgPair.sourceJdbc(), wideTable, 2, "cdc", largeText2, largeBlob2);
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), wideTable, 2L, Duration.ofSeconds(60));
             Map<String, Object> cdcRow = pgPair.targetJdbc().queryRowByPk(wideTable, "id", 2);
-            assertEquals("cdc_1", cdcRow.get("c_1"));
-            assertEquals("cdc_197", cdcRow.get("c_197"));
+            assertEquals(2, ((Number) cdcRow.get("id")).intValue());
+            for (int c = 1; c <= 197; c++) {
+                assertEquals("cdc_" + c, cdcRow.get("c_" + c), "增量宽表第 c_" + c + " 列值错位或丢失");
+            }
             assertEquals(largeText2, cdcRow.get("big_text"), "大 TEXT 增量落库不得截断");
             assertArrayEquals(largeBlob2, (byte[]) cdcRow.get("big_blob"), "大 BYTEA 增量落库不得失真");
             assertTrue(harness.tm().getErrorEvents(wideTaskId).isEmpty());
             harness.stopCleanly(wideTaskId);
         }
 
-        // Part 2: 真 MongoDB -> 真 PostgreSQL：嵌套 BSON 文档与数组经全量 + 增量转关系库文本/JSON 保真
+        // Part 2: 真 MongoDB -> 真 PostgreSQL：嵌套 BSON 文档与数组经全量 + 增量转关系库 JSON 结构化等值保真
         EngineFeatureHarness.DbPair m2pPair = harness.mongoToPostgres("s13_m2p");
         String tbl = m2pPair.table();
+        ObjectMapper jsonMapper = new ObjectMapper();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, null, m2pPair.targetJdbc())
                 .targetTable(tbl)) {
             m2pPair.sourceMongo().collection(tbl).insertOne(new Document("_id", "doc1")
@@ -250,23 +294,25 @@ class SnapshotBasicAndProgressPostgresIT {
                     TaskFixture.field("profile", "DOCUMENT", "{\"type\":7}", false, 3),
                     TaskFixture.field("tags", "ARRAY", "{\"type\":1}", false, 4)
             );
+            String m2pTaskHex = harness.newObjectIdHex();
+            cleanup.task(m2pTaskHex);
             TaskDto m2pTask = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng021-13-mongo-nested-to-pg",
+                    m2pTaskHex, "it-eng021-13-mongo-nested-to-pg",
                     m2pPair.sourceSpec().id, m2pPair.targetSpec().id, List.of(tbl));
             String m2pTaskId = harness.prepareAndStartCdc(
                     m2pPair.sourceSpec(), m2pPair.targetSpec(), m2pTask,
                     List.of(TaskFixture.TableModelSpec.table(tbl, m2pFields)));
-            cleanup.task(m2pTaskId);
 
             EngineFeatureHarness.awaitRowCount(m2pPair.targetJdbc(), tbl, 1L, Duration.ofSeconds(60));
             Map<String, Object> r1 = m2pPair.targetJdbc().queryRowByPk(tbl, "_id", "doc1");
             assertNotNull(r1);
-            String profileText1 = String.valueOf(r1.get("profile"));
-            String tagsText1 = String.valueOf(r1.get("tags"));
-            assertTrue(profileText1.contains("Shenzhen") && profileText1.contains("true") && profileText1.contains("5"),
-                    "全量嵌套 BSON 转关系库文本/JSON 应完整保真，实际=" + profileText1);
-            assertTrue(tagsText1.contains("alpha") && tagsText1.contains("中文标签") && tagsText1.contains("beta"),
-                    "全量 BSON 数组转关系库文本/JSON 应完整保真，实际=" + tagsText1);
+            assertEquals("nested_snap", r1.get("title"));
+            JsonNode expectedProfile1 = jsonMapper.readTree("{\"city\":\"Shenzhen\",\"vip\":true,\"level\":5}");
+            JsonNode expectedTags1 = jsonMapper.readTree("[\"alpha\",\"中文标签\",\"beta\"]");
+            assertEquals(expectedProfile1, jsonMapper.readTree(String.valueOf(r1.get("profile"))),
+                    "全量嵌套 BSON 转关系库 JSON 必须结构化完全相等");
+            assertEquals(expectedTags1, jsonMapper.readTree(String.valueOf(r1.get("tags"))),
+                    "全量 BSON 数组转关系库 JSON 必须结构化完全相等");
 
             // 增量嵌套 BSON 写入
             m2pPair.sourceMongo().collection(tbl).insertOne(new Document("_id", "doc2")
@@ -275,8 +321,13 @@ class SnapshotBasicAndProgressPostgresIT {
                     .append("tags", List.of("cdc_tag_1", "cdc_tag_2")));
             EngineFeatureHarness.awaitRowCount(m2pPair.targetJdbc(), tbl, 2L, Duration.ofSeconds(60));
             Map<String, Object> r2 = m2pPair.targetJdbc().queryRowByPk(tbl, "_id", "doc2");
-            assertTrue(String.valueOf(r2.get("profile")).contains("Shanghai"));
-            assertTrue(String.valueOf(r2.get("tags")).contains("cdc_tag_2"));
+            assertEquals("nested_cdc", r2.get("title"));
+            assertEquals(jsonMapper.readTree("{\"city\":\"Shanghai\",\"score\":99}"),
+                    jsonMapper.readTree(String.valueOf(r2.get("profile"))),
+                    "增量嵌套 BSON 转关系库 JSON 必须结构化完全相等");
+            assertEquals(jsonMapper.readTree("[\"cdc_tag_1\",\"cdc_tag_2\"]"),
+                    jsonMapper.readTree(String.valueOf(r2.get("tags"))),
+                    "增量 BSON 数组转关系库 JSON 必须结构化完全相等");
             assertTrue(harness.tm().getErrorEvents(m2pTaskId).isEmpty());
             harness.stopCleanly(m2pTaskId);
         } finally {
@@ -301,26 +352,37 @@ class SnapshotBasicAndProgressPostgresIT {
             seedPgRows(pair.sourceJdbc(), t350, 350);
 
             String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
+            String srcNodeId = "pg-page-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
                     taskIdHex, "it-eng021-03-pg-pagination",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(t100, t101, t350));
             TaskDtoBuilder.configureBatchAndConcurrency(task, 100, null, null, null, null);
 
-            Map<String, AtomicInteger> callbackCountsByTable = new java.util.concurrent.ConcurrentHashMap<>();
-            AspectManager am = InstanceFactory.instance(AspectManager.class);
-            AspectObserver<BatchReadFuncAspect> obs = aspect -> {
-                if (aspect != null && aspect.getDataProcessorContext() != null
-                        && aspect.getDataProcessorContext().getTaskDto() != null
-                        && taskIdHex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
-                        && aspect.getState() == BatchReadFuncAspect.STATE_START
-                        && aspect.getTable() != null) {
-                    String tbl = aspect.getTable().getId();
-                    aspect.readCompleteConsumer(evs -> callbackCountsByTable
-                            .computeIfAbsent(tbl, k -> new AtomicInteger(0)).incrementAndGet());
-                }
-            };
-            am.registerAspectObserver(BatchReadFuncAspect.class, 1, obs);
-            try {
+            Map<String, List<Integer>> batchSizesByTable = new java.util.concurrent.ConcurrentHashMap<>();
+            Map<String, List<String>> postBatchStatusesByTable = new java.util.concurrent.ConcurrentHashMap<>();
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(taskIdHex, srcNodeId, cn -> {
+                BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
+                cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) ->
+                        orig.batchRead(ctx, tapTable, offset, bs, (events, off) -> {
+                            int sz = events == null ? 0 : events.size();
+                            batchSizesByTable.computeIfAbsent(tapTable.getId(), k -> new CopyOnWriteArrayList<>()).add(sz);
+                            // 先交给引擎处理（触发 HazelcastSourcePdkDataNode:693 的 BatchOffsetUtil.updateBatchOffset(..., RUNNING)）
+                            consumer.accept(events, off);
+                            // 在 updateBatchOffset 之后读取运行中源节点的真实 syncProgress.batchOffset 状态，核验逐批 RUNNING 位点
+                            var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(taskIdHex);
+                            if (liveSrc != null && liveSrc.getSyncProgress() != null) {
+                                Object tableOffInfo = BatchOffsetUtil.getTableOffsetInfo(liveSrc.getSyncProgress(), tapTable.getId());
+                                if (tableOffInfo instanceof Map<?, ?> m) {
+                                    Object st = m.get(BatchOffsetUtil.BATCH_READ_CONNECTOR_STATUS);
+                                    if (st != null) {
+                                        postBatchStatusesByTable.computeIfAbsent(tapTable.getId(), k -> new CopyOnWriteArrayList<>())
+                                                .add(String.valueOf(st));
+                                    }
+                                }
+                            }
+                        }));
+            })) {
                 List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
                 String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), task,
@@ -328,17 +390,27 @@ class SnapshotBasicAndProgressPostgresIT {
                                 TaskFixture.TableModelSpec.table(t100, fields),
                                 TaskFixture.TableModelSpec.table(t101, fields),
                                 TaskFixture.TableModelSpec.table(t350, fields)),
-                        "pg-page-" + Stage6BSnapshotSupport.randomSuffix(), 90);
-                cleanup.task(taskId);
+                        srcNodeId, 90);
 
                 assertEquals(100L, pair.targetJdbc().count(t100));
                 assertEquals(101L, pair.targetJdbc().count(t101));
                 assertEquals(350L, pair.targetJdbc().count(t350));
 
-                // 核验多批回调次数：100=1批, 101=2批(100+1), 350=4批(100+100+100+50)
-                assertEquals(1, callbackCountsByTable.get(t100).get(), "100 行整除 readBatchSize=100 应触发 1 次批回调");
-                assertEquals(2, callbackCountsByTable.get(t101).get(), "101 行余数 1 应触发 2 次批回调");
-                assertEquals(4, callbackCountsByTable.get(t350).get(), "350 行应触发 4 次批回调");
+                // 核验多批回调精确分批行数：100=[100], 101=[100,1], 350=[100,100,100,50]
+                assertEquals(List.of(100), batchSizesByTable.get(t100), "100 行整除 readBatchSize=100 应精确分 1 批 [100]");
+                assertEquals(List.of(100, 1), batchSizesByTable.get(t101), "101 行余数 1 应精确分 2 批 [100, 1]");
+                assertEquals(List.of(100, 100, 100, 50), batchSizesByTable.get(t350), "350 行应精确分 4 批 [100, 100, 100, 50]");
+
+                // 核验每批在 updateBatchOffset 之后均逐批写入 RUNNING 位点状态
+                assertEquals(List.of(TableBatchReadStatus.RUNNING.name()), postBatchStatusesByTable.get(t100));
+                assertEquals(List.of(TableBatchReadStatus.RUNNING.name(), TableBatchReadStatus.RUNNING.name()),
+                        postBatchStatusesByTable.get(t101));
+                assertEquals(List.of(
+                                TableBatchReadStatus.RUNNING.name(),
+                                TableBatchReadStatus.RUNNING.name(),
+                                TableBatchReadStatus.RUNNING.name(),
+                                TableBatchReadStatus.RUNNING.name()),
+                        postBatchStatusesByTable.get(t350));
 
                 // 逐行逐列对账三张表
                 for (String t : List.of(t100, t101, t350)) {
@@ -347,67 +419,79 @@ class SnapshotBasicAndProgressPostgresIT {
                     assertEquals(srcRows, tgtRows, "表 " + t + " 目标行集必须与源表逐行逐列完全一致");
                 }
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-            } finally {
-                am.unregisterAspectObserver(BatchReadFuncAspect.class, obs);
             }
         }
     }
 
     @Test
     @DisplayName("ENG-02.1-04 readBatchSize <= 0（0 与 -10）缺少下界回退校验导致队列容量被钳制且非法 batchSize 穿透至连接器回归")
-    void eng02_1_04_nonPositiveReadBatchSizeFailsFastOnQueueCapacity() throws Exception {
-        // 实证：HazelcastSourcePdkBaseNode#initSourceReadBatchSize:575-586 未对 readBatchSize <= 0 做校验或默认回退，
-        // 且 DynamicLinkedBlockingQueue#fixCapacity:56-64 将 <=0 容量静默钳制至 MIN_CAPACITY=100，
-        // 导致 readBatchSize=0 和 -10 均逃逸启动校验、原样透传给源连接器 batchRead 并静默跑完 complete（大表无批刷出 OOM 风险）
-        for (int badBatchSize : List.of(0, -10)) {
-            EngineFeatureHarness.DbPair pair = newPgPair("s04_bs" + Math.abs(badBatchSize));
-            String table = pair.table();
-            try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                    .bothTables(table)) {
-                pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-                pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 1, "r1");
+    void eng02_1_04_nonPositiveReadBatchSizeFailsFastOnQueueCapacity() {
+        // 使用 assertAll 隔离 readBatchSize=0 与 readBatchSize=-10 两组参数，防止其中一组修复触发 XPASS 时短路另一组
+        assertAll(
+                () -> verifyNonPositiveReadBatchSizeCase(0),
+                () -> verifyNonPositiveReadBatchSizeCase(-10)
+        );
+    }
 
-                String taskIdHex = harness.newObjectIdHex();
-                String srcNodeId = "pg-badbs-" + Math.abs(badBatchSize) + "-" + Stage6BSnapshotSupport.randomSuffix();
-                TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                        taskIdHex, "it-eng021-04-bad-bs-" + badBatchSize,
-                        pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
-                TaskDtoBuilder.configureBatchAndConcurrency(task, badBatchSize, null, null, null, null);
-                TaskRetryFactory.getInstance().getTaskRetryService(task, 0L, 1_000L, 0L);
+    private void verifyNonPositiveReadBatchSizeCase(int badBatchSize) throws Exception {
+        EngineFeatureHarness.DbPair pair = newPgPair("s04_bs" + Math.abs(badBatchSize));
+        String table = pair.table();
+        String taskIdHex = harness.newObjectIdHex();
+        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
+                .bothTables(table).task(taskIdHex).taskRetry(taskIdHex)) {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 1, "r1");
 
-                AtomicInteger observedBatchSize = new AtomicInteger(Integer.MIN_VALUE);
-                try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(taskIdHex, srcNodeId, cn -> {
-                    BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
-                    cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
-                        observedBatchSize.set(bs);
-                        orig.batchRead(ctx, tapTable, offset, bs, consumer);
-                    });
-                })) {
-                    String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
-                            harness, pair.sourceSpec(), pair.targetSpec(), task,
-                            List.of(TaskFixture.TableModelSpec.table(table, Stage6BSnapshotSupport.simplePgFields())),
-                            srcNodeId);
-                    cleanup.task(taskId);
-                    try {
-                        harness.runtime().awaitTaskStatus(taskId, 60,
-                                TaskDto.STATUS_COMPLETE, TaskDto.STATUS_ERROR, "runError");
-                        String finalStatus = harness.runtime().getTaskStatus(taskId);
-                        assertEquals(badBatchSize, observedBatchSize.get(),
-                                "实证 initSourceReadBatchSize 未做下界校验/回退，直接将 " + badBatchSize + " 透传给 batchRead");
-                        ItAssertions.expectKnownDefectAssertion(
-                                "tapdata/tapdata-baseit#116/ENG-DEF-TBD-6B-15",
-                                "HazelcastSourcePdkBaseNode#initSourceReadBatchSize:575-586 缺少 readBatchSize<=0 校验或默认回退，且 DynamicLinkedBlockingQueue#fixCapacity:56-64 静默将 capacity<=0 钳制为 100，导致 readBatchSize<=0 逃逸启动校验、原样穿透至连接器 batchRead 并静默跑完 complete",
-                                "readBatchSize<=0 应启动快败或回退至正数默认值",
-                                () -> assertTrue(
-                                        TaskDto.STATUS_ERROR.equals(finalStatus)
-                                                || "runError".equals(finalStatus)
-                                                || observedBatchSize.get() > 0,
-                                        "readBatchSize<=0 应启动快败或回退至正数默认值，实际 badBatchSize=" + badBatchSize
-                                                + ", status=" + finalStatus + ", observedBatchSize=" + observedBatchSize.get()));
-                    } finally {
-                        TaskRetryFactory.getInstance().removeTaskRetryService(taskId);
-                    }
-                }
+            String srcNodeId = "pg-badbs-" + Math.abs(badBatchSize) + "-" + Stage6BSnapshotSupport.randomSuffix();
+            TaskDto task = TaskDtoBuilder.buildFullSyncTask(
+                    taskIdHex, "it-eng021-04-bad-bs-" + badBatchSize,
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            TaskDtoBuilder.configureBatchAndConcurrency(task, badBatchSize, null, null, null, null);
+            TaskRetryFactory.getInstance().getTaskRetryService(task, 0L, 1_000L, 0L);
+
+            AtomicInteger observedBatchSize = new AtomicInteger(Integer.MIN_VALUE);
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(taskIdHex, srcNodeId, cn -> {
+                BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
+                cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
+                    observedBatchSize.set(bs);
+                    orig.batchRead(ctx, tapTable, offset, bs, consumer);
+                });
+            })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(TaskFixture.TableModelSpec.table(table, Stage6BSnapshotSupport.simplePgFields())),
+                        srcNodeId);
+                harness.runtime().awaitTaskStatus(taskId, 60,
+                        TaskDto.STATUS_COMPLETE, TaskDto.STATUS_ERROR, "runError");
+                String finalStatus = harness.runtime().getTaskStatus(taskId);
+                List<Map<String, Object>> errs = harness.tm().getErrorEvents(taskId);
+                String errText = String.valueOf(errs);
+
+                // 正向验收：修复后要么因非法参数明确快败（非任意 error，且零落库），要么回退为正数默认值并完整落库 1 行
+                ItAssertions.expectKnownDefectAssertion(
+                        "tapdata/tapdata-baseit#116/ENG-DEF-TBD-6B-15",
+                        "HazelcastSourcePdkBaseNode#initSourceReadBatchSize:575-586 缺少 readBatchSize<=0 校验或默认回退，且 DynamicLinkedBlockingQueue#fixCapacity:56-64 静默将 capacity<=0 钳制为 100，导致 readBatchSize<=0 逃逸启动校验、原样穿透至连接器 batchRead 并静默跑完 complete",
+                        "readBatchSize<=0 应以明确参数校验快败或回退至正数默认值并成功落库",
+                        () -> {
+                            boolean failedWithParamValidation = (TaskDto.STATUS_ERROR.equals(finalStatus) || "runError".equals(finalStatus))
+                                    && (errText.contains("IllegalArgumentException")
+                                    || errText.contains("readBatchSize")
+                                    || errText.contains("batchSize")
+                                    || errText.contains("capacity"));
+                            boolean fellBackToPositiveAndSynced = TaskDto.STATUS_COMPLETE.equals(finalStatus)
+                                    && observedBatchSize.get() > 0
+                                    && errs.isEmpty()
+                                    && pair.targetJdbc().tableExists(table)
+                                    && pair.targetJdbc().count(table) == 1L;
+                            if (failedWithParamValidation) {
+                                assertFalse(pair.targetJdbc().tableExists(table) && pair.targetJdbc().count(table) > 0,
+                                        "参数校验快败后不得落库数据");
+                            }
+                            assertTrue(failedWithParamValidation || fellBackToPositiveAndSynced,
+                                    "readBatchSize<=0 应以明确参数校验快败或回退至正数默认值并成功落库，实际 badBatchSize=" + badBatchSize
+                                            + ", status=" + finalStatus + ", observedBatchSize=" + observedBatchSize.get()
+                                            + ", errors=" + errText);
+                        });
             }
         }
     }
@@ -423,6 +507,7 @@ class SnapshotBasicAndProgressPostgresIT {
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 1, "bad_ts_row");
 
             String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex).taskRetry(taskIdHex);
             String srcNodeId = "pg-nullts-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
                     taskIdHex, "it-eng021-05-null-event-time",
@@ -559,6 +644,7 @@ class SnapshotBasicAndProgressPostgresIT {
 
             // Branch 4: executeCommandFunction 返回 error 抛 NodeException("Execute error: ...")
             String t4Hex = harness.newObjectIdHex();
+            cleanup.task(t4Hex).taskRetry(t4Hex);
             String n4Id = "pg-cmde-" + Stage6BSnapshotSupport.randomSuffix();
             Map<String, Object> errCmd = new LinkedHashMap<>();
             errCmd.put("command", "executeQuery");
@@ -574,15 +660,10 @@ class SnapshotBasicAndProgressPostgresIT {
                 String t4Id = Stage6BSnapshotSupport.prepareAndSubmit(
                         harness, pair.sourceSpec(), pair.targetSpec(), errTask,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), n4Id);
-                cleanup.task(t4Id);
-                try {
-                    harness.awaitTaskError(t4Id, 60);
-                    String errText = String.valueOf(harness.awaitErrorEvents(t4Id, Duration.ofSeconds(15)));
-                    assertTrue(errText.contains("Execute error:") && errText.contains("pg-bad-sql-boom"),
-                            "自定义命令返回 error 必须抛出 Execute error NodeException，实际=" + errText);
-                } finally {
-                    TaskRetryFactory.getInstance().removeTaskRetryService(t4Id);
-                }
+                harness.awaitTaskError(t4Id, 60);
+                String errText = String.valueOf(harness.awaitErrorEvents(t4Id, Duration.ofSeconds(15)));
+                assertTrue(errText.contains("Execute error:") && errText.contains("pg-bad-sql-boom"),
+                        "自定义命令返回 error 必须抛出 Execute error NodeException，实际=" + errText);
             }
         }
     }
@@ -650,6 +731,43 @@ class SnapshotBasicAndProgressPostgresIT {
             }
         }
         return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, List<Map<String, Object>>> extractTableSampleValues(List<Map<String, Object>> sampleRequests, String taskId) {
+        Map<String, List<Map<String, Object>>> out = new LinkedHashMap<>();
+        for (Map<String, Object> req : sampleRequests) {
+            Object tagsObj = req.get("tags");
+            if (!(tagsObj instanceof Map<?, ?> tags)) {
+                continue;
+            }
+            if (!taskId.equals(String.valueOf(tags.get(MetricCons.Tags.F_TASK_ID)))) {
+                continue;
+            }
+            if (!MetricCons.SampleType.TABLE.code().equals(String.valueOf(tags.get(MetricCons.Tags.F_TYPE)))) {
+                continue;
+            }
+            Object tableNameObj = tags.get("table");
+            Object sampleObj = req.get("sample");
+            if (tableNameObj != null && sampleObj instanceof Map<?, ?> sampleMap) {
+                Object vsObj = sampleMap.get("vs");
+                if (vsObj instanceof Map<?, ?> vsMap) {
+                    out.computeIfAbsent(String.valueOf(tableNameObj), k -> new ArrayList<>())
+                            .add((Map<String, Object>) vsMap);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static long longField(Map<String, Object> vs, String field) {
+        Object v = vs.get(field);
+        return v instanceof Number n ? n.longValue() : -1L;
+    }
+
+    private static double doubleField(Map<String, Object> vs, String field) {
+        Object v = vs.get(field);
+        return v instanceof Number n ? n.doubleValue() : -1.0d;
     }
 
     private static long maxLongField(List<Map<String, Object>> sampleValues, String field) {

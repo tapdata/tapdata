@@ -22,6 +22,7 @@ import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.observable.logging.ObsLogger;
 import io.tapdata.pdk.apis.functions.connector.source.BatchReadFunction;
 import io.tapdata.schema.TapTableMap;
+import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.ReleaseOnly;
 import io.tapdata.testsupport.annotation.RequiresConnector;
@@ -43,6 +44,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,9 +54,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -101,8 +105,10 @@ class SnapshotConcurrentReadPostgresIT {
                 seedRows(pair.sourceJdbc(), t, 160);
             }
 
+            String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng022-eng02-04-pg-conc",
+                    taskIdHex, "it-eng022-eng02-04-pg-conc",
                     pair.sourceSpec().id, pair.targetSpec().id, tables);
             TaskDtoBuilder.configureBatchAndConcurrency(task, 50, null, null, null, null);
             Stage6BSnapshotSupport.configureConcurrentRead(task, true, 3);
@@ -113,7 +119,6 @@ class SnapshotConcurrentReadPostgresIT {
             String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
                     harness, pair.sourceSpec(), pair.targetSpec(), task, specs,
                     "pg-c04-" + Stage6BSnapshotSupport.randomSuffix(), 120);
-            cleanup.task(taskId);
 
             for (String t : tables) {
                 assertEquals(160L, pair.targetJdbc().count(t), "表 " + t + " 行数必须精确为 160");
@@ -141,21 +146,24 @@ class SnapshotConcurrentReadPostgresIT {
             List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
 
             // A) MIGRATE + DatabaseNode(enableConcurrentRead=true) 未开分片读 -> HazelcastSourceConcurrentReadDataNode
+            String idAHex = harness.newObjectIdHex();
+            cleanup.task(idAHex);
             String nA = "pg-rt-a-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto taskA = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng022-03-route-a",
+                    idAHex, "it-eng022-03-route-a",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tA));
             Stage6BSnapshotSupport.configureConcurrentRead(taskA, true, 2);
             String idA = harness.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), taskA,
                     List.of(TaskFixture.TableModelSpec.table(tA, fields)), nA);
-            cleanup.task(idA);
             EngineRedLineAssertions.assertNodeRuntimeClass(idA, nA, "HazelcastSourceConcurrentReadDataNode");
             harness.stopCleanly(idA);
 
             // B) 同时开 readPartitionOptions(enable=true, splitType!=NONE) -> 被 HazelcastSourcePartitionReadDataNode 抢占
+            String idBHex = harness.newObjectIdHex();
+            cleanup.task(idBHex);
             String nB = "pg-rt-b-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto taskB = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng022-03-route-b",
+                    idBHex, "it-eng022-03-route-b",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tB));
             Stage6BSnapshotSupport.configureConcurrentRead(taskB, true, 2);
             Stage6BSnapshotSupport.configureReadPartition(
@@ -168,22 +176,22 @@ class SnapshotConcurrentReadPostgresIT {
                             classB.set(assoc.substring(0, assoc.indexOf("_" + nB + "_")));
                         }
                     })) {
-                String idB = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), taskB,
                         List.of(TaskFixture.TableModelSpec.table(tB, fields)), nB, 90);
-                cleanup.task(idB);
                 assertEquals("HazelcastSourcePartitionReadDataNode", classB.get(),
                         "同时开启分片读与并发读时，分片读优先级必须高于并发读");
             }
 
             // C) SYNC_TYPE_SYNC -> 普通 HazelcastSourcePdkDataNode
+            String idCHex = harness.newObjectIdHex();
+            cleanup.task(idCHex);
             String nC = "pg-rt-c-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto taskC = TaskDtoBuilder.buildTableSyncTask(
-                    harness.newObjectIdHex(), "it-eng022-03-route-c",
+                    idCHex, "it-eng022-03-route-c",
                     pair.sourceSpec().id, tC, pair.targetSpec().id, tC, ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
             String idC = harness.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), taskC,
                     List.of(TaskFixture.TableModelSpec.table(tC, fields)), nC);
-            cleanup.task(idC);
             EngineRedLineAssertions.assertNodeRuntimeClass(idC, nC, "HazelcastSourcePdkDataNode");
             harness.stopCleanly(idC);
         }
@@ -204,6 +212,7 @@ class SnapshotConcurrentReadPostgresIT {
             }
 
             String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
             String srcNodeId = "pg-12t-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
                     taskIdHex, "it-eng022-04-12-tables-4-threads",
@@ -213,6 +222,7 @@ class SnapshotConcurrentReadPostgresIT {
             AtomicInteger inFlight = new AtomicInteger(0);
             AtomicInteger maxInFlight = new AtomicInteger(0);
             Set<Long> distinctThreadIds = ConcurrentHashMap.newKeySet();
+            Map<Long, String> threadIdToName = new ConcurrentHashMap<>();
             List<String> observedThreadNames = new CopyOnWriteArrayList<>();
             CountDownLatch twoThreadsInFlight = new CountDownLatch(2);
 
@@ -221,6 +231,7 @@ class SnapshotConcurrentReadPostgresIT {
                         BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
                         cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
                             distinctThreadIds.add(Thread.currentThread().getId());
+                            threadIdToName.put(Thread.currentThread().getId(), Thread.currentThread().getName());
                             observedThreadNames.add(Thread.currentThread().getName());
                             int cur = inFlight.incrementAndGet();
                             maxInFlight.accumulateAndGet(cur, Math::max);
@@ -239,7 +250,6 @@ class SnapshotConcurrentReadPostgresIT {
                         .map(t -> TaskFixture.TableModelSpec.table(t, fields)).toList();
                 String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
                         harness, pair.sourceSpec(), pair.targetSpec(), task, specs, srcNodeId, 120);
-                cleanup.task(taskId);
 
                 assertTrue(maxInFlight.get() > 1, "4 线程并发读 12 表同时在途 batchRead 线程峰值必须 >1，实际=" + maxInFlight.get());
                 assertTrue(distinctThreadIds.size() > 1, "实际参与 batchRead 的线程数必须 >1，实际=" + distinctThreadIds.size());
@@ -249,6 +259,97 @@ class SnapshotConcurrentReadPostgresIT {
                     assertEquals(20L, pair.targetJdbc().count(t), "表 " + t + " 必须完整同步 20 行");
                 }
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            }
+
+            // 确定性实证 HazelcastSourceConcurrentReadDataNode:59-75 的线程名竞态（runAsync 内部读共享 threadIndex.get()，
+            // 主线程循环先完成 incrementAndGet 后提交执行的多个不同工作线程会获得完全相同的重名 "[initial-read-thread]-3"）
+            DataProcessorContext nameCtx = mock(DataProcessorContext.class);
+            TaskDto nameTask = new TaskDto();
+            nameTask.setId(new ObjectId());
+            nameTask.setName("it-eng022-04-name-race");
+            nameTask.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
+            DatabaseNode nameDb = new DatabaseNode();
+            nameDb.setId("src-c04-name");
+            nameDb.setEnableConcurrentRead(true);
+            nameDb.setConcurrentReadThreadNumber(2);
+            TapTableMap<String, TapTable> nameTm = TapTableMap.create(nameDb.getId());
+            nameTm.putNew("t1", new TapTable("t1"), "t1");
+            nameTm.putNew("t2", new TapTable("t2"), "t2");
+            when(nameCtx.getTaskDto()).thenReturn(nameTask);
+            doReturn(nameDb).when(nameCtx).getNode();
+            when(nameCtx.getTapTableMap()).thenReturn(nameTm);
+
+            Map<Long, String> raceThreadNames = new ConcurrentHashMap<>();
+            CountDownLatch releaseSubmitGate = new CountDownLatch(1);
+            CountDownLatch twoQueued = new CountDownLatch(2);
+            ExecutorService delayedPool = java.util.concurrent.Executors.newFixedThreadPool(2);
+            HazelcastSourceConcurrentReadDataNode nameNode = new HazelcastSourceConcurrentReadDataNode(nameCtx) {
+                @Override
+                public boolean isRunning() {
+                    return true;
+                }
+
+                @Override
+                protected io.tapdata.dao.DoSnapshotFunctions checkFunctions(List<String> tableList) {
+                    return new io.tapdata.dao.DoSnapshotFunctions(null, null, null, null, null);
+                }
+
+                @Override
+                public void enqueue(com.tapdata.entity.TapdataEvent ev) {
+                }
+
+                @Override
+                protected void doSnapshotInvoke(String tableName, io.tapdata.dao.DoSnapshotFunctions f, TapTable t, AtomicBoolean fb, String tid) {
+                    raceThreadNames.put(Thread.currentThread().getId(), Thread.currentThread().getName());
+                    twoQueued.countDown();
+                    try {
+                        twoQueued.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+            ReflectionTestUtils.setField(nameNode, "obsLogger", mock(ObsLogger.class));
+            ReflectionTestUtils.setField(nameNode, "syncProgress", new SyncProgress());
+            ReflectionTestUtils.setField(nameNode, "endSnapshotLoop", new AtomicBoolean(false));
+            // 替换线程池为门控包装：等主线程提交完全部 2 个任务（threadIndex 递增至 3）后再统一放行，确定性复现线程重名
+            ExecutorService origPool = (ExecutorService) ReflectionTestUtils.getField(nameNode, "concurrentReadThreadPool");
+            if (origPool != null) {
+                origPool.shutdownNow();
+            }
+            AtomicInteger submittedTasks = new AtomicInteger(0);
+            ExecutorService gatedPool = new java.util.concurrent.AbstractExecutorService() {
+                @Override public void shutdown() { delayedPool.shutdown(); }
+                @Override public List<Runnable> shutdownNow() { return delayedPool.shutdownNow(); }
+                @Override public boolean isShutdown() { return delayedPool.isShutdown(); }
+                @Override public boolean isTerminated() { return delayedPool.isTerminated(); }
+                @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException { return delayedPool.awaitTermination(timeout, unit); }
+                @Override public void execute(Runnable command) {
+                    delayedPool.execute(() -> {
+                        try {
+                            releaseSubmitGate.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        command.run();
+                    });
+                    if (submittedTasks.incrementAndGet() >= 2) {
+                        releaseSubmitGate.countDown();
+                    }
+                }
+            };
+            ReflectionTestUtils.setField(nameNode, "concurrentReadThreadPool", gatedPool);
+            try {
+                Stage6BSnapshotSupport.invokePrivate(nameNode, "doSnapshot",
+                        new Class<?>[]{List.class}, List.of("t1", "t2"));
+                assertEquals(2, raceThreadNames.size(), "2 个不同工作线程应并发执行");
+                assertEquals(1, new java.util.HashSet<>(raceThreadNames.values()).size(),
+                        "主线程循环先完成 incrementAndGet 后，2 个不同线程应复现重名竞态，实际=" + raceThreadNames);
+            } finally {
+                releaseSubmitGate.countDown();
+                twoQueued.countDown();
+                delayedPool.shutdownNow();
+                delayedPool.awaitTermination(5, TimeUnit.SECONDS);
             }
         }
     }
@@ -266,8 +367,10 @@ class SnapshotConcurrentReadPostgresIT {
                 seedRows(pair.sourceJdbc(), t, 15);
             }
 
+            String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng022-05-2t-8threads",
+                    taskIdHex, "it-eng022-05-2t-8threads",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(t1, t2));
             Stage6BSnapshotSupport.configureConcurrentRead(task, true, 8);
             List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
@@ -276,11 +379,42 @@ class SnapshotConcurrentReadPostgresIT {
                     harness, pair.sourceSpec(), pair.targetSpec(), task,
                     List.of(TaskFixture.TableModelSpec.table(t1, fields), TaskFixture.TableModelSpec.table(t2, fields)),
                     "pg-2t8-" + Stage6BSnapshotSupport.randomSuffix(), 90);
-            cleanup.task(taskId);
 
             assertEquals(15L, pair.targetJdbc().count(t1));
             assertEquals(15L, pair.targetJdbc().count(t2));
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "6 个空闲线程 poll 返回 null 不得抛 NPE");
+
+            // 确认 8 个并发读工作线程在任务完结后全部退出无泄漏
+            io.tapdata.testsupport.ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                    () -> Thread.getAllStackTraces().keySet().stream()
+                            .noneMatch(t -> t.isAlive() && t.getName().startsWith("[initial-read-thread]-")),
+                    "2 表 / 8 线程任务完结后全部 8 个工作线程必须安全退出无泄漏");
+
+            // 直检空 poll 返回 null / "" 传给 processDoSnapshot:97 安全返回零 NPE
+            DataProcessorContext emptyPollCtx = mock(DataProcessorContext.class);
+            TaskDto emptyTaskDto = new TaskDto();
+            emptyTaskDto.setId(new ObjectId());
+            emptyTaskDto.setName("it-eng022-05-nullpoll");
+            emptyTaskDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
+            emptyTaskDto.setSyncType(ParentTaskDto.TYPE_INITIAL_SYNC);
+            DatabaseNode dbNode = new DatabaseNode();
+            dbNode.setId("src-c05-nullpoll");
+            dbNode.setEnableConcurrentRead(true);
+            dbNode.setConcurrentReadThreadNumber(8);
+            doReturn(emptyTaskDto).when(emptyPollCtx).getTaskDto();
+            doReturn(dbNode).when(emptyPollCtx).getNode();
+            HazelcastSourceConcurrentReadDataNode emptyPollNode = new HazelcastSourceConcurrentReadDataNode(emptyPollCtx);
+            try {
+                Stage6BSnapshotSupport.invokePrivate(emptyPollNode, "processDoSnapshot",
+                        new Class<?>[]{String.class, AtomicBoolean.class}, null, new AtomicBoolean(true));
+                Stage6BSnapshotSupport.invokePrivate(emptyPollNode, "processDoSnapshot",
+                        new Class<?>[]{String.class, AtomicBoolean.class}, "", new AtomicBoolean(true));
+            } finally {
+                ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(emptyPollNode, "concurrentReadThreadPool");
+                if (pool != null) {
+                    pool.shutdownNow();
+                }
+            }
         }
     }
 
@@ -310,6 +444,7 @@ class SnapshotConcurrentReadPostgresIT {
             }
 
             String taskIdHex = harness.newObjectIdHex();
+            cleanup.task(taskIdHex);
             String srcNodeId = "pg-c06-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
                     taskIdHex, "it-eng022-06-concurrent-resume",
@@ -347,7 +482,7 @@ class SnapshotConcurrentReadPostgresIT {
                 }
             };
             am.registerAspectObserver(BatchReadFuncAspect.class, 1, readObs);
-            try {
+            try (LogCapture jobLogs = LogCapture.startByNames("job-file-log-" + taskIdHex)) {
                 List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
                 List<TaskFixture.TableModelSpec> specs = allTables.stream()
                         .map(t -> TaskFixture.TableModelSpec.table(t, fields)).toList();
@@ -361,6 +496,8 @@ class SnapshotConcurrentReadPostgresIT {
 
                 for (String dt : doneTables) {
                     assertFalse(actuallyReadTables.contains(dt), "已完成表 " + dt + " 不应再触发源端 batchRead，实际读取=" + actuallyReadTables);
+                    assertTrue(jobLogs.contains("TRACE", "Skip table [" + dt + "] in batch read, reason: last task, this table has been completed batch read"),
+                            "已完成表 " + dt + " 必须记录恢复跳表 TRACE 日志");
                     assertEquals(10L, pair.targetJdbc().count(dt));
                 }
                 for (String tt : todoTables) {
@@ -378,90 +515,76 @@ class SnapshotConcurrentReadPostgresIT {
     @DisplayName("ENG-02.2-07 并发全量读运行期 removeTables 动态删表跳过且其余表零受影响")
     void eng02_2_07_concurrentReadRemoveTablesSkipsRemovedAndSyncsOthers() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("c07_rm");
-        String keep1 = pair.table() + "_k1";
-        String removed = pair.table() + "_rm";
-        String keep2 = pair.table() + "_k2";
+        List<String> fourTables = List.of(
+                pair.table() + "_t1", pair.table() + "_t2", pair.table() + "_t3", pair.table() + "_t4");
+        String taskIdHex = harness.newObjectIdHex();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(keep1).bothTables(removed).bothTables(keep2)) {
-            for (String t : List.of(keep1, removed, keep2)) {
+                .task(taskIdHex)) {
+            for (String t : fourTables) {
+                cleanup.bothTables(t);
                 pair.sourceJdbc().execute("CREATE TABLE \"" + t + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
                 seedRows(pair.sourceJdbc(), t, 8);
             }
 
-            // 直接在真实 HazelcastSourceConcurrentReadDataNode 实例上预置 removeTables=[removed]，验证跳过日志、移除表名及仅读其余表
-            DataProcessorContext ctx = mock(DataProcessorContext.class);
-            TaskDto tDto = new TaskDto();
-            tDto.setId(new ObjectId());
-            tDto.setName("it-eng022-07-rm");
-            tDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
-            DatabaseNode dbNode = new DatabaseNode();
-            dbNode.setId("src-c07-rm");
-            dbNode.setEnableConcurrentRead(true);
-            dbNode.setConcurrentReadThreadNumber(2);
-            TapTableMap<String, TapTable> tm = TapTableMap.create(dbNode.getId());
-            for (String t : List.of(keep1, removed, keep2)) {
-                tm.putNew(t, new TapTable(t), t);
-            }
-            when(ctx.getTaskDto()).thenReturn(tDto);
-            doReturn(dbNode).when(ctx).getNode();
-            when(ctx.getTapTableMap()).thenReturn(tm);
-
-            Set<String> readTables = ConcurrentHashMap.newKeySet();
-            ObsLogger mockLogger = mock(ObsLogger.class);
-            List<String> rmList = new CopyOnWriteArrayList<>(List.of(removed));
-            HazelcastSourceConcurrentReadDataNode node = new HazelcastSourceConcurrentReadDataNode(ctx) {
-                @Override
-                public boolean isRunning() {
-                    return true;
-                }
-
-                @Override
-                protected io.tapdata.dao.DoSnapshotFunctions checkFunctions(List<String> tableList) {
-                    return new io.tapdata.dao.DoSnapshotFunctions(null, null, null, null, null);
-                }
-
-                @Override
-                public void enqueue(com.tapdata.entity.TapdataEvent ev) {
-                }
-
-                @Override
-                protected void doSnapshotInvoke(String tableName, io.tapdata.dao.DoSnapshotFunctions f, TapTable t, AtomicBoolean fb, String tid) {
-                    readTables.add(tableName);
-                }
-            };
-            ReflectionTestUtils.setField(node, "obsLogger", mockLogger);
-            ReflectionTestUtils.setField(node, "syncProgress", new SyncProgress());
-            ReflectionTestUtils.setField(node, "endSnapshotLoop", new AtomicBoolean(false));
-            ReflectionTestUtils.setField(node, "removeTables", rmList);
-            try {
-                Stage6BSnapshotSupport.invokePrivate(node, "doSnapshot",
-                        new Class<?>[]{List.class}, List.of(keep1, removed, keep2));
-                assertEquals(Set.of(keep1, keep2), readTables, "removed 表必须被跳过，其余两表全部读取");
-                assertFalse(rmList.contains(removed), "跳过后 removed 应从 removeTables 中移除");
-                org.mockito.Mockito.verify(mockLogger).trace(
-                        org.mockito.ArgumentMatchers.eq("Table {} is detected that it has been removed, the snapshot read will be skipped"),
-                        org.mockito.ArgumentMatchers.eq(removed));
-            } finally {
-                ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(node, "concurrentReadThreadPool");
-                if (pool != null) {
-                    pool.shutdownNow();
-                }
-            }
-
-            // 同时端到端验证其余表在真 PG 并发同步下 100% 落库一致
+            // 在同一个真实 PG 并发任务中提交完整 4 表（并发度 2）：
+            // 前 2 个工作线程各自从 tapTableQueue 领取首表后，在首表 batchRead 钩子中从活节点的 tapTableQueue.peek()
+            // 选取一张尚未领取的真实队列中表注入 liveSrc.removeTables，再放行全部在途线程，
+            // 使后续领取到该表时确定命中 HazelcastSourceConcurrentReadDataNode:109-113 跳过！
+            String srcNodeId = "pg-c07-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto realTask = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng022-07-pg-keep",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(keep1, keep2));
+                    taskIdHex, "it-eng022-07-pg-live-remove",
+                    pair.sourceSpec().id, pair.targetSpec().id, fourTables);
             Stage6BSnapshotSupport.configureConcurrentRead(realTask, true, 2);
-            List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
-            String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                    harness, pair.sourceSpec(), pair.targetSpec(), realTask,
-                    List.of(TaskFixture.TableModelSpec.table(keep1, fields), TaskFixture.TableModelSpec.table(keep2, fields)),
-                    "pg-c07-" + Stage6BSnapshotSupport.randomSuffix(), 90);
-            cleanup.task(taskId);
-            assertEquals(8L, pair.targetJdbc().count(keep1));
-            assertEquals(8L, pair.targetJdbc().count(keep2));
-            assertFalse(pair.targetJdbc().tableExists(removed));
+
+            Set<String> actuallyReadTables = ConcurrentHashMap.newKeySet();
+            AtomicBoolean injectedRemove = new AtomicBoolean(false);
+            AtomicReference<String> dynamicallyRemovedTable = new AtomicReference<>();
+            CountDownLatch removeInjected = new CountDownLatch(1);
+            try (LogCapture jobLogs = LogCapture.startByNames("job-file-log-" + taskIdHex);
+                 AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(taskIdHex, srcNodeId, cn -> {
+                BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
+                cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
+                    actuallyReadTables.add(tapTable.getId());
+                    if (injectedRemove.compareAndSet(false, true)) {
+                        var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(taskIdHex);
+                        assertNotNull(liveSrc, "必须获取到运行中真实 HazelcastSourceConcurrentReadDataNode");
+                        @SuppressWarnings("unchecked")
+                        Queue<String> queue = (Queue<String>) ReflectionTestUtils.getField(liveSrc, "tapTableQueue");
+                        assertNotNull(queue, "运行中节点 tapTableQueue 不应为 null");
+                        String candidate = queue.peek();
+                        assertNotNull(candidate, "4 表并发 2 时 tapTableQueue 必须尚存未领取表供运行期动态删除");
+                        dynamicallyRemovedTable.set(candidate);
+                        ReflectionTestUtils.setField(liveSrc, "removeTables", new CopyOnWriteArrayList<>(List.of(candidate)));
+                        removeInjected.countDown();
+                    }
+                    // 确保两个初始在途工作线程均等待 removeTables 注入完成后再继续从队列领取后续表
+                    removeInjected.await(15, TimeUnit.SECONDS);
+                    orig.batchRead(ctx, tapTable, offset, bs, consumer);
+                });
+            })) {
+                List<Field> fields = Stage6BSnapshotSupport.simplePgFields();
+                List<TaskFixture.TableModelSpec> specs = fourTables.stream()
+                        .map(t -> TaskFixture.TableModelSpec.table(t, fields)).toList();
+                String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), realTask, specs, srcNodeId, 90);
+
+                String removed = dynamicallyRemovedTable.get();
+                assertNotNull(removed, "全量首表期间必须向运行中节点动态注入一张未领取表到 removeTables");
+                Set<String> expectedKept = new java.util.LinkedHashSet<>(fourTables);
+                expectedKept.remove(removed);
+
+                assertFalse(actuallyReadTables.contains(removed),
+                        "同一真实任务中动态删除的表 " + removed + " 严禁触发源端 batchRead，实际读取=" + actuallyReadTables);
+                assertEquals(expectedKept, actuallyReadTables, "其余 3 张保留表必须全部读取");
+                for (String kept : expectedKept) {
+                    assertEquals(8L, pair.targetJdbc().count(kept), "保留表 " + kept + " 应完整同步 8 行");
+                }
+                assertFalse(pair.targetJdbc().tableExists(removed) && pair.targetJdbc().count(removed) > 0,
+                        "动态跳过的表 " + removed + " 不得同步数据到目标库");
+                assertTrue(jobLogs.contains("TRACE", "Table " + removed + " is detected that it has been removed, the snapshot read will be skipped"),
+                        "任务 TRACE 日志必须打印动态删表跳过日志，removed=" + removed);
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            }
         }
     }
 
@@ -470,7 +593,9 @@ class SnapshotConcurrentReadPostgresIT {
     void eng02_2_08_singleTableExceptionWithCauseStopsClaimingTailAndReachesError() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("c08_err");
         List<String> tables = new ArrayList<>();
-        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())) {
+        String taskIdHex = harness.newObjectIdHex();
+        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
+                .task(taskIdHex).taskRetry(taskIdHex)) {
             for (int i = 1; i <= 10; i++) {
                 String t = pair.table() + "_" + i;
                 tables.add(t);
@@ -479,7 +604,6 @@ class SnapshotConcurrentReadPostgresIT {
                 pair.sourceJdbc().executeUpdate("INSERT INTO \"" + t + "\" (id, name) VALUES (?, ?)", 1, "r1");
             }
 
-            String taskIdHex = harness.newObjectIdHex();
             String srcNodeId = "pg-c08-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
                     taskIdHex, "it-eng022-08-single-table-fail",
@@ -488,21 +612,26 @@ class SnapshotConcurrentReadPostgresIT {
             TaskRetryFactory.getInstance().getTaskRetryService(task, 0L, 1_000L, 0L);
 
             Set<String> enteredTables = ConcurrentHashMap.newKeySet();
-            String failingTable = tables.get(0);
+            Set<String> claimedAfterError = ConcurrentHashMap.newKeySet();
+            AtomicReference<String> failingTable = new AtomicReference<>();
             CountDownLatch failureTriggered = new CountDownLatch(1);
             CountDownLatch errorReported = new CountDownLatch(1);
+            AtomicBoolean nodeStoppedByError = new AtomicBoolean(false);
             try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
                     taskIdHex, srcNodeId, cn -> {
                         BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
                         cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
+                            if (nodeStoppedByError.get()) {
+                                claimedAfterError.add(tapTable.getId());
+                            }
                             enteredTables.add(tapTable.getId());
-                            if (failingTable.equals(tapTable.getId())) {
+                            if (failingTable.compareAndSet(null, tapTable.getId())) {
                                 failureTriggered.countDown();
                                 throw new IllegalStateException("pg-table1-boom", new RuntimeException("root-io-cause"));
                             }
-                            // 其余在途工作线程等待首表抛错并触发 errorHandle 置 running=false 后再放行，避免 10 张 1 行表在故障传播前被瞬间领空
-                            failureTriggered.await(5, TimeUnit.SECONDS);
-                            errorReported.await(2, TimeUnit.SECONDS);
+                            // 其余在途 2 线程等待首表抛错且节点置 running=false 后再放行，严禁出错后再领取队列尾表
+                            failureTriggered.await(15, TimeUnit.SECONDS);
+                            errorReported.await(5, TimeUnit.SECONDS);
                             orig.batchRead(ctx, tapTable, offset, bs, consumer);
                         });
                     })) {
@@ -511,17 +640,23 @@ class SnapshotConcurrentReadPostgresIT {
                         .map(t -> TaskFixture.TableModelSpec.table(t, fields)).toList();
                 String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
                         harness, pair.sourceSpec(), pair.targetSpec(), task, specs, srcNodeId);
-                cleanup.task(taskId);
                 try {
+                    assertTrue(failureTriggered.await(45, TimeUnit.SECONDS), "首表必须触发预设故障哨兵");
                     harness.awaitTaskError(taskId, 60);
+                    nodeStoppedByError.set(true);
                     errorReported.countDown();
                     List<Map<String, Object>> errs = harness.awaitErrorEvents(taskId, Duration.ofSeconds(15));
-                    assertFalse(errs.isEmpty(), "单表抛带 cause 异常必须上报 errorEvents 并稳态收口 error");
-                    assertTrue(enteredTables.size() < tables.size(),
-                            "置 running=false 后队列尾表不应继续被领取，entered=" + enteredTables.size() + " / " + tables.size());
+                    String errText = String.valueOf(errs);
+                    assertTrue(errText.contains("root-io-cause") || errText.contains("pg-table1-boom"),
+                            "错误事件必须精准定位首表注入的带 cause 异常哨兵（非任意错误），实际=" + errText);
+                    assertNotNull(failingTable.get(), "必须记录首个触发故障的表名");
+                    assertTrue(enteredTables.contains(failingTable.get()), "故障首表必须在已领取集合中");
+                    assertTrue(enteredTables.size() >= 1 && enteredTables.size() <= 3,
+                            "并发度=3 时仅允许初始在途的 <=3 张表进入 batchRead，严禁继续领取队列尾表，entered=" + enteredTables);
+                    assertTrue(claimedAfterError.isEmpty(),
+                            "错误停机后严禁新增领取任何尾表，actual claimedAfterError=" + claimedAfterError);
                 } finally {
                     errorReported.countDown();
-                    TaskRetryFactory.getInstance().removeTaskRetryService(taskId);
                 }
             }
         }
@@ -546,6 +681,8 @@ class SnapshotConcurrentReadPostgresIT {
         when(ctx.getTapTableMap()).thenReturn(tm);
 
         List<Throwable> handledThrowables = new CopyOnWriteArrayList<>();
+        List<com.tapdata.entity.TapdataEvent> enqueuedEvents = new CopyOnWriteArrayList<>();
+        AtomicBoolean running = new AtomicBoolean(true);
         TapCodeException noCauseEx = new TapCodeException("36001", "concurrent-no-cause-error");
         class DirectSnapshotConcurrentNode extends HazelcastSourceConcurrentReadDataNode {
             DirectSnapshotConcurrentNode(DataProcessorContext c) {
@@ -558,12 +695,17 @@ class SnapshotConcurrentReadPostgresIT {
 
             @Override
             public boolean isRunning() {
-                return true;
+                return running.get();
             }
 
             @Override
             protected io.tapdata.dao.DoSnapshotFunctions checkFunctions(List<String> tableList) {
                 return new io.tapdata.dao.DoSnapshotFunctions(null, null, null, null, null);
+            }
+
+            @Override
+            public void enqueue(com.tapdata.entity.TapdataEvent ev) {
+                enqueuedEvents.add(ev);
             }
 
             @Override
@@ -574,6 +716,8 @@ class SnapshotConcurrentReadPostgresIT {
 
             @Override
             public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage, Runnable beforeStop) {
+                // 模拟真实错误停机（置 running=false），保证修复 errorHandle(e) 后不会以 running=true 误入未初始化 eventQueue
+                running.set(false);
                 handledThrowables.add(throwable);
                 return wrapTapCodeException(throwable);
             }
@@ -585,7 +729,8 @@ class SnapshotConcurrentReadPostgresIT {
         ReflectionTestUtils.setField(node, "skipErrorTable", io.tapdata.task.skiperrortable.ISkipErrorTable.EMPTY);
 
         try {
-            // 严格正确期望：startConcurrentReadConsumer 应把原始 TapCodeException(36001) 交给 errorHandle，而不是传 e.getCause()==null 导致 IllegalArgumentException("Input exception cannot be null")
+            // 严格正确期望：修复后 startConcurrentReadConsumer 应把原始 TapCodeException(36001) 交给 errorHandle，
+            // 令节点停机（running=false）、保留原始异常且不向队列发射 TapdataCompleteSnapshotEvent
             ItAssertions.expectKnownDefectException(
                     "tapdata/tapdata-baseit#117/ENG-DEF-TBD-6B-01",
                     "HazelcastSourceConcurrentReadDataNode#startConcurrentReadConsumer:68-71 调 errorHandle(e.getCause()) 对无 cause 的 TapCodeException 传 null，触发 wrapTapCodeException 抛 IllegalArgumentException('Input exception cannot be null')",
@@ -593,8 +738,11 @@ class SnapshotConcurrentReadPostgresIT {
                     "Input exception cannot be null",
                     () -> {
                         node.runDoSnapshot(Collections.singletonList("t_fail"));
-                        assertEquals(1, handledThrowables.size());
-                        assertEquals(noCauseEx, handledThrowables.get(0));
+                        assertFalse(running.get(), "errorHandle 触发后节点必须停机（running=false）");
+                        assertEquals(1, handledThrowables.size(), "errorHandle 应被调用 1 次");
+                        assertEquals(noCauseEx, handledThrowables.get(0), "必须将原始 TapCodeException(36001) 传入 errorHandle");
+                        assertTrue(enqueuedEvents.stream().noneMatch(e -> e instanceof com.tapdata.entity.TapdataCompleteSnapshotEvent),
+                                "异常停机后严禁再发射 TapdataCompleteSnapshotEvent");
                     });
         } finally {
             ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(node, "concurrentReadThreadPool");

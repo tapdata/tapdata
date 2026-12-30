@@ -142,27 +142,61 @@ class SnapshotBasicAndProgressMongoIT {
         String emptyColl = pair.table() + "_empty";
         String singleColl = pair.table() + "_single";
 
-        pair.sourceMongo().database().createCollection(emptyColl);
-        pair.sourceMongo().collection(singleColl).insertOne(new Document("_id", "only-1").append("name", "solo").append("qty", 42));
+        try {
+            pair.sourceMongo().database().createCollection(emptyColl);
+            pair.sourceMongo().collection(singleColl).insertOne(new Document("_id", "only-1").append("id", 1).append("name", "solo").append("qty", 42));
 
-        List<Field> fields = Stage6BSnapshotSupport.simpleMongoFields();
-        TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                harness.newObjectIdHex(), "it-eng021-eng02-02-empty-single",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(emptyColl, singleColl));
-        String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                harness, pair.sourceSpec(), pair.targetSpec(), task,
-                List.of(
-                        TaskFixture.TableModelSpec.table(emptyColl, fields),
-                        TaskFixture.TableModelSpec.table(singleColl, fields)),
-                TaskDtoBuilder.SOURCE_NODE_ID, 90);
+            // 使用非 _id 业务主键 id，触发目标端 MongodbConnector#createTableV2 真实建索引并物理创建空集合结构
+            Field pkId = TaskFixture.field("id", "INT32", "{\"type\":8}", true, 1);
+            pkId.setPrimaryKeyPosition(1);
+            Field nameF = TaskFixture.field("name", "STRING", "{\"type\":10}", false, 2);
+            Field qtyF = TaskFixture.field("qty", "INT32", "{\"type\":8}", false, 3);
+            List<Field> fields = List.of(pkId, nameF, qtyF);
 
-        assertEquals(0L, pair.targetMongo().count(emptyColl), "空集合同步后目标行数应为 0");
-        assertEquals(1L, pair.targetMongo().count(singleColl), "单行集合同步后目标行数应精确为 1");
-        Document solo = pair.targetMongo().findFirstByField(singleColl, "_id", "only-1");
-        assertNotNull(solo);
-        assertEquals("solo", solo.getString("name"));
-        assertEquals(42, ((Number) solo.get("qty")).intValue());
-        assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            String taskIdHex = harness.newObjectIdHex();
+            TaskDto task = TaskDtoBuilder.buildFullSyncTask(
+                    taskIdHex, "it-eng021-eng02-02-empty-single",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(emptyColl, singleColl));
+            AtomicBoolean createTableCalledForEmpty = new AtomicBoolean(false);
+            AspectManager am = InstanceFactory.instance(AspectManager.class);
+            AspectObserver<io.tapdata.aspect.CreateTableFuncAspect> ctObs = aspect -> {
+                if (aspect != null && aspect.getDataProcessorContext() != null
+                        && aspect.getDataProcessorContext().getTaskDto() != null
+                        && taskIdHex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
+                        && aspect.getCreateTableEvent() != null
+                        && emptyColl.equals(aspect.getCreateTableEvent().getTableId())) {
+                    createTableCalledForEmpty.set(true);
+                }
+            };
+            am.registerAspectObserver(io.tapdata.aspect.CreateTableFuncAspect.class, 1, ctObs);
+            try {
+                String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(
+                                TaskFixture.TableModelSpec.table(emptyColl, fields),
+                                TaskFixture.TableModelSpec.table(singleColl, fields)),
+                        TaskDtoBuilder.SOURCE_NODE_ID, 90);
+
+                assertTrue(createTableCalledForEmpty.get(), "目标端必须为空集合触发 CreateTableFuncAspect");
+                assertEquals(0L, pair.targetMongo().count(emptyColl), "空集合同步后目标行数应为 0");
+                List<String> targetCollections = pair.targetMongo().database().listCollectionNames().into(new ArrayList<>());
+                assertTrue(targetCollections.contains(emptyColl),
+                        "空集合必须在目标 MongoDB 中真实物理创建空集合结构，当前集合=" + targetCollections);
+                assertEquals(1L, pair.targetMongo().count(singleColl), "单行集合同步后目标行数应精确为 1");
+                Document solo = pair.targetMongo().findFirstByField(singleColl, "id", 1);
+                assertNotNull(solo);
+                assertEquals("solo", solo.getString("name"));
+                assertEquals(42, ((Number) solo.get("qty")).intValue());
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            } finally {
+                am.unregisterAspectObserver(io.tapdata.aspect.CreateTableFuncAspect.class, ctObs);
+            }
+        } finally {
+            pair.sourceMongo().dropCollection(emptyColl);
+            pair.sourceMongo().dropCollection(singleColl);
+            pair.targetMongo().dropCollection(emptyColl);
+            pair.targetMongo().dropCollection(singleColl);
+        }
     }
 
     @Test
@@ -305,7 +339,7 @@ class SnapshotBasicAndProgressMongoIT {
             }
         }
 
-        List<Integer> recordedBatchSizes = Stage6BSnapshotSupport.registerTaskProgressBatchEndpoint(harness.tm());
+        Map<String, List<Integer>> batchSizesByTask = Stage6BSnapshotSupport.registerTaskProgressBatchEndpointByTask(harness.tm());
         try {
             // 启一个轻量真 Mongo 源任务以获取真实 Mongo ConnectorNode，同时将连接登记到 MockTM
             String probeTable = tableNames.get(0);
@@ -359,9 +393,11 @@ class SnapshotBasicAndProgressMongoIT {
                         return docs.stream().allMatch(d -> d.get("waitForRunNumber") instanceof Number n && n.longValue() >= 0L);
                     }, "105 张集合异步计数应全部回填至 SUBTASK_PROGRESS");
 
-                    // 核验每 BATCH_SIZE=50 分批写 SUBTASK_PROGRESS（105 = 50 + 50 + 5）
-                    assertTrue(recordedBatchSizes.contains(50),
-                            "写入 SUBTASK_PROGRESS 应按 BATCH_SIZE=50 分批，实际批量大小序列=" + recordedBatchSizes);
+                    // 按任务精确核验每 BATCH_SIZE=50 分批写 SUBTASK_PROGRESS 的完整批次序列：
+                    // 首轮初始化占位（50+50+5）+ 异步计数回填（50+50+5）共 [50, 50, 5, 50, 50, 5]
+                    List<Integer> taskBatches = batchSizesByTask.getOrDefault(progTaskId, Collections.emptyList());
+                    assertEquals(List.of(50, 50, 5, 50, 50, 5), taskBatches,
+                            "105 张表按 BATCH_SIZE=50 写入 SUBTASK_PROGRESS 的两阶段完整批次序列必须精确为 [50, 50, 5, 50, 50, 5]，实际=" + taskBatches);
 
                     // 核验空集合（waitForRunNumber==0）直接置 ProgressStatus.done，非空集合为 waiting
                     List<Map<String, Object>> edgeDocs = harness.tm().find(ConnectorConstant.SUBTASK_PROGRESS).stream()
@@ -491,121 +527,117 @@ class SnapshotBasicAndProgressMongoIT {
         String collC = pair.table() + "_c";
         String collD = pair.table() + "_d_new";
 
-        for (int i = 1; i <= 4; i++) {
-            pair.sourceMongo().collection(collA).insertOne(new Document("_id", "a" + i).append("name", "va" + i).append("qty", i));
-            pair.sourceMongo().collection(collB).insertOne(new Document("_id", "b" + i).append("name", "vb" + i).append("qty", i));
-            pair.sourceMongo().collection(collC).insertOne(new Document("_id", "c" + i).append("name", "vc" + i).append("qty", i));
-            pair.sourceMongo().collection(collD).insertOne(new Document("_id", "d" + i).append("name", "vd" + i).append("qty", i));
-        }
-
-        // 1. 端到端真 MongoDB 验证 addLdpNewTablesIfNeed(L397-406) 追加同步 ldpNewTables 中的新集合
-        String taskIdHex = harness.newObjectIdHex();
-        TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                taskIdHex, "it-eng021-10-hot-remove-new",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(collA, collC, collD));
-        List<Field> fields = Stage6BSnapshotSupport.simpleMongoFields();
-        TaskDtoBuilder.configureLdpNewTables(task, List.of(collD));
-        String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                harness, pair.sourceSpec(), pair.targetSpec(), task,
-                List.of(
-                        TaskFixture.TableModelSpec.table(collA, fields),
-                        TaskFixture.TableModelSpec.table(collC, fields),
-                        TaskFixture.TableModelSpec.table(collD, fields)),
-                TaskDtoBuilder.SOURCE_NODE_ID, 90);
-        assertEquals(4L, pair.targetMongo().count(collA));
-        assertEquals(4L, pair.targetMongo().count(collC));
-        assertEquals(4L, pair.targetMongo().count(collD), "addLdpNewTablesIfNeed 必须确保 collD 全量落库");
-        assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-
-        // 2. 精准覆盖全量循环内 removeTables(collB) 跳过 + newTables(collD) 尾部追加 + endSnapshotLoop=true（真实 doSnapshot 逻辑）
-        EngineFeatureHarness.DbPair pair2 = harness.mongoToMongoWithGate("s10_loop");
-        String lA = pair2.table() + "_la";
-        String lB = pair2.table() + "_lb";
-        String lC = pair2.table() + "_lc";
-        String lD = pair2.table() + "_ld";
-        for (int i = 1; i <= 3; i++) {
-            pair2.sourceMongo().collection(lA).insertOne(new Document("_id", "a" + i).append("name", "a").append("qty", i));
-            pair2.sourceMongo().collection(lB).insertOne(new Document("_id", "b" + i).append("name", "b").append("qty", i));
-            pair2.sourceMongo().collection(lC).insertOne(new Document("_id", "c" + i).append("name", "c").append("qty", i));
-            pair2.sourceMongo().collection(lD).insertOne(new Document("_id", "d" + i).append("name", "d").append("qty", i));
-        }
-
-        // 启动真 Mongo 源获取真实 ConnectorNode，在真实连接器上直接跑 HazelcastSourcePdkDataNode#doSnapshot 验证精确循环分支
-        TaskDto holderTask = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng021-10-loop-holder",
-                pair2.sourceSpec().id, pair2.targetSpec().id, List.of(lA));
-        String holderTaskId = harness.prepareAndStartCdc(
-                pair2.sourceSpec(), pair2.targetSpec(), holderTask,
-                List.of(TaskFixture.TableModelSpec.table(lA, fields)));
         try {
-            ConnectorNode realSrcConn = findConnectorNode(holderTaskId, TaskDtoBuilder.SOURCE_NODE_ID);
-            assertNotNull(realSrcConn);
-
-            DataProcessorContext ctx = org.mockito.Mockito.mock(DataProcessorContext.class);
-            TaskDto loopTaskDto = new TaskDto();
-            loopTaskDto.setId(new org.bson.types.ObjectId());
-            loopTaskDto.setName("it-hot-loop");
-            loopTaskDto.setType(com.tapdata.tm.commons.task.dto.ParentTaskDto.TYPE_INITIAL_SYNC);
-            loopTaskDto.setDynamicAdjustMemoryUsage(false);
-            DatabaseNode srcDbNode = new DatabaseNode();
-            srcDbNode.setId("src-hot-loop");
-            srcDbNode.setName("src-hot-loop");
-            TapTableMap<String, TapTable> tm = TapTableMap.create(srcDbNode.getId());
-            for (String t : List.of(lA, lB, lC, lD)) {
-                tm.putNew(t, new TapTable(t), t);
+            for (int i = 1; i <= 4; i++) {
+                pair.sourceMongo().collection(collA).insertOne(new Document("_id", "a" + i).append("name", "va" + i).append("qty", i));
+                pair.sourceMongo().collection(collB).insertOne(new Document("_id", "b" + i).append("name", "vb" + i).append("qty", i));
+                pair.sourceMongo().collection(collC).insertOne(new Document("_id", "c" + i).append("name", "vc" + i).append("qty", i));
+                pair.sourceMongo().collection(collD).insertOne(new Document("_id", "d" + i).append("name", "vd" + i).append("qty", i));
             }
-            org.mockito.Mockito.when(ctx.getTaskDto()).thenReturn(loopTaskDto);
-            org.mockito.Mockito.doReturn(srcDbNode).when(ctx).getNode();
-            org.mockito.Mockito.when(ctx.getTapTableMap()).thenReturn(tm);
-            org.mockito.Mockito.when(ctx.getDatabaseType()).thenReturn(new com.tapdata.entity.DatabaseTypeEnum.DatabaseType());
 
-            List<String> readTables = new CopyOnWriteArrayList<>();
-            io.tapdata.observable.logging.ObsLogger mockLogger = org.mockito.Mockito.mock(io.tapdata.observable.logging.ObsLogger.class);
+            // 在同一个真实 MongoDB 全量任务中验证：
+            // 初始同步表列表仅含 [collA, collB, collC]（含待热删的 collB、不含待热加的 collD）；
+            // 在读取首表 collA 期间，向运行中的真实源节点注入 removeTables=[collB] 与 newTables=[collD]（并补入运行时 TapTableMap），
+            // 验证同一真实任务跳过 collB（零读零落库、打跳过日志）、尾部追加读取 collD 并真正落库目标 MongoDB，最终 endSnapshotLoop=true！
+            String taskIdHex = harness.newObjectIdHex();
+            TaskDto task = TaskDtoBuilder.buildFullSyncTask(
+                    taskIdHex, "it-eng021-10-hot-remove-new-same-task",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(collA, collB, collC));
+            List<Field> fields = Stage6BSnapshotSupport.simpleMongoFields();
 
-            List<String> rmList = new CopyOnWriteArrayList<>(List.of(lB));
-            List<String> newList = new CopyOnWriteArrayList<>(List.of(lD));
-            HazelcastSourcePdkDataNode loopNode = new HazelcastSourcePdkDataNode(ctx) {
-                @Override
-                public boolean isRunning() {
-                    return true;
+            List<String> actualBatchReadOrder = new CopyOnWriteArrayList<>();
+            AtomicBoolean hotMutated = new AtomicBoolean(false);
+            AtomicReference<String> dynamicallyRemovedTable = new AtomicReference<>();
+            AtomicReference<io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode> liveSrcRef = new AtomicReference<>();
+            List<String> initialThree = List.of(collA, collB, collC);
+
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
+                    taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
+                        BatchReadFunction orig = cn.getConnectorFunctions().getBatchReadFunction();
+                        cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) -> {
+                            String curTable = tapTable.getId();
+                            actualBatchReadOrder.add(curTable);
+                            if (hotMutated.compareAndSet(false, true)) {
+                                // 无论 TapTableMap 迭代顺序如何，选取尚未进入读取的首张待读表作为热删目标，确保 100% 确定性
+                                String toRemove = initialThree.stream()
+                                        .filter(t -> !t.equals(curTable))
+                                        .findFirst()
+                                        .orElseThrow();
+                                dynamicallyRemovedTable.set(toRemove);
+
+                                io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode liveSrc =
+                                        Stage6BSnapshotSupport.findLiveSourceNode(taskIdHex);
+                                io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode liveTgt =
+                                        Stage6BSnapshotSupport.findLiveTargetNode(taskIdHex);
+                                liveSrcRef.set(liveSrc);
+                                assertNotNull(liveSrc, "必须拿到运行中的真实 HazelcastSourcePdkDataNode 实例");
+                                assertNotNull(liveTgt, "必须拿到运行中的真实 HazelcastTargetPdkDataNode 实例");
+
+                                // 基于当前表模板克隆 collD 的 TapTable 注册进运行期源/目标 TapTableMap
+                                TapTable template = liveSrc.getDataProcessorContext().getTapTableMap().get(curTable);
+                                TapTable tableD = new TapTable(collD, collD);
+                                if (template != null && template.getNameFieldMap() != null) {
+                                    template.getNameFieldMap().forEach((k, f) -> tableD.add(f));
+                                }
+                                liveSrc.getDataProcessorContext().getTapTableMap().putNew(collD, tableD, collD);
+                                liveTgt.getDataProcessorContext().getTapTableMap().putNew(collD, tableD, collD);
+
+                                // 动态注入 removeTables=[toRemove] 与 newTables=[collD]
+                                CopyOnWriteArrayList<String> rm = new CopyOnWriteArrayList<>(List.of(toRemove));
+                                CopyOnWriteArrayList<String> nw = new CopyOnWriteArrayList<>(List.of(collD));
+                                ReflectionTestUtils.setField(liveSrc, "removeTables", rm);
+                                ReflectionTestUtils.setField(liveSrc, "newTables", nw);
+                            }
+                            orig.batchRead(ctx, tapTable, offset, bs, consumer);
+                        });
+                    })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(
+                                TaskFixture.TableModelSpec.table(collA, fields),
+                                TaskFixture.TableModelSpec.table(collB, fields),
+                                TaskFixture.TableModelSpec.table(collC, fields)),
+                        TaskDtoBuilder.SOURCE_NODE_ID, 90);
+
+                assertTrue(hotMutated.get(), "全量读首表期间必须成功触发热增删注入");
+                String removedTbl = dynamicallyRemovedTable.get();
+                assertNotNull(removedTbl);
+                List<String> expectedKept = initialThree.stream().filter(t -> !t.equals(removedTbl)).toList();
+                assertEquals(3, actualBatchReadOrder.size(),
+                        "同一真实任务应跳过热删表 " + removedTbl + "、读取其余 2 表并追加读取 collD，实际=" + actualBatchReadOrder);
+                assertFalse(actualBatchReadOrder.contains(removedTbl),
+                        "热删表 " + removedTbl + " 严禁触发源端 batchRead，实际=" + actualBatchReadOrder);
+                assertEquals(collD, actualBatchReadOrder.get(2),
+                        "热加表 collD 必须在主循环尾部被 newTables 追加读取，实际=" + actualBatchReadOrder);
+
+                for (String kept : expectedKept) {
+                    assertEquals(4L, pair.targetMongo().count(kept), "保留表 " + kept + " 应完整落库 4 条");
+                }
+                assertEquals(0L, pair.targetMongo().count(removedTbl), "热删表 " + removedTbl + " 严禁落库数据");
+                assertEquals(4L, pair.targetMongo().count(collD), "热加表 collD 必须真实追加同步 4 条落库目标 MongoDB");
+                for (int i = 1; i <= 4; i++) {
+                    assertEquals("vd" + i, pair.targetMongo().findFirstByField(collD, "_id", "d" + i).getString("name"));
                 }
 
-                @Override
-                public ConnectorNode getConnectorNode() {
-                    return realSrcConn;
-                }
-
-                @Override
-                public io.tapdata.pdk.core.entity.params.PDKMethodInvoker createPdkMethodInvoker() {
-                    return io.tapdata.pdk.core.entity.params.PDKMethodInvoker.create().retryTimes(0).maxRetryTimeMinute(0L);
-                }
-
-                @Override
-                protected void doSnapshotInvoke(String tableName, io.tapdata.dao.DoSnapshotFunctions functions, TapTable tapTable, AtomicBoolean firstBatch, String tableId) {
-                    readTables.add(tableName);
-                }
-            };
-            ReflectionTestUtils.setField(loopNode, "obsLogger", mockLogger);
-            ReflectionTestUtils.setField(loopNode, "syncProgress", new com.tapdata.entity.dataflow.SyncProgress());
-            ReflectionTestUtils.setField(loopNode, "sourceRunnerFirstTime", new AtomicBoolean(true));
-            ReflectionTestUtils.setField(loopNode, "endSnapshotLoop", new AtomicBoolean(false));
-            ReflectionTestUtils.setField(loopNode, "removeTables", rmList);
-            ReflectionTestUtils.setField(loopNode, "newTables", newList);
-
-            Stage6BSnapshotSupport.invokePrivate(loopNode, "doSnapshot",
-                    new Class<?>[]{List.class}, new ArrayList<>(List.of(lA, lB, lC)));
-
-            assertEquals(List.of(lA, lC, lD), readTables,
-                    "lB 必须被 removeTables 跳过，lD 必须在循环尾被 newTables 追加读取");
-            assertFalse(rmList.contains(lB), "跳过后 lB 应从 removeTables 移除");
-            assertTrue(newList.isEmpty(), "消费后 newTables 应被清空");
-            assertEquals(Boolean.TRUE, ((AtomicBoolean) ReflectionTestUtils.getField(loopNode, "endSnapshotLoop")).get(),
-                    "全部读取收敛后 endSnapshotLoop 必须置为 true");
-            org.mockito.Mockito.verify(mockLogger).info(
-                    org.mockito.ArgumentMatchers.eq("Table {} is detected that it has been removed, the snapshot read will be skipped"),
-                    org.mockito.ArgumentMatchers.eq(lB));
+                String logsText = String.valueOf(harness.tm().getMonitoringLogs(taskId));
+                assertTrue(logsText.contains("Table " + removedTbl + " is detected that it has been removed, the snapshot read will be skipped"),
+                        "监控日志必须打印热删表跳过日志，实际=" + logsText);
+                AtomicBoolean endLoop = (AtomicBoolean) ReflectionTestUtils.getField(liveSrcRef.get(), "endSnapshotLoop");
+                assertNotNull(endLoop);
+                assertTrue(endLoop.get(), "循环收敛后 endSnapshotLoop 必须置为 true");
+                @SuppressWarnings("unchecked")
+                List<String> rmAfter = (List<String>) ReflectionTestUtils.getField(liveSrcRef.get(), "removeTables");
+                @SuppressWarnings("unchecked")
+                List<String> nwAfter = (List<String>) ReflectionTestUtils.getField(liveSrcRef.get(), "newTables");
+                assertFalse(rmAfter.contains(removedTbl), "跳过后热删表应从 removeTables 移除");
+                assertTrue(nwAfter.isEmpty(), "消费后 newTables 应被清空");
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            }
         } finally {
-            harness.stopCleanly(holderTaskId);
+            for (String c : List.of(collA, collB, collC, collD)) {
+                pair.sourceMongo().dropCollection(c);
+                pair.targetMongo().dropCollection(c);
+            }
         }
     }
 

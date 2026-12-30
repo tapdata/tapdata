@@ -1,5 +1,7 @@
 package io.tapdata.engine.it;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.constant.JSONUtil;
 import com.tapdata.entity.SyncStage;
 import com.tapdata.entity.TapdataEvent;
@@ -131,15 +133,16 @@ class SnapshotViewPollingPostgresIT {
             pair.sourceJdbc().createReadOnlyUserForObject(roRole, roPwd, viewName);
 
             TaskFixture.ConnSpec roSourceSpec = clonePgSpecWithCredentials(pair.sourceSpec(), roRole, roPwd, "pg-ro-" + viewName);
+            String tHex = harness.newObjectIdHex();
+            cleanup.task(tHex);
             TaskDto task = TaskDtoBuilder.buildViewPollingTask(
-                    harness.newObjectIdHex(), "it-eng025-eng02-10-ro-view",
+                    tHex, "it-eng025-eng02-10-ro-view",
                     roSourceSpec.id, viewName, pair.targetSpec().id, tgtTable,
                     "wm", "0", 500);
             String srcNodeId = "pg-vp10-" + Stage6BSnapshotSupport.randomSuffix();
             String taskId = harness.prepareAndStartCdc(
                     roSourceSpec, pair.targetSpec(), task,
                     List.of(TaskFixture.TableModelSpec.view(viewName, pollingPgFields())), srcNodeId);
-            cleanup.task(taskId);
 
             // 1. 全量阶段 2 行到达目标 PG
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgtTable, 2L, Duration.ofSeconds(60));
@@ -174,15 +177,16 @@ class SnapshotViewPollingPostgresIT {
             pair.sourceJdbc().createView(viewName, "SELECT id, name, wm FROM \"" + baseTable + "\"");
 
             // 1. 空视图起步 + 1050 行跨批（>1000）+ 严格 > 边界 + 停机无重置重启延续 pollingOffset
+            String uHex = harness.newObjectIdHex();
+            cleanup.task(uHex);
             String nUpsert = "pg-vp11-u-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto upsertTask = TaskDtoBuilder.buildViewPollingTask(
-                    harness.newObjectIdHex(), "it-eng025-eng02-11-upsert",
+                    uHex, "it-eng025-eng02-11-upsert",
                     pair.sourceSpec().id, viewName, pair.targetSpec().id, tgtUpsert,
                     "wm", null, 500);
             String taskId = harness.prepareAndStartCdc(
                     pair.sourceSpec(), pair.targetSpec(), upsertTask,
                     List.of(TaskFixture.TableModelSpec.view(viewName, pollingPgFields())), nUpsert);
-            cleanup.task(taskId);
 
             // 空视图起步后一次性写入 1050 行（wm=1..1050），验证跨批（1000+50）拉齐
             try (Connection conn = pair.sourceJdbc().openConnection();
@@ -227,16 +231,17 @@ class SnapshotViewPollingPostgresIT {
             // 目标表不建主键以验证 appendWrite 真正追加重复行
             pair.targetJdbc().execute("CREATE TABLE \"" + tgtAppend + "\" (id INT, name VARCHAR(64), wm BIGINT)");
 
+            String aHex = harness.newObjectIdHex();
+            cleanup.task(aHex);
             String nAppend = "pg-vp11-a-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto appendTask = TaskDtoBuilder.buildViewPollingTask(
-                    harness.newObjectIdHex(), "it-eng025-eng02-11-appendwrite",
+                    aHex, "it-eng025-eng02-11-appendwrite",
                     pair.sourceSpec().id, viewName, pair.targetSpec().id, tgtAppend,
                     "wm", "0", 500);
             TaskDtoBuilder.configureTargetWrite(appendTask, "keepData", "appendWrite", null, null, null, null);
             String appTaskId = harness.prepareAndStartCdc(
                     pair.sourceSpec(), pair.targetSpec(), appendTask,
                     List.of(TaskFixture.TableModelSpec.view(viewName, noPkPollingPgFields())), nAppend);
-            cleanup.task(appTaskId);
 
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgtAppend, 1L, Duration.ofSeconds(60));
             pair.sourceJdbc().executeUpdate("UPDATE \"" + baseTable + "\" SET name = ?, wm = ? WHERE id = ?", "app_v2", 20L, 1);
@@ -289,48 +294,83 @@ class SnapshotViewPollingPostgresIT {
         assertInstanceOf(DateTime.class, dtVal);
         assertEquals(Instant.parse("2025-07-01T12:30:45Z").toEpochMilli(), ((DateTime) dtVal).toInstant().toEpochMilli());
 
-        // 2. 真 PG 端到端纯增量轮询：以 TIMESTAMP GMT defaultValue='2025-07-01 10:00:00' 起步，仅拉取严格大于该水位的行
-        EngineFeatureHarness.DbPair pair = newPgPair("vp02_dt");
+        // 2. 真 PG 端到端纯增量轮询：覆盖 TIMESTAMP、BIGINT 整型、DOUBLE PRECISION 浮点与 DATE 四类真实首轮过滤
+        EngineFeatureHarness.DbPair pair = newPgPair("vp02_mt");
         String srcTable = pair.table();
-        String tgtTable = srcTable + "_tgt";
+        String tgtTs = srcTable + "_ts";
+        String tgtInt = srcTable + "_int";
+        String tgtDbl = srcTable + "_dbl";
+        String tgtDate = srcTable + "_date";
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .sourceTable(srcTable).targetTable(tgtTable)) {
-            pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm_ts TIMESTAMP NOT NULL)");
-            // 使用 SQL 无时区 TIMESTAMP 字面量写入，避免 JVM 本地时区偏移影响 TIMESTAMP WITHOUT TIME ZONE 与 GMT 水位比对
-            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES (1, 'before_default', TIMESTAMP '2025-07-01 09:00:00')");
-            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES (2, 'equal_default', TIMESTAMP '2025-07-01 10:00:00')");
-            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES (3, 'after_default', TIMESTAMP '2025-07-01 12:00:00')");
+                .sourceTable(srcTable).targetTable(tgtTs).targetTable(tgtInt).targetTable(tgtDbl).targetTable(tgtDate)) {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" ("
+                    + "id INT PRIMARY KEY, name VARCHAR(64), wm_ts TIMESTAMP NOT NULL, "
+                    + "wm_int BIGINT NOT NULL, wm_dbl DOUBLE PRECISION NOT NULL, wm_date DATE NOT NULL)");
+            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES "
+                    + "(1, 'before_default', TIMESTAMP '2025-07-01 09:00:00', 50, 5.25, DATE '2025-06-30')");
+            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES "
+                    + "(2, 'equal_default', TIMESTAMP '2025-07-01 10:00:00', 100, 10.5, DATE '2025-07-01')");
+            pair.sourceJdbc().execute("INSERT INTO \"" + srcTable + "\" VALUES "
+                    + "(3, 'after_default', TIMESTAMP '2025-07-01 12:00:00', 150, 12.75, DATE '2025-07-02')");
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-vp02-" + Stage6BSnapshotSupport.randomSuffix();
-            TaskDto cdcTask = TaskDtoBuilder.buildTableSyncTask(
-                    tHex, "it-eng025-02-pg-dt-default",
-                    pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtTable, ParentTaskDto.TYPE_CDC);
-            Stage6BSnapshotSupport.configurePolling(cdcTask,
-                    List.of(Stage6BSnapshotSupport.pollingField("wm_ts", "2025-07-01 10:00:00")), 500, 1000);
+            List<Field> multiFields = multiTypePollingPgFields();
 
-            AtomicReference<TapAdvanceFilter> firstFilter = new AtomicReference<>();
-            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
-                QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
-                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
-                    firstFilter.compareAndSet(null, flt);
-                    orig.query(ctx, flt, tbl, consumer);
-                });
-            })) {
-                String taskId = harness.prepareAndStartCdc(
-                        pair.sourceSpec(), pair.targetSpec(), cdcTask,
-                        List.of(TaskFixture.TableModelSpec.table(srcTable, tsPollingPgFields())), nId);
-                cleanup.task(taskId);
+            // 2a. TIMESTAMP GMT defaultValue='2025-07-01 10:00:00' -> DateTime 过滤仅拉 id=3
+            verifyRealPgPollingFirstRoundFilter(cleanup, pair, srcTable, tgtTs, multiFields,
+                    "wm_ts", "2025-07-01 10:00:00", DateTime.class);
+            // 2b. BIGINT defaultValue='100' -> Long 过滤仅拉 id=3
+            verifyRealPgPollingFirstRoundFilter(cleanup, pair, srcTable, tgtInt, multiFields,
+                    "wm_int", "100", Long.class);
+            // 2c. DOUBLE PRECISION defaultValue='10.5' -> Double 过滤仅拉 id=3
+            verifyRealPgPollingFirstRoundFilter(cleanup, pair, srcTable, tgtDbl, multiFields,
+                    "wm_dbl", "10.5", Double.class);
+            // 2d. DATE defaultValue='2025-07-01' -> DateTime 过滤仅拉 id=3
+            verifyRealPgPollingFirstRoundFilter(cleanup, pair, srcTable, tgtDate, multiFields,
+                    "wm_date", "2025-07-01", DateTime.class);
+        }
+    }
 
-                EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 3,
-                        Map.of("name", "after_default"), Duration.ofSeconds(60));
-                assertNotNull(firstFilter.get());
-                assertEquals(1, firstFilter.get().getOperators().size());
-                assertInstanceOf(DateTime.class, firstFilter.get().getOperators().get(0).getValue());
-                assertEquals(1L, pair.targetJdbc().count(tgtTable), "严格大于 GMT 默认水位的行应仅有 id=3");
-                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-                harness.stopCleanly(taskId);
-            }
+    private void verifyRealPgPollingFirstRoundFilter(
+            Stage6BSnapshotSupport.PgCleanupScope cleanup,
+            EngineFeatureHarness.DbPair pair,
+            String srcTable,
+            String tgtTable,
+            List<Field> fields,
+            String wmField,
+            String defaultVal,
+            Class<?> expectedConvertedType) throws Exception {
+        String tHex = harness.newObjectIdHex();
+        cleanup.task(tHex);
+        String nId = "pg-vp02-" + wmField + "-" + Stage6BSnapshotSupport.randomSuffix();
+        TaskDto cdcTask = TaskDtoBuilder.buildTableSyncTask(
+                tHex, "it-eng025-02-pg-" + wmField,
+                pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtTable, ParentTaskDto.TYPE_CDC);
+        Stage6BSnapshotSupport.configurePolling(cdcTask,
+                List.of(Stage6BSnapshotSupport.pollingField(wmField, defaultVal)), 500, 1000);
+
+        AtomicReference<TapAdvanceFilter> firstFilter = new AtomicReference<>();
+        try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
+            QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+            cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
+                firstFilter.compareAndSet(null, flt);
+                orig.query(ctx, flt, tbl, consumer);
+            });
+        })) {
+            String taskId = harness.prepareAndStartCdc(
+                    pair.sourceSpec(), pair.targetSpec(), cdcTask,
+                    List.of(TaskFixture.TableModelSpec.table(srcTable, fields)), nId);
+
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 3,
+                    Map.of("name", "after_default"), Duration.ofSeconds(60));
+            assertNotNull(firstFilter.get(), wmField + " 应下发首轮过滤条件");
+            assertEquals(1, firstFilter.get().getOperators().size());
+            assertEquals(wmField, firstFilter.get().getOperators().get(0).getKey());
+            assertEquals(QueryOperator.GT, firstFilter.get().getOperators().get(0).getOperator());
+            assertInstanceOf(expectedConvertedType, firstFilter.get().getOperators().get(0).getValue(),
+                    wmField + " 默认值转换类型应为 " + expectedConvertedType.getSimpleName());
+            assertEquals(1L, pair.targetJdbc().count(tgtTable), wmField + " 严格大于默认水位的行应仅有 id=3");
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            harness.stopCleanly(taskId);
         }
     }
 
@@ -388,6 +428,7 @@ class SnapshotViewPollingPostgresIT {
             pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm BIGINT NOT NULL)");
 
             String tHex = harness.newObjectIdHex();
+            cleanup.task(tHex);
             String nId = "pg-vp05-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildViewPollingTask(
                     tHex, "it-eng025-05-hard-floor",
@@ -402,10 +443,13 @@ class SnapshotViewPollingPostgresIT {
             try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
                 QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
                 cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
-                    if (flt != null && flt.getLimit() != null) {
-                        observedLimits.add(flt.getLimit());
+                    boolean isPollingQuery = flt != null && flt.getSortOnList() != null && !flt.getSortOnList().isEmpty();
+                    if (isPollingQuery) {
+                        if (flt.getLimit() != null) {
+                            observedLimits.add(flt.getLimit());
+                        }
+                        pollTimestampsMs.add(System.currentTimeMillis());
                     }
-                    pollTimestampsMs.add(System.currentTimeMillis());
                     AtomicInteger batchCount = new AtomicInteger(0);
                     orig.query(ctx, flt, tbl, rs -> {
                         if (rs != null && rs.getResults() != null) {
@@ -413,7 +457,7 @@ class SnapshotViewPollingPostgresIT {
                         }
                         consumer.accept(rs);
                     });
-                    if (batchCount.get() > 0) {
+                    if (isPollingQuery && batchCount.get() > 0) {
                         nonEmptyBatchSizes.add(batchCount.get());
                     }
                 });
@@ -423,16 +467,22 @@ class SnapshotViewPollingPostgresIT {
                         List.of(TaskFixture.TableModelSpec.table(srcTable, pollingPgFields())), nId);
                 cleanup.task(taskId);
 
-                // 等待至少 3 次轮询，验证实际间隔被钳制 >= 500ms 且 limit == 1000
+                // 等待至少 5 次纯 doPollingCDC 空轮询（排除初始快照切入的首跳），收紧后 3 个相邻间隔断言（每次 >= 490ms 且均值 >= 498ms）与 limit==1000
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
-                        () -> pollTimestampsMs.size() >= 3 && !observedLimits.isEmpty(),
-                        "等待至少 3 次轮询以测量硬下界间隔");
+                        () -> pollTimestampsMs.size() >= 5 && !observedLimits.isEmpty(),
+                        "等待至少 5 次纯轮询以测量硬下界间隔");
                 assertTrue(observedLimits.stream().allMatch(l -> l == 1000),
                         "cdcPollingBatchSize=50 必须被钳制至硬下界 1000，实际=" + observedLimits);
-                long delta = pollTimestampsMs.get(pollTimestampsMs.size() - 1) - pollTimestampsMs.get(pollTimestampsMs.size() - 2);
-                assertTrue(delta >= 450L, "cdcPollingInterval=10ms 必须被钳制为不低于 500ms，实测相邻间隔=" + delta + "ms");
+                int n = pollTimestampsMs.size();
+                long totalDelta = 0L;
+                for (int i = n - 3; i < n; i++) {
+                    long delta = pollTimestampsMs.get(i) - pollTimestampsMs.get(i - 1);
+                    assertTrue(delta >= 490L, "cdcPollingInterval=10ms 必须被钳制至 500ms 硬下界，实测间隔=" + delta + "ms");
+                    totalDelta += delta;
+                }
+                assertTrue(totalDelta / 3.0d >= 498.0d, "相邻轮询平均间隔应不低于 500ms，实测均值=" + (totalDelta / 3.0d) + "ms");
 
-                // 一次性写入 1050 行，验证分两批（1000 + 50）拉齐
+                // 一次性写入 1050 行，精确断言分两批 [1000, 50] 拉齐（杜绝 [1000, 25, 25] 也能过）
                 try (Connection conn = pair.sourceJdbc().openConnection();
                      PreparedStatement ps = conn.prepareStatement("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?)")) {
                     for (int i = 1; i <= 1050; i++) {
@@ -444,8 +494,8 @@ class SnapshotViewPollingPostgresIT {
                     ps.executeBatch();
                 }
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgtTable, 1050L, Duration.ofSeconds(90));
-                assertTrue(nonEmptyBatchSizes.contains(1000), "1050 行必须至少有 1 批达到 1000 上限，实际各批=" + nonEmptyBatchSizes);
-                assertTrue(nonEmptyBatchSizes.size() >= 2, "1050 行必须分 >=2 批拉齐，实际各批=" + nonEmptyBatchSizes);
+                assertEquals(List.of(1000, 50), nonEmptyBatchSizes,
+                        "1050 行按 1000 行硬下界必须精确分两批 [1000, 50] 拉齐，实际=" + nonEmptyBatchSizes);
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
                 harness.stopCleanly(taskId);
             }
@@ -455,19 +505,92 @@ class SnapshotViewPollingPostgresIT {
     @Test
     @DisplayName("ENG-02.5-06 空视图首轮无数据及空闲周期发射 TapdataHeartbeatEvent(POLLING_CDC)")
     void eng02_5_06_emptyViewEmitsPollingCdcHeartbeatOnFirstLoopAndIdleInterval() throws Exception {
-        // 1. 精确核验首轮 (loopTime==1) 与第 heartbeatTime(=Math.max(60000/interval, 2)) 轮发射 POLLING_CDC 心跳事件
-        // 设 interval=30_000ms 时 heartbeatTime = Math.max(60000/30000, 2) = 2，或对 probe 精确测首轮 + 周期轮
-        List<TapdataHeartbeatEvent> heartbeats = new CopyOnWriteArrayList<>();
-        AtomicInteger loops = new AtomicInteger(0);
+        // 1A. 按实际查询轮数核验 500ms 间隔（heartbeatTime = 60000/500 = 120）在连续 3 轮中仅第 1 轮发射心跳（第 2、3 轮不发）
+        List<Long> heartbeatLoops500 = runEmptyPollingHeartbeatProbe(500, 3);
+        assertEquals(List.of(1L), heartbeatLoops500,
+                "500ms 间隔（heartbeatTime=120）前 3 轮应仅在第 1 轮发射 POLLING_CDC 心跳，第 2、3 轮静默，实际=" + heartbeatLoops500);
+
+        // 1B. 按实际查询轮数核验空闲周期轮心跳：设 20_000ms（heartbeatTime = Math.max(60000/20000, 2) = 3），
+        //     实跑 3 轮验证第 1 轮发射、第 2 轮静默、第 3 轮（loopTime % heartbeatTime == 0）再次发射 POLLING_CDC 心跳
+        List<Long> heartbeatLoopsPeriodic = runEmptyPollingHeartbeatProbe(20_000, 3);
+        assertEquals(List.of(1L, 3L), heartbeatLoopsPeriodic,
+                "20000ms 间隔（heartbeatTime=3）跑 3 轮必须精确在第 1 轮与第 3 轮各发 1 次 POLLING_CDC 心跳、第 2 轮静默，实际=" + heartbeatLoopsPeriodic);
+
+        // 2. 真 PG 空视图端到端运行：结构化解析 MockTM syncProgress，精准绑定对应心跳轮次的进度记录校验 streamOffset 与 type
+        EngineFeatureHarness.DbPair pair = newPgPair("vp06_hb");
+        String baseTable = pair.table() + "_base";
+        String viewName = pair.table() + "_view";
+        String tgtTable = pair.table() + "_tgt";
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-vp06-" + Stage6BSnapshotSupport.randomSuffix();
+        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
+                .sourceTable(baseTable).sourceView(viewName).targetTable(tgtTable).task(tHex)) {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + baseTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm BIGINT NOT NULL)");
+            pair.sourceJdbc().createView(viewName, "SELECT id, name, wm FROM \"" + baseTable + "\"");
+
+            TaskDto task = TaskDtoBuilder.buildViewPollingTask(
+                    tHex, "it-eng025-06-pg-empty-hb",
+                    pair.sourceSpec().id, viewName, pair.targetSpec().id, tgtTable,
+                    "wm", null, 500);
+            String taskId = harness.prepareAndStartCdc(
+                    pair.sourceSpec(), pair.targetSpec(), task,
+                    List.of(TaskFixture.TableModelSpec.view(viewName, pollingPgFields())), nId);
+
+            // 等待出现 syncStage==CDC 且 streamOffset 解码为含 viewName 键的 Map 的真实轮询心跳进度记录（去掉硬编码序号 5 与全历史字符串搜索）
+            ObjectMapper om = new ObjectMapper();
+            AtomicReference<JsonNode> heartbeatProgressNode = new AtomicReference<>();
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
+                JsonNode matched = findPollingHeartbeatProgressNode(harness.tm().getSyncProgressHistory(taskId), viewName, om);
+                if (matched != null) {
+                    heartbeatProgressNode.set(matched);
+                    return true;
+                }
+                return false;
+            }, "空视图首轮心跳应持久化 syncStage=CDC 且含合法视图 streamOffset 的 syncProgress 记录");
+
+            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+            JsonNode hbNode = heartbeatProgressNode.get();
+            assertEquals("CDC", hbNode.path("syncStage").asText(), "绑定心跳进度记录的 syncStage 应为 CDC");
+            Object decodedOff = EngineFeatureHarness.decodeJdkStreamOffset(hbNode.path("streamOffset").asText());
+            assertInstanceOf(Map.class, decodedOff, "心跳进度记录解码后的 streamOffset 应为合法 Map");
+            assertTrue(((Map<?, ?>) decodedOff).containsKey(viewName),
+                    "心跳进度记录的 streamOffset 必须包含视图 " + viewName + "，实际=" + decodedOff);
+
+            // Strict XFAIL 锁住真实缺陷：HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent
+            // 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致该条绑定心跳进度的 type 仍为 NORMAL 而非 POLLING_CDC
+            String actualProgressType = hbNode.path("type").asText();
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-13",
+                    "HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致空视图轮询心跳上报的 syncProgress.type 停留在 NORMAL 而非 POLLING_CDC",
+                    "绑定空视图心跳进度记录的 type 应为 POLLING_CDC",
+                    () -> assertEquals(SyncProgress.Type.POLLING_CDC.name(), actualProgressType,
+                            "绑定空视图心跳进度记录的 type 应为 POLLING_CDC，实际=" + actualProgressType + ", node=" + hbNode));
+            harness.stopCleanly(taskId);
+        }
+    }
+
+    private List<Long> runEmptyPollingHeartbeatProbe(int intervalMs, int targetQueries) {
+        List<Long> emittedAtLoops = new CopyOnWriteArrayList<>();
+        AtomicInteger queryCount = new AtomicInteger(0);
         DataProcessorContext ctx = mockPollingContext(ParentTaskDto.TYPE_INITIAL_SYNC_CDC, "empty_v", "wm", null, new TapNumber());
         TableNode tn = (TableNode) ctx.getNode();
-        tn.setCdcPollingInterval(500);
+        tn.setCdcPollingInterval(intervalMs);
         tn.setCdcPollingBatchSize(1000);
 
         ConnectorFunctions fns = new ConnectorFunctions();
+        Thread runner = Thread.currentThread();
         fns.supportQueryByAdvanceFilter((c, f, t, consumer) -> {
-            // 空结果
+            int cur = queryCount.incrementAndGet();
             consumer.accept(new FilterResults());
+            if (cur >= targetQueries) {
+                // 让本轮发射完心跳进入 sleep 时立即中断收尾，不白等尾段 intervalMs
+                java.util.concurrent.CompletableFuture.runAsync(() -> {
+                    ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(10),
+                            () -> runner.getState() == Thread.State.TIMED_WAITING,
+                            "等待探针结束尾轮心跳进入 sleep");
+                    runner.interrupt();
+                });
+            }
         });
         ConnectorNode mockCn = mock(ConnectorNode.class);
         when(mockCn.getConnectorFunctions()).thenReturn(fns);
@@ -477,10 +600,10 @@ class SnapshotViewPollingPostgresIT {
             return null;
         }).when(mockCn).applyClassLoaderContext(any(Runnable.class));
 
-        HazelcastSourcePdkDataNode hbNode = new HazelcastSourcePdkDataNode(ctx) {
+        HazelcastSourcePdkDataNode probe = new HazelcastSourcePdkDataNode(ctx) {
             @Override
             public boolean isRunning() {
-                return loops.get() < 2;
+                return queryCount.get() < targetQueries;
             }
 
             @Override
@@ -496,94 +619,52 @@ class SnapshotViewPollingPostgresIT {
             @Override
             public void enqueue(TapdataEvent ev) {
                 if (ev instanceof TapdataHeartbeatEvent hbe) {
-                    heartbeats.add(hbe);
+                    assertEquals(SyncProgress.Type.POLLING_CDC, hbe.getType(), "心跳事件类型必须为 POLLING_CDC");
+                    assertNotNull(hbe.getStreamOffset(), "心跳事件 streamOffset 必须非空合法");
+                    emittedAtLoops.add((long) queryCount.get());
                 }
-                loops.incrementAndGet();
             }
         };
-        ReflectionTestUtils.setField(hbNode, "obsLogger", mock(ObsLogger.class));
+        ReflectionTestUtils.setField(probe, "obsLogger", mock(ObsLogger.class));
         SyncProgress sp = new SyncProgress();
         sp.setStreamOffsetObj(new HashMap<>());
-        ReflectionTestUtils.setField(hbNode, "syncProgress", sp);
-        // 设为 30_000ms 以令 heartbeatTime = Math.max(60000/30000, 2) = 2；但为避免真实 sleep 30s，在首轮发出心跳后即退出验证首轮，再验证心跳周期公式
-        tn.setCdcPollingInterval(500);
-        AtomicInteger pollCalls = new AtomicInteger(0);
-        HazelcastSourcePdkDataNode fastHbNode = new HazelcastSourcePdkDataNode(ctx) {
-            @Override
-            public boolean isRunning() {
-                return pollCalls.get() < 1;
-            }
-
-            @Override
-            public ConnectorNode getConnectorNode() {
-                return mockCn;
-            }
-
-            @Override
-            public PDKMethodInvoker createPdkMethodInvoker() {
-                return PDKMethodInvoker.create().retryTimes(0).maxRetryTimeMinute(0L);
-            }
-
-            @Override
-            public void enqueue(TapdataEvent ev) {
-                if (ev instanceof TapdataHeartbeatEvent hbe) {
-                    heartbeats.add(hbe);
-                }
-                pollCalls.incrementAndGet();
-            }
-        };
-        ReflectionTestUtils.setField(fastHbNode, "obsLogger", mock(ObsLogger.class));
-        SyncProgress sp1 = new SyncProgress();
-        sp1.setStreamOffsetObj(new HashMap<>());
-        ReflectionTestUtils.setField(fastHbNode, "syncProgress", sp1);
-        Stage6BSnapshotSupport.invokePrivate(fastHbNode, "doPollingCDC");
-
-        assertEquals(1, heartbeats.size(), "空视图首轮 (loopTime==1) 必须发出 TapdataHeartbeatEvent");
-        assertEquals(SyncProgress.Type.POLLING_CDC, heartbeats.get(0).getType(), "心跳事件类型必须为 POLLING_CDC");
-        assertNotNull(heartbeats.get(0).getStreamOffset(), "心跳事件携带的 streamOffsetObj 必须非空合法");
-
-        // 2. 真 PG 空视图端到端运行多轮，验证 MockTM syncProgress 保持合法且 type=POLLING_CDC
-        EngineFeatureHarness.DbPair pair = newPgPair("vp06_hb");
-        String baseTable = pair.table() + "_base";
-        String viewName = pair.table() + "_view";
-        String tgtTable = pair.table() + "_tgt";
-        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .sourceTable(baseTable).sourceView(viewName).targetTable(tgtTable)) {
-            pair.sourceJdbc().execute("CREATE TABLE \"" + baseTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm BIGINT NOT NULL)");
-            pair.sourceJdbc().createView(viewName, "SELECT id, name, wm FROM \"" + baseTable + "\"");
-
-            TaskDto task = TaskDtoBuilder.buildViewPollingTask(
-                    harness.newObjectIdHex(), "it-eng025-06-pg-empty-hb",
-                    pair.sourceSpec().id, viewName, pair.targetSpec().id, tgtTable,
-                    "wm", null, 500);
-            String taskId = harness.prepareAndStartCdc(
-                    pair.sourceSpec(), pair.targetSpec(), task,
-                    List.of(TaskFixture.TableModelSpec.view(viewName, pollingPgFields())),
-                    "pg-vp06-" + Stage6BSnapshotSupport.randomSuffix());
-            cleanup.task(taskId);
-
-            // 2. 真 PG 空视图端到端运行，验证首轮心跳经目标端推进 syncStage=CDC 且 eventSerialNo 递增，无错误事件
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
-                    () -> harness.tm().getSyncProgressHistory(taskId).stream()
-                            .anyMatch(m -> {
-                                String s = String.valueOf(m);
-                                return s.contains("\"syncStage\":\"CDC\"") && s.contains("\"eventSerialNo\":5");
-                            }),
-                    "空视图首轮心跳应推进 syncProgress 至 syncStage=CDC 且 eventSerialNo 递增至 5，actual="
-                            + harness.tm().getSyncProgressHistory(taskId));
-            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-
-            // Strict XFAIL 锁住真实缺陷：HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent
-            // 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致上报至 TM 的 syncProgress.type 仍为 NORMAL 而非 POLLING_CDC
-            List<Map<String, Object>> history = harness.tm().getSyncProgressHistory(taskId);
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-13",
-                    "HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致空视图轮询心跳上报的 syncProgress.type 停留在 NORMAL 而非 POLLING_CDC",
-                    "上报至 TM 的空视图心跳 syncProgress 应携带 type=POLLING_CDC",
-                    () -> assertTrue(history.stream().anyMatch(m -> String.valueOf(m).contains("POLLING_CDC")),
-                            "上报至 TM 的空视图心跳 syncProgress 应携带 type=POLLING_CDC，actual=" + history));
-            harness.stopCleanly(taskId);
+        ReflectionTestUtils.setField(probe, "syncProgress", sp);
+        try {
+            Stage6BSnapshotSupport.invokePrivate(probe, "doPollingCDC");
+        } finally {
+            Thread.interrupted();
         }
+        assertEquals(targetQueries, queryCount.get(), "探针应实际执行 " + targetQueries + " 轮空查询");
+        return emittedAtLoops;
+    }
+
+    private static JsonNode findPollingHeartbeatProgressNode(
+            List<Map<String, Object>> history, String viewName, ObjectMapper om) {
+        for (int i = history.size() - 1; i >= 0; i--) {
+            Map<String, Object> snap = history.get(i);
+            for (Object val : snap.values()) {
+                if (!(val instanceof String jsonStr) || !jsonStr.startsWith("{")) {
+                    continue;
+                }
+                try {
+                    JsonNode node = om.readTree(jsonStr);
+                    if (!"CDC".equals(node.path("syncStage").asText())) {
+                        continue;
+                    }
+                    String streamOff = node.path("streamOffset").asText("");
+                    if (streamOff.isEmpty()) {
+                        continue;
+                    }
+                    Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(streamOff);
+                    if (decoded instanceof Map<?, ?> m && m.containsKey(viewName)) {
+                        return node;
+                    }
+                } catch (Exception ignored) {
+                    // 非目标 JSON 条目跳过
+                }
+            }
+        }
+        return null;
     }
 
     @Test
@@ -598,6 +679,7 @@ class SnapshotViewPollingPostgresIT {
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" VALUES (?, ?, ?, ?)", 1, "init", 10L, 100L);
 
             String tHex = harness.newObjectIdHex();
+            cleanup.task(tHex);
             String nId = "pg-vp07-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildTableSyncTask(
                     tHex, "it-eng025-07-dual-wm",
@@ -633,9 +715,33 @@ class SnapshotViewPollingPostgresIT {
                 assertNull(pair.targetJdbc().queryRowByPk(tgtTable, "id", 2),
                         "双水印字段为逐字段 gt AND 语义，仅推进 wm1 而 wm2 未推进的行 id=2 不会被拉取");
                 assertFalse(cdcFilters.isEmpty(), "应捕获到包含双字段 gt 运算符的 TapAdvanceFilter");
+                // 核验初始双水位实际 GT 值 (wm1>10, wm2>100) 与推进后的双水位实际 GT 值 (wm1>30, wm2>200)
+                boolean sawInitialGt = cdcFilters.stream().anyMatch(f ->
+                        hasGtOp(f, "wm1", 10L) && hasGtOp(f, "wm2", 100L));
+                assertTrue(sawInitialGt, "应观测到初始双水位精确 GT 过滤条件 (wm1>10 AND wm2>100)，实际=" + cdcFilters);
+                ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                        () -> cdcFilters.stream().anyMatch(f -> hasGtOp(f, "wm1", 30L) && hasGtOp(f, "wm2", 200L)),
+                        "id=3 落库后应观测到推进后的双水位精确 GT 过滤条件 (wm1>30 AND wm2>200)");
+
                 TapAdvanceFilter latest = cdcFilters.get(cdcFilters.size() - 1);
                 assertEquals(2, latest.getSortOnList().size(), "两个水印字段均应添加升序排序");
                 assertTrue(latest.getSortOnList().stream().allMatch(s -> s.getSort() == SortOn.ASCENDING));
+
+                // 核验双水位持久化至 MockTM syncProgress.streamOffset（wm1=30, wm2=200）
+                ItAwait.awaitUntil(Duration.ofSeconds(25), Duration.ofMillis(200), () -> {
+                    String encoded = EngineFeatureHarness.extractLatestStreamOffset(harness.tm(), taskId);
+                    Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(encoded);
+                    if (!(decoded instanceof Map<?, ?> outer)) {
+                        return false;
+                    }
+                    Object tblOff = outer.get(srcTable);
+                    if (!(tblOff instanceof Map<?, ?> m)) {
+                        return false;
+                    }
+                    return m.get("wm1") instanceof Number n1 && n1.longValue() == 30L
+                            && m.get("wm2") instanceof Number n2 && n2.longValue() == 200L;
+                }, "双水位推进后 MockTM 持久化 streamOffset 必须包含 wm1=30 与 wm2=200");
+
                 assertEquals(2L, pair.targetJdbc().count(tgtTable));
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
                 harness.stopCleanly(taskId);
@@ -794,35 +900,70 @@ class SnapshotViewPollingPostgresIT {
         assertEquals(2, snapshotFilter.getOperators().size(), "全量 batchFilterRead 会展开 isFastQuery 为 GTE+LTE");
         assertNotNull(snapshotFilter.getOperators().get(0).getValue());
 
+        long beforeExecMs = System.currentTimeMillis();
         Stage6BSnapshotSupport.invokePrivate(node, "doPollingCDC");
+        long afterExecMs = System.currentTimeMillis();
         assertNotNull(pollingFilter.get());
+        // Strict XFAIL 锁住真实缺陷：doPollingCDC:1724-1737 原样透传 isFastQuery=true 的 QueryOperator（value==null），
+        // 正向精确校验 created_at 应展开为 GTE 与 LTE 两个非空时间操作符且落在预期“前 1 天”时间范围内
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-05",
                 "HazelcastSourcePdkDataNode#doPollingCDC:1724-1737 未调用 timeTransformation/getConvertValue，导致 isFastQuery=true 静态条件在轮询增量阶段未展开且 value 为 null",
-                "doPollingCDC 应与全量一致将 isFastQuery 展开为 GTE/LTE 且非空值",
+                "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界",
                 () -> {
-                    List<QueryOperator> ops = pollingFilter.get().getOperators();
-                    assertTrue(ops.size() >= 2 && ops.stream().allMatch(o -> o.getValue() != null),
-                            "doPollingCDC 应与全量一致将 isFastQuery 展开为 GTE/LTE 且非空值，实际 ops=" + ops);
+                    List<QueryOperator> createdOps = pollingFilter.get().getOperators().stream()
+                            .filter(o -> "created_at".equals(o.getKey()))
+                            .toList();
+                    assertEquals(2, createdOps.size(),
+                            "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界，实际 ops=" + createdOps);
+                    QueryOperator gteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.GTE).findFirst().orElse(null);
+                    QueryOperator lteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.LTE).findFirst().orElse(null);
+                    assertNotNull(gteOp, "必须包含 created_at GTE 操作符");
+                    assertNotNull(lteOp, "必须包含 created_at LTE 操作符");
+                    DateTime gteDt = assertInstanceOf(DateTime.class, gteOp.getValue(), "GTE 边界必须转换为 DateTime");
+                    DateTime lteDt = assertInstanceOf(DateTime.class, lteOp.getValue(), "LTE 边界必须转换为 DateTime");
+                    long gteMs = gteDt.toInstant().toEpochMilli();
+                    long lteMs = lteDt.toInstant().toEpochMilli();
+                    assertTrue(gteMs <= lteMs, "时间区间必须满足 GTE <= LTE");
+                    long minAllowed = beforeExecMs - Duration.ofDays(3).toMillis();
+                    long maxAllowed = afterExecMs + Duration.ofDays(1).toMillis();
+                    assertTrue(gteMs >= minAllowed && lteMs <= maxAllowed,
+                            "展开的时间范围必须落在 BEFORE 1 DAY 预期窗口内，gte=" + gteDt + ", lte=" + lteDt);
                 });
     }
 
     @Test
-    @DisplayName("ENG-02.5-10 轮询批处理中 wrapTapdataEvent 返回 null 提前 return 丢弃同批剩余行缺陷回归")
+    @DisplayName("ENG-02.5-10 轮询批处理中故障注入 wrapTapdataEvent 返回 null 提前 return 退出本批与下轮补拉控制流验证")
     void eng02_5_10_wrapTapdataEventReturnsNullPrematurelyReturnsAndDropsRestOfBatchDefect() {
+        // 说明：生产路径上正常 TapInsertRecordEvent 经 wrapTapdataEvent 不会返回 null（故不列为生产缺陷 XFAIL），
+        // 本用例独立验证故障注入下 doPollingCDC:1777-1781 的控制流行为：第 1 轮首行返回 null 后本批提前 return（仅推进水位至 10L、本批 0 入队），
+        // 第 2 轮轮询以 wm > 10L 继续查询后，id=2(wm=11L) 与 id=3(wm=12L) 正常入队并将水位推进至 12L。
         DataProcessorContext ctx = mockPollingContext(ParentTaskDto.TYPE_INITIAL_SYNC_CDC, "t_drop", "wm", null, new TapNumber());
         TableNode tn = (TableNode) ctx.getNode();
         tn.setCdcPollingInterval(500);
         tn.setCdcPollingBatchSize(1000);
 
         AtomicInteger loops = new AtomicInteger(0);
+        List<Long> observedRound2GtValues = new CopyOnWriteArrayList<>();
         ConnectorFunctions fns = new ConnectorFunctions();
         fns.supportQueryByAdvanceFilter((c, flt, tbl, consumer) -> {
-            loops.incrementAndGet();
+            int round = loops.incrementAndGet();
             FilterResults fr = new FilterResults();
-            fr.add(new LinkedHashMap<>(Map.of("id", 1, "wm", 10L))); // 首行触发 wrapTapdataEvent 返回 null
-            fr.add(new LinkedHashMap<>(Map.of("id", 2, "wm", 11L))); // 同批第 2 行合法数据
-            fr.add(new LinkedHashMap<>(Map.of("id", 3, "wm", 12L))); // 同批第 3 行合法数据
+            if (round == 1) {
+                fr.add(new LinkedHashMap<>(Map.of("id", 1, "wm", 10L)));
+                fr.add(new LinkedHashMap<>(Map.of("id", 2, "wm", 11L)));
+                fr.add(new LinkedHashMap<>(Map.of("id", 3, "wm", 12L)));
+            } else if (round == 2) {
+                if (flt.getOperators() != null) {
+                    for (QueryOperator op : flt.getOperators()) {
+                        if ("wm".equals(op.getKey()) && op.getOperator() == QueryOperator.GT && op.getValue() instanceof Number n) {
+                            observedRound2GtValues.add(n.longValue());
+                        }
+                    }
+                }
+                fr.add(new LinkedHashMap<>(Map.of("id", 2, "wm", 11L)));
+                fr.add(new LinkedHashMap<>(Map.of("id", 3, "wm", 12L)));
+            }
             consumer.accept(fr);
         });
         ConnectorNode mockCn = mock(ConnectorNode.class);
@@ -835,11 +976,22 @@ class SnapshotViewPollingPostgresIT {
         }).when(mockCn).applyClassLoaderContext(any(Runnable.class));
 
         List<TapdataEvent> enqueued = new CopyOnWriteArrayList<>();
+        AtomicInteger enqueuedAfterRound1 = new AtomicInteger(-1);
+        AtomicReference<Object> wmAfterRound1 = new AtomicReference<>();
         AtomicInteger wrapCalls = new AtomicInteger(0);
+        SyncProgress sp = new SyncProgress();
+        sp.setStreamOffsetObj(new HashMap<>());
+
         HazelcastSourcePdkDataNode node = new HazelcastSourcePdkDataNode(ctx) {
             @Override
             public boolean isRunning() {
-                return loops.get() < 1;
+                if (loops.get() == 1 && enqueuedAfterRound1.get() < 0) {
+                    enqueuedAfterRound1.set(enqueued.size());
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> tblOff = (Map<String, Object>) ((Map<?, ?>) sp.getStreamOffsetObj()).get("t_drop");
+                    wmAfterRound1.set(tblOff == null ? null : tblOff.get("wm"));
+                }
+                return loops.get() < 2;
             }
 
             @Override
@@ -864,7 +1016,7 @@ class SnapshotViewPollingPostgresIT {
             @Override
             protected TapdataEvent wrapTapdataEvent(TapEvent tapEvent, SyncStage syncStage, Object offsetObj, boolean isLast) {
                 if (wrapCalls.incrementAndGet() == 1) {
-                    return null; // 首行被跳过返回 null
+                    return null; // 故障注入：仅第 1 轮首行返回 null
                 }
                 TapdataEvent te = new TapdataEvent();
                 te.setTapEvent(tapEvent);
@@ -878,24 +1030,24 @@ class SnapshotViewPollingPostgresIT {
         };
         ReflectionTestUtils.setField(node, "obsLogger", mock(ObsLogger.class));
         ReflectionTestUtils.setField(node, "conditionFields", List.of("wm"));
-        SyncProgress sp = new SyncProgress();
-        sp.setStreamOffsetObj(new HashMap<>());
         ReflectionTestUtils.setField(node, "syncProgress", sp);
 
         Stage6BSnapshotSupport.invokePrivate(node, "doPollingCDC");
 
-        // 确认内存水位已被首行前移至 10L
-        @SuppressWarnings("unchecked")
-        Map<String, Object> tableOffset = (Map<String, Object>) ((Map<?, ?>) sp.getStreamOffsetObj()).get("t_drop");
-        assertEquals(10L, tableOffset.get("wm"), "首行已调用 flushPollingCDCOffset 将水位推进至 10L");
+        // 1. 第 1 轮控制流：首行故障返回 null 触发提前 return，本批 0 入队且内存水位仅前移至 10L
+        assertEquals(0, enqueuedAfterRound1.get(), "第 1 轮首行返回 null 后本批提前 return 退出，入队数为 0");
+        assertEquals(10L, wmAfterRound1.get(), "第 1 轮首行已将水位推进至 10L");
 
-        // Strict XFAIL 锁住真实缺陷：doPollingCDC:1779-1780 写了 return 而非 continue，导致同批第 2、3 行被整批丢弃
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-06",
-                "HazelcastSourcePdkDataNode#doPollingCDC:1777-1781 在 for 循环内 wrapTapdataEvent==null 时执行 return 而非 continue，丢弃同批后续合法行且已推进内存水位",
-                "同批第 2、3 行合法数据必须正常入队",
-                () -> assertEquals(2, enqueued.size(),
-                        "同批第 2、3 行合法数据必须正常入队，严禁因首行返回 null 执行 return 丢弃剩余行，实际入队=" + enqueued.size()));
+        // 2. 第 2 轮控制流：以 wm > 10L 续拉，id=2(11L) 与 id=3(12L) 正常入队且水位收敛至 12L
+        assertEquals(List.of(10L), observedRound2GtValues, "第 2 轮轮询必须携带 wm > 10L 条件续拉");
+        assertEquals(2, enqueued.size(), "第 2 轮必须将剩余 id=2, 3 两行全部正常入队");
+        List<Object> enqueuedIds = enqueued.stream()
+                .map(e -> ((io.tapdata.entity.event.dml.TapInsertRecordEvent) e.getTapEvent()).getAfter().get("id"))
+                .toList();
+        assertEquals(List.of(2, 3), enqueuedIds, "入队行必须精确为 id=2 与 id=3");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> finalTblOff = (Map<String, Object>) ((Map<?, ?>) sp.getStreamOffsetObj()).get("t_drop");
+        assertEquals(12L, finalTblOff.get("wm"), "第 2 轮完成后内存水位必须准确推进至 12L");
     }
 
     @Test
@@ -935,10 +1087,10 @@ class SnapshotViewPollingPostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("vp11_noqf");
         String srcTable = pair.table();
         String tgtTable = srcTable + "_tgt";
+        String tHex = harness.newObjectIdHex();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .sourceTable(srcTable).targetTable(tgtTable)) {
+                .sourceTable(srcTable).targetTable(tgtTable).task(tHex).taskRetry(tHex)) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm BIGINT NOT NULL)");
-            String tHex = harness.newObjectIdHex();
             String nId = "pg-vp11-noqf-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildTableSyncTask(
                     tHex, "it-eng025-11-no-qaf",
@@ -951,15 +1103,10 @@ class SnapshotViewPollingPostgresIT {
                 String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
                         harness, pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(TaskFixture.TableModelSpec.table(srcTable, pollingPgFields())), nId);
-                cleanup.task(taskId);
-                try {
-                    harness.awaitTaskError(taskId, 60);
-                    String errText = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
-                    assertTrue(errText.contains("not support query by advance filter, cannot do polling cdc"),
-                            "任务报错必须含明确异常消息，实际=" + errText);
-                } finally {
-                    TaskRetryFactory.getInstance().removeTaskRetryService(taskId);
-                }
+                harness.awaitTaskError(taskId, 60);
+                String errText = String.valueOf(harness.awaitErrorEvents(taskId, Duration.ofSeconds(15)));
+                assertTrue(errText.contains("not support query by advance filter, cannot do polling cdc"),
+                        "任务报错必须含明确异常消息，实际=" + errText);
             }
         }
     }
@@ -1009,9 +1156,11 @@ class SnapshotViewPollingPostgresIT {
             // 纯增量（TYPE_CDC）从压缩位点恢复不执行全量建表，须在目标 PG 预建表
             pair.targetJdbc().execute("CREATE TABLE \"" + tgtTable + "\" (id INT PRIMARY KEY, name VARCHAR(64), wm BIGINT NOT NULL)");
 
+            String t12Hex = harness.newObjectIdHex();
+            cleanup.task(t12Hex);
             String nId = "pg-vp12-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildTableSyncTask(
-                    harness.newObjectIdHex(), "it-eng025-12-compressed-offset",
+                    t12Hex, "it-eng025-12-compressed-offset",
                     pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtTable, ParentTaskDto.TYPE_CDC);
             Stage6BSnapshotSupport.configurePolling(task, List.of(Stage6BSnapshotSupport.pollingField("wm", "0")), 500, 1000);
             Stage6BSnapshotSupport.renameSourceNode(task, nId);
@@ -1120,6 +1269,28 @@ class SnapshotViewPollingPostgresIT {
         Field name = TaskFixture.field("name", "character varying(64)", "{\"type\":10}", false, 2);
         Field wm = TaskFixture.field("wm", "bigint", "{\"type\":8}", false, 3);
         return Arrays.asList(id, name, wm);
+    }
+
+    private static List<Field> multiTypePollingPgFields() {
+        Field id = TaskFixture.field("id", "integer", "{\"type\":8}", true, 1);
+        id.setPrimaryKeyPosition(1);
+        Field name = TaskFixture.field("name", "character varying(64)", "{\"type\":10}", false, 2);
+        Field wmTs = TaskFixture.field("wm_ts", "timestamp without time zone", "{\"type\":2,\"fraction\":6}", false, 3);
+        Field wmInt = TaskFixture.field("wm_int", "bigint", "{\"type\":8}", false, 4);
+        Field wmDbl = TaskFixture.field("wm_dbl", "double precision", "{\"type\":8}", false, 5);
+        Field wmDate = TaskFixture.field("wm_date", "date", "{\"type\":5}", false, 6);
+        return Arrays.asList(id, name, wmTs, wmInt, wmDbl, wmDate);
+    }
+
+    private static boolean hasGtOp(TapAdvanceFilter filter, String key, long expectedVal) {
+        if (filter == null || filter.getOperators() == null) {
+            return false;
+        }
+        return filter.getOperators().stream().anyMatch(op ->
+                key.equals(op.getKey())
+                        && op.getOperator() == QueryOperator.GT
+                        && op.getValue() instanceof Number n
+                        && n.longValue() == expectedVal);
     }
 
     private static List<Field> tsPollingPgFields() {

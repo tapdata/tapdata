@@ -74,7 +74,7 @@ class SnapshotConcurrentReadMongoIT {
 
     @Test
     @DisplayName("ENG-02.2-10 并发全量读完成双发 TapdataCompleteSnapshotEvent 与 notifyThrottleSourceInitialSyncCompleted 回归")
-    void eng02_2_10_concurrentReadDuplicateCompleteSnapshotEventAndCdcContinuity() {
+    void eng02_2_10_concurrentReadDuplicateCompleteSnapshotEventAndCdcContinuity() throws Exception {
         // 1. 真 MongoDB 多集合并发全量 + 增量迁移端到端：验证节点类型、全量一致性与 CDC 衔接无异常
         EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("conc10_dup");
         String c1 = pair.table() + "_c1";
@@ -105,28 +105,79 @@ class SnapshotConcurrentReadMongoIT {
                 EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), c, 10L, Duration.ofSeconds(45));
             }
 
+            // 1. 核验目标三集合数据幂等无重行 + 里程碑序列（含 SNAPSHOT 与 CDC）
+            for (String c : List.of(c1, c2, c3)) {
+                assertEquals(10L, pair.targetMongo().count(c), "集合 " + c + " 全量落库应幂等保持精确 10 条");
+                for (int i = 1; i <= 10; i++) {
+                    Document d = pair.targetMongo().findFirstByField(c, "_id", c + "_" + i);
+                    assertNotNull(d, "缺少文档 " + c + "_" + i);
+                    assertEquals("init_" + i, d.getString("name"));
+                }
+            }
+            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200), () -> {
+                List<Map<String, Object>> ms = harness.tm().getMilestoneSnapshots(taskId);
+                String text = String.valueOf(ms);
+                return text.contains("SNAPSHOT") && text.contains("CDC");
+            }, "里程碑快照序列必须包含 SNAPSHOT 与 CDC 阶段");
+
             // 写入增量验证 CDC 衔接正常
             pair.sourceMongo().collection(c1).insertOne(new Document("_id", "cdc_new_1").append("name", "after_conc").append("qty", 99));
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> pair.targetMongo().findFirstByField(c1, "_id", "cdc_new_1") != null,
                     "并发全量读完成后 CDC 增量必须正常写入目标 MongoDB");
             assertEquals("after_conc", pair.targetMongo().findFirstByField(c1, "_id", "cdc_new_1").getString("name"));
+            assertEquals(11L, pair.targetMongo().count(c1), "CDC 插入 1 条后 c1 必须精确为 11 条");
             assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
 
-            // 2. 从真实端到端目标节点监控日志统计收到 TapdataCompleteSnapshotEvent 触发的全量完成收尾次数：
-            // 子类 HazelcastSourceConcurrentReadDataNode:81 与父类 HazelcastSourcePdkDataNode#startSourceRunner:353 双发导致目标端收到 2 次全量完成事件
+            // 2. 结合真实 Mongo 源 ConnectorNode 走完整 startSourceRunner，精确观测 TapdataCompleteSnapshotEvent 与
+            //    notifyThrottleSourceInitialSyncCompleted 次数（子类 L81-82 + 父类 L353-354 双发）
+            ConnectorNode realSrcConn = findConnectorNode(taskId, TaskDtoBuilder.SOURCE_NODE_ID);
+            assertNotNull(realSrcConn);
+            AtomicInteger completeEventCount = new AtomicInteger(0);
+            AtomicInteger throttleNotifyCount = new AtomicInteger(0);
+            HazelcastSourceConcurrentReadDataNode probe = buildProbeConcurrentNode(
+                    realSrcConn, List.of(c1, c2, c3), 2,
+                    ev -> {
+                        if (ev instanceof TapdataCompleteSnapshotEvent) {
+                            completeEventCount.incrementAndGet();
+                        }
+                    },
+                    throttleNotifyCount::incrementAndGet);
+            try {
+                Stage6BSnapshotSupport.invokePrivate(probe, "startSourceRunner");
+            } finally {
+                ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(probe, "concurrentReadThreadPool");
+                if (pool != null) {
+                    pool.shutdown();
+                    pool.awaitTermination(5, TimeUnit.SECONDS);
+                }
+            }
+
+            // 3. 目标端监控日志收到 2 次全量完成收尾 + startSourceRunner 发射 2 次完成事件与 2 次节流通知
             long targetAllTablesFinishedCount = harness.tm().getMonitoringLogs(taskId).stream()
                     .filter(m -> String.valueOf(m.get("message")).contains("Process after all table(s) initial sync are finished"))
                     .count();
             assertTrue(targetAllTablesFinishedCount >= 1, "目标端至少应收到 1 次全量完成事件");
+            assertEquals(2, completeEventCount.get(), "实证子类与父类合计发射 2 次 TapdataCompleteSnapshotEvent");
+            assertEquals(2, throttleNotifyCount.get(), "实证子类与父类合计调用 2 次 notifyThrottleSourceInitialSyncCompleted");
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#117/ENG-DEF-TBD-6B-02",
-                    "HazelcastSourceConcurrentReadDataNode:81 与父类 startSourceRunner:353 重复发射 2 次 TapdataCompleteSnapshotEvent 与 notifyThrottleSourceInitialSyncCompleted",
+                    "HazelcastSourceConcurrentReadDataNode:81-82 与父类 startSourceRunner:353-354 重复发射 2 次 TapdataCompleteSnapshotEvent 与 notifyThrottleSourceInitialSyncCompleted",
                     "expected: <1> but was: <2>",
-                    () -> assertEquals(1L, targetAllTablesFinishedCount,
-                            "全量完成应仅发射 1 次 TapdataCompleteSnapshotEvent，禁止子类与父类双发导致目标端重复执行全量收尾"));
+                    () -> {
+                        assertEquals(1L, targetAllTablesFinishedCount,
+                                "目标端应仅执行 1 次全量完成收尾");
+                        assertEquals(1, completeEventCount.get(),
+                                "startSourceRunner 应仅发射 1 次 TapdataCompleteSnapshotEvent");
+                        assertEquals(1, throttleNotifyCount.get(),
+                                "startSourceRunner 应仅调用 1 次 notifyThrottleSourceInitialSyncCompleted");
+                    });
         } finally {
             harness.stopCleanly(taskId);
+            for (String c : List.of(c1, c2, c3)) {
+                pair.sourceMongo().dropCollection(c);
+                pair.targetMongo().dropCollection(c);
+            }
         }
     }
 
@@ -173,10 +224,17 @@ class SnapshotConcurrentReadMongoIT {
                 assertTrue(workerThreadNames.stream().anyMatch(n -> n.startsWith("[initial-read-thread]-")),
                         "并发读工作线程名应含 [initial-read-thread]-，实际=" + workerThreadNames);
 
-                // 请求停机并放行在途慢集合，验证仅 shutdown() 的线程池能够优雅退出不残留活跃线程
+                // 在慢集合仍在途阻塞时请求停机，确认运行标志置 false 后放行退出；必须收敛至 stop/stopped（严禁跑成 complete 蒙混过关）
                 harness.runtime().requestStopTask(taskId);
+                ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(100), () -> {
+                    var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(taskId);
+                    String status = harness.runtime().getTaskStatus(taskId);
+                    return (liveSrc != null && Boolean.FALSE.equals(ReflectionTestUtils.invokeMethod(liveSrc, "isRunning")))
+                            || TaskDto.STATUS_STOPPING.equals(status)
+                            || TaskDto.STATUS_STOP.equals(status);
+                }, "请求停机后任务应进入 stopping 或将源节点置为非运行态");
                 releaseSlowRead.countDown();
-                harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_COMPLETE);
+                harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
 
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
                         () -> Thread.getAllStackTraces().keySet().stream()
@@ -185,15 +243,20 @@ class SnapshotConcurrentReadMongoIT {
             } finally {
                 releaseSlowRead.countDown();
                 harness.stopIfRunning(taskId);
+                pair.sourceMongo().dropCollection(c1);
+                pair.sourceMongo().dropCollection(c2);
+                pair.targetMongo().dropCollection(c1);
+                pair.targetMongo().dropCollection(c2);
             }
         }
 
-        // 2. 精确核验跨线程解锁与共享 firstBatch 重置行为：
-        // 工作线程 finally 调 unLockBySourceRunnerLock() 时因锁由主线程持有，主线程锁保持 held=true，直到主线程 L88 解锁；
-        // 且多表共享同一个 AtomicBoolean firstBatch 在每表进入 processDoSnapshot(L107) 时被重置为 true
+        // 2. 精确核验跨线程解锁与共享 firstBatch 受控竞态重现（确定性触发两次首批路径）：
         AtomicInteger firstBatchTrueHits = new AtomicInteger(0);
         AtomicBoolean workerTriedUnlockWhileMainHeld = new AtomicBoolean(false);
         List<AtomicBoolean> observedFirstBatchRefs = new CopyOnWriteArrayList<>();
+        CountDownLatch firstWorkerClearedFirstBatch = new CountDownLatch(1);
+        CountDownLatch secondWorkerReenteredReset = new CountDownLatch(1);
+        AtomicInteger processOrder = new AtomicInteger(0);
         DataProcessorContext ctx = mock(DataProcessorContext.class);
         TaskDto tDto = new TaskDto();
         tDto.setId(new ObjectId());
@@ -228,10 +291,31 @@ class SnapshotConcurrentReadMongoIT {
             }
 
             @Override
+            protected void processDoSnapshot(String tableName, AtomicBoolean firstBatch) throws Throwable {
+                int seq = processOrder.incrementAndGet();
+                if (seq == 2) {
+                    // 等线程 1 在 doSnapshotInvoke 消费掉共享 firstBatch(true->false) 后，
+                    // 线程 2 再进入 super.processDoSnapshot(L107) 把同一个 firstBatch 重新 set(true)，确定性重现两次首批触发
+                    firstWorkerClearedFirstBatch.await(5, TimeUnit.SECONDS);
+                }
+                super.processDoSnapshot(tableName, firstBatch);
+            }
+
+            @Override
             protected void doSnapshotInvoke(String tableName, io.tapdata.dao.DoSnapshotFunctions f, TapTable t, AtomicBoolean firstBatch, String tableId) {
                 observedFirstBatchRefs.add(firstBatch);
                 if (firstBatch.compareAndSet(true, false)) {
-                    firstBatchTrueHits.incrementAndGet();
+                    int hits = firstBatchTrueHits.incrementAndGet();
+                    if (hits == 1) {
+                        firstWorkerClearedFirstBatch.countDown();
+                        try {
+                            secondWorkerReenteredReset.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    } else {
+                        secondWorkerReenteredReset.countDown();
+                    }
                 }
             }
 
@@ -257,10 +341,12 @@ class SnapshotConcurrentReadMongoIT {
             assertTrue(workerTriedUnlockWhileMainHeld.get(), "工作线程 finally 确实在非持锁状态下调用了 unLockBySourceRunnerLock()");
             assertEquals(2, observedFirstBatchRefs.size(), "两张表均应进入 doSnapshotInvoke");
             assertTrue(observedFirstBatchRefs.get(0) == observedFirstBatchRefs.get(1),
-                    "多表并发工作线程共享同一个 AtomicBoolean firstBatch 实例（可发生跨表重置竞态）");
-            assertTrue(firstBatchTrueHits.get() >= 1 && firstBatchTrueHits.get() <= 2,
-                    "共享 firstBatch 竞态下首批路径触发次数在 [1, 2]，实际=" + firstBatchTrueHits.get());
+                    "多表并发工作线程共享同一个 AtomicBoolean firstBatch 实例");
+            assertEquals(2, firstBatchTrueHits.get(),
+                    "受控并发重现下两工作线程均命中共享 firstBatch 首批路径（精确触发 2 次）");
         } finally {
+            firstWorkerClearedFirstBatch.countDown();
+            secondWorkerReenteredReset.countDown();
             ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(lockProbe, "concurrentReadThreadPool");
             if (pool != null) {
                 pool.shutdown();
@@ -339,11 +425,28 @@ class SnapshotConcurrentReadMongoIT {
             protected void notifyThrottleSourceInitialSyncCompleted() {
                 throttleHook.run();
             }
+
+            @Override
+            public java.util.Set<String> filterSubTableIfMasterExists() {
+                return new java.util.LinkedHashSet<>(tables);
+            }
+
+            @Override
+            protected io.tapdata.dao.DoSnapshotFunctions checkFunctions(List<String> tableList) {
+                return new io.tapdata.dao.DoSnapshotFunctions(null, null, null, null, null);
+            }
+
+            @Override
+            public synchronized io.tapdata.exception.TapCodeException errorHandle(Throwable throwable, String errorMessage, Runnable beforeStop) {
+                throw new AssertionError("probe startSourceRunner 不应触发 errorHandle: " + errorMessage, throwable);
+            }
         };
         ReflectionTestUtils.setField(node, "obsLogger", mock(io.tapdata.observable.logging.ObsLogger.class));
         ReflectionTestUtils.setField(node, "syncProgress", new com.tapdata.entity.dataflow.SyncProgress());
         ReflectionTestUtils.setField(node, "sourceRunnerFirstTime", new AtomicBoolean(true));
         ReflectionTestUtils.setField(node, "endSnapshotLoop", new AtomicBoolean(false));
+        ReflectionTestUtils.setField(node, "syncType", io.tapdata.flow.engine.V2.util.SyncTypeEnum.INITIAL_SYNC);
+        ReflectionTestUtils.setField(node, "readBatchSize", 100);
         return node;
     }
 

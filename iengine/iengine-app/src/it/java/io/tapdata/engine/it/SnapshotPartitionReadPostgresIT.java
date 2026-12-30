@@ -1,5 +1,7 @@
 package io.tapdata.engine.it;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.constant.JSONUtil;
 import com.tapdata.entity.SyncStage;
 import com.tapdata.entity.TapdataCompleteTableSnapshotEvent;
@@ -40,10 +42,16 @@ import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionTabl
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.PartitionsCompletedRunnable;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.ReadPartitionHandler;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.partition.TapEventPartitionDispatcher;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.observable.logging.ObsLogger;
+import io.tapdata.pdk.apis.consumer.StreamReadConsumer;
 import io.tapdata.pdk.apis.entity.QueryOperator;
+import io.tapdata.pdk.apis.entity.TapAdvanceFilter;
+import io.tapdata.pdk.apis.functions.connector.source.BatchCountFunction;
+import io.tapdata.pdk.apis.functions.connector.source.BatchReadFunction;
 import io.tapdata.pdk.apis.functions.connector.source.GetReadPartitionOptions;
+import io.tapdata.pdk.apis.functions.connector.source.StreamReadFunction;
 import io.tapdata.pdk.apis.functions.connector.target.QueryByAdvanceFilterFunction;
 import io.tapdata.pdk.apis.partition.ReadPartition;
 import io.tapdata.pdk.apis.partition.TapPartitionFilter;
@@ -83,6 +91,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -91,6 +100,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -138,9 +148,11 @@ class SnapshotPartitionReadPostgresIT {
             seedIntRows(pair.sourceJdbc(), tRange, 60);
             seedIntRows(pair.sourceJdbc(), tHash, 60);
 
-            // 1. 范围分片读：红线 #6 守卫（运行时节点为 HazelcastSourcePartitionReadDataNode、真实走 GetReadPartitionsFuncAspect、KV 目录在读取期非空）
+            // 1. 范围分片读：红线 #6 守卫（运行时节点为 HazelcastSourcePartitionReadDataNode、真实走 GetReadPartitionsFuncAspect、本节点专属 KV 目录非空）
             String t1Hex = harness.newObjectIdHex();
             String n1Id = "pg-p05-rng-" + Stage6BSnapshotSupport.randomSuffix();
+            File nodeKvDir = new File("./partition_storage/" + n1Id);
+            cleanup.task(t1Hex).dir(nodeKvDir);
             TaskDto rangeTask = TaskDtoBuilder.buildMigrateTask(
                     t1Hex, "it-eng023-eng02-05-range",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tRange));
@@ -149,7 +161,7 @@ class SnapshotPartitionReadPostgresIT {
 
             AtomicInteger partitionCount = new AtomicInteger(0);
             AtomicInteger observedSplitType = new AtomicInteger(-1);
-            AtomicBoolean kvStorageDirObservedNonEmpty = new AtomicBoolean(false);
+            AtomicBoolean nodeKvDirObservedNonEmpty = new AtomicBoolean(false);
             AspectManager am = InstanceFactory.instance(AspectManager.class);
             AspectObserver<GetReadPartitionsFuncAspect> partObs = aspect -> {
                 if (aspect != null && aspect.getDataProcessorContext() != null
@@ -166,11 +178,11 @@ class SnapshotPartitionReadPostgresIT {
                                 opts -> observedSplitType.set(opts.getSplitType())));
                 QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
                 cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, filter, tbl, consumer) -> {
-                    File dir = new File("./partition_storage");
-                    if (dir.exists()) {
-                        String[] entries = dir.list();
+                    // 仅核查本节点专属 ./partition_storage/{n1Id}，绝不依赖共享根目录残留
+                    if (nodeKvDir.exists()) {
+                        String[] entries = nodeKvDir.list();
                         if (entries != null && entries.length > 0) {
-                            kvStorageDirObservedNonEmpty.set(true);
+                            nodeKvDirObservedNonEmpty.set(true);
                         }
                     }
                     orig.query(ctx, filter, tbl, consumer);
@@ -179,14 +191,14 @@ class SnapshotPartitionReadPostgresIT {
                 String id1 = harness.prepareAndStartCdc(
                         pair.sourceSpec(), pair.targetSpec(), rangeTask,
                         List.of(intTableModel(tRange)), n1Id);
-                cleanup.task(id1);
 
                 EngineRedLineAssertions.assertNodeRuntimeClass(id1, n1Id, "HazelcastSourcePartitionReadDataNode");
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tRange, 60L, Duration.ofSeconds(60));
                 assertEquals(ReadPartitionOptions.SPLIT_TYPE_BY_COUNT, observedSplitType.get(),
                         "具备 CountByPartitionFilterFunction 时不得静默退化 SPLIT_TYPE_BY_COUNT");
                 assertTrue(partitionCount.get() >= 2, "应切分出 >=2 个真实分片，实际=" + partitionCount.get());
-                assertTrue(kvStorageDirObservedNonEmpty.get(), "红线 #6：开启 hasKVStorage=true 时 ./partition_storage KV 目录在读取期间必须非空");
+                assertTrue(nodeKvDirObservedNonEmpty.get(),
+                        "红线 #6：开启 hasKVStorage=true 时本节点专属 KV 目录 " + nodeKvDir + " 在读取期间必须非空");
                 assertEquals(
                         pair.sourceJdbc().queryRows("SELECT id, name FROM \"" + tRange + "\" ORDER BY id"),
                         pair.targetJdbc().queryRows("SELECT id, name FROM \"" + tRange + "\" ORDER BY id"));
@@ -196,20 +208,42 @@ class SnapshotPartitionReadPostgresIT {
                 am.unregisterAspectObserver(GetReadPartitionsFuncAspect.class, partObs);
             }
 
-            // 2. PG 原生 hashSplit 全量哈希分片读对照
+            // 2. PG 原生 hashSplit 全量哈希分片读对照：验证实际走了 hashSplit 多线程分片回调而非普通单线程读
+            String t2Hex = harness.newObjectIdHex();
+            String n2Id = "pg-p05-hash-" + Stage6BSnapshotSupport.randomSuffix();
+            cleanup.task(t2Hex);
             TaskDto hashTask = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng023-eng02-05-pg-hashsplit",
+                    t2Hex, "it-eng023-eng02-05-pg-hashsplit",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tHash));
             Stage6BSnapshotSupport.configurePgHashSplit(hashTask, true, 4, 2);
-            String id2 = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                    harness, pair.sourceSpec(), pair.targetSpec(), hashTask,
-                    List.of(intTableModel(tHash)), "pg-p05-hash-" + Stage6BSnapshotSupport.randomSuffix(), 90);
-            cleanup.task(id2);
-            assertEquals(60L, pair.targetJdbc().count(tHash));
-            assertEquals(
-                    pair.sourceJdbc().queryRows("SELECT id, name FROM \"" + tHash + "\" ORDER BY id"),
-                    pair.targetJdbc().queryRows("SELECT id, name FROM \"" + tHash + "\" ORDER BY id"));
-            assertTrue(harness.tm().getErrorEvents(id2).isEmpty());
+            Set<String> hashCallbackThreads = ConcurrentHashMap.newKeySet();
+            List<Object> observedHashOffsets = new CopyOnWriteArrayList<>();
+            AtomicInteger hashCallbackBatches = new AtomicInteger(0);
+            try (AutoCloseable hashHook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(t2Hex, n2Id, cn -> {
+                BatchReadFunction origBr = cn.getConnectorFunctions().getBatchReadFunction();
+                cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, bs, consumer) ->
+                        origBr.batchRead(ctx, tapTable, offset, bs, (events, off) -> {
+                            hashCallbackThreads.add(Thread.currentThread().getName());
+                            hashCallbackBatches.incrementAndGet();
+                            if (off != null) {
+                                observedHashOffsets.add(off);
+                            }
+                            consumer.accept(events, off);
+                        }));
+            })) {
+                String id2 = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), hashTask,
+                        List.of(intTableModel(tHash)), n2Id, 90);
+                assertEquals(60L, pair.targetJdbc().count(tHash));
+                assertEquals(
+                        pair.sourceJdbc().queryRows("SELECT id, name FROM \"" + tHash + "\" ORDER BY id"),
+                        pair.targetJdbc().queryRows("SELECT id, name FROM \"" + tHash + "\" ORDER BY id"));
+                // PG batchReadWithHashSplit(maxSplit=4) 会为 4 个哈希桶分别拉取触发 >=2 批（普通读 batchSize=500 仅 1 批）
+                assertTrue(hashCallbackBatches.get() >= 2,
+                        "PG 原生 hashSplit(maxSplit=4) 60 行应触发多哈希桶分批回调（而非普通单批），实际批次数="
+                                + hashCallbackBatches.get() + ", threads=" + hashCallbackThreads + ", offsets=" + observedHashOffsets);
+                assertTrue(harness.tm().getErrorEvents(id2).isEmpty());
+            }
         }
     }
 
@@ -218,13 +252,13 @@ class SnapshotPartitionReadPostgresIT {
     void eng02_06_partitionSnapshotTransitionsSeamlesslyToCdcWithoutBatchAcceptorNpe() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("p06_cdc");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p06-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             seedIntRows(pair.sourceJdbc(), table, 40);
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p06-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-eng02-06-part-to-cdc",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
@@ -238,7 +272,6 @@ class SnapshotPartitionReadPostgresIT {
                 String taskId = harness.prepareAndStartCdc(
                         pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(intTableModel(table)), nId);
-                cleanup.task(taskId);
 
                 EngineRedLineAssertions.assertNodeRuntimeClass(taskId, nId, "HazelcastSourcePartitionReadDataNode");
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 40L, Duration.ofSeconds(60));
@@ -269,66 +302,54 @@ class SnapshotPartitionReadPostgresIT {
     void eng02_07_dateAndCompositeKeyPartitionResumeWithoutResetAndNoDateFieldFactionMapNpe() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("p07_date");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p07-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" ("
                     + "event_time TIMESTAMP NOT NULL, id INT NOT NULL, val VARCHAR(64), PRIMARY KEY (event_time, id))");
             Timestamp base = Timestamp.valueOf("2025-06-01 00:00:00");
-            List<Timestamp> tsList = new ArrayList<>();
             for (int i = 1; i <= 30; i++) {
                 Timestamp ts = new Timestamp(base.getTime() + i * 3_600_000L);
-                tsList.add(ts);
                 pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?, ?)", ts, i, "v_" + i);
             }
 
-            // 预置目标表已落盘前半段（模拟第 1 分片已读完，后 2 分片尚未完成时任务停机）
-            pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" ("
-                    + "event_time TIMESTAMP NOT NULL, id INT NOT NULL, val VARCHAR(64), PRIMARY KEY (event_time, id))");
-            for (int i = 1; i <= 10; i++) {
-                pair.targetJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?, ?)", tsList.get(i - 1), i, "v_" + i);
-            }
-
-            // 构造日期复合键表的 3 个持久化分片断点：p0 已在 completedPartitions 中，p1/p2 待恢复补读
-            Timestamp split1 = tsList.get(10); // 第 11 行
-            Timestamp split2 = tsList.get(20); // 第 21 行
-            ReadPartition p0 = ReadPartition.create().id(table + "_p0")
-                    .partitionFilter(TapPartitionFilter.create().rightBoundary(QueryOperator.lt("event_time", split1)));
-            ReadPartition p1 = ReadPartition.create().id(table + "_p1")
-                    .partitionFilter(TapPartitionFilter.create()
-                            .leftBoundary(QueryOperator.gte("event_time", split1))
-                            .rightBoundary(QueryOperator.lt("event_time", split2)));
-            ReadPartition p2 = ReadPartition.create().id(table + "_p2")
-                    .partitionFilter(TapPartitionFilter.create().leftBoundary(QueryOperator.gte("event_time", split2)));
-
-            PartitionTableOffset preOffset = new PartitionTableOffset()
-                    .table(table)
-                    .partitions(List.of(p0, p1, p2))
-                    .completedPartitions(new ConcurrentHashMap<>(Map.of(p0.getId(), 10L)))
-                    .tableCompleted(false);
-
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p07-" + Stage6BSnapshotSupport.randomSuffix();
+            // 真实两阶段中断 + 无重置断点续跑：
+            // 阶段 1：真实启动 3 分片全量任务（maxPartitionConcurrency=1 保证按 p0->p1->p2 顺序执行），
+            //        p0 读完登记 completedPartitions -> p1 读取并携带含 p0 的 batchOffset 刷盘至 MockTM 后，
+            //        暂停在 p2 读取钩子并等待 MockTM 真实持久化 completedPartitions(size>=1) 后真实中断任务；
+            // 阶段 2：无重置 resubmitExistingTask 重启，跳过已持久化完成的 p0（仅补读剩余分片），逐行逐列对账 30 行且零 dateFieldFactionMap NPE！
             TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                    tHex, "it-eng023-eng02-07-date-resume",
+                    tHex, "it-eng023-eng02-07-date-real-resume",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             Stage6BSnapshotSupport.configureReadPartition(
-                    task, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 10, 3, 2, 100, true);
+                    task, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 10, 3, 1, 100, true);
             Stage6BSnapshotSupport.renameSourceNode(task, nId);
 
-            SyncProgress preProgress = new SyncProgress();
-            preProgress.setSyncStage(SyncStage.INITIAL_SYNC.name());
-            preProgress.setType(SyncProgress.Type.NORMAL);
-            preProgress.setBatchOffset(PdkUtil.encodeOffset(new ConcurrentHashMap<>(Map.of(table, preOffset))));
-            String progressKey = "[\"" + nId + "\",\"" + TaskDtoBuilder.TARGET_NODE_ID + "\"]";
-            task.setAttrs(new LinkedHashMap<>(Map.of("syncProgress", Map.of(progressKey, JSONUtil.obj2Json(preProgress)))));
+            AtomicBoolean resumePhase = new AtomicBoolean(false);
+            AtomicInteger phase1QueryCalls = new AtomicInteger(0);
+            AtomicInteger phase2QueryCalls = new AtomicInteger(0);
+            CountDownLatch enteredThirdPartitionInPhase1 = new CountDownLatch(1);
+            CountDownLatch releasePhase1Pause = new CountDownLatch(1);
 
-            AtomicInteger queryCalls = new AtomicInteger(0);
             try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
                 cn.getConnectorFunctions().supportGetReadPartitionsFunction(
                         Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null));
                 QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
                 cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, filter, tbl, consumer) -> {
-                    queryCalls.incrementAndGet();
+                    if (!resumePhase.get()) {
+                        int n = phase1QueryCalls.incrementAndGet();
+                        if (n == 3) {
+                            enteredThirdPartitionInPhase1.countDown();
+                            releasePhase1Pause.await(60, TimeUnit.SECONDS);
+                            throw new InterruptedException("phase1-simulated-stop-before-p2");
+                        }
+                        if (n > 3) {
+                            throw new InterruptedException("phase1-simulated-stop-tail");
+                        }
+                    } else {
+                        phase2QueryCalls.incrementAndGet();
+                    }
                     orig.query(ctx, filter, tbl, consumer);
                 });
             })) {
@@ -337,11 +358,53 @@ class SnapshotPartitionReadPostgresIT {
                         Map.of(nId, List.of(dateCompositeTableModel(table))));
                 String taskId = harness.runtime().submitTask(task);
                 harness.trackTask(taskId);
-                cleanup.task(taskId);
 
+                ObjectMapper om = new ObjectMapper();
+                AtomicInteger persistedCompletedBeforeStop = new AtomicInteger(0);
+                try {
+                    assertTrue(enteredThirdPartitionInPhase1.await(60, TimeUnit.SECONDS),
+                            "阶段 1 应完成 p0/p1 并进入第 3 个分片等待中断");
+                    // 等待 p0/p1 数据真实写入目标库且 MockTM 的 syncProgress.batchOffset 中已持久化至少 1 个已完成分片
+                    EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 20L, Duration.ofSeconds(60));
+                    ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
+                        int c = maxPersistedCompletedPartitions(harness.tm().getSyncProgressHistory(taskId), table, om);
+                        persistedCompletedBeforeStop.set(c);
+                        return c >= 1;
+                    }, "阶段 1 中断前 MockTM syncProgress.batchOffset 必须已持久化 completedPartitions（>=1）");
+
+                    long countBeforeStop = pair.targetJdbc().count(table);
+                    assertTrue(countBeforeStop >= 10L && countBeforeStop < 30L,
+                            "阶段 1 中断时目标表应处于部分同步态（[10, 30)），实际=" + countBeforeStop);
+
+                    // 真实停机中断阶段 1：先发停机请求并等待源节点真实进入 !isRunning() 状态后再放行阻塞的 p2，
+                    // 防止 p2 在停机生效前提前跑完把 tableCompleted 置为 true
+                    harness.runtime().requestStopTask(taskId);
+                    ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(100), () -> {
+                        var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(tHex);
+                        return liveSrc == null || !Boolean.TRUE.equals(
+                                Stage6BSnapshotSupport.invokePrivate(liveSrc, "isRunning", new Class<?>[0]));
+                    }, "等待 Stop-Task-Operation-Handler 真实将阶段 1 源节点置为停止态");
+                    releasePhase1Pause.countDown();
+                    harness.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_STOP, "stopped");
+                } finally {
+                    releasePhase1Pause.countDown();
+                }
+
+                // 阶段 2：无重置重启，仅补读未完成分片并自然 complete（注：停机刷盘也可能把 p1 一并落盘）
+                int finalPersistedCompleted = maxPersistedCompletedPartitions(harness.tm().getSyncProgressHistory(taskId), table, om);
+                assertTrue(finalPersistedCompleted >= 1 && finalPersistedCompleted < 3,
+                        "阶段 1 停机后持久化已完成分片数应在 [1, 2]，实际=" + finalPersistedCompleted);
+                resumePhase.set(true);
+                harness.runtime().resubmitExistingTask(taskId);
                 harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_COMPLETE);
-                assertEquals(30L, pair.targetJdbc().count(table), "断点续跑补齐 p1/p2 后目标表应精确为 30 行");
-                assertEquals(2, queryCalls.get(), "断点续跑必须跳过已完成分片 p0，仅补读 p1/p2 共 2 个分片");
+
+                assertEquals(30L, pair.targetJdbc().count(table), "无重置断点续跑后目标表应精确为 30 行");
+                assertEquals(3 - finalPersistedCompleted, phase2QueryCalls.get(),
+                        "断点续跑必须跳过已持久化完成的 " + finalPersistedCompleted + " 个分片，仅补读剩余分片");
+                assertEquals(
+                        pair.sourceJdbc().queryRows("SELECT event_time, id, val FROM \"" + table + "\" ORDER BY event_time, id"),
+                        pair.targetJdbc().queryRows("SELECT event_time, id, val FROM \"" + table + "\" ORDER BY event_time, id"),
+                        "断点续跑后目标 30 行必须与源表逐行逐列 100% 一致");
                 assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "日期/复合键分片断点续跑严禁出现 dateFieldFactionMap NPE");
             }
         }
@@ -352,19 +415,22 @@ class SnapshotPartitionReadPostgresIT {
     void eng02_3_05_pgIntPkSplitByCountWithDoCountCompletionBarrier() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("p05_cnt");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p05c-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             seedIntRows(pair.sourceJdbc(), table, 80);
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p05c-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-05-by-count",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             Stage6BSnapshotSupport.configureReadPartition(
                     task, true, ReadPartitionOptions.SPLIT_TYPE_BY_COUNT, 20, 4, 4, 100, true);
 
+            CountDownLatch countEntered = new CountDownLatch(1);
+            CountDownLatch allowCountFinish = new CountDownLatch(1);
+            CountDownLatch partitionStarted = new CountDownLatch(1);
             AtomicLong countCompletedNanos = new AtomicLong(0L);
             AtomicLong partitionStartNanos = new AtomicLong(0L);
             AtomicInteger splitPieces = new AtomicInteger(0);
@@ -381,36 +447,56 @@ class SnapshotPartitionReadPostgresIT {
                 }
             };
             am.registerAspectObserver(TableCountFuncAspect.class, 1, cntObs);
-            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn ->
-                    cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tbl, opts) -> {
-                        partitionStartNanos.compareAndSet(0L, System.nanoTime());
-                        Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null)
-                                .getReadPartitions(ctx, tbl, GetReadPartitionOptions.create()
-                                        .splitType(opts.getSplitType())
-                                        .maxRecordInPartition(opts.getMaxRecordInPartition())
-                                        .minMaxSplitPieces(opts.getMinMaxSplitPieces())
-                                        .typeSplitterMap(opts.getTypeSplitterMap())
-                                        .consumer(rp -> {
-                                            splitPieces.incrementAndGet();
-                                            opts.getConsumer().accept(rp);
-                                        })
-                                        .completedRunnable(opts.getCompletedRunnable()));
-                    }))) {
-                String taskId = harness.prepareAndStartCdc(
-                        pair.sourceSpec(), pair.targetSpec(), task,
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
+                // 挂起真实 BatchCountFunction，证明计数完成前分片作业严格阻塞不启动
+                BatchCountFunction origCount = cn.getConnectorFunctions().getBatchCountFunction();
+                cn.getConnectorFunctions().supportBatchCount((ctx, tbl) -> {
+                    if (table.equals(tbl.getId())) {
+                        countEntered.countDown();
+                        allowCountFinish.await(15, TimeUnit.SECONDS);
+                    }
+                    return origCount.count(ctx, tbl);
+                });
+                cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tbl, opts) -> {
+                    partitionStartNanos.compareAndSet(0L, System.nanoTime());
+                    partitionStarted.countDown();
+                    Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null)
+                            .getReadPartitions(ctx, tbl, GetReadPartitionOptions.create()
+                                    .splitType(opts.getSplitType())
+                                    .maxRecordInPartition(opts.getMaxRecordInPartition())
+                                    .minMaxSplitPieces(opts.getMinMaxSplitPieces())
+                                    .typeSplitterMap(opts.getTypeSplitterMap())
+                                    .consumer(rp -> {
+                                        splitPieces.incrementAndGet();
+                                        opts.getConsumer().accept(rp);
+                                    })
+                                    .completedRunnable(opts.getCompletedRunnable()));
+                });
+            })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(intTableModel(table)), nId);
-                cleanup.task(taskId);
+                try {
+                    assertTrue(countEntered.await(45, TimeUnit.SECONDS), "必须先进入 doCount 计数阶段");
+                    // 计数挂起期间，分片作业在 400ms 观测窗口内严禁提前启动（实证完成屏障！）
+                    assertFalse(partitionStarted.await(400, TimeUnit.MILLISECONDS),
+                            "doCount 未放行前，分片作业严禁越过完成屏障提前启动");
+                    allowCountFinish.countDown();
 
-                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 80L, Duration.ofSeconds(60));
-                assertTrue(countCompletedNanos.get() > 0L, "SPLIT_TYPE_BY_COUNT 必须先触发 doCount 计算 80 行");
-                assertTrue(partitionStartNanos.get() >= countCompletedNanos.get(),
-                        "分片作业必须在 doCount 填入 snapshotRowSizeMap 之后才启动");
-                assertTrue(splitPieces.get() >= 3, "80 行按 maxRecordInPartition=20 应切出 >=3 片，实际=" + splitPieces.get());
-                assertEquals(
-                        pair.sourceJdbc().queryRows("SELECT id, name FROM \"" + table + "\" ORDER BY id"),
-                        pair.targetJdbc().queryRows("SELECT id, name FROM \"" + table + "\" ORDER BY id"));
-                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-                harness.stopCleanly(taskId);
+                    assertTrue(partitionStarted.await(45, TimeUnit.SECONDS), "放行 doCount 后分片作业必须立即启动");
+                    EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 80L, Duration.ofSeconds(60));
+                    assertTrue(countCompletedNanos.get() > 0L, "SPLIT_TYPE_BY_COUNT 必须先触发 doCount 计算 80 行");
+                    assertTrue(partitionStartNanos.get() >= countCompletedNanos.get(),
+                            "分片作业必须在 doCount 填入 snapshotRowSizeMap 之后才启动");
+                    assertTrue(splitPieces.get() >= 3, "80 行按 maxRecordInPartition=20 应切出 >=3 片，实际=" + splitPieces.get());
+                    assertEquals(
+                            pair.sourceJdbc().queryRows("SELECT id, name FROM \"" + table + "\" ORDER BY id"),
+                            pair.targetJdbc().queryRows("SELECT id, name FROM \"" + table + "\" ORDER BY id"));
+                    assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                    harness.stopCleanly(taskId);
+                } finally {
+                    allowCountFinish.countDown();
+                }
             } finally {
                 am.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
             }
@@ -514,19 +600,22 @@ class SnapshotPartitionReadPostgresIT {
     void eng02_3_08_partitionReadStrictlyWaitsForStreamReadStartedBeforeStartingPartitionScan() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("p08_wait");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p08-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             seedIntRows(pair.sourceJdbc(), table, 30);
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p08-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-08-wait-stream-started",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             Stage6BSnapshotSupport.configureReadPartition(
                     task, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 10, 3, 2, 100, true);
 
+            CountDownLatch streamReadEntered = new CountDownLatch(1);
+            CountDownLatch allowStreamStarted = new CountDownLatch(1);
+            CountDownLatch partitionScanStarted = new CountDownLatch(1);
             AtomicLong streamStartedNanos = new AtomicLong(0L);
             AtomicLong partitionScanNanos = new AtomicLong(0L);
             AspectManager am = InstanceFactory.instance(AspectManager.class);
@@ -539,24 +628,41 @@ class SnapshotPartitionReadPostgresIT {
                 }
             };
             am.registerAspectObserver(StreamReadFuncAspect.class, 1, streamObs);
-            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn ->
-                    cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tbl, opts) -> {
-                        partitionScanNanos.compareAndSet(0L, System.nanoTime());
-                        Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null).getReadPartitions(ctx, tbl, opts);
-                    }))) {
-                String taskId = harness.prepareAndStartCdc(
-                        pair.sourceSpec(), pair.targetSpec(), task,
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
+                // 挂起 StreamReadFunction，在未调用 streamReadStarted 前证明 tableParallelWorker 严禁启动
+                StreamReadFunction origStream = cn.getConnectorFunctions().getStreamReadFunction();
+                cn.getConnectorFunctions().supportStreamRead((ctx, tables, offset, bs, consumer) -> {
+                    streamReadEntered.countDown();
+                    allowStreamStarted.await(15, TimeUnit.SECONDS);
+                    origStream.streamRead(ctx, tables, offset, bs, consumer);
+                });
+                cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tbl, opts) -> {
+                    partitionScanNanos.compareAndSet(0L, System.nanoTime());
+                    partitionScanStarted.countDown();
+                    Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null).getReadPartitions(ctx, tbl, opts);
+                });
+            })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(intTableModel(table)), nId);
-                cleanup.task(taskId);
+                try {
+                    assertTrue(streamReadEntered.await(45, TimeUnit.SECONDS), "必须进入 StreamReadFunction");
+                    assertFalse(partitionScanStarted.await(400, TimeUnit.MILLISECONDS),
+                            "在 streamReadStarted() 未回调前，分片扫描严禁提前启动");
+                    allowStreamStarted.countDown();
 
-                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 30L, Duration.ofSeconds(60));
-                assertTrue(streamStartedNanos.get() > 0L, "必须收到 STATE_STREAM_READ_STARTED 回调");
-                assertTrue(partitionScanNanos.get() > 0L, "必须触发分片扫描");
-                assertTrue(streamStartedNanos.get() <= partitionScanNanos.get(),
-                        "全量+增量分片读必须在 STATE_STREAM_READ_STARTED 之后才启动 tableParallelWorker 扫描，streamStarted="
-                                + streamStartedNanos.get() + ", partitionScan=" + partitionScanNanos.get());
-                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-                harness.stopCleanly(taskId);
+                    assertTrue(partitionScanStarted.await(45, TimeUnit.SECONDS), "回调 streamReadStarted 后分片扫描必须立即启动");
+                    EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 30L, Duration.ofSeconds(60));
+                    assertTrue(streamStartedNanos.get() > 0L, "必须收到 STATE_STREAM_READ_STARTED 回调");
+                    assertTrue(partitionScanNanos.get() > 0L, "必须触发分片扫描");
+                    assertTrue(streamStartedNanos.get() <= partitionScanNanos.get(),
+                            "全量+增量分片读必须在 STATE_STREAM_READ_STARTED 之后才启动 tableParallelWorker 扫描，streamStarted="
+                                    + streamStartedNanos.get() + ", partitionScan=" + partitionScanNanos.get());
+                    assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                    harness.stopCleanly(taskId);
+                } finally {
+                    allowStreamStarted.countDown();
+                }
             } finally {
                 am.unregisterAspectObserver(StreamReadFuncAspect.class, streamObs);
             }
@@ -565,7 +671,7 @@ class SnapshotPartitionReadPostgresIT {
 
     @Test
     @DisplayName("ENG-02.3-09 分片全量读期间并发修改分片主键拆分为旧键删除与新键插入及 null 键边界")
-    void eng02_3_09_pkChangeDuringPartitionReadSplitsDeleteAndInsertAndNullKeyBoundary() {
+    void eng02_3_09_pkChangeDuringPartitionReadSplitsDeleteAndInsertAndNullKeyBoundary() throws Exception {
         TapTable tapTable = intPkTapTable("t_pkchg");
         TapEventPartitionDispatcher dispatcher = new TapEventPartitionDispatcher(tapTable, mock(ObsLogger.class));
 
@@ -582,7 +688,16 @@ class SnapshotPartitionReadPostgresIT {
                 Map.of("id", 5), Map.of("id", 50));
         assertFalse(diffKeyResult, "分片键发生变更时 checkKeyChanged 应返回 false 触发拆分");
 
-        // 2. 构造两个带明确右边界的有序分片 p0 (-inf, 20) 和 p1 [20, 100)，验证同分片更新与跨分片主键变更（5 -> 50）
+        // 2. 使用 assertAll 彻底隔离 6B-10 与 6B-14（tapdata-common-lib），避免任一修复触发 XPASS 时短路另一项
+        assertAll(
+                () -> verifyCrossPartitionPkChangeDefect6B10(tapTable),
+                () -> verifyOpenTailComparatorDefect6B14(tapTable),
+                () -> verifyRealPgPkChangeDuringPartitionWindow()
+        );
+    }
+
+    private void verifyCrossPartitionPkChangeDefect6B10(TapTable tapTable) {
+        TapEventPartitionDispatcher dispatcher = new TapEventPartitionDispatcher(tapTable, mock(ObsLogger.class));
         ReadPartition p0 = ReadPartition.create().id("p0")
                 .partitionIndex(tapTable.partitionIndex())
                 .partitionFilter(TapPartitionFilter.create().rightBoundary(QueryOperator.lt("id", 20)));
@@ -592,12 +707,11 @@ class SnapshotPartitionReadPostgresIT {
                         .leftBoundary(QueryOperator.gte("id", 20))
                         .rightBoundary(QueryOperator.lt("id", 100)));
 
+        List<String> timeline = new CopyOnWriteArrayList<>();
         List<String> p0Actions = new CopyOnWriteArrayList<>();
         List<String> p1Actions = new CopyOnWriteArrayList<>();
-        ReadPartitionHandler h0 = recordingHandler("p0", p0Actions);
-        ReadPartitionHandler h1 = recordingHandler("p1", p1Actions);
-        dispatcher.register(p0, h0);
-        dispatcher.register(p1, h1);
+        dispatcher.register(p0, recordingHandler("p0", p0Actions, timeline));
+        dispatcher.register(p1, recordingHandler("p1", p1Actions, timeline));
 
         // (a) 同分片内主键不变（5 -> 5）走 handleUpdateRecordEvent
         TapUpdateRecordEvent samePkUpd = TapUpdateRecordEvent.create().table("t_pkchg")
@@ -606,7 +720,8 @@ class SnapshotPartitionReadPostgresIT {
         dispatcher.receivedTapEvents(List.of(samePkUpd));
         assertEquals(List.of("p0:UPDATE:{id=5}"), p0Actions);
 
-        // (b) 跨分片主键变更（5 -> 50）：先 deleteFromPartition(before={id=5})，再插入 after={id=50}
+        // (b) 跨分片主键变更（5 -> 50）：先从旧分片 p0 deleteFromPartition({id=5})，再向目标分片 p1 插入 {id=50}
+        timeline.clear();
         p0Actions.clear();
         p1Actions.clear();
         TapUpdateRecordEvent crossPkUpd = TapUpdateRecordEvent.create().table("t_pkchg")
@@ -617,28 +732,154 @@ class SnapshotPartitionReadPostgresIT {
         assertTrue(p0Actions.contains("p0:DELETE_FROM_PART:{id=5}"),
                 "跨分片主键变更必须先从旧分片 p0 调用 deleteFromPartition 删除旧键 id=5，实际=" + p0Actions);
 
-        // 核验新键 id=50 路由：TapEventPartitionDispatcher#handleUpdateRecordEvent:87-90 复用旧分片 handler 与旧 key 写入 after
+        // 核验新键 id=50 路由：旧分片不得再收到多余 INSERT，新键必须按序路由至目标分片 p1
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-10",
                 "TapEventPartitionDispatcher#handleUpdateRecordEvent:87-90 跨分片主键变更时未按 after 重新计算新 key 与目标分片，误用旧分片 handler 与旧 key 写入 after",
                 "新键 id=50 应路由至目标分片 p1 并以新 key {id=50} 写入",
-                () -> assertTrue(p1Actions.contains("p1:INSERT:{id=50}"),
-                        "新键 id=50 应路由至目标分片 p1 并以新 key {id=50} 写入，实际 p0=" + p0Actions + ", p1=" + p1Actions));
+                () -> {
+                    assertTrue(p1Actions.contains("p1:INSERT:{id=50}"),
+                            "新键 id=50 应路由至目标分片 p1 并以新 key {id=50} 写入，实际 p0=" + p0Actions + ", p1=" + p1Actions);
+                    assertTrue(p0Actions.stream().noneMatch(a -> a.startsWith("p0:INSERT:")),
+                            "旧分片 p0 不得收到多余 INSERT，实际 p0=" + p0Actions);
+                    assertEquals(List.of("p0:DELETE_FROM_PART:{id=5}", "p1:INSERT:{id=50}"), timeline,
+                            "动作顺序必须严格为先删旧分片旧键再插新分片新键，实际=" + timeline);
+                });
+    }
 
-        // 3. 额外实证外部库 tapdata-pdk-api 的 ReadPartition#compareTo 缺陷：无右边界末分片 [20, +inf) 违反 Comparable 自反/反对称契约导致 ConcurrentSkipListMap.get(p) 找不到自身抛 CoreException(19004)
-        TapEventPartitionDispatcher openTailDispatcher = new TapEventPartitionDispatcher(tapTable, mock(ObsLogger.class));
+    private void verifyOpenTailComparatorDefect6B14(TapTable tapTable) {
+        ReadPartition p0 = ReadPartition.create().id("p0")
+                .partitionIndex(tapTable.partitionIndex())
+                .partitionFilter(TapPartitionFilter.create().rightBoundary(QueryOperator.lt("id", 20)));
         ReadPartition openTail = ReadPartition.create().id("p_tail")
                 .partitionIndex(tapTable.partitionIndex())
                 .partitionFilter(TapPartitionFilter.create().leftBoundary(QueryOperator.gte("id", 20)));
+
+        TapEventPartitionDispatcher openTailDispatcher = new TapEventPartitionDispatcher(tapTable, mock(ObsLogger.class));
+        List<String> p0Actions = new CopyOnWriteArrayList<>();
         List<String> tailActions = new CopyOnWriteArrayList<>();
-        openTailDispatcher.register(p0, recordingHandler("p0", new CopyOnWriteArrayList<>()));
-        openTailDispatcher.register(openTail, recordingHandler("p_tail", tailActions));
-        ItAssertions.expectKnownDefectException(
+        openTailDispatcher.register(p0, recordingHandler("p0", p0Actions, new CopyOnWriteArrayList<>()));
+        openTailDispatcher.register(openTail, recordingHandler("p_tail", tailActions, new CopyOnWriteArrayList<>()));
+
+        TapUpdateRecordEvent updId5 = TapUpdateRecordEvent.create().table("t_pkchg")
+                .before(new LinkedHashMap<>(Map.of("id", 5, "name", "old")))
+                .after(new LinkedHashMap<>(Map.of("id", 5, "name", "new"))).referenceTime(System.currentTimeMillis());
+        TapInsertRecordEvent insId50 = TapInsertRecordEvent.create().table("t_pkchg")
+                .after(new LinkedHashMap<>(Map.of("id", 50, "name", "tail_50"))).referenceTime(System.currentTimeMillis());
+
+        // 外部仓 tapdata-common-lib (ReadPartition#compareTo) 缺陷：无右边界末分片自比返回 -1 且破坏 ConcurrentSkipListMap 导致 CoreException(19004)
+        ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-14",
-                "tapdata-pdk-api ReadPartition#compareTo 对仅有 leftBoundary 无 rightBoundary 的末分片返回 -1 且 p.compareTo(p)==-1，破坏 ConcurrentSkipListMap 有序性导致 get(readPartition) 返回 null 抛 CoreException(19004)",
-                CoreException.class,
-                "failed to find readPartitionHandler",
-                () -> openTailDispatcher.receivedTapEvents(List.of(samePkUpd)));
+                "外部仓 tapdata-common-lib ReadPartition#compareTo 对仅有 leftBoundary 无 rightBoundary 的末分片返回 -1 且 p.compareTo(p)==-1，破坏 ConcurrentSkipListMap 有序性导致 get(readPartition) 返回 null 抛 CoreException(19004)",
+                "不应抛 CoreException(19004)",
+                () -> {
+                    try {
+                        openTailDispatcher.receivedTapEvents(List.of(updId5));
+                        openTailDispatcher.receivedTapEvents(List.of(insId50));
+                    } catch (CoreException ce) {
+                        fail("不应抛 CoreException(" + ce.getCode() + "): " + ce.getMessage(), ce);
+                    }
+                    assertEquals(0, openTail.compareTo(openTail), "Comparable 自反性契约：openTail.compareTo(openTail) 必须为 0");
+                    assertEquals(List.of("p0:UPDATE:{id=5}"), p0Actions, "修复后 id=5 应精准路由至 p0 handler");
+                    assertEquals(List.of("p_tail:INSERT:{id=50}"), tailActions, "修复后 id=50 应精准路由至 p_tail handler");
+                });
+    }
+
+    private void verifyRealPgPkChangeDuringPartitionWindow() throws Exception {
+        // 真实 PG 分片窗口内并发改键端到端验证（采用带明确右边界的两片 [0,20) / [20,100) 覆盖同分片内主键变更与数据一致）
+        EngineFeatureHarness.DbPair pair = newPgPair("p09_pk");
+        String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p09-" + Stage6BSnapshotSupport.randomSuffix();
+        try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
+            pair.sourceJdbc().execute("ALTER TABLE \"" + table + "\" REPLICA IDENTITY FULL");
+            seedIntRows(pair.sourceJdbc(), table, 30);
+
+            TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                    tHex, "it-eng023-09-real-pg-pk-change",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            Stage6BSnapshotSupport.configureReadPartition(
+                    task, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 15, 2, 1, 100, true);
+
+            CountDownLatch inPartitionScan = new CountDownLatch(1);
+            CountDownLatch pkMovedConsumedInStoring = new CountDownLatch(1);
+            CountDownLatch pkUpdatedInWindow = new CountDownLatch(1);
+            AtomicInteger scanCount = new AtomicInteger(0);
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
+                cn.getConnectorFunctions().supportGetReadPartitionsFunction((ctx, tapTbl, opts) -> {
+                    opts.getConsumer().accept(ReadPartition.create().id(table + "_p0")
+                            .partitionFilter(TapPartitionFilter.create().rightBoundary(QueryOperator.lt("id", 20))));
+                    opts.getConsumer().accept(ReadPartition.create().id(table + "_p1")
+                            .partitionFilter(TapPartitionFilter.create()
+                                    .leftBoundary(QueryOperator.gte("id", 20))
+                                    .rightBoundary(QueryOperator.lt("id", 100))));
+                    if (opts.getCompletedRunnable() != null) {
+                        opts.getCompletedRunnable().run();
+                    }
+                });
+                StreamReadFunction origStream = cn.getConnectorFunctions().getStreamReadFunction();
+                cn.getConnectorFunctions().supportStreamRead((ctx, tableList, offsetState, recordSize, consumer) -> {
+                    StreamReadConsumer wrapped = StreamReadConsumer.create((events, off) -> {
+                        consumer.accept(events, off);
+                        if (events != null) {
+                            for (TapEvent ev : events) {
+                                Map<String, Object> after = null;
+                                if (ev instanceof TapInsertRecordEvent ins) {
+                                    after = ins.getAfter();
+                                } else if (ev instanceof TapUpdateRecordEvent upd) {
+                                    after = upd.getAfter();
+                                }
+                                if (after != null && "pk_moved_19".equals(after.get("name"))) {
+                                    pkMovedConsumedInStoring.countDown();
+                                }
+                            }
+                        }
+                    }).stateListener((from, to) -> {
+                        if (to == StreamReadConsumer.STATE_STREAM_READ_STARTED) {
+                            consumer.streamReadStarted();
+                        } else if (to == StreamReadConsumer.STATE_STREAM_READ_ENDED) {
+                            consumer.streamReadEnded();
+                        }
+                    });
+                    origStream.streamRead(ctx, tableList, offsetState, recordSize, wrapped);
+                });
+                QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
+                    orig.query(ctx, flt, tbl, consumer);
+                    if (scanCount.incrementAndGet() == 1) {
+                        // 旧快照（含 id=3 与旧 id=19）已写入 partitionSequenceStorage，但尚未进入 sending 阶段；
+                        // 挂起等待改键 WAL 完整落入 partitionCDCStorage 后再放行，确定性验证存储期 KV 改键合并覆盖
+                        inPartitionScan.countDown();
+                        pkUpdatedInWindow.await(30, TimeUnit.SECONDS);
+                    }
+                });
+            })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(intTableModel(table)), nId);
+                try {
+                    assertTrue(inPartitionScan.await(45, TimeUnit.SECONDS), "应进入首个分片存储期窗口");
+                    // 在分片存储窗口内同分片改键 id=3 -> id=19（均在 p0 内），等待改键 WAL 完整落入 partitionCDCStorage
+                    pair.sourceJdbc().executeUpdate("DELETE FROM \"" + table + "\" WHERE id = ?", 19);
+                    pair.sourceJdbc().executeUpdate("UPDATE \"" + table + "\" SET id = ?, name = ? WHERE id = ?", 19, "pk_moved_19", 3);
+                    assertTrue(pkMovedConsumedInStoring.await(30, TimeUnit.SECONDS),
+                            "改键后的 pk_moved_19 WAL 事件必须在分片存储期（进入 sending 前）真实送入 partitionCDCStorage");
+                    pkUpdatedInWindow.countDown();
+
+                    harness.runtime().awaitSyncStage(taskId, "CDC", 120);
+                    pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 90, "sentinel_90");
+                    EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 90, Map.of("name", "sentinel_90"), Duration.ofSeconds(60));
+                    assertNull(pair.targetJdbc().queryRowByPk(table, "id", 3), "分片期间改键后的旧主键 id=3 不得残留");
+                    assertEquals("pk_moved_19", pair.targetJdbc().queryRowByPk(table, "id", 19).get("name"), "分片期间改键后的新主键 id=19 必须准确落库");
+                    assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                    harness.stopCleanly(taskId);
+                } finally {
+                    pkUpdatedInWindow.countDown();
+                }
+            }
+        }
     }
 
     @Test
@@ -676,47 +917,131 @@ class SnapshotPartitionReadPostgresIT {
         assertEquals(k1.get("md5"), k2.get("md5"), "TreeMap 字典序排序必须使不同字段插入顺序产出完全一致的 MD5");
         assertNotEquals(k1.get("md5"), k3.get("md5"), "不同行内容必须产出不同 MD5");
 
-        // 2. 端到端真 PG 无主键表开启 KV 分片读，校验全量与期间增量零重行
+        // 2. 端到端真 PG 无主键表开启 KV 分片读：在分片扫描窗口内并发写入 DML 验证分片期间 KV 合并零重行
         EngineFeatureHarness.DbPair pair = newPgPair("p10_nopk");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p10-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).taskRetry(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (k VARCHAR(64), v INT)");
             pair.sourceJdbc().execute("ALTER TABLE \"" + table + "\" REPLICA IDENTITY FULL");
             for (int i = 1; i <= 15; i++) {
                 pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?)", "k_" + i, i);
             }
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p10-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-10-nopk-md5",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
             Stage6BSnapshotSupport.configureReadPartition(
                     task, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 10, 2, 2, 100, true);
+            TaskRetryFactory.getInstance().getTaskRetryService(task, 0L, 1_000L, 0L);
 
             List<Field> noPkFields = List.of(
                     TaskFixture.field("k", "character varying(64)", "{\"type\":10}", false, 1),
                     TaskFixture.field("v", "integer", "{\"type\":8}", false, 2));
-            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn ->
-                    cn.getConnectorFunctions().supportGetReadPartitionsFunction(
-                            Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null)))) {
-                String taskId = harness.prepareAndStartCdc(
-                        pair.sourceSpec(), pair.targetSpec(), task,
+            CountDownLatch inNoPkPartitionScan = new CountDownLatch(1);
+            CountDownLatch cdcSawK16DuringScan = new CountDownLatch(1);
+            CountDownLatch dmlDuringNoPkScanDone = new CountDownLatch(1);
+            AtomicReference<Throwable> cdcDispatchError = new AtomicReference<>();
+            AtomicInteger noPkScans = new AtomicInteger(0);
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(tHex, nId, cn -> {
+                cn.getConnectorFunctions().supportGetReadPartitionsFunction(
+                        Stage6BSnapshotSupport.pgRangePartitionFunction(pair.sourceJdbc(), null));
+                StreamReadFunction origStream = cn.getConnectorFunctions().getStreamReadFunction();
+                cn.getConnectorFunctions().supportStreamRead((ctx, tableList, offsetState, recordSize, consumer) -> {
+                    StreamReadConsumer wrapped = StreamReadConsumer.create((events, off) -> {
+                        boolean hasK16 = events != null && events.stream().anyMatch(ev ->
+                                ev instanceof TapInsertRecordEvent ins && ins.getAfter() != null
+                                        && "k_16".equals(ins.getAfter().get("k")));
+                        try {
+                            consumer.accept(events, off);
+                            if (hasK16) {
+                                cdcSawK16DuringScan.countDown();
+                            }
+                        } catch (Throwable t) {
+                            if (hasK16) {
+                                cdcDispatchError.compareAndSet(null, t);
+                                cdcSawK16DuringScan.countDown();
+                            }
+                            throw t;
+                        }
+                    }).stateListener((from, to) -> {
+                        if (to == StreamReadConsumer.STATE_STREAM_READ_STARTED) {
+                            consumer.streamReadStarted();
+                        } else if (to == StreamReadConsumer.STATE_STREAM_READ_ENDED) {
+                            consumer.streamReadEnded();
+                        }
+                    });
+                    origStream.streamRead(ctx, tableList, offsetState, recordSize, wrapped);
+                });
+                QueryByAdvanceFilterFunction orig = cn.getConnectorFunctions().getQueryByAdvanceFilterFunction();
+                cn.getConnectorFunctions().supportQueryByAdvanceFilter((ctx, flt, tbl, consumer) -> {
+                    if (noPkScans.incrementAndGet() == 1) {
+                        inNoPkPartitionScan.countDown();
+                        dmlDuringNoPkScanDone.await(30, TimeUnit.SECONDS);
+                    }
+                    orig.query(ctx, flt, tbl, consumer);
+                });
+            })) {
+                String taskId = Stage6BSnapshotSupport.prepareAndSubmit(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(TaskFixture.TableModelSpec.table(table, noPkFields)), nId);
-                cleanup.task(taskId);
+                try {
+                    assertTrue(inNoPkPartitionScan.await(45, TimeUnit.SECONDS), "无主键表应进入分片扫描窗口");
+                    // 在真实分片扫描窗口内并发写入 INSERT（k_16）并等待其 WAL CDC 事件到达分片分发器
+                    pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?)", "k_16", 16);
+                    assertTrue(cdcSawK16DuringScan.await(30, TimeUnit.SECONDS),
+                            "分片窗口内插入的 k_16 WAL CDC 事件必须在分片扫描结束前送达 TapEventPartitionDispatcher");
+                    dmlDuringNoPkScanDone.countDown();
 
-                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 15L, Duration.ofSeconds(60));
-                pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?)", "k_16", 16);
-                EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 16L, Duration.ofSeconds(60));
-                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
-                harness.stopCleanly(taskId);
+                    // Strict XFAIL 6B-18：锁住真实生产缺陷——无主键表虽由 PartitionFieldParentHandler#getKeyFromData 生成 {md5:...}，
+                    // 但 TapEventPartitionDispatcher#handleInsertRecordEvent:54 仍无条件传入 ConcurrentSkipListMap.ceilingKey，
+                    // 触发 ReadPartition#compareTo:68 校验 partitionIndex 非空而抛 CoreException，导致无主键表分片期间收到任何 CDC 均崩坏无法合并！
+                    ItAssertions.expectKnownDefectAssertion(
+                            "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-18",
+                            "无主键/无分区索引表开启分片读并在分片窗口内收到并发 CDC 时，TapEventPartitionDispatcher:54,74,96 仍将 {md5:...} 构造的临时 ReadPartition 传入 ConcurrentSkipListMap.ceilingKey，触发外部仓 tapdata-common-lib ReadPartition#compareTo:68 抛 CoreException(at least exist one partitionIndex for readPartition)，导致无主键表分片期 CDC 崩溃无法完成 KV MD5 去重合并",
+                            "at least exist one partitionIndex for readPartition",
+                            () -> {
+                                Throwable err = cdcDispatchError.get();
+                                if (err != null) {
+                                    fail("无主键表分片窗口内收到并发 CDC 事件 k_16 不应抛异常: " + err.getMessage(), err);
+                                }
+                                try {
+                                    harness.runtime().awaitSyncStage(taskId, "CDC", 120);
+                                    pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?)", "k_17", 17);
+                                    ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(200),
+                                            () -> {
+                                                try {
+                                                    return !pair.targetJdbc().queryRows("SELECT k, v FROM \"" + table + "\" WHERE k = 'k_17'").isEmpty();
+                                                } catch (Exception e) {
+                                                    return false;
+                                                }
+                                            },
+                                            "等待 CDC 阶段写入的 k_17 同步至目标无主键表");
+                                    List<Map<String, Object>> tgtRows = pair.targetJdbc().queryRows("SELECT k, v FROM \"" + table + "\" ORDER BY v");
+                                    assertEquals(17, tgtRows.size(), "无主键表分片期间并发插入 k_16 经 MD5 KV 去重合并后目标必须精确 17 行零重行，实际=" + tgtRows);
+                                    for (int i = 1; i <= 17; i++) {
+                                        assertEquals("k_" + i, tgtRows.get(i - 1).get("k"));
+                                        assertEquals(i, ((Number) tgtRows.get(i - 1).get("v")).intValue());
+                                    }
+                                    assertTrue(harness.tm().getErrorEvents(taskId).isEmpty());
+                                } catch (Exception e) {
+                                    fail("无主键表分片期间并发 CDC 合并端到端验证异常: " + e.getMessage(), e);
+                                }
+                            });
+                } finally {
+                    dmlDuringNoPkScanDone.countDown();
+                    harness.runtime().requestStopTask(taskId);
+                    harness.runtime().awaitTaskStatus(taskId, 60,
+                            TaskDto.STATUS_STOP, "stopped", TaskDto.STATUS_ERROR, TaskDto.STATUS_COMPLETE);
+                }
             }
         }
     }
 
     @Test
-    @DisplayName("ENG-02.3-11 分片读期间收到 TapDDLEvent 或 ControlEvent 专用错误码（19001 / 19002）与 TypeHandlers 精确类匹配吞事件缺陷")
+    @DisplayName("ENG-02.3-11 分片读期间收到 TapDDLEvent 抛 19001（TypeHandlers 吞 DDL 缺陷）与 ControlEvent 内部契约/真实转发路径验证")
     void eng02_3_11_ddlAndControlEventDuringPartitionThrow19001And19002() {
         TapTable tapTable = intPkTapTable("t_errcodes");
         TapEventPartitionDispatcher dispatcher = new TapEventPartitionDispatcher(tapTable, mock(ObsLogger.class));
@@ -739,22 +1064,65 @@ class SnapshotPartitionReadPostgresIT {
                         new Class<?>[]{io.tapdata.entity.event.control.ControlEvent.class}, ctrlEvent));
         CoreException ctrlEx = (CoreException) wrappedCtrl.getCause().getCause();
         assertEquals(PartitionErrorCodes.CONTROL_NOT_ALLOWED_IN_PARTITION, ctrlEx.getCode(),
-                "handleControlEvent 必须抛出 CoreException(19002)");
+                "handleControlEvent 内部契约必须抛出 CoreException(19002)");
         assertEquals(19002, ctrlEx.getCode());
 
-        // 2. 公开入口 receivedTapEvents：TapEventPartitionDispatcher:40-41 向精确类匹配的 TypeHandlers 注册抽象基类
-        //    TapDDLEvent.class / ControlEvent.class，导致所有具体子类（TapNewFieldEvent / HeartbeatEvent）被静默吞掉而不抛 19001/19002
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-12",
-                "TapEventPartitionDispatcher:40-41 向精确类匹配的 TypeHandlers 注册抽象基类 TapDDLEvent.class，导致 TapNewFieldEvent 通过 receivedTapEvents 被静默吞掉未抛 CoreException(19001)",
-                "Expected io.tapdata.entity.error.CoreException to be thrown, but nothing was thrown.",
-                () -> assertThrows(CoreException.class, () -> dispatcher.receivedTapEvents(List.of(ddlEvent))));
+        // 2. 真实入口路由核验（HazelcastSourcePartitionReadDataNode#handleStreamEventsReceivedDuringPartition:541-563）：
+        //    - HeartbeatEvent（非 TapBaseEvent）直接走 otherEvents 转发给 handleStreamEventsReceived，不进入 dispatcher（故非生产缺陷）
+        //    - TapNewFieldEvent（TapBaseEvent 子类）确实路由至 dispatcher.receivedTapEvents(...)，触发 6B-12 生产缺陷
+        DataProcessorContext rtCtx = mock(DataProcessorContext.class);
+        TaskDto rtTask = new TaskDto();
+        rtTask.setId(new ObjectId());
+        rtTask.setType(ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+        DatabaseNode rtDb = new DatabaseNode();
+        rtDb.setId("src-p11-route");
+        when(rtCtx.getTaskDto()).thenReturn(rtTask);
+        doReturn(rtDb).when(rtCtx).getNode();
 
+        List<TapEvent> directlyForwarded = new CopyOnWriteArrayList<>();
+        HazelcastSourcePartitionReadDataNode routeNode = new HazelcastSourcePartitionReadDataNode(rtCtx) {
+            @Override
+            public void handleStreamEventsReceived(List<TapEvent> tapEvents, Object offsetObj) {
+                directlyForwarded.addAll(tapEvents);
+            }
+        };
+        SyncProgress rtSp = new SyncProgress();
+        rtSp.setSyncStage(SyncStage.INITIAL_SYNC.name());
+        ReflectionTestUtils.setField(routeNode, "syncProgress", rtSp);
+        @SuppressWarnings("unchecked")
+        Map<String, TapEventPartitionDispatcher> dispMap =
+                (Map<String, TapEventPartitionDispatcher>) ReflectionTestUtils.getField(routeNode, "tableEventPartitionDispatcher");
+        dispMap.put("t_errcodes", dispatcher);
+
+        // (a) 真实入口对 HeartbeatEvent 直接转发，验证控制事件真实转发路径
+        Stage6BSnapshotSupport.invokePrivate(routeNode, "handleStreamEventsReceivedDuringPartition",
+                new Class<?>[]{List.class, Object.class}, List.of(ctrlEvent), "off_hb");
+        assertEquals(List.of(ctrlEvent), directlyForwarded,
+                "真实入口 handleStreamEventsReceivedDuringPartition:552-563 必须将非 TapBaseEvent 的 HeartbeatEvent 直接转发而不经 dispatcher");
+
+        // (b) 真实入口对 TapNewFieldEvent 路由至 dispatcher -> Strict XFAIL 锁住 6B-12 生产缺陷（精确校验 19001）
+        directlyForwarded.clear();
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-12",
-                "TapEventPartitionDispatcher:40-41 向精确类匹配的 TypeHandlers 注册抽象基类 ControlEvent.class，导致 HeartbeatEvent 通过 receivedTapEvents 被静默吞掉未抛 CoreException(19002)",
+                "TapEventPartitionDispatcher:40 向精确类匹配的 TypeHandlers 注册抽象基类 TapDDLEvent.class，导致经真实入口路由进来的 TapNewFieldEvent 被静默吞掉未抛 CoreException(19001)",
                 "Expected io.tapdata.entity.error.CoreException to be thrown, but nothing was thrown.",
-                () -> assertThrows(CoreException.class, () -> dispatcher.receivedTapEvents(List.of(ctrlEvent))));
+                () -> {
+                    CoreException thrown = assertThrows(CoreException.class, () -> {
+                        try {
+                            Stage6BSnapshotSupport.invokePrivate(routeNode, "handleStreamEventsReceivedDuringPartition",
+                                    new Class<?>[]{List.class, Object.class}, List.of(ddlEvent), "off_ddl");
+                        } catch (IllegalStateException reflWrap) {
+                            Throwable root = reflWrap.getCause() != null ? reflWrap.getCause().getCause() : reflWrap;
+                            if (root instanceof RuntimeException re) {
+                                throw re;
+                            }
+                            throw reflWrap;
+                        }
+                    });
+                    assertEquals(PartitionErrorCodes.DDL_NOT_ALLOWED_IN_PARTITION, thrown.getCode(),
+                            "分片期间经真实入口收到 TapNewFieldEvent 必须抛出 CoreException(19001)");
+                    assertTrue(directlyForwarded.isEmpty(), "DDL 事件不得被绕过直接转发");
+                });
     }
 
     @Test
@@ -859,6 +1227,93 @@ class SnapshotPartitionReadPostgresIT {
                 new ReadPartitionOptions(), "already_done_tbl", completedCb);
         assertFalse(jobCompletedCalled.get(),
                 "handleReadPartitionsForTable:317-318 对 tableCompleted=true 分支确未显式调用 jobCompleted");
+
+        // 3. 补测 tableCompleted=false && recoveredPartitions != null 未完成恢复分支：跳过已完成 p0，仅恢复 p1 并调用 jobCompleted
+        TapTable partialTbl = intPkTapTable("partial_resume_tbl");
+        DataProcessorContext ctx3 = mock(DataProcessorContext.class);
+        TaskDto tDto3 = new TaskDto();
+        tDto3.setId(new ObjectId());
+        tDto3.setName("it-p12-partial-resume");
+        tDto3.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
+        DatabaseNode dbNode3 = new DatabaseNode();
+        dbNode3.setId("src-p12-partial");
+        ReadPartitionOptions unKvOpts3 = new ReadPartitionOptions();
+        unKvOpts3.setEnable(true);
+        unKvOpts3.hasKVStorage(false);
+        dbNode3.setReadPartitionOptions(unKvOpts3);
+        TapTableMap<String, TapTable> tm3 = TapTableMap.create(dbNode3.getId());
+        tm3.putNew("partial_resume_tbl", partialTbl, "partial_resume_tbl");
+        when(ctx3.getTaskDto()).thenReturn(tDto3);
+        doReturn(dbNode3).when(ctx3).getNode();
+        when(ctx3.getTapTableMap()).thenReturn(tm3);
+
+        List<TapAdvanceFilter> queriedFilters = new CopyOnWriteArrayList<>();
+        io.tapdata.pdk.apis.functions.ConnectorFunctions fns3 = new io.tapdata.pdk.apis.functions.ConnectorFunctions();
+        fns3.supportQueryByAdvanceFilter((c, flt, tbl, consumer) -> {
+            queriedFilters.add(flt);
+            consumer.accept(new io.tapdata.pdk.apis.entity.FilterResults());
+        });
+        io.tapdata.pdk.core.api.ConnectorNode mockConn3 = mock(io.tapdata.pdk.core.api.ConnectorNode.class);
+        when(mockConn3.getConnectorFunctions()).thenReturn(fns3);
+        when(mockConn3.getConnectorContext()).thenReturn(mock(io.tapdata.pdk.apis.context.TapConnectorContext.class));
+        doAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return null;
+        }).when(mockConn3).applyClassLoaderContext(any(Runnable.class));
+
+        CountDownLatch partialJobCompleted = new CountDownLatch(1);
+        AsyncJobCompleted partialCompletedCb = (jc, err) -> partialJobCompleted.countDown();
+        HazelcastSourcePartitionReadDataNode node3 = new HazelcastSourcePartitionReadDataNode(ctx3) {
+            @Override
+            public io.tapdata.pdk.core.api.ConnectorNode getConnectorNode() {
+                return mockConn3;
+            }
+
+            @Override
+            public io.tapdata.pdk.core.entity.params.PDKMethodInvoker createPdkMethodInvoker() {
+                return io.tapdata.pdk.core.entity.params.PDKMethodInvoker.create().retryTimes(0).maxRetryTimeMinute(0L);
+            }
+
+            @Override
+            public void enqueue(TapdataEvent ev) {
+            }
+        };
+        ReflectionTestUtils.setField(node3, "obsLogger", mock(ObsLogger.class));
+        ReadPartition rpDone = ReadPartition.create().id("p_done")
+                .partitionFilter(TapPartitionFilter.create().rightBoundary(QueryOperator.lt("id", 10)));
+        ReadPartition rpPending = ReadPartition.create().id("p_pending")
+                .partitionFilter(TapPartitionFilter.create().leftBoundary(QueryOperator.gte("id", 10)));
+        SyncProgress sp3 = new SyncProgress();
+        sp3.setBatchOffsetObj(new ConcurrentHashMap<>(Map.of(
+                "partial_resume_tbl", new PartitionTableOffset()
+                        .table("partial_resume_tbl")
+                        .partitions(List.of(rpDone, rpPending))
+                        .completedPartitions(new ConcurrentHashMap<>(Map.of("p_done", 10L)))
+                        .tableCompleted(false))));
+        ReflectionTestUtils.setField(node3, "syncProgress", sp3);
+        try {
+            Stage6BSnapshotSupport.invokePrivate(node3, "handleReadPartitionsForTable",
+                    new Class<?>[]{
+                            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.PDKSourceContext.class,
+                            io.tapdata.pdk.apis.functions.connector.source.GetReadPartitionsFunction.class,
+                            ReadPartitionOptions.class, String.class, AsyncJobCompleted.class},
+                    io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.PDKSourceContext.create().sourcePdkDataNode(node3),
+                    (io.tapdata.pdk.apis.functions.connector.source.GetReadPartitionsFunction) (c, t, o) -> {
+                        throw new AssertionError("已存在 recoveredPartitions 时不得重新调用 GetReadPartitionsFunction");
+                    },
+                    unKvOpts3, "partial_resume_tbl", partialCompletedCb);
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(50),
+                    () -> partialJobCompleted.getCount() == 0,
+                    "未完成恢复分支（tableCompleted=false && recoveredPartitions!=null）必须恢复执行 p_pending 并回调 jobCompleted");
+            assertEquals(1, queriedFilters.size(), "未完成恢复分支必须跳过已完成 p_done，仅查询 p_pending 1 次");
+            assertEquals(10, queriedFilters.get(0).getOperators().get(0).getValue(), "恢复查询必须对应 p_pending (id >= 10)");
+        } finally {
+            @SuppressWarnings("unchecked")
+            Map<String, ParallelWorker> pwMap = (Map<String, ParallelWorker>) ReflectionTestUtils.getField(node3, "tablePartitionReaderMap");
+            if (pwMap != null) {
+                pwMap.values().forEach(ParallelWorker::stop);
+            }
+        }
     }
 
     @Test
@@ -904,21 +1359,21 @@ class SnapshotPartitionReadPostgresIT {
         verify(mockNode).handleEnterCDCStage(partitionsReader, tbl);
         verify(jobCompleted).completed(null, null);
 
-        // 2. 端到端真 PG 验证 doInit 与 doClose 均清理 ./partition_storage/{nodeId} 临时目录无残留
+        // 2. 端到端真 PG 验证 doInit 与 doClose 均清理 ./partition_storage/{nodeId} 临时目录无残留（创建前纳入 finally 兜底）
         EngineFeatureHarness.DbPair pair = newPgPair("p13_dir");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
         String srcNodeId = "pg-p13-" + Stage6BSnapshotSupport.randomSuffix();
         File staleDir = new File("./partition_storage/" + srcNodeId);
         File staleFile = new File(staleDir, "stale_from_prev_run.tmp");
-        assertTrue(staleDir.mkdirs() || staleDir.exists());
-        assertTrue(staleFile.createNewFile() || staleFile.exists());
 
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(staleDir)) {
+            assertTrue(staleDir.mkdirs() || staleDir.exists());
+            assertTrue(staleFile.createNewFile() || staleFile.exists());
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             seedIntRows(pair.sourceJdbc(), table, 20);
 
-            String tHex = harness.newObjectIdHex();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-13-cleanup-dir",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
@@ -931,7 +1386,6 @@ class SnapshotPartitionReadPostgresIT {
                 String taskId = harness.prepareAndStartCdc(
                         pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(intTableModel(table)), srcNodeId);
-                cleanup.task(taskId);
 
                 assertFalse(staleFile.exists(), "doInit:131 必须在初始化时清理遗留 ./partition_storage/{nodeId} 文件");
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, 20L, Duration.ofSeconds(60));
@@ -1021,7 +1475,7 @@ class SnapshotPartitionReadPostgresIT {
         return t;
     }
 
-    private static ReadPartitionHandler recordingHandler(String name, List<String> log) {
+    private static ReadPartitionHandler recordingHandler(String name, List<String> log, List<String> timeline) {
         return new ReadPartitionHandler() {
             @Override
             public io.tapdata.async.master.JobContext handleReadPartition(io.tapdata.async.master.JobContext jc) {
@@ -1048,23 +1502,65 @@ class SnapshotPartitionReadPostgresIT {
 
             @Override
             public void handleUpdateRecordEvent(TapUpdateRecordEvent ev, Map<String, Object> after, Map<String, Object> key) {
-                log.add(name + ":UPDATE:" + key);
+                String entry = name + ":UPDATE:" + key;
+                log.add(entry);
+                timeline.add(entry);
             }
 
             @Override
             public void handleInsertRecordEvent(TapInsertRecordEvent ev, Map<String, Object> after, Map<String, Object> key) {
-                log.add(name + ":INSERT:" + key);
+                String entry = name + ":INSERT:" + key;
+                log.add(entry);
+                timeline.add(entry);
             }
 
             @Override
             public void handleDeleteRecordEvent(TapDeleteRecordEvent ev, Map<String, Object> key) {
-                log.add(name + ":DELETE:" + key);
+                String entry = name + ":DELETE:" + key;
+                log.add(entry);
+                timeline.add(entry);
             }
 
             @Override
             public void deleteFromPartition(TapDeleteRecordEvent ev, Map<String, Object> key) {
-                log.add(name + ":DELETE_FROM_PART:" + key);
+                String entry = name + ":DELETE_FROM_PART:" + key;
+                log.add(entry);
+                timeline.add(entry);
             }
         };
+    }
+
+    private static int maxPersistedCompletedPartitions(List<Map<String, Object>> history, String table, ObjectMapper om) {
+        int max = 0;
+        if (history == null) {
+            return 0;
+        }
+        for (Map<String, Object> entry : history) {
+            if (entry == null) {
+                continue;
+            }
+            for (Object val : entry.values()) {
+                if (val == null) {
+                    continue;
+                }
+                try {
+                    JsonNode node = (val instanceof String s) ? om.readTree(s) : om.valueToTree(val);
+                    String batchOffsetStr = node.path("batchOffset").asText("");
+                    if (batchOffsetStr.isEmpty()) {
+                        continue;
+                    }
+                    Object decoded = EngineFeatureHarness.decodeJdkStreamOffset(batchOffsetStr);
+                    if (decoded instanceof Map<?, ?> map) {
+                        Object tblOff = map.get(table);
+                        if (tblOff instanceof PartitionTableOffset pto && pto.getCompletedPartitions() != null) {
+                            max = Math.max(max, pto.getCompletedPartitions().size());
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // 非目标节点或尚无有效分片 batchOffset，继续扫描后续历史记录
+                }
+            }
+        }
+        return max;
     }
 }

@@ -3,6 +3,16 @@ package io.tapdata.engine.it;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.instance.impl.HazelcastInstanceImpl;
+import com.hazelcast.instance.impl.HazelcastInstanceProxy;
+import com.hazelcast.jet.Job;
+import com.hazelcast.jet.impl.JetServiceBackend;
+import com.hazelcast.jet.impl.execution.ExecutionContext;
+import com.hazelcast.jet.impl.execution.ProcessorTasklet;
+import com.hazelcast.jet.impl.execution.Tasklet;
+import com.hazelcast.spi.impl.NodeEngineImpl;
+import com.tapdata.constant.BeanUtil;
 import com.tapdata.constant.StringCompression;
 import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.tm.commons.dag.DAG;
@@ -24,6 +34,11 @@ import io.tapdata.entity.schema.TapIndexField;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.entity.utils.DataMap;
 import io.tapdata.entity.utils.InstanceFactory;
+import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkBaseNode;
+import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
+import io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler;
+import io.tapdata.flow.engine.V2.task.TaskClient;
+import io.tapdata.flow.engine.V2.task.retry.task.TaskRetryFactory;
 import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.modules.api.net.data.Data;
 import io.tapdata.modules.api.net.data.IncomingData;
@@ -47,20 +62,27 @@ import io.tapdata.pdk.apis.functions.connector.source.GetReadPartitionsFunction;
 import io.tapdata.pdk.apis.partition.ReadPartition;
 import io.tapdata.pdk.apis.partition.TapPartitionFilter;
 import io.tapdata.pdk.core.api.ConnectorNode;
+import io.tapdata.pdk.core.constants.SystemConstants;
 import io.tapdata.pdk.core.utils.timer.MaxFrequencyLimiter;
 import io.tapdata.proxy.client.ProxySubscriptionManager;
+import io.tapdata.testsupport.ItAwait;
 import io.tapdata.wsclient.modules.imclient.IMClient;
 import io.tapdata.wsclient.modules.imclient.impls.websocket.ChannelStatus;
+import org.apache.commons.io.FileUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.File;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,6 +92,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -428,14 +451,14 @@ final class Stage6BSnapshotSupport {
 
     // ==================== MockTM TaskProgress/batch 端点辅助 ====================
 
-    static List<Integer> registerTaskProgressBatchEndpoint(MockTM mockTM) {
-        List<Integer> batchSizes = new CopyOnWriteArrayList<>();
+    static Map<String, List<Integer>> registerTaskProgressBatchEndpointByTask(MockTM mockTM) {
+        Map<String, List<Integer>> batchSizesByTask = new ConcurrentHashMap<>();
         mockTM.registerCustomEndpoint("POST", "TaskProgress/batch", (method, resource, query, body) -> {
             JsonNode arr = MAPPER.readTree(body);
             if (!arr.isArray()) {
                 return "{\"code\":\"ok\",\"data\":[]}".getBytes(StandardCharsets.UTF_8);
             }
-            batchSizes.add(arr.size());
+            Map<String, Integer> perTaskCount = new LinkedHashMap<>();
             for (JsonNode item : arr) {
                 String op = item.path("op").asText("upsert");
                 String whereJson = item.path("where").asText("{}");
@@ -447,7 +470,10 @@ final class Stage6BSnapshotSupport {
                 });
                 Map<String, Object> docMap = MAPPER.convertValue(docNode, new TypeReference<>() {
                 });
-                String syntheticId = String.valueOf(whereMap.getOrDefault("subTaskId", whereMap.getOrDefault("taskId", "")))
+                String taskKey = String.valueOf(whereMap.getOrDefault("subTaskId",
+                        whereMap.getOrDefault("taskId", docMap.getOrDefault("taskId", ""))));
+                perTaskCount.merge(taskKey, 1, Integer::sum);
+                String syntheticId = taskKey
                         + "|" + whereMap.getOrDefault("type", "")
                         + "|" + whereMap.getOrDefault("srcNodeId", "")
                         + "|" + whereMap.getOrDefault("tgtNodeId", "")
@@ -460,22 +486,27 @@ final class Stage6BSnapshotSupport {
                     mockTM.insert("TaskProgress", docMap);
                 }
             }
+            perTaskCount.forEach((tk, cnt) -> batchSizesByTask
+                    .computeIfAbsent(tk, k -> new CopyOnWriteArrayList<>()).add(cnt));
             return "{\"code\":\"ok\",\"data\":[]}".getBytes(StandardCharsets.UTF_8);
         });
-        return batchSizes;
+        return batchSizesByTask;
     }
 
-    // ==================== PG 资源清理作用域（先视图/权限再角色防残留） ====================
+    // ==================== PG 资源清理作用域（先视图/权限再角色防残留，失败汇总抛出） ====================
 
     static final class PgCleanupScope implements AutoCloseable {
         private final EngineFeatureHarness harness;
         private final DirectDbVerifiers.DirectJdbcVerifier sourceJdbc;
         private final DirectDbVerifiers.DirectJdbcVerifier targetJdbc;
         private final List<String> taskIds = new ArrayList<>();
+        private final List<String> taskRetryIds = new ArrayList<>();
         private final List<String> sourceViews = new ArrayList<>();
         private final List<String> sourceTables = new ArrayList<>();
         private final List<String> targetTables = new ArrayList<>();
         private final List<String> roles = new ArrayList<>();
+        private final List<File> directories = new ArrayList<>();
+        private final List<Runnable> extraCleanups = new ArrayList<>();
 
         PgCleanupScope(
                 EngineFeatureHarness harness,
@@ -489,6 +520,13 @@ final class Stage6BSnapshotSupport {
         PgCleanupScope task(String taskId) {
             if (taskId != null && !taskIds.contains(taskId)) {
                 taskIds.add(taskId);
+            }
+            return this;
+        }
+
+        PgCleanupScope taskRetry(String taskId) {
+            if (taskId != null && !taskRetryIds.contains(taskId)) {
+                taskRetryIds.add(taskId);
             }
             return this;
         }
@@ -525,44 +563,134 @@ final class Stage6BSnapshotSupport {
             return this;
         }
 
+        PgCleanupScope dir(File directory) {
+            if (directory != null && !directories.contains(directory)) {
+                directories.add(directory);
+            }
+            return this;
+        }
+
+        PgCleanupScope onClose(Runnable cleanupAction) {
+            if (cleanupAction != null) {
+                extraCleanups.add(cleanupAction);
+            }
+            return this;
+        }
+
         @Override
         public void close() {
+            Throwable failure = null;
             for (String tid : taskIds) {
                 try {
                     harness.stopIfRunning(tid);
-                } catch (Throwable ignored) {
-                    // best effort
+                } catch (Throwable t) {
+                    failure = recordFailure(failure, t);
+                }
+            }
+            for (String tid : taskRetryIds) {
+                try {
+                    TaskRetryFactory.getInstance().removeTaskRetryService(tid);
+                } catch (Throwable t) {
+                    failure = recordFailure(failure, t);
                 }
             }
             if (sourceJdbc != null) {
                 for (String tid : taskIds) {
-                    EngineFeatureHarness.cleanupPgReplicationSlotsForTask(sourceJdbc, harness.tm(), tid);
+                    try {
+                        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(sourceJdbc, harness.tm(), tid);
+                    } catch (Throwable t) {
+                        failure = recordFailure(failure, t);
+                    }
                 }
                 for (String v : sourceViews) {
-                    sourceJdbc.dropViewIfExists(v);
+                    try {
+                        sourceJdbc.dropViewIfExists(v);
+                    } catch (Throwable t) {
+                        failure = recordFailure(failure, t);
+                    }
                 }
                 for (String role : roles) {
-                    for (String v : sourceViews) {
-                        sourceJdbc.executeQuietly("REVOKE ALL PRIVILEGES ON \"" + v + "\" FROM \"" + role + "\"");
+                    try {
+                        for (String v : sourceViews) {
+                            sourceJdbc.executeQuietly("REVOKE ALL PRIVILEGES ON \"" + v + "\" FROM \"" + role + "\"");
+                        }
+                        for (String t : sourceTables) {
+                            sourceJdbc.executeQuietly("REVOKE ALL PRIVILEGES ON \"" + t + "\" FROM \"" + role + "\"");
+                        }
+                        sourceJdbc.dropUserQuietly(role);
+                    } catch (Throwable t) {
+                        failure = recordFailure(failure, t);
                     }
-                    for (String t : sourceTables) {
-                        sourceJdbc.executeQuietly("REVOKE ALL PRIVILEGES ON \"" + t + "\" FROM \"" + role + "\"");
-                    }
-                    sourceJdbc.dropUserQuietly(role);
                 }
                 for (String t : sourceTables) {
-                    sourceJdbc.dropTableIfExists(t);
+                    try {
+                        sourceJdbc.dropTableIfExists(t);
+                    } catch (Throwable t1) {
+                        failure = recordFailure(failure, t1);
+                    }
                 }
             }
             if (targetJdbc != null) {
                 for (String t : targetTables) {
-                    targetJdbc.dropTableIfExists(t);
+                    try {
+                        targetJdbc.dropTableIfExists(t);
+                    } catch (Throwable t1) {
+                        failure = recordFailure(failure, t1);
+                    }
                 }
             }
+            for (File d : directories) {
+                try {
+                    if (d.exists()) {
+                        FileUtils.deleteDirectory(d);
+                    }
+                } catch (Throwable t) {
+                    failure = recordFailure(failure, t);
+                }
+            }
+            for (int i = extraCleanups.size() - 1; i >= 0; i--) {
+                try {
+                    extraCleanups.get(i).run();
+                } catch (Throwable t) {
+                    failure = recordFailure(failure, t);
+                }
+            }
+            if (failure != null) {
+                if (failure instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new IllegalStateException("PgCleanupScope 资源清理失败", failure);
+            }
+        }
+
+        private static Throwable recordFailure(Throwable existing, Throwable next) {
+            if (existing == null) {
+                return next;
+            }
+            existing.addSuppressed(next);
+            return existing;
         }
     }
 
-    // ==================== ProxySubscriptionManager 内存代理会话 ====================
+    // ==================== ProxySubscriptionManager 隔离内存代理会话 ====================
+
+    /**
+     * 在 junit 模式下创建私有的 {@link ProxySubscriptionManager}，避免其构造器向全局
+     * {@code ExecutorsManager} 注册无法随单测释放的 60 秒周期同步任务。
+     */
+    static ProxySubscriptionManager newIsolatedProxyManager() {
+        String prev = System.getProperty(SystemConstants.JUNIT_TEST_PROP_KEY);
+        System.setProperty(SystemConstants.JUNIT_TEST_PROP_KEY, "true");
+        try {
+            return new ProxySubscriptionManager();
+        } finally {
+            if (prev == null) {
+                System.clearProperty(SystemConstants.JUNIT_TEST_PROP_KEY);
+            } else {
+                System.setProperty(SystemConstants.JUNIT_TEST_PROP_KEY, prev);
+            }
+        }
+    }
 
     static final class ProxyBrokerSession implements AutoCloseable {
         private final ProxySubscriptionManager manager;
@@ -571,6 +699,11 @@ final class Stage6BSnapshotSupport {
         private final String previousProcessId;
         private final String previousUserId;
         private final InMemoryIMClient client;
+        private final MaxFrequencyLimiter sessionLimiter;
+        private final Set<Object> preExistingSubscribeInfos;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicInteger inFlightSyncCalls = new AtomicInteger(0);
+        private final Object lifecycleLock = new Object();
 
         ProxyBrokerSession(ProxySubscriptionManager manager) {
             this.manager = manager;
@@ -579,10 +712,29 @@ final class Stage6BSnapshotSupport {
             this.previousProcessId = manager.getProcessId();
             this.previousUserId = manager.getUserId();
             this.client = new InMemoryIMClient();
+            @SuppressWarnings("unchecked")
+            Collection<Object> currentSet = (Collection<Object>) ReflectionTestUtils.getField(manager, "taskSubscribeInfos");
+            this.preExistingSubscribeInfos = currentSet == null ? Collections.emptySet() : new HashSet<>(currentSet);
+            // 为本会话创建独立 MaxFrequencyLimiter，关闭时显式 stop() 并排空在途回调，杜绝跨用例异步串扰
+            this.sessionLimiter = new MaxFrequencyLimiter(50, this::runGuardedSyncSubscribeIds);
             ReflectionTestUtils.setField(manager, "imClient", this.client);
-            if (this.previousLimiter == null) {
-                MaxFrequencyLimiter limiter = new MaxFrequencyLimiter(50, () -> invokePrivate(manager, "syncSubscribeIds"));
-                ReflectionTestUtils.setField(manager, "maxFrequencyLimiter", limiter);
+            ReflectionTestUtils.setField(manager, "maxFrequencyLimiter", this.sessionLimiter);
+        }
+
+        private void runGuardedSyncSubscribeIds() {
+            if (closed.get()) {
+                return;
+            }
+            inFlightSyncCalls.incrementAndGet();
+            try {
+                synchronized (lifecycleLock) {
+                    if (closed.get()) {
+                        return;
+                    }
+                    invokePrivate(manager, "syncSubscribeIds");
+                }
+            } finally {
+                inFlightSyncCalls.decrementAndGet();
             }
         }
 
@@ -626,15 +778,78 @@ final class Stage6BSnapshotSupport {
         }
 
         void triggerSyncSubscribeIdsNow() {
-            invokePrivate(manager, "syncSubscribeIds");
+            runGuardedSyncSubscribeIds();
         }
 
         @Override
         public void close() {
-            ReflectionTestUtils.setField(manager, "imClient", previousClient);
-            ReflectionTestUtils.setField(manager, "maxFrequencyLimiter", previousLimiter);
-            manager.setProcessId(previousProcessId);
-            manager.setUserId(previousUserId);
+            closed.set(true);
+            Throwable failure = null;
+            try {
+                sessionLimiter.stop();
+            } catch (Throwable t) {
+                failure = t;
+            }
+            try {
+                // 等待本会话正在执行的 syncSubscribeIds 与已发出异步 IMClient Future 全部收尾
+                ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(20),
+                        () -> inFlightSyncCalls.get() == 0 && client.inFlightCount() == 0,
+                        "ProxyBrokerSession 关闭前必须排空全部异步回调");
+            } catch (Throwable t) {
+                if (failure == null) {
+                    failure = t;
+                } else {
+                    failure.addSuppressed(t);
+                }
+            }
+            synchronized (lifecycleLock) {
+                try {
+                    // 清理本会话新增但未主动注销的 TaskSubscribeInfo，避免跨用例污染 manager
+                    @SuppressWarnings("unchecked")
+                    Collection<Object> infoSet = (Collection<Object>) ReflectionTestUtils.getField(manager, "taskSubscribeInfos");
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> idMap = (Map<String, Object>) ReflectionTestUtils.getField(manager, "taskIdTaskSubscribeInfoMap");
+                    if (infoSet != null) {
+                        List<Object> toRemove = new ArrayList<>();
+                        for (Object info : infoSet) {
+                            if (!preExistingSubscribeInfos.contains(info)) {
+                                toRemove.add(info);
+                            }
+                        }
+                        for (Object info : toRemove) {
+                            infoSet.remove(info);
+                            Object tid = ReflectionTestUtils.getField(info, "taskId");
+                            if (idMap != null && tid != null) {
+                                idMap.remove(String.valueOf(tid));
+                            }
+                        }
+                        @SuppressWarnings("unchecked")
+                        Map<String, List<Object>> subMap = (Map<String, List<Object>>) ReflectionTestUtils.getField(
+                                manager, "typeConnectionIdSubscribeInfosMap");
+                        if (!toRemove.isEmpty() && subMap != null) {
+                            subMap.values().forEach(list -> list.removeAll(toRemove));
+                            subMap.entrySet().removeIf(e -> e.getValue() == null || e.getValue().isEmpty());
+                        }
+                    }
+                } catch (Throwable t) {
+                    if (failure == null) {
+                        failure = t;
+                    } else {
+                        failure.addSuppressed(t);
+                    }
+                } finally {
+                    ReflectionTestUtils.setField(manager, "imClient", previousClient);
+                    ReflectionTestUtils.setField(manager, "maxFrequencyLimiter", previousLimiter);
+                    manager.setProcessId(previousProcessId);
+                    manager.setUserId(previousUserId);
+                }
+            }
+            if (failure != null) {
+                if (failure instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new IllegalStateException("ProxyBrokerSession 关闭失败", failure);
+            }
         }
     }
 
@@ -648,6 +863,7 @@ final class Stage6BSnapshotSupport {
         private volatile Function<FetchNewData, CompletableFuture<Result>> customFetchHandler;
         private volatile Function<NodeSubscribeInfo, CompletableFuture<Result>> customSubscribeHandler;
         private final AtomicInteger syncCounter = new AtomicInteger(0);
+        private final AtomicInteger inFlight = new AtomicInteger(0);
 
         InMemoryIMClient onFetch(Function<FetchNewData, CompletableFuture<Result>> handler) {
             this.customFetchHandler = handler;
@@ -687,6 +903,19 @@ final class Stage6BSnapshotSupport {
             return syncCounter.get();
         }
 
+        int inFlightCount() {
+            return inFlight.get();
+        }
+
+        private CompletableFuture<Result> track(CompletableFuture<Result> future) {
+            if (future == null || future.isDone()) {
+                return future;
+            }
+            inFlight.incrementAndGet();
+            future.whenComplete((r, ex) -> inFlight.decrementAndGet());
+            return future;
+        }
+
         @Override
         public void start() {
         }
@@ -702,7 +931,7 @@ final class Stage6BSnapshotSupport {
             if (msg instanceof FetchNewData fetch) {
                 fetchRequests.add(fetch);
                 if (customFetchHandler != null) {
-                    return customFetchHandler.apply(fetch);
+                    return track(customFetchHandler.apply(fetch));
                 }
                 return CompletableFuture.completedFuture(defaultServeFetch(fetch));
             }
@@ -710,7 +939,7 @@ final class Stage6BSnapshotSupport {
                 subscribeInfos.add(info);
                 syncCounter.incrementAndGet();
                 if (customSubscribeHandler != null) {
-                    return customSubscribeHandler.apply(info);
+                    return track(customSubscribeHandler.apply(info));
                 }
                 return CompletableFuture.completedFuture(new Result().code(1));
             }
@@ -818,6 +1047,53 @@ final class Stage6BSnapshotSupport {
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Invoke " + methodName + " failed: " + e.getMessage(), e);
         }
+    }
+
+    static HazelcastSourcePdkBaseNode findLiveSourceNode(String taskId) {
+        return findLiveProcessor(taskId, HazelcastSourcePdkBaseNode.class);
+    }
+
+    static HazelcastTargetPdkBaseNode findLiveTargetNode(String taskId) {
+        return findLiveProcessor(taskId, HazelcastTargetPdkBaseNode.class);
+    }
+
+    private static <T> T findLiveProcessor(String taskId, Class<T> targetClass) {
+        TapdataTaskScheduler scheduler = BeanUtil.getBean(TapdataTaskScheduler.class);
+        TaskClient<TaskDto> tc = scheduler == null ? null : scheduler.getTaskClient(taskId);
+        if (tc == null) {
+            return null;
+        }
+        Job job = (Job) ReflectionTestUtils.getField(tc, "job");
+        HazelcastInstance hz = (HazelcastInstance) ReflectionTestUtils.getField(tc, "hazelcastInstance");
+        if (job == null || hz == null) {
+            return null;
+        }
+        long targetJobId = job.getId();
+        HazelcastInstanceImpl impl = hz instanceof HazelcastInstanceProxy proxy
+                ? proxy.getOriginal()
+                : (HazelcastInstanceImpl) hz;
+        NodeEngineImpl nodeEngine = impl.node.getNodeEngine();
+        JetServiceBackend backend = nodeEngine.getService(JetServiceBackend.SERVICE_NAME);
+        if (backend == null) {
+            return null;
+        }
+        for (ExecutionContext ec : backend.getJobExecutionService().getExecutionContexts()) {
+            if (ec.jobId() == targetJobId) {
+                @SuppressWarnings("unchecked")
+                List<Tasklet> tasklets = (List<Tasklet>) ReflectionTestUtils.getField(ec, "tasklets");
+                if (tasklets != null) {
+                    for (Tasklet tl : tasklets) {
+                        if (tl instanceof ProcessorTasklet pt) {
+                            Object proc = ReflectionTestUtils.getField(pt, "processor");
+                            if (targetClass.isInstance(proc)) {
+                                return targetClass.cast(proc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     static String randomSuffix() {
