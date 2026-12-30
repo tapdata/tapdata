@@ -1170,10 +1170,12 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 
 	protected void initSourceInitialCounter(TaskDto taskDto) {
 		String type = taskDto.getType();
-		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type) && CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto))) {
+		com.tapdata.tm.commons.dag.DAG dag = taskDto.getDag();
+		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type)
+				&& CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto))
+				&& !hasRelayTableNode(type, dag)) {
 			return;
 		}
-		com.tapdata.tm.commons.dag.DAG dag = taskDto.getDag();
 		List<Node> nodes = dag.getNodes();
 		List<Node> allSourceDataNodes = nodes.stream().filter(n -> {
 			if (n.disabledNode()) {
@@ -1200,6 +1202,27 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 				taskGlobalVariable.put(key, value);
 			}
 		}
+	}
+
+	private static boolean hasRelayTableNode(String type, com.tapdata.tm.commons.dag.DAG dag) {
+		if (!TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type) || dag == null
+				|| CollectionUtils.isEmpty(dag.getNodes()) || CollectionUtils.isEmpty(dag.getEdges())) {
+			return false;
+		}
+		Set<String> hasIncoming = new HashSet<>();
+		Set<String> hasOutgoing = new HashSet<>();
+		for (com.tapdata.tm.commons.dag.Edge edge : dag.getEdges()) {
+			if (edge != null && edge.getSource() != null && edge.getTarget() != null
+					&& !edge.getSource().equals(edge.getTarget())) {
+				hasOutgoing.add(edge.getSource());
+				hasIncoming.add(edge.getTarget());
+			}
+		}
+		return dag.getNodes().stream().anyMatch(n ->
+				!n.disabledNode()
+				&& n instanceof TableNode
+				&& hasIncoming.contains(n.getId())
+				&& hasOutgoing.contains(n.getId()));
 	}
 
 	protected Map<String, TapTableMap<String, TapTable>> engineTransformSchema(TaskDto taskDto) {

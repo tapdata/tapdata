@@ -203,6 +203,7 @@ public abstract class TaskCleaner {
 				connectorNode.set(buildConnectorNode(databaseType, finalConnections, pdkStateMap, globalStateMap, pdkTableMap, associateId));
 			}
 
+			boolean releaseExternalFailed = false;
 			try {
 				ReleaseExternalFunction releaseExternalFunction = connectorNode.get().getConnectorFunctions().getReleaseExternalFunction();
 				if (releaseExternalFunction != null) {
@@ -210,6 +211,7 @@ public abstract class TaskCleaner {
 						PDKInvocationMonitor.invoke(connectorNode.get(), PDKMethod.RELEASE_EXTERNAL, () -> releaseExternalFunction.release(connectorNode.get().getConnectorContext()), TAG);
 						succeed(node, NodeResetDesc.task_reset_pdk_node_external_resource, (System.currentTimeMillis() - startTs));
 					} catch (Throwable e) {
+						releaseExternalFailed = true;
 						TapNodeSpecification specification = connectorNode.get().getConnectorContext().getSpecification();
 						String msg = String.format("Call pdk function releaseExternalFunction occur an error: %s\n Task: %s(%s), node: %s(%s), pdk connector: %s-%s-%s",
 								e.getMessage(), taskDto.getName(), taskDto.getId(), node.getName(), node.getId(), specification.getGroup(), specification.getId(), specification.getVersion());
@@ -218,6 +220,7 @@ public abstract class TaskCleaner {
 					}
 				}
 			} catch (Throwable e) {
+				releaseExternalFailed = true;
 				TapNodeSpecification specification = connectorNode.get().getConnectorContext().getSpecification();
 				String msg = String.format("Call pdk function init occur an error: %s\n Task: %s(%s), node: %s(%s), pdk connector: %s-%s-%s",
 						e.getMessage(), taskDto.getName(), taskDto.getId(), node.getName(), node.getId(), specification.getGroup(), specification.getId(), specification.getVersion());
@@ -227,7 +230,7 @@ public abstract class TaskCleaner {
 
 			AspectUtils.executeAspect(TaskResetAspect.class, () -> new TaskResetAspect().task(taskDto));
 			TapConnectorContext connectorContext = connectorNode.get().getConnectorContext();
-			if (connectorContext != null) {
+			if (!releaseExternalFailed && connectorContext != null) {
 				KVMap<Object> stateMap = connectorContext.getStateMap();
 				if (stateMap != null) {
 					startTs = System.currentTimeMillis();

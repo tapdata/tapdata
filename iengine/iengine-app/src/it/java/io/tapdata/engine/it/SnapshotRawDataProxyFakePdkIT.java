@@ -436,19 +436,13 @@ class SnapshotRawDataProxyFakePdkIT {
                     if (probeUnexpectedError.get() != null) {
                         throw new AssertionError("probeThread 抛出非预期异常", probeUnexpectedError.get());
                     }
-                    io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#121/ENG-DEF-97",
-                            "StreamReadFuncAspect#waitRawData:191-199 未检查 waitRawData==false 即无条件 wait()，同步/快速失败回调先调 noMoreWaitRawData 时发生永久丢失唤醒死锁",
-                            "noMoreWaitRawData 先行后 waitRawData() 必须立刻返回 false 而非阻塞在 waitRawData",
-                            () -> {
-                                boolean blockedInWaitRawData = probeThread.isAlive() && isWaitingInMethod(probeThread, "waitRawData");
-                                assertFalse(blockedInWaitRawData,
-                                        "noMoreWaitRawData 先行后 waitRawData() 必须立刻返回 false 而非阻塞在 waitRawData");
-                                assertNull(probeUnexpectedError.get(), "waitRawData 不应抛出未捕获异常");
-                                assertEquals(Boolean.FALSE, waitReturnValue.get(), "waitRawData() 必须返回 false");
-                                assertTrue(String.valueOf(lostWakeupAspect.getErrorDuringWait()).contains("sync-fast-fail-boom"),
-                                        "原始异常 sync-fast-fail-boom 必须保持可供上游抛出");
-                            });
+                    boolean blockedInWaitRawData = probeThread.isAlive() && isWaitingInMethod(probeThread, "waitRawData");
+                    assertFalse(blockedInWaitRawData,
+                            "noMoreWaitRawData 先行后 waitRawData() 必须立刻返回 false 而非阻塞在 waitRawData");
+                    assertNull(probeUnexpectedError.get(), "waitRawData 不应抛出未捕获异常");
+                    assertEquals(Boolean.FALSE, waitReturnValue.get(), "waitRawData() 必须返回 false");
+                    assertTrue(String.valueOf(lostWakeupAspect.getErrorDuringWait()).contains("sync-fast-fail-boom"),
+                            "原始异常 sync-fast-fail-boom 必须保持可供上游抛出");
                 } finally {
                     probeThread.interrupt();
                     probeThread.join(5_000L);

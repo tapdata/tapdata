@@ -376,18 +376,12 @@ class TaskCleanerAndReplicationSlotPostgresIT {
                             + ", probeAfterFail=" + probeAfterFail + ", slotAfterFail=" + slotAfterFail
                             + ", slotStillExistsAfterRetry=" + slotStillExistsAfterRetry + ", slot=" + createdSlot);
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#114/ENG-DEF-91",
-                    "TaskCleaner#dataNodeDestroy (L214-L233) 在 ReleaseExternalFunction 失败后仍继续执行 stateMap.clear()/reset() 清空持久化状态，致恢复连通重试 TaskDeleteCleaner 误报 TASK_SUCCEED 但孤儿 PG 复制槽永久残留",
-                    "orphan PG replication slot still exists after retry",
-                    () -> {
-                        assertFalse(stateCleanRanAfterExternalFail,
-                                "orphan PG replication slot still exists after retry: external release failure must not execute stateMap clear/reset");
-                        assertTrue(stateEntriesIntactAfterFail,
-                                "orphan PG replication slot still exists after retry: external release failure must preserve probeKey and slotName");
-                        assertFalse(slotStillExistsAfterRetry,
-                                "orphan PG replication slot still exists after retry: " + createdSlot);
-                    });
+            assertFalse(stateCleanRanAfterExternalFail,
+                    "orphan PG replication slot still exists after retry: external release failure must not execute stateMap clear/reset");
+            assertTrue(stateEntriesIntactAfterFail,
+                    "orphan PG replication slot still exists after retry: external release failure must preserve probeKey and slotName");
+            assertFalse(slotStillExistsAfterRetry,
+                    "orphan PG replication slot still exists after retry: " + createdSlot);
         } catch (Throwable t) {
             primary = t;
             throw t;
