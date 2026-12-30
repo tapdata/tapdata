@@ -368,13 +368,13 @@ class PartitionTableDdlAndProcessPostgresIT {
     void shouldPropagateAddRenameDropColumnDdlOnPartitionMasterAndRefreshTargetSchema() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
             EngineFeatureHarness.DbPair pair = h.postgresToPostgres("p05307");
-            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec());
             String master = pair.table();
             String sub1 = master + "_p1";
             String taskId = h.newObjectIdHex();
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1));
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
+            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec(), pair.sourceJdbc(), cleanup);
             cleanup.register(() -> h.stopIfRunning(taskId));
 
             pair.sourceJdbc().execute("CREATE TABLE \"" + master + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");
@@ -440,14 +440,24 @@ class PartitionTableDdlAndProcessPostgresIT {
             EngineFeatureHarness.DbPair pgPair = h.postgresToPostgres("p05308");
             String master = pgPair.table();
             String sub1 = master + "_p1";
+            String sub2 = master + "_p2";
+            io.tapdata.entity.schema.TapTable fakeTable = Stage7BPartTableSupport.tapRangeTable(master, null, null);
             io.tapdata.engine.it.fakepdk.FakePdkHub.Endpoint fakeSrc =
-                    io.tapdata.engine.it.fakepdk.FakePdkHub.createEndpoint("s7b_05308_src").withDefaultTable(master);
+                    io.tapdata.engine.it.fakepdk.FakePdkHub.createEndpoint("s7b_05308_src").withTable(fakeTable);
             cleanup.register(fakeSrc::close);
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pgPair.targetJdbc(), master, sub1));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pgPair.targetJdbc(), master, sub1, sub2));
 
-            pgPair.targetJdbc().execute("CREATE TABLE \"" + master + "\" (id INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id))");
-            fakeSrc.seedBatchRow(master, Stage7BPartTableSupport.row("id", 1, "name", "old_1"));
-            fakeSrc.seedBatchRow(master, Stage7BPartTableSupport.row("id", 2, "name", "old_2"));
+            pgPair.targetJdbc().execute("CREATE TABLE \"" + master + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");
+            pgPair.targetJdbc().execute("CREATE TABLE \"" + sub1 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (0) TO (100)");
+            pgPair.targetJdbc().execute("CREATE TABLE \"" + sub2 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (100) TO (200)");
+            fakeSrc.seedBatchRow(master, Stage7BPartTableSupport.row("id", 1, "pkey", 10, "name", "old_1"));
+            fakeSrc.seedBatchRow(master, Stage7BPartTableSupport.row("id", 2, "pkey", 120, "name", "old_2"));
+
+            Field fId = TaskFixture.field("id", "INT", "{\"type\":8}", true, 1);
+            fId.setPrimaryKeyPosition(1);
+            Field fPkey = TaskFixture.field("pkey", "INT", "{\"type\":8}", true, 2);
+            fPkey.setPrimaryKeyPosition(2);
+            Field fName = TaskFixture.field("name", "STRING", "{\"type\":10,\"bytes\":128}", false, 3);
 
             TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.fakePdk(h.newObjectIdHex(), fakeSrc.hubKey()).name("fake-src-" + master);
             String taskId = h.newObjectIdHex();
@@ -459,15 +469,20 @@ class PartitionTableDdlAndProcessPostgresIT {
             Stage7BPartTableSupport.setPartitionSync(task, true, true);
             ((DatabaseNode) TaskDtoBuilder.findNode(task, TaskDtoBuilder.TARGET_NODE_ID)).setExistDataProcessMode("keepData");
             h.prepareAndStartCdc(srcSpec, pgPair.targetSpec(), task, List.of(
-                    TaskFixture.TableModelSpec.table(master, TaskFixture.defaultTableFields(io.tapdata.engine.it.fakepdk.FakePdkHub.DATABASE_TYPE))), "src-" + master);
+                    TaskFixture.TableModelSpec.table(master, List.of(fId, fPkey, fName))));
 
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), master, 2L, Duration.ofSeconds(30));
+            assertEquals(1L, pgPair.targetJdbc().count(sub1));
+            assertEquals(1L, pgPair.targetJdbc().count(sub2));
             fakeSrc.emitClearTable(master);
             EngineFeatureHarness.awaitRowCount(pgPair.targetJdbc(), master, 0L, Duration.ofSeconds(45));
+            assertEquals(0L, pgPair.targetJdbc().count(sub1));
+            assertEquals(0L, pgPair.targetJdbc().count(sub2));
 
-            fakeSrc.emitInsert(master, Stage7BPartTableSupport.row("id", 3, "name", "after_trunc"));
-            EngineFeatureHarness.awaitRowEquals(pgPair.targetJdbc(), master, "id", 3, Map.of("name", "after_trunc"), Duration.ofSeconds(30));
+            fakeSrc.emitInsert(master, Stage7BPartTableSupport.row("id", 3, "pkey", 150, "name", "after_trunc"));
+            EngineFeatureHarness.awaitRowEquals(pgPair.targetJdbc(), master, "id", 3, Map.of("pkey", 150, "name", "after_trunc"), Duration.ofSeconds(30));
             assertEquals(1L, pgPair.targetJdbc().count(master));
+            assertEquals(1L, pgPair.targetJdbc().count(sub2));
             assertTrue(h.tm().getErrorEvents(taskId).isEmpty());
             h.stopCleanly(taskId);
         }
@@ -478,7 +493,6 @@ class PartitionTableDdlAndProcessPostgresIT {
     void shouldNotDropMasterWhenSubPartitionDroppedOrDetached() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
             EngineFeatureHarness.DbPair pair = h.postgresToPostgres("p05309");
-            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec());
             String master = pair.table();
             String sub1 = master + "_p1";
             String sub2 = master + "_p2";
@@ -487,6 +501,7 @@ class PartitionTableDdlAndProcessPostgresIT {
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2, sub3));
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2, sub3));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
+            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec(), pair.sourceJdbc(), cleanup);
             cleanup.register(() -> h.stopIfRunning(taskId));
 
             pair.sourceJdbc().execute("CREATE TABLE \"" + master + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");

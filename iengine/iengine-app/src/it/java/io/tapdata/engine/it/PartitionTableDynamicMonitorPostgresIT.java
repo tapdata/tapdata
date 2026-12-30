@@ -24,7 +24,6 @@ import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.ReleaseOnly;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -386,7 +385,6 @@ class PartitionTableDynamicMonitorPostgresIT {
     void shouldBypassDdlFilterForSubPartitionCreateButFilterNormalAlter() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
             EngineFeatureHarness.DbPair pair = h.postgresToPostgres("p05206");
-            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec());
             String master = pair.table();
             String sub1 = master + "_p1";
             String sub2 = master + "_p2";
@@ -394,6 +392,7 @@ class PartitionTableDynamicMonitorPostgresIT {
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2));
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
+            Stage7BPartTableSupport.enablePgDdlTrigger(pair.sourceSpec(), pair.sourceJdbc(), cleanup);
             cleanup.register(() -> h.stopIfRunning(taskId));
 
             pair.sourceJdbc().execute("CREATE TABLE \"" + master + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");
@@ -610,18 +609,15 @@ class PartitionTableDynamicMonitorPostgresIT {
             assertNotNull(res);
             assertTrue(res.getAddList().contains(master));
 
-            try (Stage7BPartTableSupport.LogCapture logs =
-                         Stage7BPartTableSupport.LogCapture.start(HazelcastSourcePdkBaseNode.class.getName(), Level.INFO)) {
-                Method handleMethod = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("handleTableMonitorResult");
-                handleMethod.setAccessible(true);
-                handleMethod.invoke(srcNode);
+            Method handleMethod = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("handleTableMonitorResult");
+            handleMethod.setAccessible(true);
+            handleMethod.invoke(srcNode);
 
-                EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 2, Map.of("name", "s2"), Duration.ofSeconds(45));
-                boolean misreported = h.tm().getMonitoringLogs(taskId).stream()
-                        .map(String::valueOf)
-                        .anyMatch(msg -> msg.contains("no longer exist and will be ignored") && msg.contains(master));
-                assertFalse(misreported, "日志不应误报主表 " + master + " 不存在");
-            }
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 2, Map.of("name", "s2"), Duration.ofSeconds(45));
+            boolean misreported = h.tm().getMonitoringLogs(taskId).stream()
+                    .map(String::valueOf)
+                    .anyMatch(msg -> msg.contains("no longer exist and will be ignored") && msg.contains(master));
+            assertFalse(misreported, "日志不应误报主表 " + master + " 不存在");
             h.stopCleanly(taskId);
         }
     }
@@ -656,6 +652,60 @@ class PartitionTableDynamicMonitorPostgresIT {
 
             HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
                     h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
+            io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode tgtNode =
+                    Stage7BPartTableSupport.awaitRunningTargetDataNode(
+                            h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(20));
+            List<MetadataInstancesDto> recordedUpdates = new CopyOnWriteArrayList<>();
+            List<MetadataInstancesDto> recordedInserts = new CopyOnWriteArrayList<>();
+            @SuppressWarnings("unchecked")
+            Map<String, MetadataInstancesDto> origUpdates =
+                    (Map<String, MetadataInstancesDto>) ReflectionTestUtils.getField(tgtNode, "updateMetadata");
+            @SuppressWarnings("unchecked")
+            List<MetadataInstancesDto> origInserts =
+                    (List<MetadataInstancesDto>) ReflectionTestUtils.getField(tgtNode, "insertMetadata");
+            Map<String, MetadataInstancesDto> trackingUpdates = new java.util.concurrent.ConcurrentHashMap<>() {
+                @Override
+                public MetadataInstancesDto put(String key, MetadataInstancesDto value) {
+                    if (value != null) {
+                        recordedUpdates.add(value);
+                    }
+                    return super.put(key, value);
+                }
+
+                @Override
+                public void putAll(Map<? extends String, ? extends MetadataInstancesDto> m) {
+                    if (m != null) {
+                        recordedUpdates.addAll(m.values());
+                    }
+                    super.putAll(m);
+                }
+            };
+            if (origUpdates != null) {
+                trackingUpdates.putAll(origUpdates);
+            }
+            List<MetadataInstancesDto> trackingInserts = new CopyOnWriteArrayList<>() {
+                @Override
+                public boolean add(MetadataInstancesDto dto) {
+                    if (dto != null) {
+                        recordedInserts.add(dto);
+                    }
+                    return super.add(dto);
+                }
+
+                @Override
+                public boolean addAll(java.util.Collection<? extends MetadataInstancesDto> c) {
+                    if (c != null) {
+                        recordedInserts.addAll(c);
+                    }
+                    return super.addAll(c);
+                }
+            };
+            if (origInserts != null) {
+                trackingInserts.addAll(origInserts);
+            }
+            ReflectionTestUtils.setField(tgtNode, "updateMetadata", trackingUpdates);
+            ReflectionTestUtils.setField(tgtNode, "insertMetadata", trackingInserts);
+
             AtomicReference<SourceDynamicTableAspect> captured = new AtomicReference<>();
             AtomicReference<List<String>> capturedNewTables = new AtomicReference<>(List.of());
             AspectManager am = InstanceFactory.instance(AspectManager.class);
@@ -686,6 +736,10 @@ class PartitionTableDynamicMonitorPostgresIT {
             assertFalse(aspect.getTables().contains(sub2));
             assertTrue(capturedNewTables.get().contains(sub2),
                     "触发 Aspect 瞬间 newTables 应保留 sub2 以触发补全量，实际=" + capturedNewTables.get());
+            assertTrue(recordedUpdates.stream().anyMatch(m -> master.equals(m.getName()) || master.equals(m.getOriginalName())),
+                    "目标端 updateMetadata 应写入主表 " + master + "，实际=" + recordedUpdates.stream().map(MetadataInstancesDto::getName).toList());
+            assertFalse(recordedInserts.stream().anyMatch(m -> sub2.equals(m.getName()) || master.equals(m.getName())),
+                    "目标端 insertMetadata 不得写入 sub2 或 master，实际=" + recordedInserts.stream().map(MetadataInstancesDto::getName).toList());
             h.stopCleanly(taskId);
         }
     }
@@ -729,20 +783,55 @@ class PartitionTableDynamicMonitorPostgresIT {
             needPart.setAccessible(true);
             assertFalse((boolean) needPart.invoke(srcNodeDis));
             assertNull(Stage7BPartTableSupport.findRunningTableMonitor(srcNodeDis, MonitorManager.MonitorType.PARTITION_TABLE_MONITOR));
+            pair.sourceJdbc().execute("CREATE TABLE \"" + sub2 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (100) TO (200)");
+            pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (2, 120, 'should_not_sync_dis')");
+            io.tapdata.testsupport.util.ItAssertions.assertRemainsTrue(Duration.ofSeconds(3), () -> {
+                try {
+                    return pair.targetJdbc().count(master) == 1L;
+                } catch (Exception e) {
+                    return false;
+                }
+            }, "关闭 syncSourcePartitionTableEnable 时新建子分区 sub2 不得自动同步");
             h.stopCleanly(taskDisabled);
 
             // (b) syncType=INITIAL_SYNC -> 不启动 PartitionTableMonitor，运行期新建子分区不会同步
+            String fullMaster = master + "_full";
+            String fullSub1 = fullMaster + "_p1";
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), fullMaster, fullSub1));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), fullMaster, fullSub1));
+            pair.sourceJdbc().execute("CREATE TABLE \"" + fullMaster + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + fullSub1 + "\" PARTITION OF \"" + fullMaster + "\" FOR VALUES FROM (0) TO (100)");
+            pair.sourceJdbc().execute("INSERT INTO \"" + fullMaster + "\" VALUES (1, 10, 'full_s1')");
+            List<TaskFixture.TableModelSpec> fullModels = List.of(
+                    Stage7BPartTableSupport.masterModelSpec(fullMaster, fields, List.of(fullSub1)),
+                    Stage7BPartTableSupport.subModelSpec(fullSub1, fields, fullMaster));
+
             TaskDto dtoFull = TaskDtoBuilder.buildFullSyncTask(taskFull, "eng-05-2-12b",
-                    pair.sourceSpec().id, pair.targetSpec().id, List.of(master, sub1));
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(fullMaster, fullSub1));
             dtoFull.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
             Stage7BPartTableSupport.initTaskMetrics(dtoFull, h);
             Stage7BPartTableSupport.setPartitionSync(dtoFull, true, true);
             TaskFixture.prepareCustom(h.runtime(), dtoFull, List.of(pair.sourceSpec(), pair.targetSpec()),
-                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, models));
+                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, fullModels));
             h.runtime().submitTask(dtoFull);
             h.trackTask(taskFull);
             h.runtime().awaitTaskStatus(taskFull, 90, TaskDto.STATUS_COMPLETE);
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 1L, Duration.ofSeconds(30));
+            assertEquals(1L, pair.targetJdbc().count(fullMaster));
+            // 校验纯全量模式下 needDynamicPartitionTable 必为 false
+            TaskDto probeFull = TaskDtoBuilder.buildFullSyncTask(h.newObjectIdHex(), "eng-05-2-12-probe",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(master, sub1));
+            Stage7BPartTableSupport.initTaskMetrics(probeFull, h);
+            Stage7BPartTableSupport.setPartitionSync(probeFull, true, true);
+            Object savedSyncType = ReflectionTestUtils.getField(srcNodeDis, "syncType");
+            Object savedEnable = ReflectionTestUtils.getField(srcNodeDis, "syncSourcePartitionTableEnable");
+            try {
+                ReflectionTestUtils.setField(srcNodeDis, "syncType", io.tapdata.flow.engine.V2.util.SyncTypeEnum.INITIAL_SYNC);
+                ReflectionTestUtils.setField(srcNodeDis, "syncSourcePartitionTableEnable", Boolean.TRUE);
+                assertFalse((boolean) needPart.invoke(srcNodeDis));
+            } finally {
+                ReflectionTestUtils.setField(srcNodeDis, "syncType", savedSyncType);
+                ReflectionTestUtils.setField(srcNodeDis, "syncSourcePartitionTableEnable", savedEnable);
+            }
         }
     }
 

@@ -4408,7 +4408,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/Stage7BPartitionPdkConnector.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/Stage7BNoPartDdlPdkConnector.java"
       ],
-      "note": "含 ENG-DEF-TBD-7B-01 (HazelcastSourcePdkBaseNode.java:1326) 与 ENG-DEF-TBD-7B-02 (DatabaseNode.java:190-192); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 仅声明 source_support_partition，未注册目标端 CreatePartitionTableFunction/CreatePartitionSubTableFunction/DropPartitionTableFunction",
+      "note": "含 ENG-DEF-TBD-7B-02 (DatabaseNode.java:190-192); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 仅声明 source_support_partition，未注册目标端 CreatePartitionTableFunction/CreatePartitionSubTableFunction/DropPartitionTableFunction",
       "editions": [
         "oss",
         "enterprise"
@@ -4467,10 +4467,12 @@
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/PartitionTableMonitor.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkBaseNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastMigrateFieldRenameProcessorNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastJavaScriptProcessorNode.java",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/TableRenameProcessNode.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/PartitionTableDdlAndProcessPostgresIT.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7BPartTableSupport.java",

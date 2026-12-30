@@ -74,8 +74,9 @@ class PartitionTableRoutingPostgresIT {
             String sub3 = master + "_p3";
             String normal = h.uniqueTable("p610_norm");
             String renamedMaster = "ods_" + master;
+            String renamedNormal = "ods_" + normal;
             String taskId = h.newObjectIdHex();
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2, sub3, normal, renamedMaster));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2, sub3, normal, renamedMaster, renamedNormal));
             cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2, sub3, normal));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
             cleanup.register(() -> h.stopIfRunning(taskId));
@@ -100,9 +101,6 @@ class PartitionTableRoutingPostgresIT {
                     Stage7BPartTableSupport.subModelSpec(sub2, fields, master),
                     TaskFixture.TableModelSpec.table(normal, fields)), "src-" + master);
             Stage7BPartTableSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
-
-            String renamedNormal = "ods_" + normal;
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), renamedNormal));
 
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), renamedMaster, 2L, Duration.ofSeconds(30));
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), renamedNormal, 1L, Duration.ofSeconds(30));
@@ -202,9 +200,11 @@ class PartitionTableRoutingPostgresIT {
             String master = pair.table();
             String sub1 = master + "_p1";
             String sub2 = master + "_p2";
+            String dynMaster = master + "_dm";
+            String dynSub = dynMaster + "_p1";
             String taskId = h.newObjectIdHex();
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2));
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2, dynMaster, dynSub));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2, dynMaster, dynSub));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
             cleanup.register(() -> h.stopIfRunning(taskId));
 
@@ -217,6 +217,7 @@ class PartitionTableRoutingPostgresIT {
             TaskDto task = TaskDtoBuilder.buildMigrateTask(taskId, "eng-05-1-04",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(sub1, sub2));
             Stage7BPartTableSupport.initTaskMetrics(task, h);
+            TaskDtoBuilder.configureDynamicExpressionTable(task, "^" + master + ".*", true, "All");
             Stage7BPartTableSupport.setPartitionSync(task, false, false);
             h.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), task, List.of(
                     Stage7BPartTableSupport.subModelSpec(sub1, fields, master),
@@ -229,7 +230,6 @@ class PartitionTableRoutingPostgresIT {
             assertNull(Stage7BPartTableSupport.queryPgPartitionStrategy(pair.targetJdbc(), sub1));
             assertNull(Stage7BPartTableSupport.queryPgPartitionStrategy(pair.targetJdbc(), sub2));
 
-            // 验证 handleNewTables 在 syncSource=false 时忽略主表并将子表分区元数据置 null
             HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
                     h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
             Method filterMethod = HazelcastSourcePdkDataNode.class.getDeclaredMethod("filterSubTableIfMasterExists");
@@ -238,39 +238,20 @@ class PartitionTableRoutingPostgresIT {
             java.util.Set<String> kept = (java.util.Set<String>) filterMethod.invoke(srcNode);
             assertTrue(kept.contains(sub1) && kept.contains(sub2));
 
-            String dynMaster = master + "_dm";
-            String dynSub = dynMaster + "_p1";
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), dynMaster, dynSub));
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), dynMaster, dynSub));
+            TableMonitor monitor = Stage7BPartTableSupport.findRunningTableMonitor(srcNode, MonitorManager.MonitorType.TABLE_MONITOR);
+            assertNotNull(monitor);
             pair.sourceJdbc().execute("CREATE TABLE \"" + dynMaster + "\" (id INT NOT NULL, pkey INT NOT NULL, name VARCHAR(64), PRIMARY KEY (id, pkey)) PARTITION BY RANGE (pkey)");
             pair.sourceJdbc().execute("CREATE TABLE \"" + dynSub + "\" PARTITION OF \"" + dynMaster + "\" FOR VALUES FROM (0) TO (100)");
-            Method handleNew = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("handleNewTables", List.class);
-            handleNew.setAccessible(true);
-            List<String> addList = new ArrayList<>(List.of(dynMaster, dynSub));
-            ReflectionTestUtils.setField(srcNode, "newTables", new java.util.concurrent.CopyOnWriteArrayList<>());
-            Throwable captured = null;
-            try {
-                handleNew.invoke(srcNode, addList);
-            } catch (java.lang.reflect.InvocationTargetException ite) {
-                captured = ite.getCause();
-            }
-            assertFalse(addList.contains(dynMaster));
-            assertTrue(addList.contains(dynSub));
-            Throwable finalErr = captured;
-            boolean hitHandleNewTables = finalErr != null && java.util.Arrays.stream(finalErr.getStackTrace())
-                    .anyMatch(f -> f.getClassName().endsWith("HazelcastSourcePdkBaseNode")
-                            && "handleNewTables".equals(f.getMethodName()));
-            assertTrue(finalErr == null || hitHandleNewTables,
-                    "异常必须源自 HazelcastSourcePdkBaseNode#handleNewTables，实际=" + finalErr);
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
-                    "ENG-DEF-TBD-7B-01 handleNewTables wrapTapdataEvent 返回 null 时应先判空走 errorHandle 而非在 L1326 抛 NPE",
-                    "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null",
-                    () -> {
-                        if (finalErr != null) {
-                            throw new AssertionError(finalErr.getMessage(), finalErr);
-                        }
-                    });
+            pair.sourceJdbc().execute("INSERT INTO \"" + dynMaster + "\" VALUES (3, 30, 'dyn_s1')");
+            Stage7BPartTableSupport.triggerMonitorAndHandle(srcNode, monitor);
+
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), dynSub, "id", 3, Map.of("name", "dyn_s1"), Duration.ofSeconds(45));
+            assertFalse(pair.targetJdbc().tableExists(dynMaster));
+            assertNull(Stage7BPartTableSupport.queryPgPartitionStrategy(pair.targetJdbc(), dynSub));
+            TapTable dynSubTable = srcNode.getDataProcessorContext().getTapTableMap().get(dynSub);
+            assertNotNull(dynSubTable);
+            assertNull(dynSubTable.getPartitionMasterTableId());
+            assertNull(dynSubTable.getPartitionInfo());
             h.stopCleanly(taskId);
         }
     }
@@ -300,8 +281,8 @@ class PartitionTableRoutingPostgresIT {
             Stage7BPartTableSupport.initTaskMetrics(task, h);
             Stage7BPartTableSupport.setPartitionSync(task, false, true);
             h.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), task, List.of(
-                    TaskFixture.TableModelSpec.table(sub1, fields),
-                    TaskFixture.TableModelSpec.table(sub2, fields)), "src-" + master);
+                    Stage7BPartTableSupport.subModelSpec(sub1, fields, master),
+                    Stage7BPartTableSupport.subModelSpec(sub2, fields, master)), "src-" + master);
             Stage7BPartTableSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
             HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
@@ -328,9 +309,10 @@ class PartitionTableRoutingPostgresIT {
             String master = pair.table();
             String sub1 = master + "_p1";
             String sub2 = master + "_p2";
+            String sub3 = master + "_p3";
             String taskId = h.newObjectIdHex();
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2));
-            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.targetJdbc(), master, sub1, sub2, sub3));
+            cleanup.register(() -> Stage7BPartTableSupport.dropPgTablesStrict(pair.sourceJdbc(), master, sub1, sub2, sub3));
             cleanup.register(() -> Stage7BPartTableSupport.cleanupPgSlotsStrict(pair.sourceSpec(), h.tm(), taskId));
             cleanup.register(() -> h.stopIfRunning(taskId));
 
@@ -355,6 +337,15 @@ class PartitionTableRoutingPostgresIT {
             assertNull(Stage7BPartTableSupport.queryPgPartitionStrategy(pair.targetJdbc(), master));
             boolean sub1Exists = pair.targetJdbc().tableExists(sub1);
             boolean sub2Exists = pair.targetJdbc().tableExists(sub2);
+            pair.sourceJdbc().execute("CREATE TABLE \"" + sub3 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (200) TO (300)");
+            pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (4, 220, 'cdc_sub3')");
+            HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
+                    h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
+            TableMonitor monitor = Stage7BPartTableSupport.findRunningTableMonitor(srcNode, MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
+            assertNotNull(monitor);
+            Stage7BPartTableSupport.triggerMonitorAndHandle(srcNode, monitor);
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 4L, Duration.ofSeconds(45));
+            assertFalse(pair.targetJdbc().tableExists(sub3), "目标关闭分区同步时 CDC 新增子分区 sub3 不得建表");
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#133/ENG-DEF-TBD-7B-02",
                     "ENG-DEF-TBD-7B-02 DatabaseNode.java:190-192 清空 partitionMasterTableId 穿透目标 createTable(810-814) 跳过守卫",
@@ -522,8 +513,7 @@ class PartitionTableRoutingPostgresIT {
     @Test
     @DisplayName("ENG-05.1-10 PostgreSQL 多级复合分区（RANGE 下挂 LIST/HASH）同步")
     void shouldSyncMultiLevelCompositePartitionTable() throws Exception {
-        try (CleanupScope cleanup = new CleanupScope();
-             PartEndpoint tgtEp = PartEndpoint.create("s7b_051_10_tgt")) {
+        try (CleanupScope cleanup = new CleanupScope()) {
             EngineFeatureHarness.DbPair pair = h.postgresToPostgres("p05110");
             String master = pair.table();
             String l1A = master + "_l1a";
@@ -578,10 +568,16 @@ class PartitionTableRoutingPostgresIT {
             pair.sourceJdbc().execute("UPDATE \"" + master + "\" SET name = 'ae_upd' WHERE id = 1 AND pkey = 10 AND region = 'east'");
             pair.sourceJdbc().execute("DELETE FROM \"" + master + "\" WHERE id = 3 AND pkey = 120 AND region = 'east'");
 
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 4L, Duration.ofSeconds(30));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 1, Map.of("name", "ae_upd"), Duration.ofSeconds(30));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 5, Map.of("pkey", 110, "region", "west", "name", "bw_cdc"), Duration.ofSeconds(30));
-            assertNull(pair.targetJdbc().queryRowByPk(master, "id", 3));
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
+                try {
+                    return pair.targetJdbc().queryRowByPk(master, "id", 3) == null;
+                } catch (Exception e) {
+                    return false;
+                }
+            }, "目标多级分区表 id=3 应被 CDC 删除");
+            assertEquals(4L, pair.targetJdbc().count(master));
             assertEquals(List.of(l1A, l1B), Stage7BPartTableSupport.queryPgInherits(pair.sourceJdbc(), master));
             h.stopCleanly(taskId);
         }
@@ -669,7 +665,8 @@ class PartitionTableRoutingPostgresIT {
             List<Field> fields = Stage7BPartTableSupport.pgRangeFields();
             TaskDto task = TaskDtoBuilder.migratePipeline(taskId, "eng-05-1-12",
                             pair.sourceSpec().id, pair.targetSpec().id, List.of(master, sub1))
-                    .addTableRename("rn-node", "rn_", "", "", null)
+                    .addTableRename("rn-node", "rn_", "", "",
+                            List.of(new com.tapdata.tm.commons.dag.vo.TableRenameTableInfo(master, master, renamed)))
                     .build();
             Stage7BPartTableSupport.initTaskMetrics(task, h);
             Stage7BPartTableSupport.setPartitionSync(task, true, true);
@@ -683,12 +680,52 @@ class PartitionTableRoutingPostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), renamed, "id", 2, Map.of("name", "cdc_rn"), Duration.ofSeconds(30));
             assertFalse(pair.targetJdbc().tableExists(master));
 
+            io.tapdata.flow.engine.V2.node.hazelcast.processor.HazelcastRenameTableProcessorNode renameNode =
+                    ItAwait.awaitValue(Duration.ofSeconds(20), Duration.ofMillis(200),
+                            () -> {
+                                for (Object p : Stage7BPartTableSupport.findRunningProcessors(h.runtime(), taskId)) {
+                                    if (p instanceof io.tapdata.flow.engine.V2.node.hazelcast.processor.HazelcastRenameTableProcessorNode rn) {
+                                        return rn;
+                                    }
+                                }
+                                return null;
+                            },
+                            java.util.Objects::nonNull,
+                            "等待 HazelcastRenameTableProcessorNode 就绪");
+            TapInsertRecordEvent subEv = TapInsertRecordEvent.create().init().table(sub1)
+                    .after(Stage7BPartTableSupport.row("id", 9, "pkey", 15, "name", "rn_sub")).referenceTime(System.currentTimeMillis());
+            subEv.setPartitionMasterTableId(master);
+            com.tapdata.entity.TapdataEvent te = new com.tapdata.entity.TapdataEvent();
+            te.setTapEvent(subEv);
+            Method tryProcess = io.tapdata.flow.engine.V2.node.hazelcast.processor.HazelcastRenameTableProcessorNode.class
+                    .getDeclaredMethod("tryProcess", com.tapdata.entity.TapdataEvent.class, java.util.function.BiConsumer.class);
+            tryProcess.setAccessible(true);
+            tryProcess.invoke(renameNode, te, (java.util.function.BiConsumer<com.tapdata.entity.TapdataEvent, Object>) (e, r) -> {
+            });
+            assertEquals("rn_" + sub1, subEv.getTableId());
+            assertEquals(renamed, subEv.getPartitionMasterTableId());
+
+            HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
+                    h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
+            com.tapdata.tm.commons.schema.TransformerWsMessageDto wsDto =
+                    (com.tapdata.tm.commons.schema.TransformerWsMessageDto) ReflectionTestUtils.getField(srcNode, "transformerWsMessageDto");
+            if (wsDto == null) {
+                com.tapdata.mongo.ClientMongoOperator cmo =
+                        (com.tapdata.mongo.ClientMongoOperator) ReflectionTestUtils.getField(srcNode, "clientMongoOperator");
+                wsDto = cmo.findOne(new org.springframework.data.mongodb.core.query.Query(),
+                        com.tapdata.constant.ConnectorConstant.TASK_COLLECTION + "/transformAllParam/" + taskId,
+                        com.tapdata.tm.commons.schema.TransformerWsMessageDto.class);
+            }
+            assertNotNull(wsDto);
+            com.tapdata.tm.commons.dag.DAGDataServiceImpl dagDataService = new com.tapdata.tm.commons.dag.DAGDataServiceImpl(wsDto);
             HazelcastTargetPdkDataNode tgtNode = Stage7BPartTableSupport.awaitRunningTargetDataNode(
                     h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(20));
             TapTable t = new TapTable(sub1);
             t.setPartitionMasterTableId(master);
-            tgtNode.masterTableId(new TapInsertRecordEvent().init(), t);
-            assertNotNull(t.getPartitionMasterTableId());
+            TapInsertRecordEvent infoEv = TapInsertRecordEvent.create().init().table(sub1);
+            infoEv.addInfo("DAG_DATA_SERVICE", dagDataService);
+            tgtNode.masterTableId(infoEv, t);
+            assertEquals(renamed, t.getPartitionMasterTableId());
             h.stopCleanly(taskId);
         }
     }
@@ -736,6 +773,7 @@ class PartitionTableRoutingPostgresIT {
 
                 TapInsertRecordEvent unmappedEv = TapInsertRecordEvent.create().init().table(unmappedSub)
                         .after(Stage7BPartTableSupport.row("id", 11, "pkey", 120, "name", "u")).referenceTime(System.currentTimeMillis());
+                unmappedEv.setNamespaces(new ArrayList<>(List.of(unmappedSub)));
 
                 Method setMasterMethod = HazelcastSourcePdkBaseNode.class.getDeclaredMethod("setPartitionMasterTableId", List.class);
                 setMasterMethod.setAccessible(true);
@@ -747,7 +785,7 @@ class PartitionTableRoutingPostgresIT {
                         () -> assertEquals(List.of("public", master), mappedEv.getNamespaces()),
                         () -> assertEquals(unmappedSub, unmappedEv.getTableId()),
                         () -> assertEquals(master, unmappedEv.getPartitionMasterTableId()),
-                        () -> assertNull(unmappedEv.getNamespaces())
+                        () -> assertEquals(List.of(unmappedSub), unmappedEv.getNamespaces())
                 );
             } finally {
                 if (removed != null) {

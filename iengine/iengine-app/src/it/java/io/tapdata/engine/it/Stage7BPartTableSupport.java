@@ -8,8 +8,10 @@ import com.hazelcast.jet.impl.JetServiceBackend;
 import com.hazelcast.jet.impl.execution.ExecutionContext;
 import com.hazelcast.jet.impl.execution.ProcessorTasklet;
 import com.hazelcast.jet.impl.execution.Tasklet;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tapdata.constant.BeanUtil;
 import com.tapdata.constant.ConnectorConstant;
+import com.tapdata.entity.dataflow.batch.BatchOffsetUtil;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
 import com.tapdata.tm.commons.dag.Node;
@@ -36,6 +38,7 @@ import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseN
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
 import io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler;
 import io.tapdata.flow.engine.V2.task.TaskClient;
+import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.node.pdk.ConnectorNodeService;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.testsupport.ItAwait;
@@ -476,6 +479,62 @@ public final class Stage7BPartTableSupport {
         }
     }
 
+    public static String awaitPersistedStreamOffset(
+            MockTM tm, String taskId, String sourceNodeId, String targetNodeId, Duration timeout) {
+        return ItAwait.awaitValue(timeout, Duration.ofMillis(200),
+                () -> EngineFeatureHarness.extractStreamOffset(tm, taskId, sourceNodeId, targetNodeId),
+                StringUtils::isNotBlank,
+                "等待任务 " + taskId + " 持久化非空 streamOffset 到 MockTM");
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void patchPersistedBatchOffset(
+            MockTM tm,
+            String taskId,
+            String sourceNodeId,
+            String targetNodeId,
+            TaskDto task,
+            Map<String, String> tableStatuses) throws Exception {
+        copyPersistedAttrs(tm, taskId, task);
+        ObjectMapper om = new ObjectMapper();
+        Map<String, Object> attrs = task.getAttrs() == null ? new LinkedHashMap<>() : new LinkedHashMap<>(task.getAttrs());
+        Map<String, Object> spMap = attrs.get("syncProgress") instanceof Map<?, ?> m
+                ? new LinkedHashMap<>((Map<String, Object>) m)
+                : new LinkedHashMap<>();
+        String pairKey = "[\"" + sourceNodeId + "\",\"" + targetNodeId + "\"]";
+        Map<String, Object> entry = new LinkedHashMap<>();
+        Object rawJson = spMap.get(pairKey);
+        if (rawJson != null) {
+            entry.putAll(om.readValue(String.valueOf(rawJson), Map.class));
+        }
+        Map<String, Object> batchMap = new LinkedHashMap<>();
+        Object encodedBatch = entry.get("batchOffset");
+        if (encodedBatch instanceof String s && StringUtils.isNotBlank(s)) {
+            byte[] bytes = EngineFeatureHarness.decodeStreamOffsetBytes(s);
+            if (bytes != null) {
+                Object decoded = io.tapdata.entity.utils.InstanceFactory.instance(io.tapdata.entity.utils.ObjectSerializable.class)
+                        .toObject(bytes, new io.tapdata.entity.utils.ObjectSerializable.ToObjectOptions()
+                                .classLoader(Stage7BPartTableSupport.class.getClassLoader()), true);
+                if (decoded instanceof Map<?, ?> dm) {
+                    batchMap.putAll((Map<String, Object>) dm);
+                }
+            }
+        }
+        for (Map.Entry<String, String> e : tableStatuses.entrySet()) {
+            Map<String, Object> st = new LinkedHashMap<>();
+            st.put(BatchOffsetUtil.BATCH_READ_CONNECTOR_STATUS, e.getValue());
+            st.put("batch_read_connector_offset", null);
+            batchMap.put(e.getKey(), st);
+        }
+        entry.put("batchOffset", PdkUtil.encodeOffset(batchMap));
+        if (!entry.containsKey("syncStage")) {
+            entry.put("syncStage", "INITIAL_SYNC");
+        }
+        spMap.put(pairKey, om.writeValueAsString(entry));
+        attrs.put("syncProgress", spMap);
+        task.setAttrs(attrs);
+    }
+
     public static String isolateSourceNodeId(TaskDto task, String sourceNodeId) {
         String effective = StringUtils.isNotBlank(sourceNodeId) ? sourceNodeId : TaskDtoBuilder.SOURCE_NODE_ID;
         if (!TaskDtoBuilder.SOURCE_NODE_ID.equals(effective)) {
@@ -498,7 +557,23 @@ public final class Stage7BPartTableSupport {
         return effective;
     }
 
-    public static void enablePgDdlTrigger(TaskFixture.ConnSpec sourceSpec) {
+    public static void enablePgDdlTrigger(
+            TaskFixture.ConnSpec sourceSpec,
+            DirectDbVerifiers.DirectJdbcVerifier sourceJdbc,
+            CleanupScope cleanup) throws SQLException {
+        boolean existedBefore = !sourceJdbc.queryRows(
+                "SELECT 1 FROM pg_event_trigger WHERE evtname = '_tapdata_intercept_ddl'").isEmpty();
+        if (!existedBefore) {
+            cleanup.register(() -> {
+                try {
+                    sourceJdbc.execute("DROP EVENT TRIGGER IF EXISTS _tapdata_intercept_ddl");
+                } catch (SQLException e) {
+                    if (!"42704".equals(e.getSQLState())) {
+                        throw e;
+                    }
+                }
+            });
+        }
         sourceSpec.config.put("logPluginName", "pgoutput");
         sourceSpec.config.put("ddlTriggerEnable", true);
         sourceSpec.config.put("ddlTriggerSchema", "public");

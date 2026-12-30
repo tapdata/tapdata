@@ -167,12 +167,17 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             Stage7BPartTableSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 1L, Duration.ofSeconds(30));
+            // 写 1 条 CDC 探针并等待非空 streamOffset 持久化到 MockTM，防止重启退化为重新全量读
+            pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (90, 90, 'probe_cdc')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 90, Map.of("name", "probe_cdc"), Duration.ofSeconds(30));
+            Stage7BPartTableSupport.awaitPersistedStreamOffset(h.tm(), taskId, "src-" + master, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(30));
             h.stopCleanly(taskId);
 
             // 停机期不改旧分区，仅挂新子分区并写入数据
             pair.sourceJdbc().execute("CREATE TABLE \"" + sub2 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (100) TO (200)");
             pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (2, 120, 'new_only_1'), (3, 180, 'new_only_2')");
 
+            Stage7BPartTableSupport.copyPersistedAttrs(h.tm(), taskId, task);
             Stage7BPartTableSupport.initTaskMetrics(task, h);
             h.runtime().submitTask(task);
             h.trackTask(taskId);
@@ -185,7 +190,7 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             assertNotNull(monitor);
             Stage7BPartTableSupport.triggerMonitorAndHandle(srcNode, monitor);
 
-            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 3L, Duration.ofSeconds(45));
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 4L, Duration.ofSeconds(45));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 1, Map.of("name", "old_keep"), Duration.ofSeconds(30));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 3, Map.of("name", "new_only_2"), Duration.ofSeconds(30));
             h.stopCleanly(taskId);
@@ -227,6 +232,9 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             Stage7BPartTableSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 6L, Duration.ofSeconds(30));
+            pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (90, 90, 'probe_cdc')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 90, Map.of("name", "probe_cdc"), Duration.ofSeconds(30));
+            Stage7BPartTableSupport.awaitPersistedStreamOffset(h.tm(), taskId, "src-" + master, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(30));
             h.stopCleanly(taskId);
 
             pair.sourceJdbc().execute("UPDATE \"" + master + "\" SET name = 'k_1_upd' WHERE id = 1 AND pkey = 10");
@@ -236,6 +244,7 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             pair.sourceJdbc().execute("CREATE TABLE \"" + newSub + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (200) TO (300)");
             pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (20, 220, 'new_sub_row')");
 
+            Stage7BPartTableSupport.copyPersistedAttrs(h.tm(), taskId, task);
             Stage7BPartTableSupport.initTaskMetrics(task, h);
             h.runtime().submitTask(task);
             h.trackTask(taskId);
@@ -251,6 +260,9 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 1, Map.of("name", "k_1_upd"), Duration.ofSeconds(45));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 6, Map.of("name", "k_6_new"), Duration.ofSeconds(45));
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 20, Map.of("name", "new_sub_row"), Duration.ofSeconds(45));
+            assertNull(pair.targetJdbc().queryRowByPk(master, "id", 2), "停机期 DELETE (id=2) 必须在重启重放后从目标库删除");
+            // 存活旧分区 rows: 1,3,4,5,6,90 + dropSub 原先已同步的 10 + newSub 的 20 = 8 行（不含已删 id=2）
+            assertEquals(8L, pair.targetJdbc().count(master));
             assertEquals(TaskDto.STATUS_RUNNING, h.runtime().getTaskStatus(taskId));
             h.stopCleanly(taskId);
         }
@@ -289,25 +301,33 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
                     TaskFixture.TableModelSpec.table(slowNormal, fields)), "src-" + master);
             Stage7BPartTableSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 1L, Duration.ofSeconds(30));
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), slowNormal, 1L, Duration.ofSeconds(30));
+            h.stopCleanly(taskId);
+
             pair.sourceJdbc().execute("CREATE TABLE \"" + sub2 + "\" PARTITION OF \"" + master + "\" FOR VALUES FROM (100) TO (200)");
             pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (2, 120, 's2_todo')");
 
-            HazelcastSourcePdkDataNode srcNode = Stage7BPartTableSupport.awaitRunningSourceDataNode(
-                    h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
-            SyncProgress sp = (SyncProgress) ReflectionTestUtils.getField(srcNode, "syncProgress");
-            assertNotNull(sp);
-            BatchOffsetUtil.updateBatchOffset(sp, master, null, TableBatchReadStatus.OVER.name());
-            BatchOffsetUtil.updateBatchOffset(sp, slowNormal, null, TableBatchReadStatus.RUNNING.name());
-            BatchOffsetUtil.updateBatchOffset(sp, sub2, null, TableBatchReadStatus.RUNNING.name());
-            ReflectionTestUtils.setField(srcNode, "newTables", new CopyOnWriteArrayList<>());
+            Stage7BPartTableSupport.patchPersistedBatchOffset(h.tm(), taskId, "src-" + master, TaskDtoBuilder.TARGET_NODE_ID, task,
+                    Map.of(master, TableBatchReadStatus.OVER.name(),
+                            slowNormal, TableBatchReadStatus.RUNNING.name(),
+                            sub2, TableBatchReadStatus.RUNNING.name()));
+            // 模拟强停前 sub2 模型已入任务元数据（避免外仓 postgres-connector-2.12.0 单独 discoverSchema([sub2]) 缺失 partitionMasterTableId 抛 11014）
+            TaskFixture.prepareCustom(h.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of("src-" + master, List.of(
+                            Stage7BPartTableSupport.masterModelSpec(master, fields, List.of(sub1, sub2)),
+                            Stage7BPartTableSupport.subModelSpec(sub1, fields, master),
+                            Stage7BPartTableSupport.subModelSpec(sub2, fields, master),
+                            TaskFixture.TableModelSpec.table(slowNormal, fields))));
+            Stage7BPartTableSupport.initTaskMetrics(task, h);
+            h.runtime().submitTask(task);
+            h.trackTask(taskId);
+            h.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            h.runtime().awaitSyncStage(taskId, "CDC", 120);
 
-            Set<String> result = srcNode.filterSubTableIfMasterExists();
-            assertTrue(result.contains(master));
-            assertTrue(result.contains(slowNormal));
-            @SuppressWarnings("unchecked")
-            List<String> newTables = (List<String>) ReflectionTestUtils.getField(srcNode, "newTables");
-            assertNotNull(newTables);
-            assertTrue(newTables.contains(sub2), "notOverTables 中的新子分区 sub2 应经 handleNewTables 加入 newTables");
+            // 不手工调 triggerMonitorAndHandle，直接验证重启经 filterSubTableIfMasterExists(277-290) 补齐 sub2 与 slowNormal
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 2, Map.of("pkey", 120, "name", "s2_todo"), Duration.ofSeconds(45));
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), slowNormal, "id", 1, Map.of("name", "slow_1"), Duration.ofSeconds(30));
             h.stopCleanly(taskId);
         }
     }
@@ -374,19 +394,34 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
                     });
 
             h.stopCleanly(taskId);
-            Stage7BPartTableSupport.copyPersistedAttrs(h.tm(), taskId, task);
+
+            // 使用开启 DDLConfiguration.SYNCHRONIZATION 的任务并持久化 sub2=RUNNING 真实重启（不调 triggerMonitorAndHandle）
+            com.tapdata.tm.commons.dag.nodes.DatabaseNode srcDbNode =
+                    (com.tapdata.tm.commons.dag.nodes.DatabaseNode) TaskDtoBuilder.findNode(task, "src-" + master);
+            srcDbNode.setDdlConfiguration(com.tapdata.tm.commons.dag.DDLConfiguration.SYNCHRONIZATION);
+            srcDbNode.setDisabledEvents(java.util.Collections.emptyList());
+            srcDbNode.setTableNames(new ArrayList<>(List.of(master, sub1, sub2)));
+            task.setDag(com.tapdata.tm.commons.dag.DAG.build(task.getDag().toDag()));
+            Stage7BPartTableSupport.patchPersistedBatchOffset(h.tm(), taskId, "src-" + master, TaskDtoBuilder.TARGET_NODE_ID, task,
+                    Map.of(master, TableBatchReadStatus.OVER.name(),
+                            sub1, TableBatchReadStatus.OVER.name(),
+                            sub2, TableBatchReadStatus.RUNNING.name()));
+            // 模拟强停前 handleNewTables 已将 sub2 元数据合并入任务模型（仅 batchOffset 处于 RUNNING 未 OVER）
+            TaskFixture.prepareCustom(h.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of("src-" + master, List.of(
+                            Stage7BPartTableSupport.masterModelSpec(master, fields, List.of(sub1, sub2)),
+                            Stage7BPartTableSupport.subModelSpec(sub1, fields, master),
+                            Stage7BPartTableSupport.subModelSpec(sub2, fields, master))));
             Stage7BPartTableSupport.initTaskMetrics(task, h);
             h.runtime().submitTask(task);
             h.trackTask(taskId);
             h.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             h.runtime().awaitSyncStage(taskId, "CDC", 120);
 
-            HazelcastSourcePdkDataNode restarted = Stage7BPartTableSupport.awaitRunningSourceDataNode(
-                    h.runtime(), taskId, "src-" + master, Duration.ofSeconds(20));
-            TableMonitor monitor = Stage7BPartTableSupport.findRunningTableMonitor(restarted, MonitorManager.MonitorType.PARTITION_TABLE_MONITOR);
-            assertNotNull(monitor);
-            Stage7BPartTableSupport.triggerMonitorAndHandle(restarted, monitor);
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 21L, Duration.ofSeconds(45));
+            pair.sourceJdbc().execute("INSERT INTO \"" + master + "\" VALUES (120, 120, 'sub2_cdc_after_resume')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), master, "id", 120, Map.of("name", "sub2_cdc_after_resume"), Duration.ofSeconds(30));
+            assertEquals(22L, pair.targetJdbc().count(master));
             h.stopCleanly(taskId);
         }
     }
@@ -528,6 +563,18 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             HazelcastTargetPdkDataNode tgtNode = Stage7BPartTableSupport.awaitRunningTargetDataNode(
                     h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(20));
             String missingKey = "missing_master_" + master;
+            List<String> observedAspectTableNames = new CopyOnWriteArrayList<>();
+            io.tapdata.entity.aspect.AspectManager am = io.tapdata.entity.utils.InstanceFactory.instance(io.tapdata.entity.aspect.AspectManager.class);
+            io.tapdata.entity.aspect.AspectObserver<io.tapdata.aspect.WriteRecordFuncAspect> writeObserver = aspect -> {
+                if (aspect.getDataProcessorContext() != null
+                        && taskId.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
+                        && aspect.getTable() != null) {
+                    observedAspectTableNames.add(aspect.getTable().getId() + "->" + aspect.getTable().getName());
+                }
+            };
+            am.registerAspectObserver(io.tapdata.aspect.WriteRecordFuncAspect.class, 1, writeObserver);
+            cleanup.register(() -> am.unregisterAspectObserver(io.tapdata.aspect.WriteRecordFuncAspect.class, writeObserver));
+
             TapInsertRecordEvent ev1 = TapInsertRecordEvent.create().init().table(master)
                     .after(Stage7BPartTableSupport.row("id", 10, "pkey", 15, "name", "agg1")).referenceTime(System.currentTimeMillis());
             ev1.setPartitionMasterTableId(master);
@@ -540,15 +587,34 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             writeRecord.invoke(tgtNode, List.of(ev1), false);
             writeRecord.invoke(tgtNode, List.of(ev2), false);
 
+            // 验证两级 ancestorsName 回退：主表 ancestorsName 为空时回退到 key
+            String fallbackOnlyKey = "fallback_key_" + master;
+            TapTable masterTap = tgtNode.getDataProcessorContext().getTapTableMap().get(master);
+            String origAncestors = masterTap.getAncestorsName();
+            try {
+                masterTap.setAncestorsName(null);
+                TapInsertRecordEvent ev3 = TapInsertRecordEvent.create().init().table(master)
+                        .after(Stage7BPartTableSupport.row("id", 12, "pkey", 16, "name", "agg3")).referenceTime(System.currentTimeMillis());
+                ev3.setPartitionMasterTableId(fallbackOnlyKey);
+                writeRecord.invoke(tgtNode, List.of(ev3), false);
+            } finally {
+                masterTap.setAncestorsName(origAncestors);
+            }
+
             @SuppressWarnings("unchecked")
             Map<String, TapTable> cached = (Map<String, TapTable>) ReflectionTestUtils.getField(tgtNode, "partitionTapTables");
             assertNotNull(cached);
             assertTrue(cached.containsKey(master));
             assertTrue(cached.containsKey(missingKey));
+            assertTrue(cached.containsKey(fallbackOnlyKey));
             assertEquals(master, cached.get(master).getId());
             assertEquals(master, cached.get(master).getName());
             assertEquals(missingKey, cached.get(missingKey).getId());
-            assertNotNull(cached.get(missingKey).getName());
+            assertEquals(origAncestors != null ? origAncestors : missingKey, cached.get(missingKey).getName());
+            assertEquals(fallbackOnlyKey, cached.get(fallbackOnlyKey).getId());
+            assertEquals(fallbackOnlyKey, cached.get(fallbackOnlyKey).getName());
+            assertTrue(observedAspectTableNames.contains(master + "->" + master),
+                    "WriteRecordFuncAspect 应归集至主表名，实际=" + observedAspectTableNames);
             h.stopCleanly(taskId);
         }
     }
@@ -665,12 +731,17 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
                         "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
                         "ENG-DEF-TBD-7B-01 handleNewTables wrapTapdataEvent returns null should enter errorHandle instead of NPE",
                         "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null",
-                        () -> assertFalse(finalErr instanceof NullPointerException,
-                                "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null, actual=" + finalErr));
+                        () -> {
+                            assertFalse(finalErr instanceof NullPointerException,
+                                    "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null, actual=" + finalErr);
+                            assertTrue(h.tm().getErrorEvents(taskId).stream()
+                                            .anyMatch(e -> String.valueOf(e).contains("Wrap create table tapdata event failed")),
+                                    "修复后应进入 L1328 errorHandle 分支并上报 Wrap create table tapdata event failed");
+                        });
             } finally {
                 ReflectionTestUtils.setField(srcNode, "ddlFilter", prevFilter);
             }
-            h.stopCleanly(taskId);
+            h.stopIfRunning(taskId);
         }
     }
 }

@@ -15,7 +15,6 @@ import io.tapdata.flow.engine.V2.util.TapEventUtil;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.ReleaseOnly;
-import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -174,36 +173,41 @@ class PartitionTableRoutingFakePdkIT {
             Stage7BPartTableSupport.setPartitionSync(task, true, true);
             List<Field> fields = Stage7BPartTableSupport.pgRangeFields();
 
-            try (Stage7BPartTableSupport.LogCapture logCapture =
-                         Stage7BPartTableSupport.LogCapture.start(HazelcastTargetPdkBaseNode.class.getName(), Level.WARN)) {
-                h.prepareAndStartCdc(srcSpec, tgtSpec, task, List.of(
-                        TaskFixture.TableModelSpec.partitionTable(master, fields, invalidMaster.getPartitionInfo(), master),
-                        TaskFixture.TableModelSpec.partitionTable(sub, fields, invalidSub.getPartitionInfo(), master)));
+            h.prepareAndStartCdc(srcSpec, tgtSpec, task, List.of(
+                    TaskFixture.TableModelSpec.partitionTable(master, fields, invalidMaster.getPartitionInfo(), master),
+                    TaskFixture.TableModelSpec.partitionTable(sub, fields, invalidSub.getPartitionInfo(), master)));
 
-                // initTargetDB 已真实走过 invalidMaster 建表路径：不得调 createPartitionTable，必须降级普通 createTableV2
-                assertFalse(tgtEp.createMasterCalls().contains(master));
-                assertTrue(tgtEp.createNormalCalls().contains(master));
+            // initTargetDB 已真实走过 invalidMaster 建表路径：不得调 createPartitionTable，必须降级普通 createTableV2
+            assertFalse(tgtEp.createMasterCalls().contains(master));
+            assertTrue(tgtEp.createNormalCalls().contains(master));
 
-                HazelcastTargetPdkDataNode tgtNode = Stage7BPartTableSupport.awaitRunningTargetDataNode(
-                        h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(20));
-                Method createTableMethod = HazelcastTargetPdkBaseNode.class.getDeclaredMethod(
-                        "createTable", TapTable.class, AtomicBoolean.class, boolean.class);
-                createTableMethod.setAccessible(true);
+            HazelcastTargetPdkDataNode tgtNode = Stage7BPartTableSupport.awaitRunningTargetDataNode(
+                    h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(20));
+            Method createTableMethod = HazelcastTargetPdkBaseNode.class.getDeclaredMethod(
+                    "createTable", TapTable.class, AtomicBoolean.class, boolean.class);
+            createTableMethod.setAccessible(true);
 
-                AtomicBoolean subSucceed = new AtomicBoolean(true);
-                boolean subResult = (boolean) createTableMethod.invoke(tgtNode, invalidSub, subSucceed, false);
-                assertFalse(subResult);
-                assertTrue(tgtEp.createSubCalls().isEmpty());
-                assertFalse(tgtEp.createNormalCalls().contains(sub));
+            AtomicBoolean subSucceed = new AtomicBoolean(true);
+            boolean subResult = (boolean) createTableMethod.invoke(tgtNode, invalidSub, subSucceed, false);
+            assertFalse(subResult);
+            assertTrue(tgtEp.createSubCalls().isEmpty());
+            assertFalse(tgtEp.createNormalCalls().contains(sub));
 
-                tgtEp.clearCreateNormalCalls();
-                AtomicBoolean masterSucceed = new AtomicBoolean(false);
-                boolean masterResult = (boolean) createTableMethod.invoke(tgtNode, invalidMaster, masterSucceed, false);
-                assertTrue(masterResult);
-                assertTrue(tgtEp.createMasterCalls().isEmpty());
-                assertTrue(tgtEp.createNormalCalls().contains(master));
-                assertTrue(masterSucceed.get());
-            }
+            tgtEp.clearCreateNormalCalls();
+            AtomicBoolean masterSucceed = new AtomicBoolean(false);
+            boolean masterResult = (boolean) createTableMethod.invoke(tgtNode, invalidMaster, masterSucceed, false);
+            assertTrue(masterResult);
+            assertTrue(tgtEp.createMasterCalls().isEmpty());
+            assertTrue(tgtEp.createNormalCalls().contains(master));
+            assertTrue(masterSucceed.get());
+
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200), () -> {
+                List<String> warnLogs = h.tm().getMonitoringLogs(taskId).stream()
+                        .map(String::valueOf)
+                        .toList();
+                return warnLogs.stream().anyMatch(m -> m.contains("not support invalid partition sub table") && m.contains(sub))
+                        && warnLogs.stream().anyMatch(m -> m.contains("can not support to create invalid partition master table") && m.contains(master));
+            }, "MonitoringLogs 应含非法子分区跳过与非法主分区降级 warn 日志");
 
             h.stopCleanly(taskId);
         }
