@@ -1577,6 +1577,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 										ensureExactlyOnceWriteRunning();
 										processEvents(tapEvents,false);
 										ensureExactlyOnceWriteRunning();
+										if (activeRuntime != null && activeRuntime.isFenced()) {
+											throw activeRuntime.buildFencedException("Target exactly-once cache write");
+										}
 										writeRecordFunction.writeRecord(
 												connectorNode.getConnectorContext(),
 												tapRecordEvents,

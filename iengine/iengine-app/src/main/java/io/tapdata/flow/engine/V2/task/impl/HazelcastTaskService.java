@@ -1212,7 +1212,8 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 		Set<String> hasIncoming = new HashSet<>();
 		Set<String> hasOutgoing = new HashSet<>();
 		for (com.tapdata.tm.commons.dag.Edge edge : dag.getEdges()) {
-			if (edge != null && edge.getSource() != null && edge.getTarget() != null) {
+			if (edge != null && edge.getSource() != null && edge.getTarget() != null
+					&& !edge.getSource().equals(edge.getTarget())) {
 				hasOutgoing.add(edge.getSource());
 				hasIncoming.add(edge.getTarget());
 			}

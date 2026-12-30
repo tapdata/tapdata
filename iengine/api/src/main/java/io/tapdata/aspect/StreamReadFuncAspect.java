@@ -196,7 +196,7 @@ public class StreamReadFuncAspect extends DataFunctionAspect<StreamReadFuncAspec
 				} catch (InterruptedException ignored) {
 					Thread.currentThread().interrupt();
 					TapLogger.debug(TAG, "waitRawData interrupted {}", ignored.getMessage());
-					return waitRawData;
+					return false;
 				}
 			}
 		}
