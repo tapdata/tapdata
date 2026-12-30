@@ -418,9 +418,10 @@ public class WebSocketServer extends TextWebSocketHandler {
 				return id;
 			}
 			if (session.getUri() != null){
-				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getQuery());
-				session.getAttributes().putAll(queryStrMap);
-				return queryStrMap.get("agentId");
+				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getRawQuery());
+				putQueryAttributesSafely(session, queryStrMap);
+				String parsed = queryStrMap.get("agentId");
+				return StringUtils.isNotBlank(parsed) ? parsed : null;
 			}
 		}catch (Exception e){
 			log.error("WebSocket get agentId error,message: {}", e.getMessage());
@@ -435,14 +436,24 @@ public class WebSocketServer extends TextWebSocketHandler {
 				return id;
 			}
 			if (session.getUri() != null) {
-				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getQuery());
-				session.getAttributes().putAll(queryStrMap);
-				return queryStrMap.get("singletonTag");
+				Map<String, String> queryStrMap = queryStr2Map(session.getUri().getRawQuery());
+				putQueryAttributesSafely(session, queryStrMap);
+				String parsed = queryStrMap.get("singletonTag");
+				return StringUtils.isNotBlank(parsed) ? parsed : null;
 			}
 		} catch (Exception e) {
 			log.error("WebSocket get singletonTag error,message: {}", e.getMessage());
 		}
 		return null;
+	}
+
+	private void putQueryAttributesSafely(WebSocketSession session, Map<String, String> queryStrMap) {
+		Map<String, Object> attrs = session.getAttributes();
+		queryStrMap.forEach((k, v) -> {
+			if (!WebSocketAuthHandshakeInterceptor.ACCESS_TOKEN_ATTRIBUTE.equals(k) && !"access_token".equals(k)) {
+				attrs.putIfAbsent(k, v);
+			}
+		});
 	}
 
 	private String getAttr(WebSocketSession session, String attrName) {
@@ -514,7 +525,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 		if (session.getUri() == null) {
 			return null;
 		}
-		return queryStr2Map(session.getUri().getQuery()).get("access_token");
+		return queryStr2Map(session.getUri().getRawQuery()).get("access_token");
 	}
 
 	private String bearerToken(WebSocketSession session) {
@@ -551,12 +562,21 @@ public class WebSocketServer extends TextWebSocketHandler {
 				continue;
 			}
 			String[] split = kv.split("=", 2);
-			if (StringUtils.isNotBlank(split[0])) {
-				result.put(split[0], split.length > 1 ? split[1] : "");
+			String key = decodeQueryPart(split[0]);
+			if (StringUtils.isNotBlank(key)) {
+				result.put(key, split.length > 1 ? decodeQueryPart(split[1]) : "");
 			}
 		}
 
 		return result;
+	}
+
+	private String decodeQueryPart(String raw) {
+		try {
+			return java.net.URLDecoder.decode(raw, java.nio.charset.StandardCharsets.UTF_8);
+		} catch (IllegalArgumentException e) {
+			return raw;
+		}
 	}
 
 }

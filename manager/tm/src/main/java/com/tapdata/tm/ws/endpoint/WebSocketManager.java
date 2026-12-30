@@ -151,38 +151,40 @@ public class WebSocketManager {
 	}
 
 	public static String formatMessageIfNeed(String message, WebSocketSession session) {
-		if (StringUtils.isBlank(message)) return message;
-		if (message.contains("testConnectionResult")) {
+		if (StringUtils.isBlank(message) || !message.contains("testConnectionResult")) {
+			return message;
+		}
+		try {
 			WebSocketEvent webSocketEvent = JsonUtil.parseJson(message, WebSocketEvent.class);
 			if (webSocketEvent == null || !(webSocketEvent.getData() instanceof Map data)) return message;
 			if (!(data.get("result") instanceof Map result)) return message;
 			if (!(result.get("response_body") instanceof Map responseBody)) return message;
 			if (!(responseBody.get("validate_details") instanceof List<?> rawDetails)) return message;
-			List<Map> validateDetails = (List<Map>) rawDetails;
-			for (Map validateDetail : validateDetails) {
-				if (validateDetail == null) continue;
-				Object itemException = validateDetail.get("item_exception");
-				if (null != itemException) {
-					Locale locale = getLocale(session);
-					Gson gson = new Gson();
+			Locale locale = getLocale(session);
+			Gson gson = new Gson();
+			for (Object elem : rawDetails) {
+				if (!(elem instanceof Map rawDetail)) continue;
+				Object itemException = rawDetail.get("item_exception");
+				if (itemException instanceof Map) {
 					TapTestItemException itemEx = gson.fromJson(gson.toJson(itemException), TapTestItemException.class);
-					String msg = internationalizationMsg(locale, itemEx.getMessage());
-					String reason = internationalizationMsg(locale, itemEx.getReason());
-					String solution = internationalizationMsg(locale, itemEx.getSolution());
-					itemEx.setMessage(msg);
-					itemEx.setReason(reason);
-					itemEx.setSolution(solution);
-					itemException = itemEx;
+					if (itemEx != null) {
+						itemEx.setMessage(internationalizationMsg(locale, itemEx.getMessage()));
+						itemEx.setReason(internationalizationMsg(locale, itemEx.getReason()));
+						itemEx.setSolution(internationalizationMsg(locale, itemEx.getSolution()));
+						itemException = itemEx;
+					}
 				}
-				validateDetail.put("item_exception", itemException);
+				rawDetail.put("item_exception", itemException);
 			}
-			responseBody.put("validate_details", validateDetails);
+			responseBody.put("validate_details", rawDetails);
 			result.put("response_body", responseBody);
 			data.put("result", result);
 			webSocketEvent.setData(data);
-			message = JsonUtil.toJson(webSocketEvent);
+			return JsonUtil.toJson(webSocketEvent);
+		} catch (Exception e) {
+			log.warn("Format websocket message failed: {}", e.getMessage());
+			return message;
 		}
-		return message;
 	}
 	private static String internationalizationMsg(Locale locale, String message) {
 		if (StringUtils.isBlank(message)) return null;
@@ -254,6 +256,9 @@ public class WebSocketManager {
 	}
 
 	private static void sendMessageWithLock(WebSocketInfo webSocketInfo, String message) throws IOException {
+		if (webSocketInfo == null || message == null) {
+			return;
+		}
 		sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new TextMessage(message));
 	}
 
@@ -272,6 +277,11 @@ public class WebSocketManager {
 				return;
 			}
 			sendLock = sessionSendLocks.computeIfAbsent(sessionId, key -> new Object());
+			if (!containsSessionId(sessionId)) {
+				sessionSendLocks.remove(sessionId, sendLock);
+				log.warn("Can not send message, session is not found, id: {}", sessionId);
+				return;
+			}
 		}
 		synchronized (sendLock) {
 			if (!session.isOpen()) {

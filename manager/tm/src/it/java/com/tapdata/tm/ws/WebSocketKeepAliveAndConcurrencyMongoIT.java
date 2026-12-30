@@ -335,6 +335,18 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
 
             boolean logsCleared = !LogsHandler.logsMap.containsKey(logsFlow);
             assertTrue(logsCleared, "断连清理必须同步清除 LogsHandler.logsMap 中的会话订阅");
+
+            String unsubId = "ws-unsub-" + tag;
+            String unsubFlow = "flow-unsub-" + tag;
+            List<LogsCache> unsubList = new CopyOnWriteArrayList<>();
+            unsubList.add(new LogsCache(unsubId, "recv-unsub-" + tag));
+            LogsHandler.logsMap.put(unsubFlow, unsubList);
+            com.tapdata.tm.ws.dto.MessageInfo unsubMsg = new com.tapdata.tm.ws.dto.MessageInfo();
+            unsubMsg.setMessageType(com.tapdata.tm.ws.enums.MessageType.LOGS.getType());
+            com.tapdata.tm.ws.dto.WebSocketContext unsubCtx = new com.tapdata.tm.ws.dto.WebSocketContext(unsubId, "recv-unsub-" + tag, "u2", unsubMsg);
+            new com.tapdata.tm.ws.handler.UnsubscribeHandler().handleMessage(unsubCtx);
+            assertFalse(LogsHandler.logsMap.containsKey(unsubFlow),
+                    "UnsubscribeHandler 退订 logs 必须同步清除 LogsHandler.logsMap 中的会话订阅");
         } finally {
             WebSocketManager.removeSession(ioErrId);
             WebSocketManager.removeSession(cleanId);
@@ -565,6 +577,20 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
         ));
         assertEquals(missingBodyJson, WebSocketManager.formatMessageIfNeed(missingBodyJson, enSession),
                 "缺失 response_body 时应原样返回而不抛 NPE");
+
+        String nonMapDetailJson = MAPPER.writeValueAsString(Map.of(
+                "type", "pipe",
+                "data", Map.of(
+                        "type", "testConnectionResult",
+                        "result", Map.of("response_body", Map.of("validate_details", List.of("bad-detail")))
+                )
+        ));
+        assertDoesNotThrow(() -> WebSocketManager.formatMessageIfNeed(nonMapDetailJson, enSession),
+                "validate_details 含非 Map 元素时不得抛 ClassCastException");
+
+        String plainLogWithKeyword = "engine log line mentioning testConnectionResult raw text";
+        assertEquals(plainLogWithKeyword, WebSocketManager.formatMessageIfNeed(plainLogWithKeyword, enSession),
+                "非 JSON 日志文本含关键字时应原样返回而不抛异常");
 
         // 3. autoCloseAgentSession 仅关闭并移除带 agentId 的引擎会话，无 agentId 的浏览器会话保持在线
         String engineAgent = "ws-auto-eng-" + tag;

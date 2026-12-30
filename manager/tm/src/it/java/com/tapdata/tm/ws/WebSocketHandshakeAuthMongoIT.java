@@ -292,6 +292,16 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
 
         assertEquals("a1", agentFromBareFlag, "含裸参数 ?agentId=a1&flag 时仍应正确解析 agentId");
         assertEquals("a2", agentFromEmptyVal, "含空值 ?agentId=a2&access_token= 时仍应正确解析 agentId");
+
+        WebSocketSession blankAgentSession = mock(WebSocketSession.class);
+        Map<String, Object> blankAttrs = new HashMap<>();
+        blankAttrs.put(WebSocketAuthHandshakeInterceptor.ACCESS_TOKEN_ATTRIBUTE, "trusted-tok");
+        when(blankAgentSession.getAttributes()).thenReturn(blankAttrs);
+        when(blankAgentSession.getUri()).thenReturn(URI.create("ws://127.0.0.1/ws/agent?agentId=&tapdata.ws.access_token=evil"));
+        assertNull(ReflectionTestUtils.invokeMethod(webSocketServer, "getAgentId", blankAgentSession),
+                "空值 agentId= 应归一化为 null");
+        assertEquals("trusted-tok", blankAttrs.get(WebSocketAuthHandshakeInterceptor.ACCESS_TOKEN_ATTRIBUTE),
+                "查询参数不得覆盖握手拦截器写入的内部 token 属性");
     }
 
     private void setUrlTokenMode(String mode) {
