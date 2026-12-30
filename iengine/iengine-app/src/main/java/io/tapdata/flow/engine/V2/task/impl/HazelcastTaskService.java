@@ -1170,10 +1170,17 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 
 	protected void initSourceInitialCounter(TaskDto taskDto) {
 		String type = taskDto.getType();
-		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type) && CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto))) {
+		com.tapdata.tm.commons.dag.DAG dag = taskDto.getDag();
+		boolean hasRelayTableNode = TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type)
+				&& dag != null && CollectionUtils.isNotEmpty(dag.getNodes())
+				&& dag.getNodes().stream().anyMatch(n ->
+						!n.disabledNode()
+						&& n instanceof TableNode
+						&& CollectionUtils.isNotEmpty(n.predecessors())
+						&& CollectionUtils.isNotEmpty(n.successors()));
+		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type) && CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto)) && !hasRelayTableNode) {
 			return;
 		}
-		com.tapdata.tm.commons.dag.DAG dag = taskDto.getDag();
 		List<Node> nodes = dag.getNodes();
 		List<Node> allSourceDataNodes = nodes.stream().filter(n -> {
 			if (n.disabledNode()) {

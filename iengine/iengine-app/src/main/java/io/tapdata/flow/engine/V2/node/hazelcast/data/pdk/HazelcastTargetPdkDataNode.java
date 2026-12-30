@@ -1590,6 +1590,9 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 													}
 												});
 										ensureExactlyOnceWriteRunning();
+										if (activeRuntime != null && activeRuntime.isFenced()) {
+											throw activeRuntime.buildFencedException("Target exactly-once commit");
+										}
 										transactionCommit();
 									} catch (Exception e) {
 										try {

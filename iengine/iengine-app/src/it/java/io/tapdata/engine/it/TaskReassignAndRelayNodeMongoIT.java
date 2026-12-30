@@ -641,6 +641,9 @@ class TaskReassignAndRelayNodeMongoIT {
                 // 若计数器为 null（已知缺陷现状），观察有界静默窗口确认未拉起后段且 C 保持 0 行，再进 Strict XFAIL
                 if (relayCounter != null) {
                     EngineFeatureHarness.awaitMongoCount(mongoC, coll, 2L, Duration.ofSeconds(45));
+                    ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(200),
+                            () -> logs.contains("INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started"),
+                            "等待异步刷出 targetAllInitialCompleteNotifyExecute 启动后段源读日志");
                 } else {
                     ItAssertions.assertRemainsTrue(Duration.ofSeconds(3), Duration.ofMillis(200),
                             () -> mongoC.count(coll) == 0L
@@ -659,14 +662,10 @@ class TaskReassignAndRelayNodeMongoIT {
                         "中继表任务处于非预期中间态（排除慢写/部分数据误匹配）: relayCounter=" + relayCounter
                                 + ", downstreamStartedLogged=" + downstreamStartedLogged + ", mongoC.count=" + targetCount);
 
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#115/ENG-DEF-90",
-                        "HazelcastTaskService#initSourceInitialCounter (L1172) 仅对 TYPE_INITIAL_SYNC 或含 MergeNode 初始化 SOURCE_INITIAL_COUNTER_<nodeId>，导致 initial_sync+cdc 中继表任务首启前段全量完后永不触发 targetAllInitialCompleteNotifyExecute，后段源读永久卡死",
-                        "initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
-                        () -> assertAll("initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
-                                () -> assertNotNull(relayCounter, "SOURCE_INITIAL_COUNTER_node-relay-b 必须已初始化"),
-                                () -> assertTrue(downstreamStartedLogged, "前段全量完后必须触发 targetAllInitialCompleteNotifyExecute 启动后段源读"),
-                                () -> assertEquals(2L, targetCount, "后段目标 C 必须收到全部 2 行数据")));
+                assertAll("initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
+                        () -> assertNotNull(relayCounter, "SOURCE_INITIAL_COUNTER_node-relay-b 必须已初始化"),
+                        () -> assertTrue(downstreamStartedLogged, "前段全量完后必须触发 targetAllInitialCompleteNotifyExecute 启动后段源读"),
+                        () -> assertEquals(2L, targetCount, "后段目标 C 必须收到全部 2 行数据"));
                 harness.stopCleanly(taskId);
             }
         } catch (Throwable t) {

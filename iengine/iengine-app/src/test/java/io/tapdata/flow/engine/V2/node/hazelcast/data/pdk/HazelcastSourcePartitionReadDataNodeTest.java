@@ -105,6 +105,8 @@ public class HazelcastSourcePartitionReadDataNodeTest extends BaseHazelcastNodeT
         ReflectionTestUtils.setField(fallbackNode, "dataProcessorContext", dataProcessorContext);
         ReflectionTestUtils.setField(fallbackNode, "syncProgress", syncProgress);
         ReflectionTestUtils.setField(fallbackNode, "obsLogger", mock(io.tapdata.observable.logging.ObsLogger.class));
+        ReflectionTestUtils.setField(fallbackNode, "sourceStateAspect", new io.tapdata.aspect.SourceStateAspect().dataProcessorContext(dataProcessorContext));
+        doCallRealMethod().when(fallbackNode).enterCDCStageFinally();
 
         io.tapdata.pdk.core.api.ConnectorNode connectorNode = mock(io.tapdata.pdk.core.api.ConnectorNode.class);
         io.tapdata.pdk.apis.functions.ConnectorFunctions connectorFunctions = mock(io.tapdata.pdk.apis.functions.ConnectorFunctions.class);

@@ -190,10 +190,14 @@ public class StreamReadFuncAspect extends DataFunctionAspect<StreamReadFuncAspec
 
 	public boolean waitRawData() {
 		synchronized (this) {
-			try {
-				this.wait();
-			} catch (InterruptedException ignored) {
-				TapLogger.debug(TAG, "waitRawData interrupted {}", ignored.getMessage());
+			while (waitRawData) {
+				try {
+					this.wait();
+				} catch (InterruptedException ignored) {
+					Thread.currentThread().interrupt();
+					TapLogger.debug(TAG, "waitRawData interrupted {}", ignored.getMessage());
+					return waitRawData;
+				}
 			}
 		}
 		return waitRawData;

@@ -427,16 +427,12 @@ class ThrottleFenceCheckpointAndTxPostgresIT {
                                 + committedRows + ", commits=" + actualCommits + ", rollbacks=" + actualRollbacks
                                 + ", err=" + execErr);
 
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#210/ENG-DEF-89",
-                        "HazelcastTargetPdkDataNode#ensureExactlyOnceWriteRunning (L1670-L1676) 未复查 activeRuntime.isFenced()，阻塞写期间切代后仍执行 transactionCommit() 导致旧 runEpoch 脏写提交至 PG",
-                        "stale runEpoch dirty write must be rolled back before PG commit",
-                        () -> assertAll("stale runEpoch dirty write must be rolled back before PG commit",
-                                () -> assertEquals(0L, committedRows, "PG 目标表提交脏写行数必须为 0"),
-                                () -> assertEquals(0, actualCommits, "fenced 后 transactionCommit 次数必须为 0"),
-                                () -> assertTrue(actualRollbacks >= 1, "fenced 后必须执行 transactionRollback"),
-                                () -> assertTrue(execErr != null && hasCause(execErr, TaskThrottleRuntime.ThrottleRunFencedException.class),
-                                        "fenced 后必须抛出 ThrottleRunFencedException")));
+                assertAll("stale runEpoch dirty write must be rolled back before PG commit",
+                        () -> assertEquals(0L, committedRows, "PG 目标表提交脏写行数必须为 0"),
+                        () -> assertEquals(0, actualCommits, "fenced 后 transactionCommit 次数必须为 0"),
+                        () -> assertTrue(actualRollbacks >= 1, "fenced 后必须执行 transactionRollback"),
+                        () -> assertTrue(execErr != null && hasCause(execErr, TaskThrottleRuntime.ThrottleRunFencedException.class),
+                                "fenced 后必须抛出 ThrottleRunFencedException"));
             }
         } catch (Throwable t) {
             primary = t;
