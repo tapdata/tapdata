@@ -265,6 +265,15 @@ public abstract class BaseService<Dto extends BaseDto, Entity extends BaseEntity
         return updateResult;
     }
 
+    public UpdateResult deleteLogicsById(String id, UserDetail userDetail) {
+        Assert.notNull(id, "Id must not be null!");
+        Update update = Update.update("is_deleted", true);
+        Query query = new Query();
+        query.addCriteria(Criteria.where("id").is(id));
+        repository.applyUserDetail(query, userDetail);
+        return repository.getMongoOperations().updateMulti(query, update, entityClass);
+    }
+
 
     /**
      * find model by id

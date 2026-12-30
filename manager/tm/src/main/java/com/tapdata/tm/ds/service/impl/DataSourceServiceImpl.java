@@ -810,7 +810,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             ignoreAccessCodePlaceholders(dto, id == null ? null : findById(id, user));
         }
         if (id == null) {
-            return insertConnection(dto, user);
+            return sanitizeBrowserResponse(insertConnection(dto, user), user);
         }
         if (accessCode) {
             DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
@@ -820,7 +820,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
         return DataPermissionHelper.check(user, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.Edit,
                 DataPermissionMenuEnums.Connections.getDataType(), id.toHexString(),
-                () -> replaceBrowserConnection(dto, user), () -> {
+                () -> sanitizeBrowserResponse(replaceBrowserConnection(dto, user), user), () -> {
                     throw new BizException("NotAuthorized");
                 });
     }
@@ -2467,6 +2467,23 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
         //userLogService.addUserLog(Modular.CONNECTION, name, OperationType.UPDATE, user, sourceId);
         desensitizeMongoConnection(connectionDto);
+        sanitizeBrowserResponse(connectionDto, user);
+    }
+
+    private DataSourceConnectionDto sanitizeBrowserResponse(DataSourceConnectionDto dto, UserDetail user) {
+        if (dto == null || isAgentReq() || isAccessCodeSession(user)) {
+            return dto;
+        }
+        if (dto.getConfig() != null
+                && (StringUtils.isNotBlank(dto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(dto.getPdkType()))) {
+            preparePasswordTagsForUpdateResponse(dto, user);
+        }
+        if ((DataSourceEnum.isMongoDB(dto.getDatabase_type()) || DataSourceEnum.isGridFs(dto.getDatabase_type()))
+                && StringUtils.isNotBlank(dto.getDatabase_uri())) {
+            dto.setDatabase_uri(UriRootConvertUtils.hidePassword(dto.getDatabase_uri()));
+        }
+        hiddenMqPasswd(dto);
+        return dto;
     }
 
     public List<String> distinct(String field, UserDetail user) {

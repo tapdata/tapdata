@@ -214,12 +214,8 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
             }
         }
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-92",
-                "BaseRepository#replaceById(L978) 与 replaceOrInsert(L984) 写前未调用 applyUserDetail 导致普通租户跨租户覆盖他人文档",
-                "跨租户越权替换",
-                () -> assertTrue(breached.isEmpty(),
-                        "租户 B 不得通过 replaceById/replaceOrInsert 跨租户越权替换租户 A 文档，实际被攻破端点: " + breached));
+        assertTrue(breached.isEmpty(),
+                "租户 B 不得通过 replaceById/replaceOrInsert 跨租户越权替换租户 A 文档，实际被攻破端点: " + breached);
     }
 
     @Test
@@ -249,12 +245,8 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
 
         long remaining = mongoTemplate.getCollection("TypeMappings")
                 .countDocuments(new Document("databaseType", scopedDbMarker));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-93",
-                "TypeMappingsController#deleteAll(L106) 调用 deleteAll(where) 未传 getLoginUser() 导致普通租户 B 可物理删除租户 A 与系统全局 TypeMappings",
-                "TypeMappings",
-                () -> assertEquals(2L, remaining,
-                        "租户 B 调用 TypeMappings/deleteAll 不得删除租户 A 与系统全局 TypeMappings 文档，剩余=" + remaining));
+        assertEquals(2L, remaining,
+                "租户 B 调用 TypeMappings/deleteAll 不得删除租户 A 与系统全局 TypeMappings 文档，剩余=" + remaining);
     }
 
     @Test
@@ -279,11 +271,7 @@ class LegacyControllerTenantIsolationMongoIT extends AbstractTmIntegrationTest {
         Document afterDelete = seed.findDocById(TmTestData.COLL_METADATA_INSTANCES, metaId);
         boolean isDeleted = Boolean.TRUE.equals(afterDelete.getBoolean("is_deleted"));
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-94",
-                "MetadataController#delete(L47) 调用 deleteLogicsById(id) 未传 getLoginUser() 导致租户 B 可跨租户逻辑删除租户 A 元数据",
-                "is_deleted",
-                () -> assertFalse(isDeleted, "跨租户 DELETE /api/MetaData/{id} 后租户 A 元数据 is_deleted 必须保持 false"));
+        assertFalse(isDeleted, "跨租户 DELETE /api/MetaData/{id} 后租户 A 元数据 is_deleted 必须保持 false");
     }
 
     @Test

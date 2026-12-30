@@ -44,7 +44,7 @@ public class MetadataController extends BaseController {
 
     @DeleteMapping("/{id}")
     public ResponseMessage<Page<MetaDataVo>> delete(@PathVariable("id") String id ) {
-        metadataInstancesService.deleteLogicsById(id);
+        metadataInstancesService.deleteLogicsById(id, getLoginUser());
         return success();
     }
 

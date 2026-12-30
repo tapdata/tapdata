@@ -978,15 +978,55 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
     }
 
     public Entity replaceById(Query query, Entity entity, UserDetail userDetail) {
+        applyUserDetail(query, userDetail);
         Update update = buildReplaceSet(entity);
-        mongoOperations.updateFirst(query, update, entityClass);
-        return findOne(query, userDetail).orElse(entity);
+        stripReplaceConflictFields(update);
+        update.set("lastUpdAt", new Date());
+        update.set("lastUpdBy", userDetail.getUserId());
+        UpdateResult result = mongoOperations.updateFirst(query, update, entityClass);
+        if (result.getMatchedCount() == 0) {
+            return null;
+        }
+        return findOne(query, userDetail).orElse(null);
     }
 
     public Entity replaceOrInsert(Query query, Entity entity, UserDetail userDetail) {
+        applyUserDetail(query, userDetail);
         Update update = buildReplaceSet(entity);
+        stripReplaceConflictFields(update);
+        beforeUpsert(update, userDetail);
+        Object id = query.getQueryObject().get("_id");
+        if (id != null
+                && mongoOperations.exists(Query.query(Criteria.where("_id").is(id)), entityClass)
+                && !mongoOperations.exists(query, entityClass)) {
+            return null;
+        }
+        update.setOnInsert("customId", userDetail.getCustomerId());
+        update.setOnInsert("user_id", userDetail.getUserId());
         mongoOperations.upsert(query, update, entityClass);
-        return findOne(query, userDetail).orElse(entity);
+        return findOne(query, userDetail).orElse(null);
+    }
+
+    private void stripReplaceConflictFields(Update update) {
+        Object setObj = update.getUpdateObject().get("$set");
+        if (setObj instanceof Document setDoc) {
+            setDoc.remove("customId");
+            setDoc.remove("userId");
+            setDoc.remove("user_id");
+            setDoc.remove("createAt");
+            setDoc.remove("createTime");
+            setDoc.remove("createBy");
+            setDoc.remove("createUser");
+            if (setDoc.get("customerId") == null) {
+                setDoc.remove("customerId");
+            }
+            if (setDoc.get("username") == null) {
+                setDoc.remove("username");
+            }
+            if (setDoc.isEmpty()) {
+                update.getUpdateObject().remove("$set");
+            }
+        }
     }
 
     public <T> AggregationResults<T> aggregate(Aggregation aggregation, Class<T> outputType) {

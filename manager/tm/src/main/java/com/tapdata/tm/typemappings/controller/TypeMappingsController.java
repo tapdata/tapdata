@@ -103,7 +103,7 @@ public class TypeMappingsController extends BaseController {
             where = new Where();
         }
 
-        typeMappingsService.deleteAll(where);
+        typeMappingsService.deleteAll(where, getLoginUser());
         return success();
     }
 

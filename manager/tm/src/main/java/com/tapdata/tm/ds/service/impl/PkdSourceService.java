@@ -959,6 +959,7 @@ public class PkdSourceService {
 				break;
 			default:
 		}
+		query.fields().include("scope", "customId");
 		query.with(Sort.by("pdkAPIBuildNumber").descending());
 
 		DataSourceDefinitionDto one = dataSourceDefinitionService.findOne(query);
@@ -973,7 +974,7 @@ public class PkdSourceService {
 			return;
 		}
 
-		if ("customer".equals(one.getScope()) && !user.getCustomerId().equals(one.getCustomId())) {
+		if ("customer".equals(one.getScope()) && (user == null || user.getCustomerId() == null || !user.getCustomerId().equals(one.getCustomId()))) {
 			throw new BizException("PDK.DOWNLOAD.SOURCE.FAILED");
 		}
 
@@ -1062,7 +1063,7 @@ public class PkdSourceService {
         }
 
         Query query = new Query(criteria);
-        query.fields().include("messages");
+        query.fields().include("messages", "scope", "customId");
         query.with(Sort.by("pdkAPIBuildNumber").descending());
 
         DataSourceDefinitionDto one = dataSourceDefinitionService.findOne(query);
@@ -1072,7 +1073,7 @@ public class PkdSourceService {
             return;
         }
 
-        if ("customer".equals(one.getScope()) && !user.getCustomerId().equals(one.getCustomId())) {
+        if ("customer".equals(one.getScope()) && (user == null || user.getCustomerId() == null || !user.getCustomerId().equals(one.getCustomId()))) {
             throw new BizException("PDK.DOWNLOAD.SOURCE.FAILED");
         }
 
