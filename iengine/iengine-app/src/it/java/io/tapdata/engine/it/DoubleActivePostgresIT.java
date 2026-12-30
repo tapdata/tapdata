@@ -198,11 +198,17 @@ class DoubleActivePostgresIT {
 
             startDoubleActivePair(pair, table, taskA2B, taskB2A, srcNodeA, tgtNodeB, srcNodeB, tgtNodeA);
 
-            // 验证双端建表时已创建 _tap_double_active(c1 int pk, c2 varchar(50)) 且预置 c1=1
+            // 验证双端建表时已创建 _tap_double_active(c1 int pk, c2 varchar(50)) 且预置 (1, null)
             assertTrue(pair.sourceJdbc().tableExists(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
             assertTrue(pair.targetJdbc().tableExists(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
-            assertEquals(1L, pair.sourceJdbc().count(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
-            assertEquals(1L, pair.targetJdbc().count(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
+            List<Map<String, Object>> initMarkerA = Stage6DEoSupport.queryPgRows(urlA, userA, pwdA, Stage6DEoSupport.DOUBLE_ACTIVE_TABLE, "c1");
+            List<Map<String, Object>> initMarkerB = Stage6DEoSupport.queryPgRows(urlB, userB, pwdB, Stage6DEoSupport.DOUBLE_ACTIVE_TABLE, "c1");
+            assertEquals(1, initMarkerA.size());
+            assertEquals(1, ((Number) initMarkerA.get(0).get("c1")).intValue());
+            assertEquals(null, initMarkerA.get(0).get("c2"), "首次业务写前 A 端 _tap_double_active 必须预置 (1, null)");
+            assertEquals(1, initMarkerB.size());
+            assertEquals(1, ((Number) initMarkerB.get(0).get("c1")).intValue());
+            assertEquals(null, initMarkerB.get(0).get("c2"), "首次业务写前 B 端 _tap_double_active 必须预置 (1, null)");
 
             // 校验 HazelcastPdkBaseNode#generateNodeConfig 透传 doubleActive=true
             TaskDto probeDto = TaskDtoBuilder.buildDoubleActiveTask(
@@ -281,8 +287,8 @@ class DoubleActivePostgresIT {
             pair.targetJdbc().execute("DROP TABLE IF EXISTS \"" + Stage6DEoSupport.DOUBLE_ACTIVE_TABLE + "\" CASCADE");
             assertFalse(pair.targetJdbc().tableExists(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
 
-            TaskDto task = TaskDtoBuilder.buildDoubleActiveTask(
-                    taskId, "it-eng07602-cdc-nomarker", pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                    taskId, "it-eng07602-cdc-nomarker", pair.sourceSpec().id, pair.targetSpec().id, List.of(table)));
             task.setType(ParentTaskDto.TYPE_CDC);
             task.setMaxRetryTimeMinute(0L);
             Stage6DEoSupport.isolateNodes(task, srcNode, "da02-tgt-" + taskId.substring(16));
@@ -311,7 +317,8 @@ class DoubleActivePostgresIT {
             pair.targetJdbc().execute("DROP TABLE \"" + Stage6DEoSupport.DOUBLE_ACTIVE_TABLE + "\" CASCADE");
             assertFalse(pair.targetJdbc().tableExists(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
 
-            Map<String, Object> resumeDoc = harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskId);
+            Map<String, Object> resumeDoc = Stage6DEoSupport.stampTaskDocForMetrics(
+                    harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskId));
             assertNotNull(resumeDoc);
             resumeDoc.put("status", TaskDto.STATUS_WAIT_RUN);
             harness.tm().upsert(EngineRuntime.TASK_COLLECTION, resumeDoc);
@@ -370,8 +377,8 @@ class DoubleActivePostgresIT {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
 
             // 通过真 PG 连接器启动任务，借用真实 PG 连接器 ClassLoader 实例验证 PostgresCdcRunner#watch(Map)
-            TaskDto task = TaskDtoBuilder.buildDoubleActiveTask(
-                    taskId, "it-eng07603-schema", pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                    taskId, "it-eng07603-schema", pair.sourceSpec().id, pair.targetSpec().id, List.of(table)));
             Stage6DEoSupport.isolateNodes(task, srcNodeId, "da03-tgt-" + taskId.substring(16));
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNodeId, List.of(TaskFixture.TableModelSpec.table(table, Stage6DEoSupport.pgIntPkFields()))));
@@ -409,19 +416,30 @@ class DoubleActivePostgresIT {
             Field cfgField = Stage6DEoSupport.findFieldInHierarchy(runnerClass, "postgresConfig");
             cfgField.set(runner, pgCfg);
 
+            // 正向对照：包含默认 schema "public" 时必须追加 _tap_double_active
+            Method watchMapMethod = runnerClass.getMethod("watch", Map.class);
+            Map<String, List<String>> defaultSchemaMap = new LinkedHashMap<>();
+            defaultSchemaMap.put("public", new ArrayList<>(List.of(table)));
+            watchMapMethod.invoke(runner, defaultSchemaMap);
+            assertTrue(defaultSchemaMap.get("public").contains(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE),
+                    "默认 schema 对照下 watch(Map) 必须追加 _tap_double_active，实际=" + defaultSchemaMap);
+
             Map<String, List<String>> nonDefaultMap = new LinkedHashMap<>();
             nonDefaultMap.put(nonDefaultSchema, new ArrayList<>(List.of(table)));
-            Method watchMapMethod = runnerClass.getMethod("watch", Map.class);
             watchMapMethod.invoke(runner, nonDefaultMap);
 
             boolean watchedDefault = nonDefaultMap.containsKey("public")
                     && nonDefaultMap.get("public").contains(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE);
             boolean watchedNonDefault = nonDefaultMap.get(nonDefaultSchema).contains(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE);
             boolean watchedAny = watchedDefault || watchedNonDefault;
+            boolean exactOldDefect = !watchedAny && nonDefaultMap.size() == 1
+                    && nonDefaultMap.get(nonDefaultSchema).equals(List.of(table));
+            assertTrue(exactOldDefect || watchedAny,
+                    "非默认 schema watch(Map) 出现非预期结果: " + nonDefaultMap);
 
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-05",
-                    "tapdata-connectors PostgresCdcRunner#watch(Map) (L150-L157) 使用 computeIfPresent(postgresConfig.getSchema(), ...) 追加 _tap_double_active，schemaTableMap 仅含非默认 schema 时未监听心跳表导致双活过滤失效",
+                    "tapdata-connectors PostgresCdcRunner#watch(Map) (L161-L167) 使用 computeIfPresent(postgresConfig.getSchema(), ...) 追加 _tap_double_active，schemaTableMap 仅含非默认 schema 时未监听心跳表导致双活过滤失效",
                     "非默认 schema 场景 watch(Map) 后必须监听 _tap_double_active",
                     () -> assertTrue(watchedAny,
                             "非默认 schema 场景 watch(Map) 后必须监听 _tap_double_active，实际=" + nonDefaultMap));
@@ -501,7 +519,8 @@ class DoubleActivePostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 1, Map.of("name", finalNameA), Duration.ofSeconds(45));
 
             // 2. 重启 B→A 补写并验证无 ping-pong 震荡放大
-            Map<String, Object> docB2A = harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskB2A);
+            Map<String, Object> docB2A = Stage6DEoSupport.stampTaskDocForMetrics(
+                    harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskB2A));
             assertNotNull(docB2A);
             docB2A.put("status", TaskDto.STATUS_WAIT_RUN);
             harness.tm().upsert(EngineRuntime.TASK_COLLECTION, docB2A);
@@ -550,8 +569,8 @@ class DoubleActivePostgresIT {
             EngineFeatureHarness.DbPair pair, String table,
             String taskA2B, String taskB2A,
             String srcNodeA, String tgtNodeB, String srcNodeB, String tgtNodeA) {
-        TaskDto a2b = TaskDtoBuilder.buildDoubleActiveTask(
-                taskA2B, "it-da-a2b", pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+        TaskDto a2b = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                taskA2B, "it-da-a2b", pair.sourceSpec().id, pair.targetSpec().id, List.of(table)));
         Stage6DEoSupport.isolateNodes(a2b, srcNodeA, tgtNodeB);
         TaskFixture.prepareCustom(harness.runtime(), a2b, List.of(pair.sourceSpec(), pair.targetSpec()),
                 Map.of(srcNodeA, List.of(TaskFixture.TableModelSpec.table(table, Stage6DEoSupport.pgIntPkFields()))));
@@ -560,8 +579,8 @@ class DoubleActivePostgresIT {
         harness.runtime().awaitTaskStatus(taskA2B, 90, TaskDto.STATUS_RUNNING);
         harness.runtime().awaitSyncStage(taskA2B, "CDC", 90);
 
-        TaskDto b2a = TaskDtoBuilder.buildDoubleActiveTask(
-                taskB2A, "it-da-b2a", pair.targetSpec().id, pair.sourceSpec().id, List.of(table));
+        TaskDto b2a = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                taskB2A, "it-da-b2a", pair.targetSpec().id, pair.sourceSpec().id, List.of(table)));
         Stage6DEoSupport.isolateNodes(b2a, srcNodeB, tgtNodeA);
         TaskFixture.prepareCustom(harness.runtime(), b2a, List.of(pair.sourceSpec(), pair.targetSpec()),
                 Map.of(srcNodeB, List.of(TaskFixture.TableModelSpec.table(table, Stage6DEoSupport.pgIntPkFields()))));

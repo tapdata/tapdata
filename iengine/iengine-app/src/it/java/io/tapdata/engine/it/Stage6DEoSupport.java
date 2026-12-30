@@ -657,6 +657,16 @@ public final class Stage6DEoSupport {
             return this;
         }
 
+        public EoEndpoint setBatchReadSupplier(java.util.function.Function<String, List<Map<String, Object>>> supplier) {
+            state.put("batchReadSupplier", supplier);
+            return this;
+        }
+
+        public EoEndpoint setWriteConsumer(java.util.function.BiConsumer<String, Map<String, Object>> consumer) {
+            state.put("writeConsumer", consumer);
+            return this;
+        }
+
         @Override
         public void close() {
             if (closed.compareAndSet(false, true)) {
@@ -726,6 +736,78 @@ public final class Stage6DEoSupport {
             }
         }
         return false;
+    }
+
+    public static TaskDto stampTaskForMetrics(TaskDto task) {
+        if (task == null) {
+            return null;
+        }
+        if (StringUtils.isBlank(task.getTaskRecordId())) {
+            task.setTaskRecordId(new org.bson.types.ObjectId().toHexString());
+        }
+        if (task.getStartTime() == null) {
+            task.setStartTime(new java.util.Date());
+        }
+        return task;
+    }
+
+    public static Map<String, Object> stampTaskDocForMetrics(Map<String, Object> doc) {
+        if (doc == null) {
+            return null;
+        }
+        if (doc.get("taskRecordId") == null || StringUtils.isBlank(String.valueOf(doc.get("taskRecordId")))) {
+            doc.put("taskRecordId", new org.bson.types.ObjectId().toHexString());
+        }
+        if (doc.get("startTime") == null) {
+            doc.put("startTime", new java.util.Date());
+        }
+        return doc;
+    }
+
+    public static io.tapdata.pdk.core.api.ConnectorNode buildRealMongoConnectorNode(
+            EngineFeatureHarness harness,
+            String taskId,
+            String assocId,
+            TaskFixture.ConnSpec mongoSpec,
+            com.tapdata.tm.commons.dag.Node<?> node,
+            io.tapdata.schema.TapTableMap<String, io.tapdata.entity.schema.TapTable> tableMap) throws Exception {
+        com.tapdata.mongo.ClientMongoOperator operator = harness.runtime().getBean(com.tapdata.mongo.ClientMongoOperator.class);
+        com.tapdata.entity.DatabaseTypeEnum.DatabaseType dbType =
+                com.tapdata.constant.ConnectionUtil.getDatabaseType(operator, mongoSpec.pdkHash);
+        if (dbType == null) {
+            throw new IllegalStateException("未在 MockTM 注册 mongodb DatabaseType: " + mongoSpec.pdkHash);
+        }
+        io.tapdata.flow.engine.V2.util.PdkUtil.downloadPdkFileIfNeed(
+                (com.tapdata.mongo.HttpClientMongoOperator) operator,
+                dbType.getPdkHash(), dbType.getJarFile(), dbType.getJarRid());
+        io.tapdata.flow.engine.V2.entity.PdkStateMap stateMap = new io.tapdata.flow.engine.V2.entity.PdkStateMap(
+                io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService.getHazelcastInstance(), node);
+        io.tapdata.pdk.core.api.ConnectorNode connectorNode = io.tapdata.pdk.core.api.PDKIntegration.createConnectorBuilder()
+                .withDagId(taskId)
+                .withAssociateId(assocId)
+                .withConnectionConfig(io.tapdata.entity.utils.DataMap.create(new LinkedHashMap<>(mongoSpec.config)))
+                .withGroup(dbType.getGroup())
+                .withVersion(dbType.getVersion())
+                .withPdkId(dbType.getPdkId())
+                .withTableMap(new io.tapdata.schema.PdkTableMap(tableMap))
+                .withStateMap(stateMap)
+                .withGlobalStateMap(io.tapdata.flow.engine.V2.entity.PdkStateMap.globalStateMap(
+                        io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService.getHazelcastInstance()))
+                .withLog(new io.tapdata.entity.logger.TapLog())
+                .build();
+        try {
+            connectorNode.connectorInit();
+        } catch (Throwable t) {
+            io.tapdata.pdk.core.api.PDKIntegration.releaseAssociateId(assocId);
+            if (t instanceof Exception ex) {
+                throw ex;
+            }
+            if (t instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(t);
+        }
+        return connectorNode;
     }
 
     public static java.lang.reflect.Field findFieldInHierarchy(Class<?> cls, String fieldName) throws NoSuchFieldException {

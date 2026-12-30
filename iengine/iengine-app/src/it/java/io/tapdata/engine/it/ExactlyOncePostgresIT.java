@@ -156,7 +156,7 @@ class ExactlyOncePostgresIT {
             Stage6ALifecycleSupport.ensureDatabaseTypeCapability(
                     harness.tm(), posSrcSpec.pdkHash, ConnectionOptions.CAPABILITY_SOURCE_SUPPORT_EXACTLY_ONCE);
 
-            try (LogCapture posLogs = LogCapture.start(HazelcastTargetPdkDataNode.class)) {
+                Stage6DEoSupport.stampTaskForMetrics(posTask);
                 harness.trackTask(posTaskId);
                 harness.runtime().submitTask(posTask);
                 harness.runtime().awaitTaskStatus(posTaskId, 90, TaskDto.STATUS_RUNNING);
@@ -167,32 +167,30 @@ class ExactlyOncePostgresIT {
                         "正向任务必须记录 Exactly once write has been enabled INFO 日志");
                 assertTrue(pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE),
                         "正向任务目标 PG 必须存在物理缓存表 _TAP_EXACTLY_ONCE_CACHE");
-            }
             harness.stopCleanly(posTaskId);
 
             // 2. 负例对照：剥离源端 source_support_exactly_once capability 后不打启用 info 日志且不建缓存表
             pair.targetJdbc().execute("DROP TABLE IF EXISTS \"" + EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE + "\" CASCADE");
             Stage6DEoSupport.setDatabaseTypeCapabilities(harness.tm(), pair.sourceSpec().pdkHash, Collections.emptyList());
 
-            TaskDto negTask = TaskDtoBuilder.buildTableSyncTask(
+            TaskDto negTask = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildTableSyncTask(
                     negTaskId, "it-eng0411-neg", pair.sourceSpec().id, table, pair.targetSpec().id, table,
-                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC));
             Stage6ALifecycleSupport.enableTargetExactlyOnce(negTask, 2);
             Stage6DEoSupport.isolateNodes(negTask, negSrcNode, TaskDtoBuilder.TARGET_NODE_ID);
             TaskFixture.prepareCustom(harness.runtime(), negTask, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(negSrcNode, List.of(TaskFixture.TableModelSpec.table(table, Stage6DEoSupport.pgIntPkFields()))));
             Stage6DEoSupport.setDatabaseTypeCapabilities(harness.tm(), pair.sourceSpec().pdkHash, Collections.emptyList());
 
-            try (LogCapture negLogs = LogCapture.start(HazelcastTargetPdkDataNode.class)) {
-                harness.trackTask(negTaskId);
-                harness.runtime().submitTask(negTask);
-                harness.runtime().awaitTaskStatus(negTaskId, 90, TaskDto.STATUS_RUNNING);
-                harness.runtime().awaitSyncStage(negTaskId, "CDC", 90);
-                assertFalse(negLogs.contains("INFO", "Exactly once write has been enabled"),
-                        "缺 source_support_exactly_once 时严禁打出启用 INFO 日志");
-                assertFalse(pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE),
-                        "缺能力负例对照下目标库不得创建 _TAP_EXACTLY_ONCE_CACHE");
-            }
+            harness.trackTask(negTaskId);
+            harness.runtime().submitTask(negTask);
+            harness.runtime().awaitTaskStatus(negTaskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(negTaskId, "CDC", 90);
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 1, Map.of("name", "seed"), Duration.ofSeconds(45));
+            assertFalse(Stage6DEoSupport.taskLogsContainAny(harness.tm(), negTaskId, "Exactly once write has been enabled"),
+                    "缺 source_support_exactly_once 时 MonitoringLogs 严禁出现启用 INFO 日志");
+            assertFalse(pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE),
+                    "缺能力负例对照下目标库不得创建 _TAP_EXACTLY_ONCE_CACHE");
             harness.stopCleanly(negTaskId);
         } catch (Throwable t) {
             primary = t;
@@ -243,6 +241,7 @@ class ExactlyOncePostgresIT {
             Stage6ALifecycleSupport.ensureDatabaseTypeCapability(
                     harness.tm(), srcSpec.pdkHash, ConnectionOptions.CAPABILITY_SOURCE_SUPPORT_EXACTLY_ONCE);
 
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.trackTask(taskId);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
@@ -329,6 +328,7 @@ class ExactlyOncePostgresIT {
             Stage6ALifecycleSupport.ensureDatabaseTypeCapability(
                     harness.tm(), srcSpec.pdkHash, ConnectionOptions.CAPABILITY_SOURCE_SUPPORT_EXACTLY_ONCE);
 
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.trackTask(taskId);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
@@ -395,6 +395,7 @@ class ExactlyOncePostgresIT {
             Stage6ALifecycleSupport.ensureDatabaseTypeCapability(
                     harness.tm(), srcSpec.pdkHash, ConnectionOptions.CAPABILITY_SOURCE_SUPPORT_EXACTLY_ONCE);
 
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.trackTask(taskId);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
@@ -429,6 +430,7 @@ class ExactlyOncePostgresIT {
                     }
                 }
             }
+            Stage6DEoSupport.stampTaskDocForMetrics(doc);
             doc.put("status", TaskDto.STATUS_WAIT_RUN);
             harness.tm().upsert(EngineRuntime.TASK_COLLECTION, doc);
 
@@ -452,6 +454,53 @@ class ExactlyOncePostgresIT {
                     return false;
                 }
             }, "重开 exactly-once 后增量事件必须写入 _TAP_EXACTLY_ONCE_CACHE");
+
+            // 经运行中真实 PG 目标 ConnectorNode 回放已提交 exactlyOnceId，实证 cacheExactlyOnceIds 恢复并严格去重
+            List<Map<String, Object>> eoRows = Stage6DEoSupport.queryExactlyOnceRows(tgtUrl, tgtUser, tgtPwd, table);
+            List<String> committedIds = Stage6DEoSupport.uncompressIds(
+                    String.valueOf(eoRows.get(0).get(ExactlyOnceUtil.EXACTLY_ONCE_ID_COL_NAME)));
+            long committedTs = ((Number) eoRows.get(0).get(ExactlyOnceUtil.TIMESTAMP_COL_NAME)).longValue();
+            assertFalse(committedIds.isEmpty());
+            ConnectorNode livePgTgt = Stage6DEoSupport.findRunningConnectorNode(
+                    cn -> cn.getConnector() != null
+                            && cn.getConnector().getClass().getName().contains("PostgresConnector")
+                            && cn.getConnectorContext() != null
+                            && cn.getConnectorContext().getTableMap() != null
+                            && cn.getConnectorContext().getTableMap().get(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE) != null);
+            assertNotNull(livePgTgt, "必须找到持有 _TAP_EXACTLY_ONCE_CACHE 模型的运行中真实 PG 目标连接器");
+            TableNode replayTgtNode = Stage6DEoSupport.tableNode(TaskDtoBuilder.TARGET_NODE_ID, pair.targetSpec().id, table);
+            replayTgtNode.setIncrementExactlyOnceEnable(true);
+            TapTableMap<String, TapTable> replayMap = TapTableMap.create(TaskDtoBuilder.TARGET_NODE_ID);
+            replayMap.putNew(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE,
+                    livePgTgt.getConnectorContext().getTableMap().get(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE),
+                    EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE);
+            replayMap.putNew(table, new TapTable(table), table);
+            DataProcessorContext replayCtx = DataProcessorContext.newBuilder()
+                    .withTaskDto(Stage6DEoSupport.stampTaskForMetrics(task))
+                    .withNode(replayTgtNode)
+                    .withTaskConfig(com.tapdata.entity.task.config.TaskConfig.create()
+                            .taskRetryConfig(com.tapdata.entity.task.config.TaskRetryConfig.create().retryIntervalSecond(1L).maxRetryTimeSecond(0L)))
+                    .withTapTableMap(replayMap).build();
+            HazelcastTargetPdkDataNode replayNode = spy(new HazelcastTargetPdkDataNode(replayCtx));
+            OverflowToRocksDBSet replaySet = new OverflowToRocksDBSet(100L, "eo_r16_" + taskId.substring(16));
+            cleanup.register(replaySet::close);
+            ReflectionTestUtils.setField(replayNode, "obsLogger", mock(ObsLogger.class));
+            ReflectionTestUtils.setField(replayNode, "running", new AtomicBoolean(true));
+            ReflectionTestUtils.setField(replayNode, "exactlyOncePdkMethodInvokerMap", new ConcurrentHashMap<String, PDKMethodInvoker>());
+            ReflectionTestUtils.setField(replayNode, "exactlyOnceCache", replaySet);
+            ReflectionTestUtils.setField(replayNode, "checkExactlyOnceWriteEnableResult",
+                    CheckExactlyOnceWriteEnableResult.createEnable().mode(CheckExactlyOnceWriteEnableResult.ExactlyOnceWriteMode.SQL_MODE));
+            @SuppressWarnings("unchecked")
+            List<String> replayTables = (List<String>) ReflectionTestUtils.getField(replayNode, "exactlyOnceWriteTables");
+            replayTables.add(table);
+            doReturn(livePgTgt).when(replayNode).getConnectorNode();
+
+            TapdataEvent replayed = cdcInsertEvent(table, committedIds.get(0), committedTs + 1000L, Map.of("id", 2, "name", "should_be_skipped"));
+            Boolean skipped = ReflectionTestUtils.invokeMethod(replayNode, "skipExactlyOnceEvent",
+                    replayed, (TapRecordEvent) replayed.getTapEvent(), new AtomicBoolean(false), new ArrayList<TapRecordEvent>());
+            assertTrue(Boolean.TRUE.equals(skipped), "重开 exactly-once 后回放已提交 exactlyOnceId 必须命中真 PG 缓存去重");
+            assertEquals(2L, pair.targetJdbc().count(table));
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 2, Map.of("name", "r2_cdc_updated"), Duration.ofSeconds(15));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -477,6 +526,11 @@ class ExactlyOncePostgresIT {
 
         Throwable primary = null;
         try {
+            boolean cacheExisted = pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE);
+            if (!cacheExisted) {
+                cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(
+                        pair.targetJdbc(), EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE));
+            }
             pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
             pair.targetJdbc().execute("CREATE TABLE IF NOT EXISTS \"" + EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE
                     + "\" (\"ID\" VARCHAR(32) PRIMARY KEY, \"NODE_ID\" VARCHAR(50), \"TABLE_NAME\" VARCHAR(200), "
@@ -487,7 +541,7 @@ class ExactlyOncePostgresIT {
                 List<String> order = new CopyOnWriteArrayList<>();
                 AtomicBoolean runningFlag = new AtomicBoolean(true);
                 HazelcastTargetPdkDataNode node = buildPgTxNode(
-                        taskId, "eo-cancel-tgt", table, pgConn, order, runningFlag, () -> {
+                        taskId, "eo-cancel-tgt", table, pgConn, order, runningFlag, new AtomicInteger(), () -> {
                             try (PreparedStatement ps = pgConn.prepareStatement(
                                     "INSERT INTO \"" + table + "\" (id, name) VALUES (1, 'tx_row')")) {
                                 ps.executeUpdate();
@@ -497,15 +551,17 @@ class ExactlyOncePostgresIT {
 
                 // 1. 正常提交：begin -> business -> cache -> commit
                 TapdataEvent okEv = cdcInsertEvent(table, "eo-ok-1", System.currentTimeMillis(), Map.of("id", 1, "name", "tx_row"));
+                okEv.setStreamOffset(Map.of("lsn", 1001L));
                 invokeSkipAndProcess(node, List.of(okEv));
                 assertEquals(List.of("begin", "business", "cache", "commit"), order);
                 assertEquals(1L, pair.targetJdbc().count(table));
                 assertEquals(1L, Stage6DEoSupport.countExactlyOnceRows(tgtUrl, tgtUser, tgtPwd, table));
 
-                // 2. 业务写完后/cache 写前触发停机 -> ExactlyOnceWriteCancelledException + rollback
+                // 2. 业务写完后/cache 写前触发停机 -> 经 handleTapdataEventDML + processTapEvents 抛 ExactlyOnceWriteCancelledException 且位点不推进
                 order.clear();
+                AtomicInteger flushedOffsets = new AtomicInteger();
                 HazelcastTargetPdkDataNode stopNode = buildPgTxNode(
-                        taskId, "eo-cancel-tgt", table, pgConn, order, runningFlag, () -> {
+                        taskId, "eo-cancel-tgt", table, pgConn, order, runningFlag, flushedOffsets, () -> {
                             try (PreparedStatement ps = pgConn.prepareStatement(
                                     "INSERT INTO \"" + table + "\" (id, name) VALUES (2, 'rolled_back')")) {
                                 ps.executeUpdate();
@@ -514,15 +570,28 @@ class ExactlyOncePostgresIT {
                             runningFlag.set(false);
                         });
                 TapdataEvent cancelEv = cdcInsertEvent(table, "eo-cancel-2", System.currentTimeMillis(), Map.of("id", 2, "name", "rolled_back"));
+                cancelEv.setStreamOffset(Map.of("lsn", 2002L));
+                AtomicReference<TapdataEvent> lastOffsetEv = new AtomicReference<>();
                 Throwable thrown = null;
                 try {
-                    invokeSkipAndProcess(stopNode, List.of(cancelEv));
+                    Stage6DEoSupport.runWithDirectPdkInvoke(() -> {
+                        List<TapEvent> collected = new ArrayList<>();
+                        AtomicBoolean hasCache = new AtomicBoolean(false);
+                        List<TapRecordEvent> cacheList = new ArrayList<>();
+                        ReflectionTestUtils.invokeMethod(stopNode, "handleTapdataEventDML",
+                                collected, hasCache, cacheList, lastOffsetEv, cancelEv);
+                        ReflectionTestUtils.invokeMethod(stopNode, "processTapEvents", List.of(cancelEv), collected, hasCache);
+                        if (lastOffsetEv.get() != null) {
+                            ReflectionTestUtils.invokeMethod(stopNode, "flushSyncProgressMap", lastOffsetEv.get());
+                        }
+                    });
                 } catch (Throwable t) {
                     thrown = t;
                 }
                 assertNotNull(thrown, "业务写后停机必须抛 ExactlyOnceWriteCancelledException");
                 assertTrue(ExactlyOnceWriteCancelledException.isCleanCancellation(thrown));
                 assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(stopNode, "isStoppedExactlyOnceWrite", thrown)));
+                assertEquals(0, flushedOffsets.get(), "干净取消异常阻断后绝不得调用 flushSyncProgressMap 推进位点");
                 assertEquals(List.of("begin", "business", "rollback"), order);
                 assertEquals(1L, pair.targetJdbc().count(table), "回滚后业务表不得提交 id=2");
                 assertEquals(1L, Stage6DEoSupport.countExactlyOnceRows(tgtUrl, tgtUser, tgtPwd, table));
@@ -557,6 +626,11 @@ class ExactlyOncePostgresIT {
 
         Throwable primary = null;
         try {
+            boolean cacheExisted = pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE);
+            if (!cacheExisted) {
+                cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(
+                        pair.targetJdbc(), EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE));
+            }
             pair.targetJdbc().execute("CREATE TABLE \"" + eoTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             pair.targetJdbc().execute("CREATE TABLE \"" + plainTable + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
             pair.targetJdbc().execute("CREATE TABLE IF NOT EXISTS \"" + EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE
@@ -622,13 +696,16 @@ class ExactlyOncePostgresIT {
 
         Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
         Throwable primary = null;
-        try (Stage6DEoSupport.EoEndpoint tgtEp = Stage6DEoSupport.EoEndpoint.create("eo09")) {
+        try (Stage6DEoSupport.EoEndpoint srcEp = Stage6DEoSupport.EoEndpoint.create("eo09_src");
+             Stage6DEoSupport.EoEndpoint tgtEp = Stage6DEoSupport.EoEndpoint.create("eo09")) {
+            String dbAssocId = "eo-09-db-" + taskId.substring(16);
             cleanup.register(() -> PDKIntegration.releaseAssociateId(assocId));
+            cleanup.register(() -> PDKIntegration.releaseAssociateId(dbAssocId));
             cleanup.register(() -> harness.tm().deleteById(ConnectorConstant.CONNECTION_COLLECTION, srcConnId));
             cleanup.register(() -> harness.tm().deleteById(ConnectorConstant.CONNECTION_COLLECTION, tgtConnId));
 
             Stage6DEoSupport.registerEoConnection(harness.tm(), srcConnId, "eo09-src",
-                    Stage6DEoSupport.EO_PDK_ID, Stage6DEoSupport.EO_PDK_HASH, "unused");
+                    Stage6DEoSupport.EO_PDK_ID, Stage6DEoSupport.EO_PDK_HASH, srcEp.hubKey());
             Stage6DEoSupport.registerEoConnection(harness.tm(), tgtConnId, "eo09-tgt",
                     Stage6DEoSupport.EO_PDK_ID, Stage6DEoSupport.EO_PDK_HASH, tgtEp.hubKey());
 
@@ -636,8 +713,8 @@ class ExactlyOncePostgresIT {
             TableNode tgtNode = Stage6DEoSupport.tableNode(nodeId, tgtConnId, tableName);
             tgtNode.setIncrementExactlyOnceEnable(true);
             tgtNode.setIncrementExactlyOnceEnableTimeWindowDay(3);
-            TaskDto task = TaskDtoBuilder.buildTableSyncTask(
-                    taskId, "it-eng07509", srcConnId, tableName, tgtConnId, tableName, ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildTableSyncTask(
+                    taskId, "it-eng07509", srcConnId, tableName, tgtConnId, tableName, ParentTaskDto.TYPE_INITIAL_SYNC_CDC));
             task.setDag(com.tapdata.tm.commons.dag.DAG.build(new com.tapdata.tm.commons.task.dto.Dag(
                     List.of(new com.tapdata.tm.commons.dag.Edge(srcNode.getId(), tgtNode.getId())),
                     List.of(srcNode, tgtNode))));
@@ -673,9 +750,53 @@ class ExactlyOncePostgresIT {
                 entities.clear();
             });
 
-            // 实证子缺陷 C：向注册表传入自定义表名并触发一次真实 cleaner sweep，观察查询的表名是否为共用表 _TAP_EXACTLY_ONCE_CACHE
-            String shardedTable = "_TAP_EXACTLY_ONCE_CACHE_customshard";
-            ExactlyOnceWriteCleanerEntity shardEntity = new ExactlyOnceWriteCleanerEntity(shardedTable, "node-shard-09", 2, tgtConnId);
+            // 正向对照：DatabaseNode 构造 ExactlyOnceWriteCleanerEntity 参数顺序为 (tableName, nodeId)
+            String dbNodeId = "db-tgt-ok-09";
+            DatabaseNode dbSrc = Stage6DEoSupport.databaseNode("db-src-09", srcConnId, List.of(tableName));
+            DatabaseNode dbTgt = Stage6DEoSupport.databaseNode(dbNodeId, tgtConnId, List.of(tableName));
+            dbTgt.setIncrementExactlyOnceEnable(true);
+            dbTgt.setIncrementExactlyOnceEnableTimeWindowDay(3);
+            SyncObjects dbSyncObj = new SyncObjects();
+            dbSyncObj.setType(com.tapdata.entity.dataflow.SyncObjects.TABLE_TYPE);
+            dbSyncObj.setObjectNames(new ArrayList<>(List.of(tableName)));
+            dbTgt.setSyncObjects(List.of(dbSyncObj));
+            TaskDto dbTask = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildMigrateTask(
+                    taskId, "it-eng07509-db", srcConnId, tgtConnId, List.of(tableName)));
+            dbTask.setDag(com.tapdata.tm.commons.dag.DAG.build(new com.tapdata.tm.commons.task.dto.Dag(
+                    List.of(new com.tapdata.tm.commons.dag.Edge(dbSrc.getId(), dbTgt.getId())),
+                    List.of(dbSrc, dbTgt))));
+            ConnectorNode dbConnector = Stage6DEoSupport.buildEoConnector(
+                    operator, taskId, dbAssocId, Stage6DEoSupport.EO_PDK_ID, Stage6DEoSupport.EO_PDK_HASH,
+                    Stage6DEoSupport.EO_JAR_NAME, tgtEp.hubKey(), dbTgt);
+            DataProcessorContext dbCtx = DataProcessorContext.newBuilder()
+                    .withTaskDto(dbTask).withNode(dbTgt).withTargetConn(targetConn).withTapTableMap(TapTableMap.create(dbNodeId)).build();
+            HazelcastTargetPdkDataNode dbNode = spy(new HazelcastTargetPdkDataNode(dbCtx));
+            ReflectionTestUtils.setField(dbNode, "obsLogger", mock(ObsLogger.class));
+            ReflectionTestUtils.setField(dbNode, "clientMongoOperator", operator);
+            ReflectionTestUtils.setField(dbNode, "running", new AtomicBoolean(true));
+            ReflectionTestUtils.setField(dbNode, "writeStrategy", "updateOrInsert");
+            ReflectionTestUtils.setField(dbNode, "everHandleTapTablePrimaryKeysMap", new ConcurrentHashMap<String, Boolean>());
+            ReflectionTestUtils.setField(dbNode, "exactlyOncePdkMethodInvokerMap", new ConcurrentHashMap<String, PDKMethodInvoker>());
+            doReturn(dbConnector).when(dbNode).getConnectorNode();
+            ReflectionTestUtils.invokeMethod(dbNode, "initExactlyOnceWriteIfNeed");
+            @SuppressWarnings("unchecked")
+            List<ExactlyOnceWriteCleanerEntity> dbEntities =
+                    (List<ExactlyOnceWriteCleanerEntity>) ReflectionTestUtils.getField(dbNode, "exactlyOnceWriteCleanerEntities");
+            assertNotNull(dbEntities);
+            assertEquals(1, dbEntities.size());
+            cleanup.register(() -> {
+                for (ExactlyOnceWriteCleanerEntity e : new ArrayList<>(dbEntities)) {
+                    ExactlyOnceWriteCleaner.getInstance().unregisterCleaner(e);
+                }
+                dbEntities.clear();
+            });
+            assertEquals(tableName, dbEntities.get(0).getTableName(), "DatabaseNode 正向对照：tableName 必须为业务表名");
+            assertEquals(dbNodeId, dbEntities.get(0).getNodeId(), "DatabaseNode 正向对照：nodeId 必须为节点 ID");
+
+            // 6D-03：对齐 ExactlyOnceUtil.java:42 生产分表命名规则 _TAP_EXACTLY_ONCE_CACHE_<nodeId去横线>
+            String shardNodeId = "node-shard-09";
+            String shardedTable = "_TAP_EXACTLY_ONCE_CACHE_" + shardNodeId.replace("-", "");
+            ExactlyOnceWriteCleanerEntity shardEntity = new ExactlyOnceWriteCleanerEntity(shardedTable, shardNodeId, 2, tgtConnId);
             ExactlyOnceWriteCleaner.getInstance().registerCleaner(shardEntity);
             cleanup.register(() -> ExactlyOnceWriteCleaner.getInstance().unregisterCleaner(shardEntity));
             invokeCleanerSweepOnce();
@@ -683,10 +804,24 @@ class ExactlyOncePostgresIT {
                     .map(q -> String.valueOf(q.get("table")))
                     .toList();
 
-            // 独立核验 3 个真实生产缺陷，使用 assertAll 防止短路
+            // 独立核验 3 个真实生产缺陷：先做外层精确双签名守卫，再使用 assertAll 防短路
             ExactlyOnceWriteCleanerEntity winEntity = new ExactlyOnceWriteCleanerEntity("t", "n", 5, tgtConnId);
             Integer afterZero = winEntity.timeWindowDay(0).getTimeWindowDay();
             Integer afterNull = winEntity.timeWindowDay(null).getTimeWindowDay();
+
+            boolean swappedOld6D02 = nodeId.equals(registered.getTableName()) && tableName.equals(registered.getNodeId());
+            boolean fixed6D02 = tableName.equals(registered.getTableName()) && nodeId.equals(registered.getNodeId());
+            assertTrue(swappedOld6D02 || fixed6D02, "6D-02 出现非预期参数状态: " + registered);
+
+            boolean sharedOnlyOld6D03 = !queriedTables.contains(shardedTable)
+                    && queriedTables.contains(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE);
+            boolean fixed6D03 = queriedTables.contains(shardedTable);
+            assertTrue(sharedOnlyOld6D03 || fixed6D03, "6D-03 出现非预期清理表集合: " + queriedTables);
+
+            boolean unguardedOld6D04 = Integer.valueOf(0).equals(afterZero) && afterNull == null;
+            boolean fixed6D04 = afterZero != null && afterZero > 0 && afterNull != null && afterNull > 0;
+            assertTrue(unguardedOld6D04 || fixed6D04,
+                    "6D-04 出现非预期 timeWindowDay 状态: afterZero=" + afterZero + ", afterNull=" + afterNull);
 
             assertAll("ENG-07.5-09 three confirmed cleaner defects",
                     () -> ItAssertions.expectKnownDefectAssertion(
@@ -734,6 +869,11 @@ class ExactlyOncePostgresIT {
 
         Throwable primary = null;
         try {
+            boolean cacheExisted = pair.targetJdbc().tableExists(EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE);
+            if (!cacheExisted) {
+                cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(
+                        pair.targetJdbc(), EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE));
+            }
             pair.targetJdbc().execute("CREATE TABLE IF NOT EXISTS \"" + EngineRedLineAssertions.EXACTLY_ONCE_CACHE_TABLE
                     + "\" (\"ID\" VARCHAR(32) PRIMARY KEY, \"NODE_ID\" VARCHAR(50), \"TABLE_NAME\" VARCHAR(200), "
                     + "\"EXACTLY_ONCE_IDS\" TEXT, \"TIMESTAMP\" BIGINT)");
@@ -742,11 +882,18 @@ class ExactlyOncePostgresIT {
             Stage6DEoSupport.insertExactlyOnceRow(
                     tgtUrl, tgtUser, tgtPwd,
                     UUID.randomUUID().toString().replace("-", ""), tgtNodeId, table,
-                    Stage6DEoSupport.compressIds("eo-cached-1"), cachedTs);
+                    Stage6DEoSupport.compressIds("eo-cached-1", "eo-cached-2"), cachedTs);
 
             List<TapAdvanceFilter> capturedFilters = new CopyOnWriteArrayList<>();
-            OverflowToRocksDBSet eoSet = new OverflowToRocksDBSet(100L, "eo_evict_" + taskId.substring(16));
+            String spillDbName = "eo_evict_" + taskId.substring(16);
+            String workDir = System.getenv("TAPDATA_WORK_DIR");
+            if (org.apache.commons.lang3.StringUtils.isBlank(workDir)) {
+                workDir = System.getProperty("user.dir");
+            }
+            java.io.File spillDir = new java.io.File(workDir + java.io.File.separator + "exactly-once-cache" + java.io.File.separator + spillDbName);
+            OverflowToRocksDBSet eoSet = new OverflowToRocksDBSet(1L, spillDbName);
             cleanup.register(eoSet::close);
+            cleanup.register(() -> org.apache.commons.io.FileUtils.deleteDirectory(spillDir));
 
             TableNode tgtNode = Stage6DEoSupport.tableNode(tgtNodeId, pair.targetSpec().id, table);
             tgtNode.setIncrementExactlyOnceEnable(true);
@@ -803,6 +950,7 @@ class ExactlyOncePostgresIT {
                 skippedRef.set(Boolean.TRUE.equals(skipped));
             });
             assertTrue(skippedRef.get());
+            assertTrue(spillDir.exists() && spillDir.isDirectory(), "内存阈值 1 下写入 2 条必须触发真实 RocksDB 溢写目录创建");
             assertEquals(1, capturedFilters.size());
             QueryOperator tsOp = capturedFilters.get(0).getOperators().stream()
                     .filter(op -> ExactlyOnceUtil.TIMESTAMP_COL_NAME.equals(op.getKey()))
@@ -818,6 +966,7 @@ class ExactlyOncePostgresIT {
                     new AtomicBoolean(false), new ArrayList<TapRecordEvent>());
             assertFalse(Boolean.TRUE.equals(skippedNew));
             assertTrue(eoSet.isEmpty(), "超过 lastCDCTimestamp 后 clearExactlyOnceSnapshotIfUnused 必须清空缓存");
+            assertFalse(spillDir.exists(), "自动淘汰触发 clear() 后必须释放并删除 RocksDB 溢写目录");
             @SuppressWarnings("unchecked")
             Map<String, Long> firstMap = (Map<String, Long>) ReflectionTestUtils.getField(node, "firstCDCTimestampMap");
             @SuppressWarnings("unchecked")
@@ -838,11 +987,11 @@ class ExactlyOncePostgresIT {
 
     private static HazelcastTargetPdkDataNode buildPgTxNode(
             String taskId, String tgtNodeId, String table, Connection pgConn,
-            List<String> order, AtomicBoolean runningFlag, ThrowingRunnable businessWrite) {
+            List<String> order, AtomicBoolean runningFlag, AtomicInteger flushedOffsets, ThrowingRunnable businessWrite) {
         TableNode tgtNode = Stage6DEoSupport.tableNode(tgtNodeId, harness.newObjectIdHex(), table);
         tgtNode.setDatabaseType("postgres");
         tgtNode.setIncrementExactlyOnceEnable(true);
-        TaskDto task = new TaskDto();
+        TaskDto task = Stage6DEoSupport.stampTaskForMetrics(new TaskDto());
         task.setId(new ObjectId(taskId));
         task.setName("it-pg-tx");
         task.setSyncType(TaskDto.SYNC_TYPE_SYNC);
@@ -862,6 +1011,11 @@ class ExactlyOncePostgresIT {
                 } catch (Exception e) {
                     throw new RuntimeException(e);
                 }
+            }
+
+            @Override
+            protected void flushSyncProgressMap(TapdataEvent tapdataEvent) {
+                flushedOffsets.incrementAndGet();
             }
         });
         wireCommonPgTxFunctions(node, pgConn, order, runningFlag, List.of(table));

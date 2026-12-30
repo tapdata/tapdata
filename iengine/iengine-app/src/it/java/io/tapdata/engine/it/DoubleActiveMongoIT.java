@@ -85,6 +85,12 @@ class DoubleActiveMongoIT {
         String tgtNodeA = "da06-a-tgt-" + taskB2A.substring(16);
 
         Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        cleanup.register(() -> pair.sourceMongo().dropCollection(t1));
+        cleanup.register(() -> pair.sourceMongo().dropCollection(t2));
+        cleanup.register(() -> pair.sourceMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
+        cleanup.register(() -> pair.targetMongo().dropCollection(t1));
+        cleanup.register(() -> pair.targetMongo().dropCollection(t2));
+        cleanup.register(() -> pair.targetMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
         cleanup.register(() -> harness.stopIfRunning(taskA2B));
         cleanup.register(() -> harness.stopIfRunning(taskB2A));
 
@@ -151,6 +157,10 @@ class DoubleActiveMongoIT {
         String tgtNode = "da07-tgt-" + taskId.substring(16);
 
         Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        cleanup.register(() -> pair.sourceMongo().dropCollection(table));
+        cleanup.register(() -> pair.sourceMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
+        cleanup.register(() -> pair.targetMongo().dropCollection(table));
+        cleanup.register(() -> pair.targetMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
         cleanup.register(() -> harness.stopIfRunning(taskId));
 
         Throwable primary = null;
@@ -164,8 +174,8 @@ class DoubleActiveMongoIT {
                     .validationOptions(new ValidationOptions().validator(validator)));
 
             // 启动一个双活 Mongo→Mongo 任务以取得真实 mongodb-connector ClassLoader 与目标 ConnectorNode
-            TaskDto task = TaskDtoBuilder.buildDoubleActiveTask(
-                    taskId, "it-eng07607", pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                    taskId, "it-eng07607", pair.sourceSpec().id, pair.targetSpec().id, List.of(table)));
             Stage6DEoSupport.isolateNodes(task, srcNode, tgtNode);
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(table, mongoFields()))));
@@ -209,9 +219,17 @@ class DoubleActiveMongoIT {
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-06",
                     "tapdata-connectors MongodbWriter#writeRecord (L114-L125) 在无外层 clientSession 自建事务分支 catch (Exception) 后仅 abortTransaction() 而未重新抛出，导致校验/写冲突异常被吞、整批静默丢失且返回成功",
-                    "DocumentValidationFailure 后 writeRecord 必须向上抛出异常，不得静默吞没返回成功",
-                    () -> assertNotNull(writeErr.get(),
-                            "DocumentValidationFailure 后 writeRecord 必须向上抛出异常，不得静默吞没返回成功（persistedCount=" + persistedCount + "）"));
+                    "DocumentValidationFailure 后 writeRecord 必须向上抛出校验异常，不得静默吞没返回成功",
+                    () -> {
+                        Throwable err = writeErr.get();
+                        assertNotNull(err, "DocumentValidationFailure 后 writeRecord 必须向上抛出校验异常，不得静默吞没返回成功（persistedCount=" + persistedCount + "）");
+                        String errDesc = err.getClass().getName() + ": " + err.getMessage();
+                        assertTrue(errDesc.contains("MongoWriteException")
+                                        || errDesc.contains("TapCodeException")
+                                        || errDesc.contains("validation")
+                                        || errDesc.contains("121"),
+                                "抛出的异常类型或消息应体现 MongoDB 校验失败（DocumentValidationFailure/121），实际=" + errDesc);
+                    });
 
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
@@ -240,6 +258,10 @@ class DoubleActiveMongoIT {
         String tgtNodeA = "da08-a-tgt-" + taskB2A.substring(16);
 
         Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        cleanup.register(() -> pair.sourceMongo().dropCollection(table));
+        cleanup.register(() -> pair.sourceMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
+        cleanup.register(() -> pair.targetMongo().dropCollection(table));
+        cleanup.register(() -> pair.targetMongo().dropCollection(Stage6DEoSupport.DOUBLE_ACTIVE_TABLE));
         cleanup.register(() -> harness.stopIfRunning(taskA2B));
         cleanup.register(() -> harness.stopIfRunning(taskB2A));
 
@@ -262,7 +284,8 @@ class DoubleActiveMongoIT {
             dbA.getCollection(table).insertOne(new Document("_id", 2).append("name", "while_paused"));
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), table, 2L, Duration.ofSeconds(45));
 
-            Map<String, Object> docB2A = harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskB2A);
+            Map<String, Object> docB2A = Stage6DEoSupport.stampTaskDocForMetrics(
+                    harness.tm().findById(EngineRuntime.TASK_COLLECTION, taskB2A));
             assertNotNull(docB2A);
             docB2A.put("status", TaskDto.STATUS_WAIT_RUN);
             harness.tm().upsert(EngineRuntime.TASK_COLLECTION, docB2A);
@@ -294,9 +317,16 @@ class DoubleActiveMongoIT {
             ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200),
                     () -> pair.targetMongo().findFirstByField(table, "_id", 99) != null,
                     "哨兵 id=99 必须已同步到目标 B");
-            assertEquals(null, pair.targetMongo().findFirstByField(table, "_id", 90), "同事务含 _tap_double_active 应被过滤");
-            assertEquals(null, pair.targetMongo().findFirstByField(table, "_id", 91),
-                    "MongodbV4StreamReader 仅比 lsid UUID 未校验 txnNumber，复用 session 的后续独立事务会被误滤");
+            Document doc90 = pair.targetMongo().findFirstByField(table, "_id", 90);
+            Document doc91 = pair.targetMongo().findFirstByField(table, "_id", 91);
+            assertTrue(doc90 == null && (doc91 == null || "same_lsid_new_txn".equals(doc91.getString("name"))),
+                    "出现非预期结果: doc90=" + doc90 + ", doc91=" + doc91);
+
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#147/ENG-DEF-TBD-6D-07",
+                    "tapdata-connectors MongodbV4StreamReader#emit (L261-L271) 仅按 lsid.id UUID 过滤而忽略 txnNumber，同一 ClientSession 复用后的后续独立业务事务记录被静默误滤丢数",
+                    "复用同一 ClientSession 后续独立事务 _id=91 不得被误滤",
+                    () -> assertNotNull(doc91, "复用同一 ClientSession 后续独立事务 _id=91 不得被误滤"));
 
             harness.stopCleanly(taskA2B);
             harness.stopCleanly(taskB2A);
@@ -316,8 +346,8 @@ class DoubleActiveMongoIT {
         for (String t : tables) {
             models.add(TaskFixture.TableModelSpec.table(t, mongoFields()));
         }
-        TaskDto a2b = TaskDtoBuilder.buildDoubleActiveTask(
-                taskA2B, "it-mongo-da-a2b", pair.sourceSpec().id, pair.targetSpec().id, tables);
+        TaskDto a2b = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                taskA2B, "it-mongo-da-a2b", pair.sourceSpec().id, pair.targetSpec().id, tables));
         Stage6DEoSupport.isolateNodes(a2b, srcNodeA, tgtNodeB);
         TaskFixture.prepareCustom(harness.runtime(), a2b, List.of(pair.sourceSpec(), pair.targetSpec()),
                 Map.of(srcNodeA, models));
@@ -326,8 +356,8 @@ class DoubleActiveMongoIT {
         harness.runtime().awaitTaskStatus(taskA2B, 90, TaskDto.STATUS_RUNNING);
         harness.runtime().awaitSyncStage(taskA2B, "CDC", 90);
 
-        TaskDto b2a = TaskDtoBuilder.buildDoubleActiveTask(
-                taskB2A, "it-mongo-da-b2a", pair.targetSpec().id, pair.sourceSpec().id, tables);
+        TaskDto b2a = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildDoubleActiveTask(
+                taskB2A, "it-mongo-da-b2a", pair.targetSpec().id, pair.sourceSpec().id, tables));
         Stage6DEoSupport.isolateNodes(b2a, srcNodeB, tgtNodeA);
         TaskFixture.prepareCustom(harness.runtime(), b2a, List.of(pair.sourceSpec(), pair.targetSpec()),
                 Map.of(srcNodeB, models));

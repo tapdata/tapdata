@@ -85,7 +85,7 @@ public class Stage6DEoPdkConnector implements TapConnector {
                 return (Map<String, Object>) stateMap;
             }
         }
-        return Collections.emptyMap();
+        throw new IllegalStateException("Stage6D EoEndpoint hub not found for key=" + key);
     }
 
     private CreateTableOptions createTable(TapConnectorContext ctx, TapCreateTableEvent event) {

@@ -144,6 +144,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), syncTask, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(syncSrcNode, List.of(TaskFixture.TableModelSpec.table(syncTbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(syncTaskId);
+            Stage6DEoSupport.stampTaskForMetrics(syncTask);
             harness.runtime().submitTask(syncTask);
             harness.runtime().awaitTaskStatus(syncTaskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(syncTaskId, "CDC", 90);
@@ -157,6 +158,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), migTask, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(migSrcNode, List.of(TaskFixture.TableModelSpec.table(migTbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(migTaskId);
+            Stage6DEoSupport.stampTaskForMetrics(migTask);
             harness.runtime().submitTask(migTask);
             harness.runtime().awaitTaskStatus(migTaskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(migTaskId, "CDC", 90);
@@ -236,6 +238,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(srcTbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(taskId, "CDC", 90);
@@ -324,6 +327,13 @@ class NoPrimaryKeyHashPostgresIT {
             NoPrimaryKeyVirtualField.addVirtualField(joinSchema, joinDag.getNode("tj"));
             assertTrue(joinSchema.getFields().stream().noneMatch(f -> NoPrimaryKeyVirtualField.FIELD_NAME.equals(f.getFieldName())));
 
+            NoPrimaryKeyVirtualField joinHelper = new NoPrimaryKeyVirtualField();
+            joinHelper.init(joinDag.getNode("tj").getGraph());
+            joinHelper.add(noPkTapTable);
+            TapInsertRecordEvent joinEv = TapInsertRecordEvent.create().table(tbl).after(new LinkedHashMap<>(Map.of("code", "j1", "val", "1")));
+            assertTrue(joinHelper.addHashValue(joinEv));
+            assertFalse(joinEv.getAfter().containsKey(NoPrimaryKeyVirtualField.FIELD_NAME), "JoinProcessorNode DAG 下 DML 事件严禁注入 _no_pk_hash");
+
             // 4. PG 真库端到端 MergeTableNode + ADD_HASH（MergeTableNode 拒收无主键表抛 16006，此处以主键主子表佐证运行期禁用 _no_pk_hash）
             pair.sourceJdbc().execute("CREATE TABLE \"" + tbl + "\" (code VARCHAR(64) PRIMARY KEY, val VARCHAR(128))");
             pair.sourceJdbc().execute("CREATE TABLE \"" + subTbl + "\" (sub_id INT PRIMARY KEY, code VARCHAR(64), extra VARCHAR(64))");
@@ -351,6 +361,7 @@ class NoPrimaryKeyHashPostgresIT {
                             "merge-sub-src", List.of(TaskFixture.TableModelSpec.table(subTbl, List.of(subId, subCode, subExtra)))
                     ));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(mergeTask);
             harness.runtime().submitTask(mergeTask);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tgtTbl, 1L, Duration.ofSeconds(45));
@@ -410,6 +421,14 @@ class NoPrimaryKeyHashPostgresIT {
             helper.addHashValue(uniqEv);
             assertFalse(uniqEv.getAfter().containsKey(NoPrimaryKeyVirtualField.FIELD_NAME));
 
+            TapTable pkTap = new TapTable(pkTbl);
+            pkTap.add(new TapField("id", "INT").tapType(new io.tapdata.entity.schema.type.TapNumber()).primaryKeyPos(1));
+            pkTap.add(new TapField("name", "VARCHAR").tapType(new TapString(64L, false)));
+            helper.add(pkTap);
+            TapInsertRecordEvent pkEv = TapInsertRecordEvent.create().table(pkTbl).after(new LinkedHashMap<>(Map.of("id", 1, "name", "p1")));
+            helper.addHashValue(pkEv);
+            assertFalse(pkEv.getAfter().containsKey(NoPrimaryKeyVirtualField.FIELD_NAME), "主键表 DML 事件严禁注入 _no_pk_hash");
+
             // PG 混合库级 migrate 任务端到端验证
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     taskId, "it-eng07402-mix", pair.sourceSpec().id, pair.targetSpec().id,
@@ -437,6 +456,7 @@ class NoPrimaryKeyHashPostgresIT {
                             TaskFixture.TableModelSpec.table(uniqTbl, List.of(ukField, labelField), List.of(uniqIdx))
                     )));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
@@ -520,6 +540,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(tbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tbl, 1L, Duration.ofSeconds(45));
@@ -612,6 +633,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(tbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tbl, 1L, Duration.ofSeconds(45));
@@ -688,12 +710,22 @@ class NoPrimaryKeyHashPostgresIT {
             helper.addHashValue(evNull2);
             assertEquals(hNull, String.valueOf(evNull2.getAfter().get(NoPrimaryKeyVirtualField.FIELD_NAME)));
 
-            // 2. PG 真库写入 ("a", null) 与 ("a", "") 对照行，验证目标表两行 _no_pk_hash 完全相同
+            // 2. PG 真库复杂类型（BYTEA / TEXT[] / JSONB / null / ""）updateOrInsert + ADD_HASH 全量 + CDC UPDATE/DELETE 往返与 ('a', NULL) vs ('a', '') 碰撞实证
+            String complexTbl = tbl + "_cplx";
+            String cplxTaskId = harness.newObjectIdHex();
+            String cplxSrcNode = "nopk-cplx-src-" + cplxTaskId.substring(16);
+            cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.targetJdbc(), complexTbl));
+            cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.sourceJdbc(), complexTbl));
+            cleanup.register(() -> Stage6ALifecycleSupport.cleanupPgSlotsForTaskStrict(
+                    pair.sourceJdbc(), harness.tm(), cplxTaskId, srcUrl, srcUser, srcPwd));
+            cleanup.register(() -> harness.stopIfRunning(cplxTaskId));
+
+            // 碰撞对照表（appendWrite 保留两行以比对相同 _no_pk_hash）
             pair.sourceJdbc().execute("CREATE TABLE \"" + tbl + "\" (code VARCHAR(64), val VARCHAR(128))");
             pair.sourceJdbc().execute("INSERT INTO \"" + tbl + "\" (code, val) VALUES ('a', NULL), ('a', '')");
-            TaskDto task = TaskDtoBuilder.buildTableSyncTask(
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildTableSyncTask(
                     taskId, "it-eng07405-coll", pair.sourceSpec().id, tbl, pair.targetSpec().id, tbl,
-                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC);
+                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC));
             TaskDtoBuilder.configureTargetWrite(
                     task, null, MergeTableProperties.MergeType.appendWrite.name(), null, null, null, null);
             TaskDtoBuilder.configureNoPkSyncMode(task, NoPrimaryKeySyncMode.ADD_HASH.name());
@@ -711,6 +743,64 @@ class NoPrimaryKeyHashPostgresIT {
                     rows.get(1).get(NoPrimaryKeyVirtualField.FIELD_NAME),
                     "PG 实表 ('a', null) 与 ('a', '') 产生完全相同的 _no_pk_hash");
             harness.stopCleanly(taskId);
+
+            // 复杂类型表（updateOrInsert + ADD_HASH）全量 + CDC UPDATE/DELETE 往返稳定性
+            // 源表使用真实 BYTEA / TEXT[] / JSONB；目标表 arr_col 预建为 JSONB 以规避 postgres-connector-2.12.0 将 TapArray 序列化为 JSON 字符串写 text[] 报错
+            pair.sourceJdbc().execute("CREATE TABLE \"" + complexTbl + "\" (code VARCHAR(64), val VARCHAR(128), bin_col BYTEA, arr_col TEXT[], doc_col JSONB)");
+            pair.sourceJdbc().execute("ALTER TABLE \"" + complexTbl + "\" REPLICA IDENTITY FULL");
+            pair.sourceJdbc().execute("INSERT INTO \"" + complexTbl + "\" (code, val, bin_col, arr_col, doc_col) VALUES "
+                    + "('cx1', 'v1', E'\\\\x616263', ARRAY['x','y'], '{\"p\":1}'::jsonb)");
+            pair.targetJdbc().execute("CREATE TABLE \"" + complexTbl + "\" (code VARCHAR(64), val VARCHAR(128), bin_col BYTEA, arr_col JSONB, doc_col JSONB, \""
+                    + NoPrimaryKeyVirtualField.FIELD_NAME + "\" VARCHAR(32))");
+
+            JsonParser jp = InstanceFactory.instance(JsonParser.class);
+            List<Field> complexFields = List.of(
+                    TaskFixture.field("code", "character varying(64)", jp.toJson(new TapString(64L, false)), false, 1),
+                    TaskFixture.field("val", "character varying(128)", jp.toJson(new TapString(128L, false)), false, 2),
+                    TaskFixture.field("bin_col", "bytea", jp.toJson(new io.tapdata.entity.schema.type.TapBinary().bytes(65535L)), false, 3),
+                    TaskFixture.field("arr_col", "text[]", jp.toJson(new io.tapdata.entity.schema.type.TapArray()), false, 4),
+                    TaskFixture.field("doc_col", "jsonb", jp.toJson(new io.tapdata.entity.schema.type.TapMap()), false, 5)
+            );
+            TaskDto cplxTask = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildTableSyncTask(
+                    cplxTaskId, "it-eng07405-cplx", pair.sourceSpec().id, complexTbl, pair.targetSpec().id, complexTbl,
+                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC));
+            TaskDtoBuilder.configureTargetWrite(
+                    cplxTask, null, MergeTableProperties.MergeType.updateOrInsert.name(), null, null, null, null);
+            TaskDtoBuilder.configureNoPkSyncMode(cplxTask, NoPrimaryKeySyncMode.ADD_HASH.name());
+            Stage6DEoSupport.isolateNodes(cplxTask, cplxSrcNode, TaskDtoBuilder.TARGET_NODE_ID);
+            TaskFixture.prepareCustom(harness.runtime(), cplxTask, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(cplxSrcNode, List.of(TaskFixture.TableModelSpec.table(complexTbl, complexFields))));
+            harness.trackTask(cplxTaskId);
+            harness.runtime().submitTask(cplxTask);
+            harness.runtime().awaitTaskStatus(cplxTaskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(cplxTaskId, "CDC", 90);
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), complexTbl, 1L, Duration.ofSeconds(45));
+
+            String cplxInitHash = String.valueOf(Stage6DEoSupport.queryPgRows(tgtUrl, tgtUser, tgtPwd, complexTbl, "code")
+                    .get(0).get(NoPrimaryKeyVirtualField.FIELD_NAME));
+            assertTrue(Stage6DEoSupport.MD5_HEX_32.matcher(cplxInitHash).matches());
+
+            // CDC 态对同结构复杂类型行（BYTEA / TEXT[] / JSONB）执行 INSERT -> UPDATE(v2) -> UPDATE(v1) -> DELETE 往返一致性校验
+            pair.sourceJdbc().execute("INSERT INTO \"" + complexTbl + "\" (code, val, bin_col, arr_col, doc_col) VALUES "
+                    + "('cx2', 'v1', E'\\\\x616263', ARRAY['x','y'], '{\"p\":1}'::jsonb)");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), complexTbl, "code", "cx2", Map.of("val", "v1"), Duration.ofSeconds(45));
+            String cx2HashV1 = String.valueOf(pair.targetJdbc().queryRowByPk(complexTbl, "code", "cx2")
+                    .get(NoPrimaryKeyVirtualField.FIELD_NAME));
+            assertTrue(Stage6DEoSupport.MD5_HEX_32.matcher(cx2HashV1).matches());
+
+            pair.sourceJdbc().execute("UPDATE \"" + complexTbl + "\" SET val = 'v2' WHERE code = 'cx2'");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), complexTbl, "code", "cx2", Map.of("val", "v2"), Duration.ofSeconds(45));
+            assertEquals(2L, pair.targetJdbc().count(complexTbl), "复杂类型 CDC UPDATE 必须原地匹配不重行");
+
+            pair.sourceJdbc().execute("UPDATE \"" + complexTbl + "\" SET val = 'v1' WHERE code = 'cx2'");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), complexTbl, "code", "cx2", Map.of("val", "v1"), Duration.ofSeconds(45));
+            String cx2RoundTripHash = String.valueOf(pair.targetJdbc().queryRowByPk(complexTbl, "code", "cx2")
+                    .get(NoPrimaryKeyVirtualField.FIELD_NAME));
+            assertEquals(cx2HashV1, cx2RoundTripHash, "复杂类型（BYTEA/TEXT[]/JSONB）CDC 往返同一行哈希必须保持完全一致");
+
+            pair.sourceJdbc().execute("DELETE FROM \"" + complexTbl + "\" WHERE code = 'cx2'");
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), complexTbl, 1L, Duration.ofSeconds(45));
+            harness.stopCleanly(cplxTaskId);
         } catch (Throwable t) {
             primary = t;
             throw t;
@@ -861,6 +951,7 @@ class NoPrimaryKeyHashPostgresIT {
             TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(tbl, Stage6DEoSupport.pgNoPkFields()))));
             harness.trackTask(taskId);
+            Stage6DEoSupport.stampTaskForMetrics(task);
             harness.runtime().submitTask(task);
             harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             harness.runtime().awaitSyncStage(taskId, "CDC", 90);
@@ -888,8 +979,8 @@ class NoPrimaryKeyHashPostgresIT {
     @Test
     @DisplayName("ENG-07.4-09 needFilterEventData=true 叠加 _no_pk_hash 时虚拟列不被 FilterUtil 误删")
     void eng07_4_09_filterUtilPreservesNoPkHashWhileStrippingExtraColumn() throws Exception {
-        String tbl = "nopk_filt_" + harness.newObjectIdHex().substring(16);
-        TapTable logical = buildNoPkTapTable(tbl);
+        String memTbl = "nopk_filt_" + harness.newObjectIdHex().substring(16);
+        TapTable logical = buildNoPkTapTable(memTbl);
 
         Map<String, Object> after = new LinkedHashMap<>();
         after.put("code", "k1");
@@ -903,13 +994,75 @@ class NoPrimaryKeyHashPostgresIT {
         before.put("extra_col", "drop_me_old");
         before.put("_NO_PK_HASH", "fedcba9876543210fedcba9876543210");
 
-        TapUpdateRecordEvent ev = TapUpdateRecordEvent.create().table(tbl).before(before).after(after);
+        TapUpdateRecordEvent ev = TapUpdateRecordEvent.create().table(memTbl).before(before).after(after);
         FilterUtil.filterEventData(logical, ev);
-
         assertFalse(ev.getAfter().containsKey("extra_col"));
         assertFalse(ev.getBefore().containsKey("extra_col"));
         assertEquals("0123456789abcdef0123456789abcdef", ev.getAfter().get(NoPrimaryKeyVirtualField.FIELD_NAME));
         assertEquals("fedcba9876543210fedcba9876543210", ev.getBefore().get("_NO_PK_HASH"));
+
+        // PG 真库端到端：needFilterEventData=true + ADD_HASH，源表物理多出 extra_col 而逻辑模型仅含 (code, val)
+        EngineFeatureHarness.DbPair pair = harness.postgresToPostgres("nopk_filt_e2e");
+        String tbl = pair.table();
+        String srcUrl = Stage6DEoSupport.pgJdbcUrl(pair.sourceSpec());
+        String srcUser = Stage6DEoSupport.pgUser(pair.sourceSpec());
+        String srcPwd = Stage6DEoSupport.pgPassword(pair.sourceSpec());
+        String tgtUrl = Stage6DEoSupport.pgJdbcUrl(pair.targetSpec());
+        String tgtUser = Stage6DEoSupport.pgUser(pair.targetSpec());
+        String tgtPwd = Stage6DEoSupport.pgPassword(pair.targetSpec());
+        String taskId = harness.newObjectIdHex();
+        String srcNode = "nopk-filt-src-" + taskId.substring(16);
+
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.targetJdbc(), tbl));
+        cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.sourceJdbc(), tbl));
+        cleanup.register(() -> Stage6ALifecycleSupport.cleanupPgSlotsForTaskStrict(
+                pair.sourceJdbc(), harness.tm(), taskId, srcUrl, srcUser, srcPwd));
+        cleanup.register(() -> harness.stopIfRunning(taskId));
+
+        Throwable primary = null;
+        try {
+            pair.sourceJdbc().execute("CREATE TABLE \"" + tbl + "\" (code VARCHAR(64), val VARCHAR(128), extra_col VARCHAR(64))");
+            pair.sourceJdbc().execute("ALTER TABLE \"" + tbl + "\" REPLICA IDENTITY FULL");
+            pair.sourceJdbc().execute("INSERT INTO \"" + tbl + "\" (code, val, extra_col) VALUES ('f1', 'v1', 'ignored_init')");
+
+            TaskDto task = Stage6DEoSupport.stampTaskForMetrics(TaskDtoBuilder.buildTableSyncTask(
+                    taskId, "it-eng07409-filter", pair.sourceSpec().id, tbl, pair.targetSpec().id, tbl,
+                    ParentTaskDto.TYPE_INITIAL_SYNC_CDC));
+            task.setNeedFilterEventData(true);
+            TaskDtoBuilder.configureTargetWrite(
+                    task, null, MergeTableProperties.MergeType.updateOrInsert.name(), null, null, null, null);
+            TaskDtoBuilder.configureNoPkSyncMode(task, NoPrimaryKeySyncMode.ADD_HASH.name());
+            Stage6DEoSupport.isolateNodes(task, srcNode, TaskDtoBuilder.TARGET_NODE_ID);
+            TaskFixture.prepareCustom(harness.runtime(), task, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(srcNode, List.of(TaskFixture.TableModelSpec.table(tbl, Stage6DEoSupport.pgNoPkFields()))));
+            harness.trackTask(taskId);
+            harness.runtime().submitTask(task);
+            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            harness.runtime().awaitSyncStage(taskId, "CDC", 90);
+
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tbl, "code", "f1", Map.of("val", "v1"), Duration.ofSeconds(45));
+            EngineRedLineAssertions.assertColumnAbsent(pair.targetJdbc(), tbl, "extra_col");
+            assertTrue(pair.targetJdbc().columnTypes(tbl).containsKey(NoPrimaryKeyVirtualField.FIELD_NAME),
+                    "needFilterEventData=true 时目标表必须保留 _no_pk_hash 列");
+
+            String initHash = String.valueOf(Stage6DEoSupport.queryPgRows(tgtUrl, tgtUser, tgtPwd, tbl, "code")
+                    .get(0).get(NoPrimaryKeyVirtualField.FIELD_NAME));
+            assertTrue(Stage6DEoSupport.MD5_HEX_32.matcher(initHash).matches());
+
+            pair.sourceJdbc().executeUpdate("UPDATE \"" + tbl + "\" SET val = 'v2', extra_col = 'ignored_upd' WHERE code = 'f1'");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tbl, "code", "f1", Map.of("val", "v2"), Duration.ofSeconds(45));
+            assertEquals(1L, pair.targetJdbc().count(tbl), "UPDATE 后不得产生重复行");
+            pair.sourceJdbc().executeUpdate("DELETE FROM \"" + tbl + "\" WHERE code = 'f1'");
+            EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tbl, 0L, Duration.ofSeconds(45));
+
+            harness.stopCleanly(taskId);
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
+        } finally {
+            cleanup.closeAll(primary);
+        }
     }
 
     @Test

@@ -82,7 +82,7 @@ public class Stage6DEoMqPdkConnector implements TapConnector {
                 return (Map<String, Object>) stateMap;
             }
         }
-        return Collections.emptyMap();
+        throw new IllegalStateException("Stage6D EoEndpoint MQ hub not found for key=" + key);
     }
 
     private CreateTableOptions createTable(TapConnectorContext ctx, TapCreateTableEvent event) {
@@ -115,6 +115,7 @@ public class Stage6DEoMqPdkConnector implements TapConnector {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private void batchRead(TapConnectorContext ctx, TapTable table, Object offset, int batchSize, BiConsumer<List<TapEvent>, Object> consumer) {
         Map<String, Object> st = state(ctx);
         List<Map<String, Object>> calls = list(st, "batchReadCalls");
@@ -125,7 +126,13 @@ public class Stage6DEoMqPdkConnector implements TapConnector {
             call.put("batchSize", batchSize);
             calls.add(call);
         }
-        List<Map<String, Object>> rows = list(st, "batchReadRows");
+        Object supplierObj = st.get("batchReadSupplier");
+        List<Map<String, Object>> rows;
+        if (supplierObj instanceof java.util.function.Function<?, ?> fn && table != null) {
+            rows = ((java.util.function.Function<String, List<Map<String, Object>>>) fn).apply(table.getId());
+        } else {
+            rows = list(st, "batchReadRows");
+        }
         if (rows != null && !rows.isEmpty()) {
             List<TapEvent> batch = new ArrayList<>();
             for (Map<String, Object> row : rows) {
@@ -135,17 +142,29 @@ public class Stage6DEoMqPdkConnector implements TapConnector {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private void writeRecord(TapConnectorContext ctx, List<TapRecordEvent> events, TapTable table, Consumer<WriteListResult<TapRecordEvent>> consumer) {
         Map<String, Object> st = state(ctx);
         List<Map<String, Object>> writes = list(st, "writes");
-        if (writes != null && events != null) {
+        Object writeCallbackObj = st.get("writeConsumer");
+        BiConsumer<String, Map<String, Object>> writeCallback = writeCallbackObj instanceof BiConsumer<?, ?> bc
+                ? (BiConsumer<String, Map<String, Object>>) bc
+                : null;
+        if (events != null) {
             for (TapRecordEvent e : events) {
-                Map<String, Object> rec = new LinkedHashMap<>();
-                rec.put("table", table != null ? table.getId() : null);
+                Map<String, Object> payload = new LinkedHashMap<>();
                 if (e instanceof TapInsertRecordEvent ins && ins.getAfter() != null) {
-                    rec.putAll(ins.getAfter());
+                    payload.putAll(ins.getAfter());
                 }
-                writes.add(rec);
+                if (writeCallback != null && table != null) {
+                    writeCallback.accept(table.getId(), payload);
+                }
+                if (writes != null) {
+                    Map<String, Object> rec = new LinkedHashMap<>();
+                    rec.put("table", table != null ? table.getId() : null);
+                    rec.putAll(payload);
+                    writes.add(rec);
+                }
             }
         }
         WriteListResult<TapRecordEvent> res = new WriteListResult<>();
