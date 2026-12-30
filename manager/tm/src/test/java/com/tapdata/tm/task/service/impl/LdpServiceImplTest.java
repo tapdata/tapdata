@@ -20,6 +20,9 @@ import com.tapdata.tm.ds.service.impl.DataSourceService;
 import com.tapdata.tm.livedataplatform.service.LiveDataPlatformService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesServiceImpl;
+import com.tapdata.tm.permissions.DataPermissionHelper;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.task.service.TaskSaveService;
 import com.tapdata.tm.base.exception.BizException;
@@ -37,6 +40,7 @@ import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -375,14 +379,47 @@ class LdpServiceImplTest {
     }
 
     @Test
-    void getLdpFuzzySearchVosTest() {
+    void databaseSearchUsesCurrentUsersConnectionViewScope() {
+        var connections = mock(DataSourceService.class);
+        ReflectionTestUtils.setField(ldpService, "dataSourceService", connections);
+        var database = new MetadataInstancesDto();
+        database.setMetaType("database");
+        var source = new SourceDto();
+        source.set_id(new ObjectId().toHexString());
+        database.setSource(source);
+        when(metadataInstancesService.findAllDto(any(Query.class), same(user))).thenReturn(List.of(database));
+        Criteria criteria = new Criteria();
+        doCallRealMethod().when(ldpService).getLdpFuzzySearchVos(user, criteria);
+
+        try (var permissions = mockStatic(DataPermissionHelper.class)) {
+            var menu = DataPermissionMenuEnums.Connections;
+            permissions.when(() -> DataPermissionHelper.check(same(user), eq(menu),
+                    eq(DataPermissionActionEnums.View), eq(menu.getDataType()), isNull(), any(), any()))
+                    .thenAnswer(call -> call.<Supplier<?>>getArgument(5).get());
+            assertTrue(ldpService.getLdpFuzzySearchVos(user, criteria).isEmpty());
+            verify(connections).findAllDto(eq(new Query(Criteria.where("_id").in(List.of(source.get_id())))), same(user));
+            verifyNoMoreInteractions(connections);
+        }
+    }
+
+    @Test
+    void tableOnlySearchPreservesMetadataWithoutLookingUpConnections() {
         DataSourceService dataSourceService = mock(DataSourceService.class);
         ReflectionTestUtils.setField(ldpService, "dataSourceService", dataSourceService);
-        UserDetail user = mock(UserDetail.class);
-        Criteria criteria = Criteria.where("original_name").regex(Pattern.compile("TEST", Pattern.CASE_INSENSITIVE)).and("sourceType").is(SourceTypeEnum.SOURCE.name());
+        MetadataInstancesDto table = new MetadataInstancesDto();
+        table.setMetaType("table");
+        SourceDto source = new SourceDto();
+        source.set_id(new ObjectId().toHexString());
+        table.setSource(source);
+        when(metadataInstancesService.findAllDto(any(Query.class), same(user))).thenReturn(List.of(table));
+        Criteria criteria = new Criteria();
         doCallRealMethod().when(ldpService).getLdpFuzzySearchVos(user, criteria);
-        ldpService.getLdpFuzzySearchVos(user, criteria);
-        verify(dataSourceService, new Times(1)).findAll(any(Query.class));
+
+        var results = ldpService.getLdpFuzzySearchVos(user, criteria);
+        assertEquals(1, results.size());
+        assertSame(table, results.get(0).getDto());
+        assertEquals(source.get_id(), results.get(0).getConId());
+        verifyNoInteractions(dataSourceService);
     }
 
     @Nested

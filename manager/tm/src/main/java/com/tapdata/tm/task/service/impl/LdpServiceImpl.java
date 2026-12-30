@@ -40,6 +40,8 @@ import com.tapdata.tm.metadatadefinition.service.MetadataDefinitionService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import com.tapdata.tm.monitoringlogs.service.MonitoringLogsService;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.bean.LdpFuzzySearchVo;
 import com.tapdata.tm.task.bean.MultiSearchDto;
 import com.tapdata.tm.task.constant.LdpDirEnum;
@@ -969,9 +971,13 @@ public class LdpServiceImpl implements LdpService {
 			}
 		}
 
-		Criteria criteriaCon = Criteria.where("_id").in(conIds);
-		Query queryCon = new Query(criteriaCon);
-		List<DataSourceConnectionDto> connections = dataSourceService.findAll(queryCon);
+		if (conIds.isEmpty()) {
+			return fuzzySearchList;
+		}
+		// Metadata visibility alone does not grant access to the connection.
+		Query queryCon = new Query(Criteria.where("_id").in(conIds));
+		List<DataSourceConnectionDto> connections = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+				user, DataPermissionActionEnums.View, () -> dataSourceService.findAllDto(queryCon, user));
 
 		for (DataSourceConnectionDto connection : connections) {
 			fuzzySearchList.add(new LdpFuzzySearchVo(LdpFuzzySearchVo.FuzzyType.connection, connection, connection.getId().toHexString()));
