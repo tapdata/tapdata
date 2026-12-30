@@ -980,20 +980,20 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
     public Entity replaceById(Query query, Entity entity, UserDetail userDetail) {
         applyUserDetail(query, userDetail);
         Update update = buildReplaceSet(entity);
-        stripReplaceConflictFields(update);
+        stripReplaceConflictFields(update, false);
         update.set("lastUpdAt", new Date());
         update.set("lastUpdBy", userDetail.getUserId());
         UpdateResult result = mongoOperations.updateFirst(query, update, entityClass);
         if (result.getMatchedCount() == 0) {
             return null;
         }
-        return findOne(query, userDetail).orElse(null);
+        return findOne(query).orElse(null);
     }
 
     public Entity replaceOrInsert(Query query, Entity entity, UserDetail userDetail) {
         applyUserDetail(query, userDetail);
         Update update = buildReplaceSet(entity);
-        stripReplaceConflictFields(update);
+        stripReplaceConflictFields(update, true);
         beforeUpsert(update, userDetail);
         Object id = query.getQueryObject().get("_id");
         if (id != null
@@ -1004,10 +1004,10 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
         update.setOnInsert("customId", userDetail.getCustomerId());
         update.setOnInsert("user_id", userDetail.getUserId());
         mongoOperations.upsert(query, update, entityClass);
-        return findOne(query, userDetail).orElse(null);
+        return findOne(query).orElse(null);
     }
 
-    private void stripReplaceConflictFields(Update update) {
+    private void stripReplaceConflictFields(Update update, boolean forUpsert) {
         Object setObj = update.getUpdateObject().get("$set");
         if (setObj instanceof Document setDoc) {
             setDoc.remove("customId");
@@ -1017,11 +1017,13 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
             setDoc.remove("createTime");
             setDoc.remove("createBy");
             setDoc.remove("createUser");
-            if (setDoc.get("customerId") == null) {
-                setDoc.remove("customerId");
-            }
-            if (setDoc.get("username") == null) {
-                setDoc.remove("username");
+            if (forUpsert) {
+                if (setDoc.get("customerId") == null) {
+                    setDoc.remove("customerId");
+                }
+                if (setDoc.get("username") == null) {
+                    setDoc.remove("username");
+                }
             }
             if (setDoc.isEmpty()) {
                 update.getUpdateObject().remove("$set");

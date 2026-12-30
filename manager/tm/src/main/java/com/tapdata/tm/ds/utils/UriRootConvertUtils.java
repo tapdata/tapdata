@@ -129,21 +129,36 @@ public class UriRootConvertUtils {
   }
 
   public static String hidePassword(String uri) {
+    return hidePassword(uri, mongoHiddenPwd);
+  }
+
+  public static String hidePassword(String uri, String mask) {
     if (StringUtils.isBlank(uri)) {
       throw new BizException("Datasource.MongoUriIsBlank", "Uri is blank.");
     }
 
     uri = uri.trim();
 
-    int indexStart = uri.indexOf("://");
-    int indexEnd = uri.indexOf("@");
-    if (indexEnd == -1) {
+    int schemeEnd = uri.indexOf("://");
+    int authorityStart = schemeEnd == -1 ? 0 : schemeEnd + 3;
+    int pathStart = uri.length();
+    int slashIdx = uri.indexOf('/', authorityStart);
+    int queryIdx = uri.indexOf('?', authorityStart);
+    if (slashIdx != -1) {
+      pathStart = Math.min(pathStart, slashIdx);
+    }
+    if (queryIdx != -1) {
+      pathStart = Math.min(pathStart, queryIdx);
+    }
+    int atIdx = uri.lastIndexOf('@', pathStart - 1);
+    if (atIdx < authorityStart) {
       return uri;
     }
-
-    String userNameAndPassword = uri.substring(indexStart + 3, indexEnd);
-    int indexPasswd = userNameAndPassword.indexOf(":");
-    return uri.substring(0, indexStart + 4 + indexPasswd) + mongoHiddenPwd + uri.substring(indexEnd);
+    int colonIdx = uri.indexOf(':', authorityStart);
+    if (colonIdx == -1 || colonIdx >= atIdx) {
+      return uri;
+    }
+    return uri.substring(0, colonIdx + 1) + mask + uri.substring(atIdx);
   }
 
   public static String constructUri(DataSourceConnectionDto connectionDto) {

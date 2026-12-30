@@ -233,6 +233,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         boolean updateSchema = connectionDto.getUpdateSchema() != null && connectionDto.getUpdateSchema();
         sendTestConnection(connectionDto, updateSchema, submit, userDetail);
         connectionDto.setConfig(null);
+        sanitizeBrowserResponse(connectionDto, userDetail);
         defaultDataDirectoryService.addConnection(connectionDto, userDetail);
         ConfigureSourceBatch configureSourceBatch = new ConfigureSourceBatch();
         configureSourceBatch.setPdkId(connectionDto.getDefinitionPdkId());
@@ -253,6 +254,7 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         desensitizeMongoConnection(connectionDto);
         sendTestConnection(connectionDto, false, submit, userDetail);
+        sanitizeBrowserResponse(connectionDto, userDetail);
         defaultDataDirectoryService.addConnection(connectionDto, userDetail);
         return connectionDto;
     }
@@ -379,13 +381,7 @@ public class DataSourceServiceImpl extends DataSourceService{
 
         updateAfter(user, updateDto, oldName, submit);
 
-        if (!isAgentReq() && updateDto.getConfig() != null
-                && (StringUtils.isNotBlank(updateDto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(updateDto.getPdkType()))) {
-            preparePasswordTagsForUpdateResponse(updateDto, user);
-        }
-        hiddenMqPasswd(updateDto);
-
-        return updateDto;
+        return sanitizeBrowserResponse(updateDto, user);
     }
 
     @Override
@@ -816,7 +812,11 @@ public class DataSourceServiceImpl extends DataSourceService{
             DataSourceEntity entity = convertToEntity(DataSourceEntity.class, dto);
             repository.encryptConfig(entity);
             Query query = Query.query(Criteria.where("_id").is(id));
-            return convertToDto(repository.replaceOrInsert(query, entity, user), DataSourceConnectionDto.class);
+            DataSourceEntity replaced = repository.replaceOrInsert(query, entity, user);
+            if (replaced == null) {
+                throw new BizException("Datasource.NotFound");
+            }
+            return convertToDto(replaced, DataSourceConnectionDto.class);
         }
         return DataPermissionHelper.check(user, DataPermissionMenuEnums.Connections, DataPermissionActionEnums.Edit,
                 DataPermissionMenuEnums.Connections.getDataType(), id.toHexString(),
@@ -1289,42 +1289,26 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     protected void hiddenMqPasswd(DataSourceConnectionDto item) {
-        if (item != null && !isAgentReq() && !Objects.isNull(item.getConfig())
-                && !item.getConfig().isEmpty()) {
-            if (CollectionUtils.isNotEmpty(item.getPasswordTag())) {
-                item.getPasswordTag().forEach(tag -> {
-                    if (item.getConfig().containsKey(tag)) {
-                        item.getConfig().put(tag, null);
-                    }
-                });
-            }
+        if (item != null && !isAgentReq()) {
+            maskConfigAndUri(item);
+        }
+    }
 
-
-            if (item.getDatabase_type().toLowerCase(Locale.ROOT).contains("mongo") && item.getConfig().get("uri") != null) {
-                String uri = (String) item.getConfig().get("uri");
-                ConnectionString connectionString = null;
-                try {
-                    if(uri.startsWith("mongodb+srv:")){
-                        connectionString = new ConnectionString(uri.replace("mongodb+srv:", "mongodb:"));
-                    }else{
-                        connectionString = new ConnectionString(uri);
-                    }
-                } catch (Exception e) {
-                    log.error("Parse MongoDB connection string failed, connectionId = {}", item.getId());
+    private void maskConfigAndUri(DataSourceConnectionDto item) {
+        if (item == null || Objects.isNull(item.getConfig()) || item.getConfig().isEmpty()) {
+            return;
+        }
+        if (CollectionUtils.isNotEmpty(item.getPasswordTag())) {
+            item.getPasswordTag().forEach(tag -> {
+                if (item.getConfig().containsKey(tag)) {
+                    item.getConfig().put(tag, null);
                 }
-
-                if (connectionString != null) {
-                    char[] password = connectionString.getPassword();
-
-                    if (password != null) {
-                        String password1 = new String(password);
-                        uri = uri.replace(":" + password1, ":******");
-                        item.getConfig().put("uri", uri);
-                    }
-
-                }
-
-            }
+            });
+        }
+        if (StringUtils.containsIgnoreCase(item.getDatabase_type(), "mongo")
+                && item.getConfig().get("uri") instanceof String uri
+                && StringUtils.isNotBlank(uri)) {
+            item.getConfig().put("uri", UriRootConvertUtils.hidePassword(uri, "******"));
         }
     }
 
@@ -2471,18 +2455,21 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private DataSourceConnectionDto sanitizeBrowserResponse(DataSourceConnectionDto dto, UserDetail user) {
-        if (dto == null || isAgentReq() || isAccessCodeSession(user)) {
+        if (dto == null || isAccessCodeSession(user)) {
             return dto;
         }
-        if (dto.getConfig() != null
-                && (StringUtils.isNotBlank(dto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(dto.getPdkType()))) {
-            preparePasswordTagsForUpdateResponse(dto, user);
+        if (dto.getConfig() != null) {
+            if (StringUtils.isNotBlank(dto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(dto.getPdkType())) {
+                preparePasswordTagsForUpdateResponse(dto, user);
+            } else if (CollectionUtils.isEmpty(dto.getPasswordTag())) {
+                dto.setConfig(null);
+            }
         }
         if ((DataSourceEnum.isMongoDB(dto.getDatabase_type()) || DataSourceEnum.isGridFs(dto.getDatabase_type()))
                 && StringUtils.isNotBlank(dto.getDatabase_uri())) {
             dto.setDatabase_uri(UriRootConvertUtils.hidePassword(dto.getDatabase_uri()));
         }
-        hiddenMqPasswd(dto);
+        maskConfigAndUri(dto);
         return dto;
     }
 
