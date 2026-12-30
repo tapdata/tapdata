@@ -3440,7 +3440,9 @@ class DataSourceServiceImplTest {
 
                 assertNotNull(result);
                 verify(dataSourceService, times(1)).updateCheck(eq(user), eq(updateDto));
-                verify(dataSourceService, times(1)).hiddenMqPasswd(any(DataSourceConnectionDto.class));
+                assertNull(result.getConfig().get("password"));
+                assertNull(result.getConfig().get("mqPassword"));
+                assertEquals("admin", result.getConfig().get("username"));
             }
         }
 

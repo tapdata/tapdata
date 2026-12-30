@@ -813,7 +813,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             repository.encryptConfig(entity);
             Query query = Query.query(Criteria.where("_id").is(id));
             DataSourceEntity replaced = repository.replaceOrInsert(query, entity, user);
-            if (replaced == null) {
+            if (replaced == null && repository.existsById(id)) {
                 throw new BizException("Datasource.NotFound");
             }
             return convertToDto(replaced, DataSourceConnectionDto.class);
@@ -1308,6 +1308,11 @@ public class DataSourceServiceImpl extends DataSourceService{
         if (StringUtils.containsIgnoreCase(item.getDatabase_type(), "mongo")
                 && item.getConfig().get("uri") instanceof String uri
                 && StringUtils.isNotBlank(uri)) {
+            try {
+                new ConnectionString(uri.startsWith("mongodb+srv:") ? uri.replace("mongodb+srv:", "mongodb:") : uri);
+            } catch (Exception e) {
+                log.error("Parse MongoDB connection string failed, connectionId = {}", item.getId());
+            }
             item.getConfig().put("uri", UriRootConvertUtils.hidePassword(uri, "******"));
         }
     }
@@ -2462,7 +2467,19 @@ public class DataSourceServiceImpl extends DataSourceService{
             if (StringUtils.isNotBlank(dto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(dto.getPdkType())) {
                 preparePasswordTagsForUpdateResponse(dto, user);
             } else if (CollectionUtils.isEmpty(dto.getPasswordTag())) {
-                dto.setConfig(null);
+                Map<String, Object> config = dto.getConfig();
+                Map<String, Object> mutable = null;
+                for (String key : Arrays.asList("password", "passwd", "mqPassword", "secret")) {
+                    if (config.containsKey(key) && config.get(key) != null) {
+                        if (mutable == null) {
+                            mutable = new HashMap<>(config);
+                        }
+                        mutable.put(key, null);
+                    }
+                }
+                if (mutable != null) {
+                    dto.setConfig(mutable);
+                }
             }
         }
         if ((DataSourceEnum.isMongoDB(dto.getDatabase_type()) || DataSourceEnum.isGridFs(dto.getDatabase_type()))
