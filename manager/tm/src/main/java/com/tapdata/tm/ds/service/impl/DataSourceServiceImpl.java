@@ -1305,7 +1305,8 @@ public class DataSourceServiceImpl extends DataSourceService{
                 }
             });
         }
-        if (StringUtils.containsIgnoreCase(item.getDatabase_type(), "mongo")
+        if ((StringUtils.containsIgnoreCase(item.getDatabase_type(), "mongo")
+                || DataSourceEnum.isGridFs(item.getDatabase_type()))
                 && item.getConfig().get("uri") instanceof String uri
                 && StringUtils.isNotBlank(uri)) {
             try {
@@ -2466,7 +2467,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         if (dto.getConfig() != null) {
             if (StringUtils.isNotBlank(dto.getPdkHash()) || DataSourceDefinitionDto.PDK_TYPE.equals(dto.getPdkType())) {
                 preparePasswordTagsForUpdateResponse(dto, user);
-            } else if (CollectionUtils.isEmpty(dto.getPasswordTag())) {
+            } else {
                 Map<String, Object> config = dto.getConfig();
                 Map<String, Object> mutable = null;
                 for (String key : Arrays.asList("password", "passwd", "mqPassword", "secret")) {
