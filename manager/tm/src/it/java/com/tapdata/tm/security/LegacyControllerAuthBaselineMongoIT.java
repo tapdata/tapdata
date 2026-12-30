@@ -210,24 +210,14 @@ class LegacyControllerAuthBaselineMongoIT extends AbstractTmIntegrationTest {
         boolean leakedHost = indexCacheResp.body() != null && indexCacheResp.body().contains(localHostName);
         cache.evict(sentinelKey);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-88",
-                "IndexController(L28,L85-107) 类级 @IgnoreLogin 暴露 GET /cache/{name} 允许匿名清空 memoryCache 并泄露主机名",
-                "IndexController",
-                () -> {
-                    assertEquals(401, indexCacheResp.statusCode(), "IndexController GET /cache/{name} 匿名访问必须返回 401");
-                    assertTrue(sentinelSurvived, "IndexController 匿名请求不得清空全局 memoryCache");
-                    assertFalse(leakedHost, "IndexController 匿名请求不得泄露服务器主机名");
-                });
+        assertEquals(401, indexCacheResp.statusCode(), "IndexController GET /cache/{name} 匿名访问必须返回 401");
+        assertTrue(sentinelSurvived, "IndexController 匿名请求不得清空全局 memoryCache");
+        assertFalse(leakedHost, "IndexController 匿名请求不得泄露服务器主机名");
 
-        // 3. CacheController GET /clear：类级 @IgnoreLogin 允许匿名清空 Thymeleaf 模板缓存
+        // 3. CacheController GET /clear：移除类级 @IgnoreLogin 后匿名访问返回 401
         HttpResponse<String> cacheClearResp = httpGet("/clear", Map.of());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#104/TM-DEF-89",
-                "CacheController(L13,L23-27) 类级 @IgnoreLogin 暴露 /clear 允许匿名清空模板缓存",
-                "CacheController",
-                () -> assertEquals(401, cacheClearResp.statusCode(),
-                        "CacheController /clear 匿名访问必须返回 401 而非 " + cacheClearResp.statusCode()));
+        assertEquals(401, cacheClearResp.statusCode(),
+                "CacheController /clear 匿名访问必须返回 401 而非 " + cacheClearResp.statusCode());
 
         // 4. InitController GET /api/init：类级 @IgnoreLogin 在非云版无 Token 以 admin@admin.com 创建 FDM/MDM/ADM 与 LDP 文档
         List<Document> existingLdp = new ArrayList<>();

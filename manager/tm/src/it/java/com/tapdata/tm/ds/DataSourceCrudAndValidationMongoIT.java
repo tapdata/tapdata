@@ -763,17 +763,13 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
         assertEquals(List.of("deleted_orders", "missing_orders"),
                 jsonStringList(respA.path("data").path("tableNotExist")));
 
-        // 2. 跨租户边界：租户 B 传租户 A 的 connectionId，因 validateTable 未按登录用户过滤，可探测出 alive_orders 存在
+        // 2. 跨租户边界：租户 B 传租户 A 的 connectionId，不得探测出 alive_orders 存在
         JsonNode respB = parseJson(httpPostJson("/api/Connections/validateTable", toJson(req),
                 browserHeaders(browserTokenB)).body());
         assertEquals("ok", respB.path("code").asText(), respB.toString());
         List<String> tenantBNotExist = jsonStringList(respB.path("data").path("tableNotExist"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-67",
-                "DataSourceController#validateTable(L681) 与 DataSourceServiceImpl#validateTable(L2499-2515) 未传递当前登录用户做租户过滤，导致跨租户请求可探测他人连接下的真实表名存在性",
-                "租户 B 不应探测出租户 A",
-                () -> assertEquals(List.of("alive_orders", "deleted_orders", "missing_orders"), tenantBNotExist,
-                        "租户 B 不应探测出租户 A 的 alive_orders 存在"));
+        assertEquals(List.of("alive_orders", "deleted_orders", "missing_orders"), tenantBNotExist,
+                "租户 B 不应探测出租户 A 的 alive_orders 存在");
     }
 
     // ==================== TM-06.1-11 ====================

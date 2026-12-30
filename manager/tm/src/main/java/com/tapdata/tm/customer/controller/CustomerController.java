@@ -26,6 +26,7 @@ import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import java.util.Locale;
 
 /**
@@ -52,15 +53,20 @@ public class CustomerController extends BaseController {
     @Operation(summary = "Patch an existing model instance or insert a new one into the data source")
     @PatchMapping
     @Audited(AuditAction.CUSTOMER_UPDATE)
-    public ResponseMessage<CustomerDto> update(@RequestBody @Validated CustomerDto customer) {
+    public ResponseMessage<CustomerDto> update(@RequestBody @Validated CustomerDto customer, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (user == null || !user.isRoot()) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
         ServletRequestAttributes attributes = (ServletRequestAttributes) RequestContextHolder.currentRequestAttributes();
         HttpServletRequest request = attributes.getRequest();
         Locale locale = WebUtils.getLocale(request);
-        userLogService.addUserLog(Modular.CUSTOMER, com.tapdata.tm.userLog.constant.Operation.UPDATE, getLoginUser(), MessageUtil.getMessage(locale,"EnterpriseInformation"));
+        userLogService.addUserLog(Modular.CUSTOMER, com.tapdata.tm.userLog.constant.Operation.UPDATE, user, MessageUtil.getMessage(locale,"EnterpriseInformation"));
 
         //customer.setId(new ObjectId(getLoginUser().getCustomerId()));
         long result = customerService.upsert(
-                Query.query(Criteria.where("_id").is(new ObjectId(getLoginUser().getCustomerId())))
+                Query.query(Criteria.where("_id").is(new ObjectId(user.getCustomerId())))
                 , customer);
 
         log.debug("Upsert custom " + result);

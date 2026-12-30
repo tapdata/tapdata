@@ -240,20 +240,24 @@ public class DataFlowController extends BaseController {
         Document document = body.get("$set", Document.class);
 
         DataFlowDto oldDataFlowDto = null;
+        BehaviorCode pendingBehavior = null;
+        String pendingBehaviorId = null;
         Date date = new Date();
         String dataFlowStatus = null;
         if (document.containsKey("status") && where != null && (where.containsKey("_id") || where.containsKey("id"))) {
             String status = document.getString("status");
             Object id = where.get("_id");
-            String idString = id.toString();
-            oldDataFlowDto=  dataFlowService.findById(MongoUtils.toObjectId(idString));
+            String idString = id != null ? id.toString() : null;
+            oldDataFlowDto = idString != null ? dataFlowService.findById(MongoUtils.toObjectId(idString), userDetail) : null;
             switch (status) {
                 case "scheduled":  //  scheduled对应startTime和scheduledTime
                     ((Document) body.get("$set")).put("startTime", date);
                     ((Document) body.get("$set")).put("scheduledTime", date);
-                    dataFlowStatus = DataFlowRecordDto.STATUS_RUNNING;
-                    oldDataFlowDto.setStartTime(date);
-                    oldDataFlowDto.setFinishTime(null);
+                    if (oldDataFlowDto != null) {
+                        dataFlowStatus = DataFlowRecordDto.STATUS_RUNNING;
+                        oldDataFlowDto.setStartTime(date);
+                        oldDataFlowDto.setFinishTime(null);
+                    }
                     break;
                 case "stopping":  // stopping对应stoppingTime
                     ((Document) body.get("$set")).put("stoppingTime", date);
@@ -267,37 +271,22 @@ public class DataFlowController extends BaseController {
                 case "error":  //  error对应errorTime和finishTime
                     ((Document) body.get("$set")).put("errorTime", date);
                     ((Document) body.get("$set")).put("finishTime", date);
-                    dataFlowStatus = DataFlowRecordDto.STATUS_ERROR;
-                    oldDataFlowDto.setFinishTime(date);
-                    behaviorService.trace(idString, userDetail, BehaviorCode.errorDataFlow);
+                    if (oldDataFlowDto != null) {
+                        dataFlowStatus = DataFlowRecordDto.STATUS_ERROR;
+                        oldDataFlowDto.setFinishTime(date);
+                        pendingBehavior = BehaviorCode.errorDataFlow;
+                        pendingBehaviorId = idString;
+                    }
                     break;
 	            case "paused":  //   paused对应pausedTime和finishTime
 		            ((Document) body.get("$set")).put("pausedTime", date);
 		            ((Document) body.get("$set")).put("finishTime", date);
-                    behaviorService.trace(idString, userDetail, BehaviorCode.pausedDataFlow);
-		            boolean isCompleted = false;
-		            oldDataFlowDto.setFinishTime(date);
-		            /*if (oldDataFlowDto != null && oldDataFlowDto.getSetting() != null && "initial_sync".equals(oldDataFlowDto.getSetting().get("sync_type")) && oldDataFlowDto.getStats() != null){
-			            List<String> sourceStageId = oldDataFlowDto.getStages().stream().filter(stage -> stage.get("outputLanes") != null
-                                && stage.get("outputLanes") instanceof List
-                                && ((List) stage.get("outputLanes")).size() > 0)
-                                .map(stage -> stage.get("id").toString())
-                                .collect(Collectors.toList());
-			            oldDataFlowDto.setFinishTime(date);
-			            Object stagesMetrics = oldDataFlowDto.getStats().get("stagesMetrics");
-                        if (stagesMetrics instanceof List && CollectionUtils.isNotEmpty((List) stagesMetrics)){
-                            int completeCount = (int) IntStream.range(0, ((List) stagesMetrics).size()).mapToObj((IntFunction<Object>) ((List) stagesMetrics)::get)
-                                    .filter(stagesMetric -> stagesMetric instanceof Map
-                                    && sourceStageId.contains(((Map) stagesMetric).get("stageId").toString())
-                                    && "initialized".equals(((Map) stagesMetric).get("status")))
-                                    .count();
-                            if (sourceStageId.size() == completeCount){
-                                isCompleted = true;
-                            }
-                        }
-                    }*/
-                    dataFlowStatus = isCompleted ? DataFlowRecordDto.STATUS_COMPLETED : DataFlowRecordDto.STATUS_PAUSED;
-
+                    if (oldDataFlowDto != null) {
+                        pendingBehavior = BehaviorCode.pausedDataFlow;
+                        pendingBehaviorId = idString;
+                        oldDataFlowDto.setFinishTime(date);
+                        dataFlowStatus = DataFlowRecordDto.STATUS_PAUSED;
+                    }
                     break;
                 default:
                     break;
@@ -305,8 +294,11 @@ public class DataFlowController extends BaseController {
         }
         long count = dataFlowService.updateByWhere(where, body, userDetail);
 
-        if (count > 0){
-            if (StringUtils.isNotBlank(dataFlowStatus) && oldDataFlowDto != null && !oldDataFlowDto.getStatus().equals(document.getString("status"))){
+        if (count > 0) {
+            if (pendingBehavior != null && pendingBehaviorId != null) {
+                behaviorService.trace(pendingBehaviorId, userDetail, pendingBehavior);
+            }
+            if (StringUtils.isNotBlank(dataFlowStatus) && oldDataFlowDto != null && !Objects.equals(oldDataFlowDto.getStatus(), document.getString("status"))) {
                 dataFlowRecordService.saveRecord(oldDataFlowDto, dataFlowStatus, userDetail);
             }
         }
@@ -327,20 +319,22 @@ public class DataFlowController extends BaseController {
         }
 
         //更新完任务，addMessage
-        try {
-            String status = document.getString("status");
-            if (StringUtils.isNotEmpty(status) && null !=oldDataFlowDto) {
-                String name = oldDataFlowDto.getName();
-                log.info("dataflow addMessage ,id :{},name :{},status:{}  ", oldDataFlowDto.getId().toString(), name, status);
-                if (!oldDataFlowDto.getStatus().equals("error") && "error".equals(status)) {
-                    //原来不是error,被更新成error，在新增一条通知
-                    messageService.addMigration(name, oldDataFlowDto.getId().toString(), MsgTypeEnum.STOPPED_BY_ERROR, Level.ERROR, userDetail);
-                } else if ("running".equals(status)) {
+        if (count > 0) {
+            try {
+                String status = document.getString("status");
+                if (StringUtils.isNotEmpty(status) && null != oldDataFlowDto) {
+                    String name = oldDataFlowDto.getName();
+                    log.info("dataflow addMessage ,id :{},name :{},status:{}  ", oldDataFlowDto.getId().toString(), name, status);
+                    if (!"error".equals(oldDataFlowDto.getStatus()) && "error".equals(status)) {
+                        //原来不是error,被更新成error，在新增一条通知
+                        messageService.addMigration(name, oldDataFlowDto.getId().toString(), MsgTypeEnum.STOPPED_BY_ERROR, Level.ERROR, userDetail);
+                    } else if ("running".equals(status)) {
 //                    messageService.addMigration(name, idString, MsgTypeEnum.CONNECTED, Level.INFO, getLoginUser());
+                    }
                 }
+            } catch (Exception e) {
+                log.error("任务状态添加message 异常", e);
             }
-        } catch (Exception e) {
-            log.error("任务状态添加message 异常", e);
         }
 
 

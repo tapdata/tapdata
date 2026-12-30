@@ -678,7 +678,7 @@ public class DataSourceController extends BaseController {
     @Operation(summary = " 校验表是否属于某个数据库")
     @PostMapping("validateTable")
     public ResponseMessage<ValidateTableVo> validateTable(@RequestBody ValidateTableParam validateTableParam) {
-        return success(dataSourceService.validateTable(validateTableParam.getConnectionId(), validateTableParam.getTableList()));
+        return success(dataSourceService.validateTable(validateTableParam.getConnectionId(), validateTableParam.getTableList(), getLoginUser()));
     }
 
     /**

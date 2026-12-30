@@ -36,6 +36,8 @@ import com.tapdata.tm.commons.task.dto.alarm.PreviewEmailMask;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.alarm.TaskAlertRequest;
 import com.tapdata.tm.config.security.UserDetail;
+import com.tapdata.tm.ds.service.impl.DataSourceService;
+import com.tapdata.tm.ds.utils.DataSourceServiceUtil;
 import com.tapdata.tm.inspect.dto.InspectDto;
 import com.tapdata.tm.inspect.service.InspectService;
 import com.tapdata.tm.permissions.DataPermissionHelper;
@@ -47,6 +49,7 @@ import com.tapdata.tm.permissions.service.ModuleAccess;
 import com.tapdata.tm.task.service.TaskService;
 import com.tapdata.tm.user.service.UserService;
 import com.tapdata.tm.utils.MongoUtils;
+import jakarta.servlet.http.HttpServletResponse;
 import org.bson.types.ObjectId;
 import com.tapdata.tm.message.dto.MessageDto;
 import com.tapdata.tm.utils.WebUtils;
@@ -92,6 +95,7 @@ import java.util.stream.Collectors;
 public class AlarmController extends BaseController {
     private AlarmService alarmService;
     private TaskService taskService;
+    private DataSourceService dataSourceService;
     private AlarmReceiverAccess alarmReceiverAccess;
     private AlarmSettingService alarmSettingService;
     private InspectService inspectService;
@@ -185,7 +189,14 @@ public class AlarmController extends BaseController {
 
     @Operation(summary = "新增数据源监控消息")
     @PostMapping("addDatasourceMsg")
-    public ResponseMessage<MessageDto> addMsg(@RequestBody AlarmDatasourceDto alarmDatasourceDto) {
+    public ResponseMessage<MessageDto> addMsg(@RequestBody AlarmDatasourceDto alarmDatasourceDto, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (!isAuthorizedAlarmReporter(user,
+                alarmDatasourceDto != null ? alarmDatasourceDto.getTaskId() : null,
+                alarmDatasourceDto != null ? alarmDatasourceDto.getConnectionId() : null)) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
         log.info("接收到新增信息请求  ,  alarmDatasourceDto:{}", JSON.toJSONString(alarmDatasourceDto));
         AlarmInfo alarmInfo = new AlarmInfo();
         BeanUtils.copyProperties(alarmDatasourceDto, alarmInfo);
@@ -516,12 +527,52 @@ public class AlarmController extends BaseController {
 
     @Operation(summary = "add Task Retry Message")
     @PostMapping("update")
-    public ResponseMessage<Void> updateByWhere(@RequestParam("where") String whereJson, @RequestBody String reqBody) {
+    public ResponseMessage<Void> updateByWhere(@RequestParam("where") String whereJson, @RequestBody String reqBody, HttpServletResponse response) {
+        UserDetail user = getLoginUser();
+        if (user == null || (!DataSourceServiceUtil.isAccessCodeSession(user) && !user.isRoot())) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
         Where where = parseWhere(whereJson);
+        String taskId = where != null && where.get("taskId") instanceof String s ? s : null;
+        if (!isAuthorizedAlarmReporter(user, taskId, null)) {
+            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            return failed("NotAuthorized");
+        }
         Document update = Document.parse(reqBody);
-        if(where.containsKey("taskId")){
-            alarmService.taskRetryAlarm((String) where.get("taskId"),(Document)update.get("$set"));
+        if (taskId != null) {
+            alarmService.taskRetryAlarm(taskId, (Document) update.get("$set"));
         }
         return success();
+    }
+
+    private boolean isAuthorizedAlarmReporter(UserDetail user, String taskId, String connectionId) {
+        if (user == null) {
+            return false;
+        }
+        if (user.isRoot()) {
+            return true;
+        }
+        if (!DataSourceServiceUtil.isAccessCodeSession(user)) {
+            return false;
+        }
+        boolean hasTaskId = StringUtils.isNotBlank(taskId);
+        boolean hasConnectionId = StringUtils.isNotBlank(connectionId);
+        if (!hasTaskId && !hasConnectionId) {
+            return false;
+        }
+        if (hasTaskId) {
+            ObjectId oid = MongoUtils.toObjectId(taskId);
+            if (oid == null || taskService.findById(oid, user) == null) {
+                return false;
+            }
+        }
+        if (hasConnectionId) {
+            ObjectId oid = MongoUtils.toObjectId(connectionId);
+            if (oid == null || dataSourceService.findById(oid, user) == null) {
+                return false;
+            }
+        }
+        return true;
     }
 }
