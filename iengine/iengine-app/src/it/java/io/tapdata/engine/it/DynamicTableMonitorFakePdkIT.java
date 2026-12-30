@@ -296,18 +296,27 @@ class DynamicTableMonitorFakePdkIT {
             TableMonitor monitor = Stage7ADynTableSupport.getTableMonitor(srcNode);
             assertNotNull(monitor);
 
-            int beforeCalls = srcEp.getTableNamesCalls();
-            srcEp.injectGetTableNamesErrorOnce(new RuntimeException("plain transient error"));
+            String origAssociateId = (String) ReflectionTestUtils.getField(monitor, "associateId");
+            assertNotNull(origAssociateId);
             ScheduledExecutorService oldPool = (ScheduledExecutorService) ReflectionTestUtils.getField(monitor, "threadPool");
             assertNotNull(oldPool);
             oldPool.shutdownNow();
             ScheduledExecutorService freshPool = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
             ReflectionTestUtils.setField(monitor, "threadPool", freshPool);
-            monitor.start();
 
-            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(100),
-                    () -> srcEp.getTableNamesCalls() > beforeCalls,
-                    "TableMonitor#start 应实际触发一次抛出普通 RuntimeException 的扫描");
+            try (io.tapdata.testsupport.LogCapture tmLogs =
+                         io.tapdata.testsupport.LogCapture.startByNames("job-file-log-" + taskId)) {
+                monitor.setAssociateId("missing-assoc-eng04111");
+                try {
+                    monitor.start();
+                    ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(100),
+                            () -> tmLogs.contains("Table monitor scan failed:")
+                                    && tmLogs.contains("Source connector node is unavailable: missing-assoc-eng04111"),
+                            "TableMonitor#start 应命中 L249-250 非 TapCodeException 分支并记录 warn 日志");
+                } finally {
+                    monitor.setAssociateId(origAssociateId);
+                }
+            }
 
             assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"),
                     "非 TapCodeException 瞬态异常不得设置 metadataFailure");
@@ -323,6 +332,27 @@ class DynamicTableMonitorFakePdkIT {
             ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(200),
                     () -> tgtEp.createdTables().contains(newTable),
                     "后续扫描必须正常发现新增表 " + newTable);
+
+            // 边界实证：GetTableNamesFunction 自身抛出的普通 RuntimeException 会被 PDKInvocationMonitor:190 包装为
+            // TapPdkRunnerUnknownException (extends TapCodeException)，从而命中 TableMonitor:254 设置 metadataFailure。
+            srcEp.injectGetTableNamesErrorOnce(new RuntimeException("plain transient error"));
+            ScheduledExecutorService prevPool = (ScheduledExecutorService) ReflectionTestUtils.getField(monitor, "threadPool");
+            if (prevPool != null) {
+                prevPool.shutdownNow();
+            }
+            ScheduledExecutorService wrapPool = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
+            ReflectionTestUtils.setField(monitor, "threadPool", wrapPool);
+            monitor.start();
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(100),
+                    () -> ReflectionTestUtils.getField(monitor, "metadataFailure") != null,
+                    "PDKInvocationMonitor:190 将 RuntimeException 包装为 TapPdkRunnerUnknownException 后应设置 metadataFailure");
+            TableMonitor.MetadataQueryException wrapped =
+                    (TableMonitor.MetadataQueryException) ReflectionTestUtils.getField(monitor, "metadataFailure");
+            assertNotNull(wrapped);
+            assertTrue(wrapped.getCause() instanceof io.tapdata.pdk.core.error.TapPdkRunnerUnknownException,
+                    "预期 cause 为 TapPdkRunnerUnknownException，实际=" + wrapped.getCause());
+            monitor.acknowledgeMetadataFailure(wrapped);
+            assertNull(ReflectionTestUtils.getField(monitor, "metadataFailure"));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
