@@ -330,9 +330,8 @@ public abstract class HazelcastPdkBaseNode extends HazelcastDataBaseNode {
 		} else if (node instanceof LogCollectorNode) {
 			nodeConfig = ((LogCollectorNode) node).getNodeConfig();
 		}
-		if (null == nodeConfig) {
-			nodeConfig = new HashMap<>();
-		}
+		// Source and target processors can share the same persisted settings.
+		nodeConfig = nodeConfig == null ? new HashMap<>() : new HashMap<>(nodeConfig);
         if (node instanceof DataParentNode) {
             Integer initialConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getInitialConcurrentWriteNum()).orElse(1);
 			Integer cdcConcurrentWriteNum = Optional.ofNullable(((DataParentNode<?>) node).getCdcConcurrentWriteNum()).orElse(1);
