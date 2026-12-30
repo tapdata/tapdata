@@ -163,14 +163,8 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                 webSocketServer.checkConnectionKeepAlive();
                 boolean stillAliveAfterImmediateCheck = WebSocketManager.containsSessionId(noPongSessionId);
 
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#24/TM-DEF-84",
-                        "WebSocketInfo 构造函数未初始化 lastKeepAliveTimestamp(0L)，新连接首轮心跳检查前未回 Pong 即被误杀关闭",
-                        "lastKeepAliveTimestamp",
-                        () -> {
-                            assertTrue(initialTs > 0L, "新建会话 lastKeepAliveTimestamp 应初始化为当前时间戳，实际=" + initialTs);
-                            assertTrue(stillAliveAfterImmediateCheck, "刚建连 <1s 的会话在首轮保活检查中不应被误踢");
-                        });
+                assertTrue(initialTs > 0L, "新建会话 lastKeepAliveTimestamp 应初始化为当前时间戳，实际=" + initialTs);
+                assertTrue(stillAliveAfterImmediateCheck, "刚建连 <1s 的会话在首轮保活检查中不应被误踢");
             } finally {
                 WebSocketInfo npLeftover = WebSocketManager.getSessionByUid(noPongAgent);
                 if (npLeftover != null) {
@@ -339,13 +333,8 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                     () -> assertFalse(EditFlushHandler.editFlushMap.containsKey(editTask))
             );
 
-            // 核实 WebSocketManager.java:113 注释掉了 LogsHandler.removeSession(id) 导致订阅残留
             boolean logsCleared = !LogsHandler.logsMap.containsKey(logsFlow);
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#24/TM-DEF-85",
-                    "WebSocketManager#removeSession(L113) 注释了 LogsHandler.removeSession(id) 导致日志订阅内存泄漏",
-                    "LogsHandler.logsMap",
-                    () -> assertTrue(logsCleared, "断连清理必须同步清除 LogsHandler.logsMap 中的会话订阅"));
+            assertTrue(logsCleared, "断连清理必须同步清除 LogsHandler.logsMap 中的会话订阅");
         } finally {
             WebSocketManager.removeSession(ioErrId);
             WebSocketManager.removeSession(cleanId);
@@ -510,12 +499,8 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
             textSender.get(5, TimeUnit.SECONDS);
             pingSender.get(5, TimeUnit.SECONDS);
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#24/TM-DEF-86",
-                    "WebSocketServer#checkConnectionKeepAlive(L90) 与 replayMessage(L389) 未经 sessionSendLocks 直调 session.sendMessage 导致并发帧重叠",
-                    "TEXT_PARTIAL_WRITING",
-                    () -> assertFalse(overlapDetected.get(),
-                            "心跳 Ping 必须与业务文本帧共享 sessionSendLocks 串行化，不得并发重叠触发 TEXT_PARTIAL_WRITING"));
+            assertFalse(overlapDetected.get(),
+                    "心跳 Ping 必须与业务文本帧共享 sessionSendLocks 串行化，不得并发重叠触发 TEXT_PARTIAL_WRITING");
         } finally {
             releaseTextSend.countDown();
             WebSocketManager.removeSession(raceId);
@@ -570,7 +555,7 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                 () -> assertNotNull(enNode.at("/data/result/response_body/validate_details/0/item_exception/message").asText())
         );
 
-        // 2. 缺失 response_body 时 formatMessageIfNeed(L160-161) 未判空抛 NPE 缺陷
+        // 2. 缺失 response_body 时 formatMessageIfNeed 判空原样返回而不抛 NPE
         String missingBodyJson = MAPPER.writeValueAsString(Map.of(
                 "type", "pipe",
                 "data", Map.of(
@@ -578,12 +563,8 @@ class WebSocketKeepAliveAndConcurrencyMongoIT extends AbstractTmIntegrationTest 
                         "result", Map.of("status", "invalid")
                 )
         ));
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#24/TM-DEF-87",
-                "WebSocketManager#formatMessageIfNeed(L160-161) 缺失 response_body/validate_details 未判空直接抛 NullPointerException",
-                NullPointerException.class,
-                "responseBody",
-                () -> WebSocketManager.formatMessageIfNeed(missingBodyJson, enSession));
+        assertEquals(missingBodyJson, WebSocketManager.formatMessageIfNeed(missingBodyJson, enSession),
+                "缺失 response_body 时应原样返回而不抛 NPE");
 
         // 3. autoCloseAgentSession 仅关闭并移除带 agentId 的引擎会话，无 agentId 的浏览器会话保持在线
         String engineAgent = "ws-auto-eng-" + tag;

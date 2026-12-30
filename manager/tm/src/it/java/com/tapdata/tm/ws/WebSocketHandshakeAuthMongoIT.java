@@ -271,15 +271,10 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
         when(sessionWithBoth.getAttributes()).thenReturn(sessionAttrs);
 
         String resolvedTag = ReflectionTestUtils.invokeMethod(webSocketServer, "getAttr", sessionWithBoth, "singletonTag");
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#24/TM-DEF-82",
-                "WebSocketServer#getAttr(L450) 硬编码 get(\"agentId\") 导致读取 singletonTag 返回 agentId",
-                "singleton-expected-99",
-                () -> assertEquals("singleton-expected-99", resolvedTag,
-                        "getAttr(session, \"singletonTag\") 应返回 singletonTag 属性值而非 agentId"));
+        assertEquals("singleton-expected-99", resolvedTag,
+                "getAttr(session, \"singletonTag\") 应返回 singletonTag 属性值而非 agentId");
 
-        // 3. WebSocketServer#queryStr2Map 遇无 '=' 裸参数或空值（?flag / ?access_token=）抛 ArrayIndexOutOfBoundsException，
-        //    导致同一查询串中的合法 agentId 也被吞掉返回 null（WebSocketServer.java:543-554）
+        // 3. WebSocketServer#queryStr2Map 遇无 '=' 裸参数或空值（?flag / ?access_token=）不应抛 ArrayIndexOutOfBoundsException
         WebSocketSession bareFlagSession = mock(WebSocketSession.class);
         when(bareFlagSession.getAttributes()).thenReturn(new HashMap<>());
         when(bareFlagSession.getUri()).thenReturn(URI.create("ws://127.0.0.1/ws/agent?agentId=a1&flag"));
@@ -290,19 +285,13 @@ class WebSocketHandshakeAuthMongoIT extends AbstractTmIntegrationTest {
         when(emptyValSession.getUri()).thenReturn(URI.create("ws://127.0.0.1/ws/agent?agentId=a2&access_token="));
         String agentFromEmptyVal = ReflectionTestUtils.invokeMethod(webSocketServer, "getAgentId", emptyValSession);
 
-        assertThrows(ArrayIndexOutOfBoundsException.class,
-                () -> ReflectionTestUtils.invokeMethod(webSocketServer, "queryStr2Map", "flag"));
-        assertThrows(ArrayIndexOutOfBoundsException.class,
-                () -> ReflectionTestUtils.invokeMethod(webSocketServer, "queryStr2Map", "access_token="));
+        Map<String, String> bareMap = ReflectionTestUtils.invokeMethod(webSocketServer, "queryStr2Map", "flag");
+        assertEquals("", bareMap.get("flag"), "裸参数 flag 应映射为空值而不抛越界异常");
+        Map<String, String> emptyMap = ReflectionTestUtils.invokeMethod(webSocketServer, "queryStr2Map", "access_token=");
+        assertEquals("", emptyMap.get("access_token"), "空值参数 access_token= 应映射为空值而不抛越界异常");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#24/TM-DEF-83",
-                "WebSocketServer#queryStr2Map(L549-551) 未限制 split(\"=\",2) 导致含裸参数/空值时合法 agentId 被吞为 null",
-                "expected: <a1>",
-                () -> {
-                    assertEquals("a1", agentFromBareFlag, "含裸参数 ?agentId=a1&flag 时仍应正确解析 agentId");
-                    assertEquals("a2", agentFromEmptyVal, "含空值 ?agentId=a2&access_token= 时仍应正确解析 agentId");
-                });
+        assertEquals("a1", agentFromBareFlag, "含裸参数 ?agentId=a1&flag 时仍应正确解析 agentId");
+        assertEquals("a2", agentFromEmptyVal, "含空值 ?agentId=a2&access_token= 时仍应正确解析 agentId");
     }
 
     private void setUrlTokenMode(String mode) {

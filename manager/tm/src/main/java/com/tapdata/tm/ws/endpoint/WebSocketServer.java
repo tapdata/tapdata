@@ -87,7 +87,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 					WebSocketManager.removeSession(webSocketInfo.getId());
 					return false;
 				}
-				webSocketInfo.getSession().sendMessage(new PingMessage());
+				WebSocketManager.sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new PingMessage());
 			} catch (IOException e) {
 				log.error("Send ping message to client failed: userId {}, agentId {}, sessionId {}",
 						webSocketInfo.getUserId(), webSocketInfo.getAgentId(), webSocketInfo.getId(), e);
@@ -135,7 +135,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 			}
 		}
 		try {
-			session.sendMessage(new PingMessage());
+			WebSocketManager.sendWebSocketMessage(session.getId(), session, new PingMessage());
 		} catch (IOException e) {
 			// ignore
 		}
@@ -386,7 +386,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 				MessageInfoBuilder.returnMessage(messageInfo)
 						.body(JsonUtil.toJson(resultWrap)).build();
 		try {
-			webSocketInfo.getSession().sendMessage(new TextMessage(returnMessageInfo.toTextMessage()));
+			WebSocketManager.sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new TextMessage(returnMessageInfo.toTextMessage()));
 		} catch (Exception e1) {
 			log.error("Failed to reply to message", e1);
 		}
@@ -447,7 +447,7 @@ public class WebSocketServer extends TextWebSocketHandler {
 
 	private String getAttr(WebSocketSession session, String attrName) {
 		if (session != null && session.getAttributes().containsKey(attrName)) {
-			Object val = session.getAttributes().get("agentId");
+			Object val = session.getAttributes().get(attrName);
 			if ( val != null) {
 				return val.toString();
 			}
@@ -546,9 +546,15 @@ public class WebSocketServer extends TextWebSocketHandler {
 			return result;
 		}
 
-		result = Arrays.stream(queryStr.split("&"))
-				.map(kv -> kv.split("="))
-				.collect(Collectors.toMap(split -> split[0], split -> split[1], (a, b) -> b));
+		for (String kv : queryStr.split("&")) {
+			if (StringUtils.isBlank(kv)) {
+				continue;
+			}
+			String[] split = kv.split("=", 2);
+			if (StringUtils.isNotBlank(split[0])) {
+				result.put(split[0], split.length > 1 ? split[1] : "");
+			}
+		}
 
 		return result;
 	}

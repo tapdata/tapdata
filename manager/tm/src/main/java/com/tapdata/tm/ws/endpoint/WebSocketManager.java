@@ -21,6 +21,7 @@ import io.tapdata.pdk.apis.exception.TapTestItemException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpHeaders;
 import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import java.io.IOException;
@@ -43,8 +44,8 @@ public class WebSocketManager {
 	public static void addSession(WebSocketInfo webSocketInfo){
 		if (webSocketInfo != null && webSocketInfo.getSession() != null && StringUtils.isNotBlank(webSocketInfo.getId())){
 			if (!containsSessionId(webSocketInfo.getId())){
-				wsCache.put(webSocketInfo.getId(), webSocketInfo);
 				sessionSendLocks.computeIfAbsent(webSocketInfo.getId(), key -> new Object());
+				wsCache.put(webSocketInfo.getId(), webSocketInfo);
 			}
 		}else {
 			log.warn("Websocket cache add seesion failed, id can not be blank");
@@ -110,7 +111,7 @@ public class WebSocketManager {
 		if (StringUtils.isNotBlank(id)){
 			wsCache.remove(id);
 			sessionSendLocks.remove(id);
-//			LogsHandler.removeSession(id);
+			LogsHandler.removeSession(id);
 			WatchHandler.removeSession(id);
 			NotificationHandler.removeSession(id);
 			//DataFlowInsightHandler.removeSession(id);
@@ -153,12 +154,13 @@ public class WebSocketManager {
 		if (StringUtils.isBlank(message)) return message;
 		if (message.contains("testConnectionResult")) {
 			WebSocketEvent webSocketEvent = JsonUtil.parseJson(message, WebSocketEvent.class);
-			Map data = (Map) webSocketEvent.getData();
-			Map result = (Map) data.get("result");
-			if (null == result) return message;
-			Map responseBody = (Map) result.get("response_body");
-			List<Map> validateDetails = (List) responseBody.get("validate_details");
+			if (webSocketEvent == null || !(webSocketEvent.getData() instanceof Map data)) return message;
+			if (!(data.get("result") instanceof Map result)) return message;
+			if (!(result.get("response_body") instanceof Map responseBody)) return message;
+			if (!(responseBody.get("validate_details") instanceof List<?> rawDetails)) return message;
+			List<Map> validateDetails = (List<Map>) rawDetails;
 			for (Map validateDetail : validateDetails) {
+				if (validateDetail == null) continue;
 				Object itemException = validateDetail.get("item_exception");
 				if (null != itemException) {
 					Locale locale = getLocale(session);
@@ -252,23 +254,31 @@ public class WebSocketManager {
 	}
 
 	private static void sendMessageWithLock(WebSocketInfo webSocketInfo, String message) throws IOException {
-		WebSocketSession session = webSocketInfo.getSession();
-		if (session == null) {
+		sendWebSocketMessage(webSocketInfo.getId(), webSocketInfo.getSession(), new TextMessage(message));
+	}
+
+	public static void sendWebSocketMessage(String sessionId, WebSocketSession session, WebSocketMessage<?> message) throws IOException {
+		if (session == null || message == null) {
 			return;
 		}
-
-		String sessionId = webSocketInfo.getId();
 		if (StringUtils.isBlank(sessionId)) {
 			log.warn("Can not send message, session is not found, id: {}", sessionId);
 			return;
 		}
-		Object sendLock = sessionSendLocks.computeIfAbsent(sessionId, key -> new Object());
+		Object sendLock = sessionSendLocks.get(sessionId);
+		if (sendLock == null) {
+			if (!containsSessionId(sessionId)) {
+				log.warn("Can not send message, session is not found, id: {}", sessionId);
+				return;
+			}
+			sendLock = sessionSendLocks.computeIfAbsent(sessionId, key -> new Object());
+		}
 		synchronized (sendLock) {
 			if (!session.isOpen()) {
 				log.warn("Can not send message, session is closed, id: {}", sessionId);
 				return;
 			}
-			session.sendMessage(new TextMessage(message));
+			session.sendMessage(message);
 		}
 	}
 
