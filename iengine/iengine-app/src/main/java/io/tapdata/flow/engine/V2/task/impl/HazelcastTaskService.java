@@ -1171,14 +1171,9 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 	protected void initSourceInitialCounter(TaskDto taskDto) {
 		String type = taskDto.getType();
 		com.tapdata.tm.commons.dag.DAG dag = taskDto.getDag();
-		boolean hasRelayTableNode = TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type)
-				&& dag != null && CollectionUtils.isNotEmpty(dag.getNodes())
-				&& dag.getNodes().stream().anyMatch(n ->
-						!n.disabledNode()
-						&& n instanceof TableNode
-						&& CollectionUtils.isNotEmpty(n.predecessors())
-						&& CollectionUtils.isNotEmpty(n.successors()));
-		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type) && CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto)) && !hasRelayTableNode) {
+		if (!TaskDto.TYPE_INITIAL_SYNC.equals(type)
+				&& CollectionUtils.isEmpty(GraphUtil.findMergeNode(taskDto))
+				&& !hasRelayTableNode(type, dag)) {
 			return;
 		}
 		List<Node> nodes = dag.getNodes();
@@ -1207,6 +1202,18 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 				taskGlobalVariable.put(key, value);
 			}
 		}
+	}
+
+	private static boolean hasRelayTableNode(String type, com.tapdata.tm.commons.dag.DAG dag) {
+		return TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type)
+				&& dag != null
+				&& dag.getGraph() != null
+				&& CollectionUtils.isNotEmpty(dag.getNodes())
+				&& dag.getNodes().stream().anyMatch(n ->
+						!n.disabledNode()
+						&& n instanceof TableNode
+						&& CollectionUtils.isNotEmpty(n.predecessors())
+						&& CollectionUtils.isNotEmpty(n.successors()));
 	}
 
 	protected Map<String, TapTableMap<String, TapTable>> engineTransformSchema(TaskDto taskDto) {
