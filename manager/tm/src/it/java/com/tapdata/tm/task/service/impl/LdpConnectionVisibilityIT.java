@@ -1,123 +1,119 @@
 package com.tapdata.tm.task.service.impl;
 
 import com.tapdata.tm.commons.schema.MetadataInstancesDto;
-import com.tapdata.tm.commons.schema.bean.SourceDto;
 import com.tapdata.tm.config.security.UserDetail;
-import com.tapdata.tm.ds.entity.DataSourceEntity;
-import com.tapdata.tm.ds.repository.DataSourceRepository;
-import com.tapdata.tm.ds.service.impl.DataSourceServiceImpl;
-import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
-import com.tapdata.tm.permissions.DataPermissionHelper;
-import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
-import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
+import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.task.bean.LdpFuzzySearchVo;
 import com.tapdata.tm.task.bean.MultiSearchDto;
+import com.tapdata.tm.task.service.LdpService;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.springframework.data.mongodb.core.MongoTemplate;
-import org.springframework.data.mongodb.core.convert.MongoConverter;
-import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
-import org.springframework.data.mongodb.core.query.Criteria;
-import org.springframework.data.mongodb.core.query.Query;
-import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.beans.factory.annotation.Autowired;
 
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.function.Supplier;
-import java.util.regex.Pattern;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
 
-/** L2: exercise the search, connection service and repository with isolated ACL and Mongo I/O. */
-@Timeout(30)
-class LdpConnectionVisibilityIT {
-    private final ObjectId id = new ObjectId();
-    private final String name = "test_orders_13798";
+/** Exercises both searches against real metadata and the active edition's connection permissions. */
+class LdpConnectionVisibilityIT extends AbstractTmIntegrationTest {
+    @Autowired
+    private LdpService search;
+
+    private final String suffix = new ObjectId().toHexString();
+    private final String tenant = "ldp_" + suffix;
 
     @Test
-    void connectionResultsFollowViewGrantsEvenWhenBothUsersSeeDatabaseMetadata() {
-        var alice = new UserDetail("alice", "tenant", "alice", "unused", List.of());
-        var bob = new UserDetail("bob", "tenant", "bob", "unused", List.of());
-        Set<String> viewers = new HashSet<>(Set.of(alice.getUserId()));
-        var metadata = mock(MetadataInstancesService.class);
-        when(metadata.findAllDto(any(Query.class), any(UserDetail.class))).thenAnswer(call -> {
-            Query query = call.getArgument(0);
-            Pattern pattern = (Pattern) query.getQueryObject().get("original_name");
-            if (pattern != null && !pattern.matcher(name).find()) {
-                return List.of();
-            }
-            var source = new SourceDto();
-            source.set_id(id.toHexString());
-            var database = new MetadataInstancesDto();
-            database.setMetaType("database");
-            database.setSource(source);
-            return List.of(database);
-        });
+    void onlyMatchingVisibleConnectionsAndTablesAreReturned() {
+        var account = auth.userWithPermissions(tenant, "v2_datasource");
+        var user = account.user();
+        String name = "db_" + suffix;
+        String table = "orders_" + suffix;
+        String id = connection(name, auth.admin(tenant).user());
+        // Metadata remains readable even when the parent is in another tenant or lacks View.
+        String other = connection("other_" + suffix, auth.admin(tenant + "_other").user());
+        for (String source : List.of(id, other)) {
+            metadata(user, source, "database", name);
+            metadata(user, source, "table", table);
+        }
 
-        var mongo = mock(MongoTemplate.class);
-        var converter = mock(MongoConverter.class);
-        var context = new MongoMappingContext();
-        context.afterPropertiesSet();
-        when(mongo.getConverter()).thenReturn(converter);
-        doReturn(context).when(converter).getMappingContext();
-        var connections = new DataSourceServiceImpl(new DataSourceRepository(mongo));
-        var search = new LdpServiceImpl();
-        ReflectionTestUtils.setField(search, "metadataInstancesService", metadata);
-        ReflectionTestUtils.setField(search, "dataSourceService", connections);
-
-        when(mongo.find(any(Query.class), eq(DataSourceEntity.class), anyString())).thenAnswer(call -> {
-            Query query = call.getArgument(0);
-            Document filter = query.getQueryObject();
-            assertEquals("tenant", filter.get("customId"));
-            assertEquals(List.of(id.toHexString()), filter.get("_id", Document.class).get("$in"));
-            assertNotNull(filter.get("viewer"));
-            if (!viewers.contains(filter.getString("viewer"))) {
-                return List.of();
-            }
-            var connection = new DataSourceEntity();
-            connection.setId(id);
-            connection.setName(name);
-            return List.of(connection);
-        });
-
-        try (var permissions = mockStatic(DataPermissionHelper.class)) {
-            var menu = DataPermissionMenuEnums.Connections;
-            permissions.when(() -> DataPermissionHelper.check(any(UserDetail.class), eq(menu),
-                    eq(DataPermissionActionEnums.View), eq(menu.getDataType()), isNull(), any(), any()))
-                    .thenAnswer(call -> call.<Supplier<?>>getArgument(5).get());
-            permissions.when(() -> DataPermissionHelper.setFilterConditions(eq(true), any(Query.class),
-                    any(UserDetail.class))).thenAnswer(call -> {
-                Query query = call.getArgument(1);
-                UserDetail user = call.getArgument(2);
-                query.addCriteria(Criteria.where("viewer").is(user.getUserId()));
-                return true;
-            });
-
-            for (String key : List.of(name, "13798")) {
-                assertVisible(search.fuzzySearch(key, List.of(), alice));
-                assertTrue(search.fuzzySearch(key, List.of(), bob).isEmpty());
-            }
-            assertTrue(search.fuzzySearch("missing", List.of(), alice).isEmpty());
-            var selection = new MultiSearchDto();
-            selection.setConnectionId(id.toHexString());
-            selection.setTableNames(List.of(name));
-            viewers.add(bob.getUserId());
-            assertVisible(search.multiSearch(List.of(selection), bob));
-            viewers.remove(bob.getUserId());
-            assertTrue(search.multiSearch(List.of(selection), bob).isEmpty());
+        if (isEnterpriseRuntime()) {
+            assertHidden(user, id, name, table);
+            setViewRole(id, List.of(new Document("type", "Role")
+                    .append("typeId", account.roleId().toHexString()).append("actions", List.of("View"))));
+        }
+        var databases = search.fuzzySearch(name, List.of(), user);
+        assertEquals(1, databases.size());
+        assertEquals(LdpFuzzySearchVo.FuzzyType.connection, databases.get(0).getType());
+        assertEquals(id, databases.get(0).getConId());
+        assertTable(search.fuzzySearch(table, List.of(), user), id, table);
+        assertTable(search.multiSearch(List.of(selection(other, table), selection(id, table)), user), id, table);
+        var both = search.fuzzySearch(suffix, List.of(), user);
+        assertEquals(2, both.size());
+        assertTrue(both.stream().allMatch(row -> id.equals(row.getConId())));
+        assertTrue(search.fuzzySearch("absent_" + suffix, List.of(), user).isEmpty());
+        if (isEnterpriseRuntime()) {
+            setViewRole(id, List.of());
+            assertHidden(user, id, name, table);
         }
     }
 
-    private void assertVisible(List<LdpFuzzySearchVo> results) {
-        assertEquals(1, results.size());
-        var result = results.get(0);
-        assertEquals(LdpFuzzySearchVo.FuzzyType.connection, result.getType());
-        assertEquals(id.toHexString(), result.getConId());
-        assertEquals(id, result.getDto().getId());
+    @Test
+    void multiSearchPairsEachConnectionWithItsOwnTableNames() {
+        var user = auth.userWithPermissions(tenant, "v2_datasource").user();
+        String first = connection("first_" + suffix, user);
+        String second = connection("second_" + suffix, user);
+        metadata(user, first, "table", "orders");
+        metadata(user, second, "table", "items");
+
+        assertTrue(search.multiSearch(List.of(selection(first, "items"), selection(second, "orders")), user).isEmpty());
+        assertTable(search.multiSearch(List.of(selection(first, "items"), selection(second, "items")), user),
+                second, "items");
+        assertTable(search.multiSearch(List.of(selection(first, "orders"), selection(second, "orders")), user),
+                first, "orders");
+        assertTrue(search.multiSearch(List.of(), user).isEmpty());
+    }
+
+    private void assertHidden(UserDetail user, String id, String name, String table) {
+        assertTrue(search.fuzzySearch(name, List.of(), user).isEmpty());
+        assertTrue(search.fuzzySearch(table, List.of(), user).isEmpty());
+        assertTrue(search.fuzzySearch(suffix, List.of(), user).isEmpty());
+        assertTrue(search.multiSearch(List.of(selection(id, table)), user).isEmpty());
+    }
+
+    private void assertTable(List<LdpFuzzySearchVo> rows, String id, String name) {
+        assertEquals(1, rows.size());
+        var row = rows.get(0);
+        assertEquals(LdpFuzzySearchVo.FuzzyType.metadata, row.getType());
+        assertEquals(id, row.getConId());
+        var table = assertInstanceOf(MetadataInstancesDto.class, row.getDto());
+        assertEquals(name, table.getOriginalName());
+        assertEquals(id, table.getSource().get_id());
+    }
+
+    private String connection(String name, UserDetail owner) {
+        return seed.seedConnection(name, "mysql", "ldp", Map.of(), owner).toHexString();
+    }
+
+    private void metadata(UserDetail user, String id, String type, String name) {
+        seed.seedRawBson("MetadataInstances", new Document("original_name", name).append("name", name)
+                .append("sourceType", "SOURCE").append("meta_type", type)
+                .append("qualified_name", type + "_" + id + "_" + name)
+                .append("source", new Document("_id", id).append("connection_type", "source_target"))
+                .append("is_deleted", false).append("customId", tenant).append("user_id", user.getUserId()));
+    }
+
+    private MultiSearchDto selection(String id, String table) {
+        var selection = new MultiSearchDto();
+        selection.setConnectionId(id);
+        selection.setTableNames(List.of(table));
+        return selection;
+    }
+
+    private void setViewRole(String id, List<Document> permissions) {
+        var result = mongoTemplate.getCollection("Connections").updateOne(new Document("_id", new ObjectId(id)),
+                new Document("$set", new Document("permissions", permissions)));
+        assertEquals(1, result.getModifiedCount());
     }
 }

@@ -844,7 +844,7 @@
     {
       "module": "manager/tm",
       "class": "com.tapdata.tm.task.service.impl.LdpConnectionVisibilityIT",
-      "layer": "tm-l1-lite",
+      "layer": "tm-l2",
       "policy": "pr-required",
       "triggers": [
         "manager/tm/**"
@@ -853,7 +853,7 @@
         "oss",
         "enterprise"
       ],
-      "requires_mongo": false
+      "requires_mongo": true
     },
     {
       "module": "manager/tm",
