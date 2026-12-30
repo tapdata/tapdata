@@ -58,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * ENG-02.1 全量进度统计、200 列宽表/大字段/嵌套 BSON 跨型保真、多页分页、readBatchSize<=0 负例、
@@ -467,30 +468,42 @@ class SnapshotBasicAndProgressPostgresIT {
                 List<Map<String, Object>> errs = harness.tm().getErrorEvents(taskId);
                 String errText = String.valueOf(errs);
 
-                // 正向验收：修复后要么因非法参数明确快败（非任意 error，且零落库），要么回退为正数默认值并完整落库 1 行
+                boolean targetExistsAndHasOneRow = pair.targetJdbc().tableExists(table)
+                        && pair.targetJdbc().count(table) == 1L;
+
+                // 仅允许已证实的唯一缺陷组合（complete + observedBatchSize == badBatchSize + 无错误 + 正确落库 1 行）触发固定 snippet 命中 XFAIL；
+                // 修复后可走参数校验快败或正数默认值回退并成功落库 1 行两条正向分支；其余任何无关故障、漏写或未调用连接器组合均硬失败不放行
                 ItAssertions.expectKnownDefectAssertion(
                         "tapdata/tapdata-baseit#116/ENG-DEF-TBD-6B-15",
                         "HazelcastSourcePdkBaseNode#initSourceReadBatchSize:575-586 缺少 readBatchSize<=0 校验或默认回退，且 DynamicLinkedBlockingQueue#fixCapacity:56-64 静默将 capacity<=0 钳制为 100，导致 readBatchSize<=0 逃逸启动校验、原样穿透至连接器 batchRead 并静默跑完 complete",
-                        "readBatchSize<=0 应以明确参数校验快败或回退至正数默认值并成功落库",
+                        "已知缺陷 6B-15：非正 readBatchSize 未被校验或回退而原样透传并静默 complete",
                         () -> {
-                            boolean failedWithParamValidation = (TaskDto.STATUS_ERROR.equals(finalStatus) || "runError".equals(finalStatus))
-                                    && (errText.contains("IllegalArgumentException")
-                                    || errText.contains("readBatchSize")
-                                    || errText.contains("batchSize")
-                                    || errText.contains("capacity"));
-                            boolean fellBackToPositiveAndSynced = TaskDto.STATUS_COMPLETE.equals(finalStatus)
-                                    && observedBatchSize.get() > 0
+                            boolean exactKnownDefect = TaskDto.STATUS_COMPLETE.equals(finalStatus)
+                                    && observedBatchSize.get() == badBatchSize
                                     && errs.isEmpty()
-                                    && pair.targetJdbc().tableExists(table)
-                                    && pair.targetJdbc().count(table) == 1L;
-                            if (failedWithParamValidation) {
+                                    && targetExistsAndHasOneRow;
+                            if (exactKnownDefect) {
+                                fail("已知缺陷 6B-15：非正 readBatchSize 未被校验或回退而原样透传并静默 complete，badBatchSize="
+                                        + badBatchSize + ", observedBatchSize=" + observedBatchSize.get());
+                            }
+                            boolean isError = TaskDto.STATUS_ERROR.equals(finalStatus) || "runError".equals(finalStatus);
+                            if (isError) {
+                                assertTrue(errText.contains("IllegalArgumentException")
+                                                || errText.contains("readBatchSize")
+                                                || errText.contains("batchSize")
+                                                || errText.contains("capacity"),
+                                        "任务进入 error 但非参数校验快败（不得放行无关故障），status=" + finalStatus + ", errors=" + errText);
                                 assertFalse(pair.targetJdbc().tableExists(table) && pair.targetJdbc().count(table) > 0,
                                         "参数校验快败后不得落库数据");
+                                return;
                             }
-                            assertTrue(failedWithParamValidation || fellBackToPositiveAndSynced,
-                                    "readBatchSize<=0 应以明确参数校验快败或回退至正数默认值并成功落库，实际 badBatchSize=" + badBatchSize
-                                            + ", status=" + finalStatus + ", observedBatchSize=" + observedBatchSize.get()
-                                            + ", errors=" + errText);
+                            assertEquals(TaskDto.STATUS_COMPLETE, finalStatus,
+                                    "非 error 终态必须为 complete，实际 status=" + finalStatus + ", errors=" + errText);
+                            assertTrue(errs.isEmpty(), "正数回退完成时不得有错误事件，实际=" + errText);
+                            assertTrue(observedBatchSize.get() > 0,
+                                    "正数回退后的 batchRead 批量大小必须为正数，实际 observedBatchSize=" + observedBatchSize.get());
+                            assertTrue(targetExistsAndHasOneRow,
+                                    "正数回退完成后目标表必须精确落库 1 行");
                         });
             }
         }

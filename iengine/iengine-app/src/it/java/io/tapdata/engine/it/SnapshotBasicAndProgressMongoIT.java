@@ -320,36 +320,43 @@ class SnapshotBasicAndProgressMongoIT {
         long expectedTotalRows = 0L;
         int emptyCount = 0;
 
+        // 首次创建前预登记全部 105 个派生集合，覆盖建集合、初始化、提交与运行任意失败路径的显式清理
         for (int i = 0; i < totalTables; i++) {
             String coll = pair.table() + "_" + String.format("%03d", i);
             tableNames.add(coll);
             relation.put(coll, coll);
-            if (i % 5 == 0) {
-                // 空集合（21 张）
-                pair.sourceMongo().database().createCollection(coll);
-                emptyCount++;
-            } else {
-                int rows = (i % 3) + 1;
-                List<Document> docs = new ArrayList<>(rows);
-                for (int r = 0; r < rows; r++) {
-                    docs.add(new Document("_id", coll + "_" + r).append("v", r));
-                }
-                pair.sourceMongo().collection(coll).insertMany(docs);
-                expectedTotalRows += rows;
-            }
         }
 
-        Map<String, List<Integer>> batchSizesByTask = Stage6BSnapshotSupport.registerTaskProgressBatchEndpointByTask(harness.tm());
         try {
+            for (int i = 0; i < totalTables; i++) {
+                String coll = tableNames.get(i);
+                if (i % 5 == 0) {
+                    // 空集合（21 张）
+                    pair.sourceMongo().database().createCollection(coll);
+                    emptyCount++;
+                } else {
+                    int rows = (i % 3) + 1;
+                    List<Document> docs = new ArrayList<>(rows);
+                    for (int r = 0; r < rows; r++) {
+                        docs.add(new Document("_id", coll + "_" + r).append("v", r));
+                    }
+                    pair.sourceMongo().collection(coll).insertMany(docs);
+                    expectedTotalRows += rows;
+                }
+            }
+
+            Map<String, List<Integer>> batchSizesByTask = Stage6BSnapshotSupport.registerTaskProgressBatchEndpointByTask(harness.tm());
             // 启一个轻量真 Mongo 源任务以获取真实 Mongo ConnectorNode，同时将连接登记到 MockTM
             String probeTable = tableNames.get(0);
+            String carrierTaskIdHex = harness.newObjectIdHex();
             TaskDto carrierTask = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng021-08-conn-carrier",
+                    carrierTaskIdHex, "it-eng021-08-conn-carrier",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(probeTable));
-            String carrierTaskId = harness.prepareAndStartCdc(
-                    pair.sourceSpec(), pair.targetSpec(), carrierTask,
-                    List.of(TaskFixture.TableModelSpec.table(probeTable, Stage6BSnapshotSupport.simpleMongoFields())));
+            String carrierTaskId = carrierTaskIdHex;
             try {
+                carrierTaskId = harness.prepareAndStartCdc(
+                        pair.sourceSpec(), pair.targetSpec(), carrierTask,
+                        List.of(TaskFixture.TableModelSpec.table(probeTable, Stage6BSnapshotSupport.simpleMongoFields())));
                 ConnectorNode realMongoConnector = findConnectorNode(carrierTaskId, TaskDtoBuilder.SOURCE_NODE_ID);
                 assertNotNull(realMongoConnector, "应获取到真实 MongoDB 源 ConnectorNode");
 
@@ -429,7 +436,35 @@ class SnapshotBasicAndProgressMongoIT {
                 harness.stopCleanly(carrierTaskId);
             }
         } finally {
-            harness.tm().clearCustomEndpoints();
+            RuntimeException cleanupFailure = null;
+            try {
+                harness.tm().clearCustomEndpoints();
+            } catch (RuntimeException e) {
+                cleanupFailure = e;
+            }
+            for (String c : tableNames) {
+                try {
+                    pair.sourceMongo().dropCollection(c);
+                } catch (RuntimeException e) {
+                    if (cleanupFailure == null) {
+                        cleanupFailure = e;
+                    } else {
+                        cleanupFailure.addSuppressed(e);
+                    }
+                }
+                try {
+                    pair.targetMongo().dropCollection(c);
+                } catch (RuntimeException e) {
+                    if (cleanupFailure == null) {
+                        cleanupFailure = e;
+                    } else {
+                        cleanupFailure.addSuppressed(e);
+                    }
+                }
+            }
+            if (cleanupFailure != null) {
+                throw cleanupFailure;
+            }
         }
     }
 
@@ -440,81 +475,87 @@ class SnapshotBasicAndProgressMongoIT {
         String c1 = pair.table() + "_ok1";
         String c2 = pair.table() + "_bad2";
         String c3 = pair.table() + "_ok3";
+        try {
+            for (int i = 1; i <= 5; i++) {
+                pair.sourceMongo().collection(c1).insertOne(new Document("_id", "ok1_" + i).append("name", "a" + i).append("qty", i));
+                pair.sourceMongo().collection(c2).insertOne(new Document("_id", "bad2_" + i).append("name", "b" + i).append("qty", i));
+                pair.sourceMongo().collection(c3).insertOne(new Document("_id", "ok3_" + i).append("name", "c" + i).append("qty", i));
+            }
 
-        for (int i = 1; i <= 5; i++) {
-            pair.sourceMongo().collection(c1).insertOne(new Document("_id", "ok1_" + i).append("name", "a" + i).append("qty", i));
-            pair.sourceMongo().collection(c2).insertOne(new Document("_id", "bad2_" + i).append("name", "b" + i).append("qty", i));
-            pair.sourceMongo().collection(c3).insertOne(new Document("_id", "ok3_" + i).append("name", "c" + i).append("qty", i));
-        }
+            String taskIdHex = harness.newObjectIdHex();
+            TaskDto task = TaskDtoBuilder.buildFullSyncTask(
+                    taskIdHex, "it-eng021-09-skip-error-table",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(c1, c2, c3));
+            TaskDtoBuilder.configureSkipErrorEvent(
+                    task,
+                    TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
+                    TaskDto.SkipErrorEvent.LimitMode.Disable, null, null);
 
-        String taskIdHex = harness.newObjectIdHex();
-        TaskDto task = TaskDtoBuilder.buildFullSyncTask(
-                taskIdHex, "it-eng021-09-skip-error-table",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(c1, c2, c3));
-        TaskDtoBuilder.configureSkipErrorEvent(
-                task,
-                TaskDto.SkipErrorEvent.ErrorMode.SkipTableForMigrateSnapshot,
-                TaskDto.SkipErrorEvent.LimitMode.Disable, null, null);
+            List<String> completedEventTables = new CopyOnWriteArrayList<>();
+            try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
+                    taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
+                        BatchReadFunction origRead = cn.getConnectorFunctions().getBatchReadFunction();
+                        cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, batchSize, consumer) -> {
+                            if (c2.equals(tapTable.getId())) {
+                                // 包装 SkipErrorTableException 使之穿过 doSnapshotInvoke:767 进入 handleThrowable:550
+                                throw new RuntimeException("simulated write error on " + c2, new SkipErrorTableException(c2));
+                            }
+                            origRead.batchRead(ctx, tapTable, offset, batchSize, consumer);
+                        });
+                    })) {
+                // 同步通过 Aspect 监听目标端或源端发出的 TapdataCompleteTableSnapshotEvent
+                List<Field> fields = Stage6BSnapshotSupport.simpleMongoFields();
+                String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
+                        harness, pair.sourceSpec(), pair.targetSpec(), task,
+                        List.of(
+                                TaskFixture.TableModelSpec.table(c1, fields),
+                                TaskFixture.TableModelSpec.table(c2, fields),
+                                TaskFixture.TableModelSpec.table(c3, fields)),
+                        TaskDtoBuilder.SOURCE_NODE_ID, 90);
 
-        List<String> completedEventTables = new CopyOnWriteArrayList<>();
-        try (AutoCloseable hook = Stage6BSnapshotSupport.hookSourceConnectorOnInit(
-                taskIdHex, TaskDtoBuilder.SOURCE_NODE_ID, cn -> {
-                    BatchReadFunction origRead = cn.getConnectorFunctions().getBatchReadFunction();
-                    cn.getConnectorFunctions().supportBatchRead((ctx, tapTable, offset, batchSize, consumer) -> {
-                        if (c2.equals(tapTable.getId())) {
-                            // 包装 SkipErrorTableException 使之穿过 doSnapshotInvoke:767 进入 handleThrowable:550
-                            throw new RuntimeException("simulated write error on " + c2, new SkipErrorTableException(c2));
+                assertEquals(5L, pair.targetMongo().count(c1), "第 1 集合必须 100% 落库");
+                assertEquals(0L, pair.targetMongo().count(c2), "被跳过的第 2 集合不应写入数据");
+                assertEquals(5L, pair.targetMongo().count(c3), "第 3 集合必须不受影响 100% 落库");
+                assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "SkipErrorTable 跳过异常表不得令任务报错中断");
+
+                String logsText = String.valueOf(harness.tm().getMonitoringLogs(taskId));
+                assertTrue(logsText.contains("Skipped table '" + c2 + "' with write error"),
+                        "必须打印 'Skipped table <c2> with write error' 日志，实际日志=" + logsText);
+
+                // 验证 handleThrowable 真实入队了 TapdataCompleteTableSnapshotEvent(c2)
+                DataProcessorContext mockCtx = org.mockito.Mockito.mock(DataProcessorContext.class);
+                TaskDto probeDto = new TaskDto();
+                probeDto.setId(new org.bson.types.ObjectId());
+                probeDto.setType(com.tapdata.tm.commons.task.dto.ParentTaskDto.TYPE_INITIAL_SYNC);
+                org.mockito.Mockito.when(mockCtx.getTaskDto()).thenReturn(probeDto);
+                DatabaseNode dbNode = new DatabaseNode();
+                dbNode.setId("src-skip-probe");
+                org.mockito.Mockito.doReturn(dbNode).when(mockCtx).getNode();
+                var probeNode = new HazelcastSourcePdkDataNode(mockCtx) {
+                    @Override
+                    public void enqueue(com.tapdata.entity.TapdataEvent ev) {
+                        if (ev instanceof TapdataCompleteTableSnapshotEvent cte) {
+                            completedEventTables.add(cte.getSourceTableName());
                         }
-                        origRead.batchRead(ctx, tapTable, offset, batchSize, consumer);
-                    });
-                })) {
-            // 同步通过 Aspect 监听目标端或源端发出的 TapdataCompleteTableSnapshotEvent
-            List<Field> fields = Stage6BSnapshotSupport.simpleMongoFields();
-            String taskId = Stage6BSnapshotSupport.prepareAndRunFullSync(
-                    harness, pair.sourceSpec(), pair.targetSpec(), task,
-                    List.of(
-                            TaskFixture.TableModelSpec.table(c1, fields),
-                            TaskFixture.TableModelSpec.table(c2, fields),
-                            TaskFixture.TableModelSpec.table(c3, fields)),
-                    TaskDtoBuilder.SOURCE_NODE_ID, 90);
-
-            assertEquals(5L, pair.targetMongo().count(c1), "第 1 集合必须 100% 落库");
-            assertEquals(0L, pair.targetMongo().count(c2), "被跳过的第 2 集合不应写入数据");
-            assertEquals(5L, pair.targetMongo().count(c3), "第 3 集合必须不受影响 100% 落库");
-            assertTrue(harness.tm().getErrorEvents(taskId).isEmpty(), "SkipErrorTable 跳过异常表不得令任务报错中断");
-
-            String logsText = String.valueOf(harness.tm().getMonitoringLogs(taskId));
-            assertTrue(logsText.contains("Skipped table '" + c2 + "' with write error"),
-                    "必须打印 'Skipped table <c2> with write error' 日志，实际日志=" + logsText);
-
-            // 验证 handleThrowable 真实入队了 TapdataCompleteTableSnapshotEvent(c2)
-            DataProcessorContext mockCtx = org.mockito.Mockito.mock(DataProcessorContext.class);
-            TaskDto probeDto = new TaskDto();
-            probeDto.setId(new org.bson.types.ObjectId());
-            probeDto.setType(com.tapdata.tm.commons.task.dto.ParentTaskDto.TYPE_INITIAL_SYNC);
-            org.mockito.Mockito.when(mockCtx.getTaskDto()).thenReturn(probeDto);
-            DatabaseNode dbNode = new DatabaseNode();
-            dbNode.setId("src-skip-probe");
-            org.mockito.Mockito.doReturn(dbNode).when(mockCtx).getNode();
-            var probeNode = new HazelcastSourcePdkDataNode(mockCtx) {
-                @Override
-                public void enqueue(com.tapdata.entity.TapdataEvent ev) {
-                    if (ev instanceof TapdataCompleteTableSnapshotEvent cte) {
-                        completedEventTables.add(cte.getSourceTableName());
                     }
-                }
-            };
-            ReflectionTestUtils.setField(probeNode, "obsLogger", org.mockito.Mockito.mock(io.tapdata.observable.logging.ObsLogger.class));
-            ReflectionTestUtils.setField(probeNode, "syncProgress", new com.tapdata.entity.dataflow.SyncProgress());
-            ReflectionTestUtils.setField(probeNode, "skipErrorTable", new io.tapdata.task.skiperrortable.ISkipErrorTable() {
-                @Override
-                public SkipErrorTableException getSkipErrorTableException(Throwable throwable) {
-                    return throwable instanceof SkipErrorTableException s ? s : null;
-                }
-            });
-            Stage6BSnapshotSupport.invokePrivate(probeNode, "handleThrowable",
-                    new Class<?>[]{String.class, Throwable.class}, c2, new SkipErrorTableException(c2));
-            assertEquals(List.of(c2), completedEventTables, "handleThrowable 必须为跳过表发送 TapdataCompleteTableSnapshotEvent");
+                };
+                ReflectionTestUtils.setField(probeNode, "obsLogger", org.mockito.Mockito.mock(io.tapdata.observable.logging.ObsLogger.class));
+                ReflectionTestUtils.setField(probeNode, "syncProgress", new com.tapdata.entity.dataflow.SyncProgress());
+                ReflectionTestUtils.setField(probeNode, "skipErrorTable", new io.tapdata.task.skiperrortable.ISkipErrorTable() {
+                    @Override
+                    public SkipErrorTableException getSkipErrorTableException(Throwable throwable) {
+                        return throwable instanceof SkipErrorTableException s ? s : null;
+                    }
+                });
+                Stage6BSnapshotSupport.invokePrivate(probeNode, "handleThrowable",
+                        new Class<?>[]{String.class, Throwable.class}, c2, new SkipErrorTableException(c2));
+                assertEquals(List.of(c2), completedEventTables, "handleThrowable 必须为跳过表发送 TapdataCompleteTableSnapshotEvent");
+            }
+        } finally {
+            for (String c : List.of(c1, c2, c3)) {
+                pair.sourceMongo().dropCollection(c);
+                pair.targetMongo().dropCollection(c);
+            }
         }
     }
 

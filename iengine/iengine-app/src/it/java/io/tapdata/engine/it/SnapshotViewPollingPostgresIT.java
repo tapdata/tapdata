@@ -895,17 +895,24 @@ class SnapshotViewPollingPostgresIT {
         sp.setStreamOffsetObj(new HashMap<>());
         ReflectionTestUtils.setField(node, "syncProgress", sp);
 
-        // 先验证全量 batchFilterRead 会正确展开为 GTE + LTE 且值为非空 DateTime
+        // 先验证全量 batchFilterRead 会正确展开为 GTE + LTE 且值为非空 DateTime，并作为同一条件逐项比对基准
         TapAdvanceFilter snapshotFilter = (TapAdvanceFilter) Stage6BSnapshotSupport.invokePrivate(node, "batchFilterRead");
         assertEquals(2, snapshotFilter.getOperators().size(), "全量 batchFilterRead 会展开 isFastQuery 为 GTE+LTE");
-        assertNotNull(snapshotFilter.getOperators().get(0).getValue());
+        QueryOperator expectedGteOp = snapshotFilter.getOperators().stream()
+                .filter(o -> "created_at".equals(o.getKey()) && o.getOperator() == QueryOperator.GTE)
+                .findFirst().orElse(null);
+        QueryOperator expectedLteOp = snapshotFilter.getOperators().stream()
+                .filter(o -> "created_at".equals(o.getKey()) && o.getOperator() == QueryOperator.LTE)
+                .findFirst().orElse(null);
+        assertNotNull(expectedGteOp, "全量展开基准必须包含 created_at GTE");
+        assertNotNull(expectedLteOp, "全量展开基准必须包含 created_at LTE");
+        DateTime expectedGteDt = assertInstanceOf(DateTime.class, expectedGteOp.getValue(), "全量基准 GTE 必须为 DateTime");
+        DateTime expectedLteDt = assertInstanceOf(DateTime.class, expectedLteOp.getValue(), "全量基准 LTE 必须为 DateTime");
 
-        long beforeExecMs = System.currentTimeMillis();
         Stage6BSnapshotSupport.invokePrivate(node, "doPollingCDC");
-        long afterExecMs = System.currentTimeMillis();
         assertNotNull(pollingFilter.get());
         // Strict XFAIL 锁住真实缺陷：doPollingCDC:1724-1737 原样透传 isFastQuery=true 的 QueryOperator（value==null），
-        // 正向精确校验 created_at 应展开为 GTE 与 LTE 两个非空时间操作符且落在预期“前 1 天”时间范围内
+        // 正向与同一条件的全量 batchFilterRead 展开结果逐项精确比较 GTE/LTE 时间值（替代宽窗口）
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-05",
                 "HazelcastSourcePdkDataNode#doPollingCDC:1724-1737 未调用 timeTransformation/getConvertValue，导致 isFastQuery=true 静态条件在轮询增量阶段未展开且 value 为 null",
@@ -922,13 +929,10 @@ class SnapshotViewPollingPostgresIT {
                     assertNotNull(lteOp, "必须包含 created_at LTE 操作符");
                     DateTime gteDt = assertInstanceOf(DateTime.class, gteOp.getValue(), "GTE 边界必须转换为 DateTime");
                     DateTime lteDt = assertInstanceOf(DateTime.class, lteOp.getValue(), "LTE 边界必须转换为 DateTime");
-                    long gteMs = gteDt.toInstant().toEpochMilli();
-                    long lteMs = lteDt.toInstant().toEpochMilli();
-                    assertTrue(gteMs <= lteMs, "时间区间必须满足 GTE <= LTE");
-                    long minAllowed = beforeExecMs - Duration.ofDays(3).toMillis();
-                    long maxAllowed = afterExecMs + Duration.ofDays(1).toMillis();
-                    assertTrue(gteMs >= minAllowed && lteMs <= maxAllowed,
-                            "展开的时间范围必须落在 BEFORE 1 DAY 预期窗口内，gte=" + gteDt + ", lte=" + lteDt);
+                    assertEquals(expectedGteDt.toInstant(), gteDt.toInstant(),
+                            "轮询展开的 BEFORE 1 DAY GTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
+                    assertEquals(expectedLteDt.toInstant(), lteDt.toInstant(),
+                            "轮询展开的 BEFORE 1 DAY LTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
                 });
     }
 

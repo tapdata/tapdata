@@ -46,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * ENG-02.4 JDBC 自定义 SQL WHERE 过滤、TableNode 结构化 conditions/limit、isFastQuery 时区偏移、
@@ -386,8 +387,8 @@ class SnapshotCustomQueryAndFilterPostgresIT {
             //   1) 零命中过滤任务正常完结且目标 0 行；
             //   2) 在活源节点上调用 HazelcastSourcePdkDataNode#doBatchCountFunction 验证具备 CountByPartitionFilterFunction 时精确返回过滤计数 0；
             //   3) 端到端全量主链路中，HazelcastSourcePdkDataNode:588 改调 doTableNameSynchronously 后，
-            //      HazelcastSourcePdkBaseNode:2029 doCountSynchronously 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，
-            //      导致真实任务从未调用 CountByPartitionFilterFunction 且上报全表未过滤数 6 而非 0 -> 以独立 Strict XFAIL 6B-17 锁定该真实回归缺陷！
+            //      HazelcastSourcePdkBaseNode#doCountSynchronously:2031 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，
+            //      导致真实任务从未调用 CountByPartitionFilterFunction 且异步计数线程上报全表未过滤数 6 而非 0 -> 以独立 Strict XFAIL 6B-17 锁定该真实回归缺陷！
             String t1Hex = harness.newObjectIdHex();
             cleanup.task(t1Hex);
             String n1Id = "pg-cq04a-" + Stage6BSnapshotSupport.randomSuffix();
@@ -399,15 +400,20 @@ class SnapshotCustomQueryAndFilterPostgresIT {
             ThreadLocal<Boolean> inDirectProbeA = ThreadLocal.withInitial(() -> Boolean.FALSE);
             AtomicLong pipelineFilterCountA = new AtomicLong(-1L);
             AtomicLong directDoBatchCountA = new AtomicLong(-1L);
-            AtomicLong pipelineReportedCountA = new AtomicLong(-1L);
+            AtomicLong placeholderCountA = new AtomicLong(-1L);
+            AtomicLong asyncPipelineCountA = new AtomicLong(-1L);
             AspectManager am = InstanceFactory.instance(AspectManager.class);
             AspectObserver<TableCountFuncAspect> cntObsA = aspect -> {
                 if (aspect != null && aspect.getDataProcessorContext() != null
                         && aspect.getDataProcessorContext().getTaskDto() != null
                         && t1Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
                     aspect.tableCountConsumer((tbl, cr) -> {
-                        if (!Boolean.TRUE.equals(inDirectProbeA.get()) && srcTable.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
-                            pipelineReportedCountA.set(cr.getCount());
+                        if (!Boolean.TRUE.equals(inDirectProbeA.get()) && srcTable.equals(tbl) && cr != null && cr.getCount() != null) {
+                            if (Thread.currentThread().getName().startsWith("Snapshot-Row-Size-Query-Thread-")) {
+                                asyncPipelineCountA.set(cr.getCount());
+                            } else {
+                                placeholderCountA.set(cr.getCount());
+                            }
                         }
                     });
                 }
@@ -450,24 +456,28 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                 assertEquals(0L, directDoBatchCountA.get(),
                         "对照 A 具备 CountByPartitionFilterFunction 时 HazelcastSourcePdkDataNode#doBatchCountFunction 必须精确返回过滤计数 0");
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
-                        () -> pipelineFilterCountA.get() == 0L || pipelineReportedCountA.get() == 6L,
-                        "等待对照 A 全量主链路异步表计数完成");
+                        () -> asyncPipelineCountA.get() >= 0L,
+                        "等待对照 A 真实异步计数线程 Snapshot-Row-Size-Query-Thread 上报计数（区别于占位 0 与未上报 -1）");
+                assertEquals(0L, placeholderCountA.get(), "对照 A doTableNameSynchronously 首步应先同步发出占位计数 0");
                 ItAssertions.expectKnownDefectAssertion(
                         "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-17",
-                        "HazelcastSourcePdkDataNode#initDoSnapshotFunctions:588 改调 doTableNameSynchronously 后，HazelcastSourcePdkBaseNode#doCountSynchronously:2029 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，导致开启 isFilter=true 且连接器支持 CountByPartitionFilterFunction 的真实全量任务从未调用过滤计数并误报全表未过滤总数 6 而非 0",
+                        "HazelcastSourcePdkDataNode#initDoSnapshotFunctions:588 改调 doTableNameSynchronously 后，HazelcastSourcePdkBaseNode#doCountSynchronously:2031 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，导致开启 isFilter=true 且连接器支持 CountByPartitionFilterFunction 的真实全量任务从未调用过滤计数并误报全表未过滤总数 6 而非 0",
                         "对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0",
                         () -> {
+                            boolean exactKnownDefect = pipelineFilterCountA.get() == -1L && asyncPipelineCountA.get() == 6L;
+                            if (exactKnownDefect) {
+                                fail("对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0，实际未调用 filterCount=-1 且异步主链路误报全表总数=6");
+                            }
                             assertEquals(0L, pipelineFilterCountA.get(),
-                                    "对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0，实际未调用="
-                                            + pipelineFilterCountA.get() + "，主链路误报全表总数=" + pipelineReportedCountA.get());
-                            assertEquals(-1L, pipelineReportedCountA.get(),
-                                    "对照 A 真实全量主链路不应上报未过滤全表总数 6");
+                                    "修复后对照 A 真实全量主链路必须调用 CountByPartitionFilterFunction 返回 0，实际=" + pipelineFilterCountA.get());
+                            assertEquals(0L, asyncPipelineCountA.get(),
+                                    "修复后对照 A 真实异步计数线程必须上报过滤后计数 0（区别于占位 0 与未上报 -1），实际=" + asyncPipelineCountA.get());
                         });
             } finally {
                 am.unregisterAspectObserver(TableCountFuncAspect.class, cntObsA);
             }
 
-            // 对照 B：经 PDKNodeInitAspect 置空 CountByPartitionFilterFunction -> doBatchCountFunction 与主链路均静默回落全表 batchCount 返回 6
+            // 对照 B：经 PDKNodeInitAspect 置空 CountByPartitionFilterFunction -> doBatchCountFunction 与真实异步主链路各自独立验证均回落全表 batchCount 返回 6
             String t2Hex = harness.newObjectIdHex();
             cleanup.task(t2Hex);
             String n2Id = "pg-cq04b-" + Stage6BSnapshotSupport.randomSuffix();
@@ -476,6 +486,8 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                     pair.sourceSpec().id, srcTable, pair.targetSpec().id, tgtNoCnt, ParentTaskDto.TYPE_INITIAL_SYNC);
             Stage6BSnapshotSupport.configureTableFilter(taskB, true, impossibleCond, null, null);
 
+            ThreadLocal<Boolean> inDirectProbeB = ThreadLocal.withInitial(() -> Boolean.FALSE);
+            AtomicLong placeholderCountB = new AtomicLong(-1L);
             AtomicLong asyncCountB = new AtomicLong(-1L);
             AtomicLong directFallbackCountB = new AtomicLong(-1L);
             AspectObserver<TableCountFuncAspect> cntObs = aspect -> {
@@ -483,8 +495,12 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                         && aspect.getDataProcessorContext().getTaskDto() != null
                         && t2Hex.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())) {
                     aspect.tableCountConsumer((tbl, cr) -> {
-                        if (srcTable.equals(tbl) && cr != null && cr.getCount() != null && cr.getCount() > 0) {
-                            asyncCountB.set(cr.getCount());
+                        if (!Boolean.TRUE.equals(inDirectProbeB.get()) && srcTable.equals(tbl) && cr != null && cr.getCount() != null) {
+                            if (Thread.currentThread().getName().startsWith("Snapshot-Row-Size-Query-Thread-")) {
+                                asyncCountB.set(cr.getCount());
+                            } else {
+                                placeholderCountB.set(cr.getCount());
+                            }
                         }
                     });
                 }
@@ -498,10 +514,15 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                     if (directFallbackCountB.get() < 0L) {
                         var liveSrc = Stage6BSnapshotSupport.findLiveSourceNode(t2Hex);
                         assertNotNull(liveSrc, "对照 B 必须获取到运行中真实 HazelcastSourcePdkDataNode");
-                        Long directCount = (Long) Stage6BSnapshotSupport.invokePrivate(
-                                liveSrc, "doBatchCountFunction",
-                                new Class<?>[]{BatchCountFunction.class, TapTable.class}, origBatchCnt, tbl);
-                        directFallbackCountB.set(directCount == null ? -2L : directCount);
+                        inDirectProbeB.set(Boolean.TRUE);
+                        try {
+                            Long directCount = (Long) Stage6BSnapshotSupport.invokePrivate(
+                                    liveSrc, "doBatchCountFunction",
+                                    new Class<?>[]{BatchCountFunction.class, TapTable.class}, origBatchCnt, tbl);
+                            directFallbackCountB.set(directCount == null ? -2L : directCount);
+                        } finally {
+                            inDirectProbeB.remove();
+                        }
                     }
                     origQuery.query(ctx, flt, tbl, consumer);
                 });
@@ -514,7 +535,8 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                         "对照 B 缺 CountByPartitionFilterFunction 时 doBatchCountFunction 必须静默回落全表 batchCount 返回 6");
                 ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
                         () -> asyncCountB.get() == 6L,
-                        "对照 B 缺 CountByPartitionFilterFunction 时异步计数应回落全表总数 6，实际=" + asyncCountB.get());
+                        "对照 B 缺 CountByPartitionFilterFunction 时真实异步计数线程（已隔离直调探针）应回落全表总数 6，实际=" + asyncCountB.get());
+                assertEquals(0L, placeholderCountB.get(), "对照 B doTableNameSynchronously 首步应先同步发出占位计数 0");
             } finally {
                 am.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
             }
@@ -555,19 +577,26 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                         "异常必须定位在过滤全量读路径而非无关位置，实际=" + errText);
 
                 // Strict XFAIL 锁住真实缺陷：doSnapshotInvoke:735 未判空 queryByAdvanceFilterFunction，
-                // 裸抛 NullPointerException（且绑定精确堆栈 doSnapshotInvoke + queryByAdvanceFilterFunction，杜绝吞任意 NPE）
+                // 严格同时绑定 NullPointerException + 缺失变量 "queryByAdvanceFilterFunction" is null + doSnapshotInvoke 栈帧（杜绝放行同方法内其他 NPE）；
+                // 修复后必须无 NPE 且给出明确的能力不支持诊断（不可仅因出现函数名就通过）
                 ItAssertions.expectKnownDefectAssertion(
                         "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-11",
                         "HazelcastSourcePdkDataNode#doSnapshotInvoke:735 未校验 queryByAdvanceFilterFunction==null，直接裸抛 NullPointerException 而非明确能力不支持异常",
-                        "缺 QueryByAdvanceFilterFunction 应抛出明确能力不支持异常",
+                        "已知缺陷 6B-11：doSnapshotInvoke 缺少 queryByAdvanceFilterFunction 判空直接裸抛 NPE",
                         () -> {
-                            boolean isNullPointerAtFilterInvoke = errText.contains("NullPointerException")
-                                    && (errText.contains("queryByAdvanceFilterFunction") || errText.contains("doSnapshotInvoke"));
-                            assertFalse(isNullPointerAtFilterInvoke,
-                                    "缺 QueryByAdvanceFilterFunction 应抛出明确能力不支持异常，不得在 doSnapshotInvoke 裸抛 NullPointerException，实际=" + errText);
+                            boolean exactMissingAdvanceFilterNpe = errText.contains("NullPointerException")
+                                    && errText.contains("because \"queryByAdvanceFilterFunction\" is null")
+                                    && errText.contains("HazelcastSourcePdkDataNode.lambda$doSnapshotInvoke");
+                            if (exactMissingAdvanceFilterNpe) {
+                                fail("已知缺陷 6B-11：doSnapshotInvoke 缺少 queryByAdvanceFilterFunction 判空直接裸抛 NPE，实际=" + errText);
+                            }
+                            assertFalse(errText.contains("NullPointerException"),
+                                    "修复后不得再抛出任何 NullPointerException（非已知解引用点 NPE 必须硬失败），实际=" + errText);
                             String lower = errText.toLowerCase(java.util.Locale.ROOT);
-                            assertTrue(lower.contains("not support") || lower.contains("advance filter") || lower.contains("querybyadvancefilter"),
-                                    "修复后必须给出明确的能力不支持异常信息，实际=" + errText);
+                            assertTrue(lower.contains("not support") || lower.contains("does not support") || lower.contains("unsupported"),
+                                    "修复后必须给出明确的能力不支持诊断（不可仅含函数名），实际=" + errText);
+                            assertTrue(lower.contains("advance") || lower.contains("filter") || lower.contains("querybyadvancefilter"),
+                                    "修复后的能力不支持诊断必须指明高级过滤/QueryByAdvanceFilter 能力，实际=" + errText);
                         });
             }
         }

@@ -501,6 +501,157 @@ class SnapshotPartitionReadPostgresIT {
                 am.unregisterAspectObserver(TableCountFuncAspect.class, cntObs);
             }
         }
+
+        // 2. 补充真正进入异步计数分支（tapTableMap.size() == 101 > ASYNCLY_COUNT_SNAPSHOT_ROW_SIZE_TABLE_THRESHOLD=100）
+        //    与 HazelcastSourcePartitionReadDataNode:189-195 异步计数等待屏障的受控验证：
+        //    挂起 Snapshot-Row-Size-Query-Thread 异步计数期间，table#t_000 分片作业绝不能提前提交；放行后立即提交。
+        verifyAsyncCountCompletionBarrierAbove100Tables();
+    }
+
+    private void verifyAsyncCountCompletionBarrierAbove100Tables() throws Exception {
+        DataProcessorContext ctx = mock(DataProcessorContext.class);
+        TaskDto tDto = new TaskDto();
+        tDto.setId(new ObjectId());
+        tDto.setName("it-p05-async-count-barrier");
+        tDto.setType(ParentTaskDto.TYPE_INITIAL_SYNC);
+        DatabaseNode dbNode = new DatabaseNode();
+        dbNode.setId("src-p05-async-barrier");
+        ReadPartitionOptions opts = new ReadPartitionOptions();
+        opts.setEnable(true);
+        opts.setSplitType(ReadPartitionOptions.SPLIT_TYPE_BY_COUNT);
+        opts.setMaxRecordInPartition(20);
+        opts.setPartitionThreadCount(1);
+        dbNode.setReadPartitionOptions(opts);
+
+        TapTableMap<String, TapTable> tapTableMap = TapTableMap.create(dbNode.getId());
+        for (int i = 0; i < 101; i++) {
+            String tn = String.format("t_%03d", i);
+            tapTableMap.putNew(tn, intPkTapTable(tn), tn);
+        }
+        when(ctx.getTaskDto()).thenReturn(tDto);
+        doReturn(dbNode).when(ctx).getNode();
+        when(ctx.getTapTableMap()).thenReturn(tapTableMap);
+        when(ctx.getDatabaseType()).thenReturn(new com.tapdata.entity.DatabaseTypeEnum.DatabaseType());
+
+        CountDownLatch asyncCountEntered = new CountDownLatch(1);
+        CountDownLatch allowAsyncCountFinish = new CountDownLatch(1);
+        CountDownLatch jobSubmitted = new CountDownLatch(1);
+        AtomicReference<String> asyncCountThreadName = new AtomicReference<>();
+        AtomicLong asyncCountFinishedNanos = new AtomicLong(0L);
+        AtomicLong jobSubmittedNanos = new AtomicLong(0L);
+        List<String> submittedJobIds = new CopyOnWriteArrayList<>();
+        AtomicBoolean nodeRunning = new AtomicBoolean(true);
+
+        io.tapdata.pdk.apis.functions.ConnectorFunctions fns = new io.tapdata.pdk.apis.functions.ConnectorFunctions();
+        fns.supportCountByPartitionFilterFunction((c, tbl, flt) -> 80L);
+        fns.supportBatchCount((c, tbl) -> {
+            asyncCountThreadName.set(Thread.currentThread().getName());
+            asyncCountEntered.countDown();
+            allowAsyncCountFinish.await(15, TimeUnit.SECONDS);
+            asyncCountFinishedNanos.set(System.nanoTime());
+            return 80L;
+        });
+        fns.supportGetReadPartitionsFunction((c, tbl, o) -> { });
+
+        io.tapdata.pdk.core.api.ConnectorNode mockConn = mock(io.tapdata.pdk.core.api.ConnectorNode.class);
+        when(mockConn.getConnectorFunctions()).thenReturn(fns);
+        when(mockConn.getConnectorContext()).thenReturn(mock(io.tapdata.pdk.apis.context.TapConnectorContext.class));
+        doAnswer(inv -> {
+            ((Runnable) inv.getArgument(0)).run();
+            return null;
+        }).when(mockConn).applyClassLoaderContext(any(Runnable.class));
+
+        ParallelWorker recordingWorker = mock(ParallelWorker.class);
+        doAnswer(inv -> {
+            String jobId = inv.getArgument(0);
+            submittedJobIds.add(jobId);
+            jobSubmittedNanos.compareAndSet(0L, System.nanoTime());
+            jobSubmitted.countDown();
+            return null;
+        }).when(recordingWorker).job(org.mockito.ArgumentMatchers.anyString(), any(), any());
+        io.tapdata.async.master.JobMaster mockAsyncMaster = mock(io.tapdata.async.master.JobMaster.class);
+        when(mockAsyncMaster.createAsyncParallelWorker(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(recordingWorker);
+
+        HazelcastSourcePartitionReadDataNode asyncNode = new HazelcastSourcePartitionReadDataNode(ctx) {
+            @Override
+            protected boolean isRunning() {
+                return nodeRunning.get();
+            }
+
+            @Override
+            public io.tapdata.pdk.core.api.ConnectorNode getConnectorNode() {
+                return mockConn;
+            }
+
+            @Override
+            public io.tapdata.pdk.core.entity.params.PDKMethodInvoker createPdkMethodInvoker() {
+                return io.tapdata.pdk.core.entity.params.PDKMethodInvoker.create().retryTimes(0).maxRetryTimeMinute(0L);
+            }
+        };
+        ReflectionTestUtils.setField(asyncNode, "obsLogger", mock(ObsLogger.class));
+        ReflectionTestUtils.setField(asyncNode, "asyncMaster", mockAsyncMaster);
+        ReflectionTestUtils.setField(asyncNode, "sourceRunnerFirstTime", new AtomicBoolean(false));
+        SyncProgress sp = new SyncProgress();
+        sp.setBatchOffsetObj(new ConcurrentHashMap<>());
+        ReflectionTestUtils.setField(asyncNode, "syncProgress", sp);
+
+        io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.PDKSourceContext pdkSourceCtx =
+                io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.PDKSourceContext.create()
+                        .sourcePdkDataNode(asyncNode)
+                        .pendingInitialSyncTables(List.of("t_000"))
+                        .needCDC(false);
+
+        AtomicReference<Throwable> driverError = new AtomicReference<>();
+        CountDownLatch driverDone = new CountDownLatch(1);
+        Thread driver = new Thread(() -> {
+            try {
+                Stage6BSnapshotSupport.invokePrivate(asyncNode, "handleBatchReadForTables",
+                        new Class<?>[]{io.tapdata.async.master.JobContext.class},
+                        io.tapdata.async.master.JobContext.create(null).context(pdkSourceCtx));
+            } catch (Throwable t) {
+                driverError.set(t);
+            } finally {
+                driverDone.countDown();
+            }
+        }, "it-p05-async-barrier-driver");
+        driver.start();
+        try {
+            assertTrue(asyncCountEntered.await(15, TimeUnit.SECONDS),
+                    "101 张表 (>100) 必须进入 asyncCountTable 异步计数线程执行 batchCount, driverError=" + driverError.get());
+            assertNotNull(asyncCountThreadName.get());
+            assertTrue(asyncCountThreadName.get().startsWith("Snapshot-Row-Size-Query-Thread-"),
+                    "必须由异步计数线程 Snapshot-Row-Size-Query-Thread-* 执行而非同步线程，实际=" + asyncCountThreadName.get());
+            // 挂起异步计数期间，HazelcastSourcePartitionReadDataNode:189-195 屏障必须阻塞 table#t_000 分片作业提交
+            assertFalse(jobSubmitted.await(450, TimeUnit.MILLISECONDS),
+                    "异步计数尚未写入 snapshotRowSizeMap 前，table#t_000 分片作业严禁越过等待屏障提前提交");
+
+            allowAsyncCountFinish.countDown();
+            assertTrue(jobSubmitted.await(15, TimeUnit.SECONDS),
+                    "放行异步计数写入 snapshotRowSizeMap 后，table#t_000 分片作业必须立即提交");
+            assertTrue(driverDone.await(15, TimeUnit.SECONDS), "handleBatchReadForTables 驱动线程应正常退出");
+            if (driverError.get() != null) {
+                fail("受控异步屏障验证不应抛出异常: " + driverError.get(), driverError.get());
+            }
+            assertEquals(List.of("table#t_000"), submittedJobIds, "应提交 table#t_000 分片作业");
+            assertTrue(jobSubmittedNanos.get() >= asyncCountFinishedNanos.get(),
+                    "分片作业提交时间戳必须严格晚于异步计数完成时间");
+            @SuppressWarnings("unchecked")
+            Map<String, Long> rowSizeMap = (Map<String, Long>) ReflectionTestUtils.getField(asyncNode, "snapshotRowSizeMap");
+            assertNotNull(rowSizeMap);
+            assertEquals(80L, rowSizeMap.get("t_000"), "snapshotRowSizeMap 必须记录异步计数结果 80L");
+        } finally {
+            nodeRunning.set(false);
+            allowAsyncCountFinish.countDown();
+            driver.interrupt();
+            driver.join(5_000L);
+            java.util.concurrent.ExecutorService pool =
+                    (java.util.concurrent.ExecutorService) ReflectionTestUtils.getField(asyncNode, "snapshotRowSizeThreadPool");
+            if (pool != null) {
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
     }
 
     @Test
@@ -508,8 +659,10 @@ class SnapshotPartitionReadPostgresIT {
     void eng02_3_06_pgStringPkSplitByMinMaxPiecesBoundaryExactHashMatch() throws Exception {
         EngineFeatureHarness.DbPair pair = newPgPair("p06_str");
         String table = pair.table();
+        String tHex = harness.newObjectIdHex();
+        String nId = "pg-p06s-" + Stage6BSnapshotSupport.randomSuffix();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(table)) {
+                .bothTables(table).task(tHex).dir(new File("./partition_storage/" + nId))) {
             pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (code VARCHAR(64) PRIMARY KEY, name VARCHAR(64))");
             List<String> keys = Arrays.asList(
                     "000_min", "001_a", "A_001", "A_002", "B_010", "C_050", "M_100",
@@ -518,8 +671,6 @@ class SnapshotPartitionReadPostgresIT {
                 pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" VALUES (?, ?)", keys.get(i), "val_" + i);
             }
 
-            String tHex = harness.newObjectIdHex();
-            String nId = "pg-p06s-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     tHex, "it-eng023-06-str-minmax",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
@@ -537,7 +688,6 @@ class SnapshotPartitionReadPostgresIT {
                 String taskId = harness.prepareAndStartCdc(
                         pair.sourceSpec(), pair.targetSpec(), task,
                         List.of(stringPkTableModel(table)), nId);
-                cleanup.task(taskId);
 
                 EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), table, keys.size(), Duration.ofSeconds(60));
                 assertEquals(ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, capturedType.get());
@@ -560,8 +710,10 @@ class SnapshotPartitionReadPostgresIT {
         EngineFeatureHarness.DbPair pair = newPgPair("p07_rt");
         String tCdc = pair.table() + "_cdc";
         String tNone = pair.table() + "_none";
+        String cdcTaskHex = harness.newObjectIdHex();
+        String noneTaskHex = harness.newObjectIdHex();
         try (Stage6BSnapshotSupport.PgCleanupScope cleanup = new Stage6BSnapshotSupport.PgCleanupScope(harness, pair.sourceJdbc(), pair.targetJdbc())
-                .bothTables(tCdc).bothTables(tNone)) {
+                .bothTables(tCdc).bothTables(tNone).task(cdcTaskHex).task(noneTaskHex)) {
             for (String t : List.of(tCdc, tNone)) {
                 pair.sourceJdbc().execute("CREATE TABLE \"" + t + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
                 pair.sourceJdbc().executeUpdate("INSERT INTO \"" + t + "\" VALUES (?, ?)", 1, "seed");
@@ -570,26 +722,24 @@ class SnapshotPartitionReadPostgresIT {
             // 1. SyncTypeEnum.CDC + readPartitionOptions(enable=true, SPLIT_TYPE_BY_MINMAX) -> HazelcastSourcePdkDataNode
             String nCdc = "pg-p07-cdc-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto cdcTask = TaskDtoBuilder.buildPureCdcTask(
-                    harness.newObjectIdHex(), "it-eng023-07-pure-cdc",
+                    cdcTaskHex, "it-eng023-07-pure-cdc",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tCdc));
             Stage6BSnapshotSupport.configureReadPartition(
                     cdcTask, true, ReadPartitionOptions.SPLIT_TYPE_BY_MINMAX, 100, 4, 2, 100, true);
             String idCdc = harness.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), cdcTask,
                     List.of(intTableModel(tCdc)), nCdc);
-            cleanup.task(idCdc);
             EngineRedLineAssertions.assertNodeRuntimeClass(idCdc, nCdc, "HazelcastSourcePdkDataNode");
             harness.stopCleanly(idCdc);
 
             // 2. initial_sync+cdc + readPartitionOptions(enable=true, SPLIT_TYPE_NONE=0) -> HazelcastSourcePdkDataNode
             String nNone = "pg-p07-none-" + Stage6BSnapshotSupport.randomSuffix();
             TaskDto noneTask = TaskDtoBuilder.buildMigrateTask(
-                    harness.newObjectIdHex(), "it-eng023-07-split-none",
+                    noneTaskHex, "it-eng023-07-split-none",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(tNone));
             Stage6BSnapshotSupport.configureReadPartition(
                     noneTask, true, ReadPartitionOptions.SPLIT_TYPE_NONE, 100, 4, 2, 100, true);
             String idNone = harness.prepareAndStartCdc(pair.sourceSpec(), pair.targetSpec(), noneTask,
                     List.of(intTableModel(tNone)), nNone);
-            cleanup.task(idNone);
             EngineRedLineAssertions.assertNodeRuntimeClass(idNone, nNone, "HazelcastSourcePdkDataNode");
             harness.stopCleanly(idNone);
         }
@@ -996,16 +1146,21 @@ class SnapshotPartitionReadPostgresIT {
                     dmlDuringNoPkScanDone.countDown();
 
                     // Strict XFAIL 6B-18：锁住真实生产缺陷——无主键表虽由 PartitionFieldParentHandler#getKeyFromData 生成 {md5:...}，
-                    // 但 TapEventPartitionDispatcher#handleInsertRecordEvent:54 仍无条件传入 ConcurrentSkipListMap.ceilingKey，
-                    // 触发 ReadPartition#compareTo:68 校验 partitionIndex 非空而抛 CoreException，导致无主键表分片期间收到任何 CDC 均崩坏无法合并！
+                    // 但 TapEventPartitionDispatcher#handleInsertRecordEvent:55,75,100,118 仍无条件传入 ConcurrentSkipListMap.ceilingKey，
+                    // 触发 ReadPartition#compareTo:68 抛 CoreException(1003)，精确限定 CoreException(1003) + 目标消息（不单靠文字）
                     ItAssertions.expectKnownDefectAssertion(
                             "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-18",
-                            "无主键/无分区索引表开启分片读并在分片窗口内收到并发 CDC 时，TapEventPartitionDispatcher:54,74,96 仍将 {md5:...} 构造的临时 ReadPartition 传入 ConcurrentSkipListMap.ceilingKey，触发外部仓 tapdata-common-lib ReadPartition#compareTo:68 抛 CoreException(at least exist one partitionIndex for readPartition)，导致无主键表分片期 CDC 崩溃无法完成 KV MD5 去重合并",
-                            "at least exist one partitionIndex for readPartition",
+                            "无主键/无分区索引表开启分片读并在分片窗口内收到并发 CDC 时，TapEventPartitionDispatcher:55,75,100,118 仍将 {md5:...} 构造的临时 ReadPartition 传入 ConcurrentSkipListMap.ceilingKey，触发 ReadPartition#compareTo:68 抛 CoreException(1003: at least exist one partitionIndex for readPartition)，导致无主键表分片期 CDC 崩溃无法完成 KV MD5 去重合并（注：本 IT 由测试钩子注入 PG 分片函数）",
+                            "CoreException(1003): at least exist one partitionIndex for readPartition",
                             () -> {
                                 Throwable err = cdcDispatchError.get();
                                 if (err != null) {
-                                    fail("无主键表分片窗口内收到并发 CDC 事件 k_16 不应抛异常: " + err.getMessage(), err);
+                                    CoreException ce = findCoreExceptionCause(err);
+                                    if (ce != null && ce.getCode() == 1003
+                                            && String.valueOf(ce.getMessage()).contains("at least exist one partitionIndex for readPartition")) {
+                                        fail("无主键表分片窗口内收到并发 CDC 事件 k_16 触发 CoreException(1003): " + ce.getMessage(), ce);
+                                    }
+                                    fail("无主键表分片窗口内收到非预期异常（非 CoreException(1003)）: " + err, err);
                                 }
                                 try {
                                     harness.runtime().awaitSyncStage(taskId, "CDC", 120);
@@ -1562,5 +1717,17 @@ class SnapshotPartitionReadPostgresIT {
             }
         }
         return max;
+    }
+
+    private static CoreException findCoreExceptionCause(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (cur instanceof CoreException ce) {
+                return ce;
+            }
+            cur = cur.getCause();
+        }
+        return null;
     }
 }

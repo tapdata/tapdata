@@ -3565,6 +3565,7 @@
       "layer": "engine-l1",
       "policy": "pr-on-change",
       "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkBaseNode.java",
         "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdkDataNode.java",
         "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/TableNode.java",
         "manager/tm-common/src/main/java/com/tapdata/tm/utils/TimeTransFormationUtil.java",
