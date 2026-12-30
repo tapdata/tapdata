@@ -1,6 +1,7 @@
 package io.tapdata.engine.it;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.mongo.ClientMongoOperator;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.throttle.AgentThrottleCapabilities;
@@ -10,6 +11,7 @@ import com.tapdata.tm.commons.throttle.AgentThrottleSignature;
 import com.tapdata.tm.commons.throttle.TaskThrottleStopEvidenceDto;
 import com.tapdata.tm.commons.throttle.ThrottleConstants;
 import io.tapdata.engine.it.mock.MockTM;
+import io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler;
 import io.tapdata.flow.engine.V2.throttle.AgentMemoryBudgetPool;
 import io.tapdata.flow.engine.V2.throttle.AgentThrottleSyncClient;
 import io.tapdata.flow.engine.V2.throttle.TaskRunKey;
@@ -17,12 +19,11 @@ import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntime;
 import io.tapdata.flow.engine.V2.throttle.TaskThrottleRuntimeRegistry;
 import io.tapdata.observable.metric.throttle.MonotonicClock;
 import io.tapdata.testsupport.ItAwait;
-import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.RequiresMongo;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
-import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -30,25 +31,27 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * ENG-15.4 防双写 Ed25519 停机证据签名、缺证据拒续跑（{@code STOP_EVIDENCE_REQUIRED}）、
+ * ENG-15.4 防双写 Ed25519 停机证据签名（正常停机 + 启动失败双路径）、缺证据拒续跑（{@code STOP_EVIDENCE_REQUIRED}）、
  * {@code pending-stop-evidences.json} 代次去重/500上限/删档、可重试 vs 永久拒绝分流、
  * 损坏密钥自愈保留证据、{@code fullSync} 多跳孤儿围栏与同窗豁免，以及未排空写 {@code writeSettled=false}（MongoDB 副本集真库）。
  *
@@ -88,37 +91,70 @@ class ThrottleStopEvidencePersistenceMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-11-06 Ed25519 停机证据签发、缺证据拒续跑 STOP_EVIDENCE_REQUIRED、落盘补报验签与旧 runEpoch 断点拦截")
+    @DisplayName("ENG-11-06 Ed25519 停机证据签发（正常停机与启动失败双路径）、缺证据拒续跑、落盘补报验签与旧 runEpoch 断点拦截")
     void eng11_06_stopEvidenceSignRejectResumePersistReplayVerifyAndStaleEpochCheckpointFence() throws Exception {
+        TapdataTaskScheduler scheduler = harness.runtime().getBean(TapdataTaskScheduler.class);
+        TaskThrottleRuntimeRegistry originalGlobalRegistry = TaskThrottleRuntimeRegistry.getInstance();
+        Object originalSyncClient = ReflectionTestUtils.getField(scheduler, "agentThrottleSyncClient");
+
         ClientMongoOperator op = Stage6ALifecycleSupport.newFastFailHttpOperator(harness);
         Path workDir = tempWorkDir.resolve("eng11-06");
         String agentId = harness.runtime().getInstanceNo();
 
-        // 1. 启用 MockTM 限速控制面，验证缺证据续跑被拒 STOP_EVIDENCE_REQUIRED
-        MockTM.ThrottleMock throttleMock = harness.tm().enableThrottleMock();
-        throttleMock.setResumeAuthorizeResponseJson(
-                "{\"code\":\"ok\",\"data\":{\"allowed\":false,\"retryable\":false,\"reason\":\""
-                        + ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED
-                        + ": Stop evidence required before resume\"}}");
-
+        // 安装全局受控 TaskThrottleRuntimeRegistry 与 scheduler.agentThrottleSyncClient，
+        // 使真实 MongoDB 任务生命周期与停机证据/围栏完全受同一全局 registry 控制（B09）
         TaskThrottleRuntimeRegistry reg1 = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
         reg1.configurePersistence(agentId, workDir);
         AgentThrottleSyncClient client1 = new AgentThrottleSyncClient(op, reg1);
 
-        // 在真 MongoDB 同步任务上打开受保护限速运行态（runEpoch=3）
-        EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("stop_ev_1106");
-        String coll = pair.table();
-        pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "ev_seed"));
-        TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng11-06-stop-evidence",
-                pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
-        String taskId = harness.prepareAndStartCdc(pair, task, Stage6ALifecycleSupport.mongoIntPkFields());
+        String taskId = harness.newObjectIdHex();
+        String startFailTaskId = harness.newObjectIdHex();
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        Throwable primary = null;
+        cleanup.register(() -> {
+            TaskThrottleRuntimeRegistry.setInstanceForTest(originalGlobalRegistry);
+            ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", originalSyncClient);
+        });
+        cleanup.register(() -> harness.tm().clearHttpFaults());
+        cleanup.register(() -> harness.tm().clearCustomEndpoints());
+        cleanup.register(() -> harness.stopIfRunning(taskId));
+        cleanup.register(() -> harness.stopIfRunning(startFailTaskId));
+        cleanup.register(() -> harness.tm().deleteById(ConnectorConstant.TASK_COLLECTION, startFailTaskId));
+
         try {
+            TaskThrottleRuntimeRegistry.setInstanceForTest(reg1);
+            ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", client1);
+
+            MockTM.ThrottleMock throttleMock = harness.tm().enableThrottleMock();
+            throttleMock.setResumeAuthorizeResponseJson(
+                    "{\"code\":\"ok\",\"data\":{\"allowed\":false,\"retryable\":false,\"reason\":\""
+                            + ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED
+                            + ": Stop evidence required before resume\"}}");
+
+            // 1. 启动真实受保护 MongoDB 同步任务（attrs 携带 throttleProtected=true, throttleRunEpoch=3L）
+            EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("stop_ev_1106");
+            String coll = pair.table();
+            pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "ev_seed"));
+
+            TaskDto task = TaskDtoBuilder.buildMigrateTask(
+                    taskId, "it-eng11-06-stop-evidence",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
+            Map<String, Object> taskAttrs = new LinkedHashMap<>();
+            taskAttrs.put("throttleProtected", true);
+            taskAttrs.put("throttleRunEpoch", 3L);
+            task.setAttrs(taskAttrs);
+
+            harness.trackTask(taskId);
+            harness.prepareAndStartCdc(pair, task, Stage6ALifecycleSupport.mongoIntPkFields());
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
 
-            TaskThrottleRuntime runtime = reg1.openRuntime(new TaskRunKey("tenant-1", "migrate", taskId, 3L), null, true);
+            // 校验真实任务已自动在全局 reg1 安装受保护运行态（runEpoch=3L）
+            TaskThrottleRuntime activeRuntime = reg1.getActive(taskId);
+            assertNotNull(activeRuntime, "真实受保护任务启动后必须在全局 TaskThrottleRuntimeRegistry 安装 activeRuntime");
+            assertEquals(3L, activeRuntime.getRunKey().getRunEpoch(), "真实任务安装运行态 runEpoch 必须为 3");
+            assertTrue(activeRuntime.isProtectedRun(), "真实任务运行态必须为 protectedRun=true");
 
-            // 缺停机证据时续跑授权必须返回 allowed=false + STOP_EVIDENCE_REQUIRED
+            // 2. 验证缺停机证据续跑授权被 TM 拒绝（STOP_EVIDENCE_REQUIRED）
             AgentThrottleResumeAuthorizeResponse rejected = client1.authorizeStartupResume(taskId, 3L, "lock-1");
             assertNotNull(rejected);
             assertFalse(rejected.isAllowed());
@@ -126,27 +162,42 @@ class ThrottleStopEvidencePersistenceMongoIT {
             assertTrue(rejected.getReason().contains(ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED),
                     "缺停机证据拒续跑必须携带 STOP_EVIDENCE_REQUIRED，实际=" + rejected.getReason());
 
-            // 模拟旧 runEpoch 被围栏后写断点被拦截
-            runtime.markFenced("TM advanced epoch to 4");
-            assertFalse(runtime.beforeCheckpointPersist(), "旧 runEpoch 被围栏后 beforeCheckpointPersist 必须返回 false 拒绝写断点");
+            // 3. 对真实任务全局 activeRuntime 施加围栏，同时先注入 RESOURCE_STOP_EVIDENCE HTTP 500 故障：
+            //    写入增量后验证：
+            //      (a) 围栏生效后真实任务绝不再向 MockTM 上报任何 POST Task/syncProgress/{taskId}；
+            //      (b) 真实任务命中围栏异常后，TapdataTaskScheduler#errorOrStopTask 自动跳过本地重试、本地自停并调用
+            //          closeThrottleRuntimeOnStop 签发 Ed25519 停机证据；因 TM 返回 500 自动落盘 pending-stop-evidences.json！
+            AtomicBoolean countSyncProgressAfterFence = new AtomicBoolean(false);
+            AtomicInteger syncProgressHitsAfterFence = new AtomicInteger(0);
+            harness.tm().registerCustomEndpoint("POST", ConnectorConstant.TASK_COLLECTION + "/syncProgress/" + taskId, (m, r, q, body) -> {
+                if (countSyncProgressAfterFence.get()) {
+                    syncProgressHitsAfterFence.incrementAndGet();
+                }
+                return null;
+            });
 
-            // 2. 停机签发 Ed25519 停机证据，上报 TM 遭遇 500 故障 → 必须落盘 pending-stop-evidences.json
-            harness.stopCleanly(taskId);
-            TaskThrottleStopEvidenceDto evidence = reg1.closeRuntime(taskId, true, "Graceful stop for handoff");
-            assertNotNull(evidence);
-            assertNotNull(evidence.getAgentSignature());
             String pubKey = reg1.buildCapabilities().getPublicKey();
-            assertTrue(AgentThrottleSignature.verify(pubKey, AgentThrottleSignature.stopEvidencePayload(evidence), evidence.getAgentSignature()),
-                    "签发的停机证据必须能用当前 Agent 公钥通过 Ed25519 验签");
+            int stopEvidencesBeforeStop = throttleMock.stopEvidences().size();
+            harness.tm().injectHttpFault(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE, 500, 10);
 
-            harness.tm().injectHttpFault(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE, 500, 1);
-            assertFalse(client1.reportStopEvidence(evidence), "TM 500 时上报失败应返回 false 并保留在落盘队列");
+            activeRuntime.markFenced("TM advanced epoch to 4");
+            assertFalse(activeRuntime.beforeCheckpointPersist(), "真实任务运行态围栏后 beforeCheckpointPersist 必须返回 false");
+            countSyncProgressAfterFence.set(true);
+
+            // 写入源变更触发目标/源节点命中真实围栏并由调度器自动自停落盘停机证据
+            pair.sourceMongo().collection(coll).insertOne(new Document("_id", 2).append("name", "after_fence"));
+            Path pendingFile = workDir.resolve(".tapdata-throttle").resolve(agentId).resolve("pending-stop-evidences.json");
+            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(150),
+                    () -> !scheduler.getTaskClientMap().containsKey(taskId)
+                            && Files.isRegularFile(pendingFile)
+                            && !reg1.snapshotPendingStopEvidences().isEmpty(),
+                    "真实任务命中围栏后调度器必须自动自停释放 TaskClient，并因 TM 500 将 Ed25519 停机证据落盘至 pending-stop-evidences.json");
+            ItAssertions.assertRemainsTrue(Duration.ofSeconds(1), Duration.ofMillis(200),
+                    () -> syncProgressHitsAfterFence.get() == 0,
+                    "真实任务运行态被围栏后绝不得再向 TM 上报 syncProgress，实际命中=" + syncProgressHitsAfterFence.get());
             harness.tm().clearHttpFaults();
 
-            Path pendingFile = workDir.resolve(".tapdata-throttle").resolve(agentId).resolve("pending-stop-evidences.json");
-            assertTrue(Files.isRegularFile(pendingFile), "上报失败必须落盘 pending-stop-evidences.json");
-
-            // 3. 模拟进程重启：新建 Registry 挂载同一 workDir，复用同一 Ed25519 密钥并自动回载 pending-stop-evidences.json 补报验签
+            // 4. 模拟进程重启：新建 reg2 挂载同一 workDir，复用同一 Ed25519 公钥并补报验签并物理删档
             TaskThrottleRuntimeRegistry reg2 = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
             reg2.configurePersistence(agentId, workDir);
             assertEquals(pubKey, reg2.buildCapabilities().getPublicKey(), "重启挂载同一 workDir 必须复用原 Ed25519 公钥");
@@ -157,16 +208,88 @@ class ThrottleStopEvidencePersistenceMongoIT {
 
             assertTrue(reg2.snapshotPendingStopEvidences().isEmpty(), "补报成功后内存待补报队列必须清空");
             assertFalse(Files.exists(pendingFile), "全部补报确认后 pending-stop-evidences.json 必须物理删除");
-            assertEquals(1, throttleMock.stopEvidences().size(), "MockTM 应收到 1 条重启补报停机证据");
+            assertEquals(stopEvidencesBeforeStop + 1, throttleMock.stopEvidences().size(),
+                    "MockTM 应收到 1 条重启补报停机证据");
 
             TaskThrottleStopEvidenceDto received = JSON.readValue(
-                    throttleMock.stopEvidences().get(0), TaskThrottleStopEvidenceDto.class);
+                    throttleMock.stopEvidences().get(throttleMock.stopEvidences().size() - 1),
+                    TaskThrottleStopEvidenceDto.class);
             assertEquals(taskId, received.getTaskId());
             assertEquals(3L, received.getOldRunEpoch());
             assertTrue(AgentThrottleSignature.verify(pubKey, AgentThrottleSignature.stopEvidencePayload(received), received.getAgentSignature()),
                     "TM 侧用持久化公钥验签重启补报的停机证据必须通过");
+
+            // 4b. 签发路径 A2（正常停机 STOP_GRACEFUL 经 closeThrottleRuntimeOnStop 自动签发并直接上报验签）
+            TaskThrottleRuntimeRegistry.setInstanceForTest(reg2);
+            ReflectionTestUtils.setField(scheduler, "agentThrottleSyncClient", client2);
+            String gracefulTaskId = harness.newObjectIdHex();
+            cleanup.register(() -> harness.stopIfRunning(gracefulTaskId));
+            EngineFeatureHarness.DbPair gracefulPair = harness.mongoToMongoWithGate("stop_ev_graceful");
+            String gracefulColl = gracefulPair.table();
+            gracefulPair.sourceMongo().collection(gracefulColl).insertOne(new Document("_id", 1).append("name", "graceful_seed"));
+            TaskDto gracefulTask = TaskDtoBuilder.buildMigrateTask(
+                    gracefulTaskId, "it-eng11-06-graceful-stop-evidence",
+                    gracefulPair.sourceSpec().id, gracefulPair.targetSpec().id, List.of(gracefulColl));
+            gracefulTask.setAttrs(new LinkedHashMap<>(Map.of("throttleProtected", true, "throttleRunEpoch", 4L)));
+            harness.trackTask(gracefulTaskId);
+            harness.prepareAndStartCdc(gracefulPair, gracefulTask, Stage6ALifecycleSupport.mongoIntPkFields());
+            EngineFeatureHarness.awaitMongoCount(gracefulPair.targetMongo(), gracefulColl, 1L, Duration.ofSeconds(45));
+            int beforeGracefulCount = throttleMock.stopEvidences().size();
+            harness.stopCleanly(gracefulTaskId);
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                    () -> throttleMock.stopEvidences().size() > beforeGracefulCount,
+                    "正常停机 STOP_GRACEFUL 必须由 closeThrottleRuntimeOnStop 自动签发并上报停机证据");
+            TaskThrottleStopEvidenceDto gracefulEv = JSON.readValue(
+                    throttleMock.stopEvidences().get(throttleMock.stopEvidences().size() - 1),
+                    TaskThrottleStopEvidenceDto.class);
+            assertEquals(gracefulTaskId, gracefulEv.getTaskId());
+            assertEquals(4L, gracefulEv.getOldRunEpoch());
+            assertTrue(gracefulEv.isWriteSettled(), "正常停机停机证据 writeSettled 必须为 true");
+            assertTrue(AgentThrottleSignature.verify(pubKey, AgentThrottleSignature.stopEvidencePayload(gracefulEv), gracefulEv.getAgentSignature()),
+                    "正常停机路径签发的停机证据必须通过 Ed25519 验签");
+
+            // 5. 签发路径 B（真实启动前失败自动经 reportStartFailureThrottleStopEvidence 签发并上报停机证据）
+
+            TaskDto failStartTask = TaskDtoBuilder.buildMigrateTask(
+                    startFailTaskId, "it-eng11-06-start-fail-evidence",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
+            Map<String, Object> failAttrs = new LinkedHashMap<>();
+            failAttrs.put("throttleProtected", true);
+            failAttrs.put("throttleRunEpoch", 5L);
+            failStartTask.setAttrs(failAttrs);
+            TaskFixture.prepareCustom(harness.runtime(), failStartTask,
+                    List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(
+                            TaskFixture.TableModelSpec.table(coll, Stage6ALifecycleSupport.mongoIntPkFields()))));
+            // 注入启动提交前失败（模拟 TM 拒绝 Task/running 状态认领返回空 successIds，使 startSubmitted==false），
+            // 精准触发 TapdataTaskScheduler#startTask L886-887 reportStartFailureThrottleStopEvidence
+            harness.tm().registerCustomEndpoint("POST", ConnectorConstant.TASK_COLLECTION + "/running/" + startFailTaskId,
+                    (m, r, q, body) -> "{\"code\":\"ok\",\"data\":{\"successIds\":[]}}".getBytes(StandardCharsets.UTF_8));
+            int beforeFailEvidenceCount = throttleMock.stopEvidences().size();
+
+            harness.trackTask(startFailTaskId);
+            harness.runtime().submitTask(failStartTask);
+            harness.runtime().awaitTaskStatus(startFailTaskId, 60, TaskDto.STATUS_ERROR);
+
+            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
+                    () -> throttleMock.stopEvidences().size() > beforeFailEvidenceCount,
+                    "受保护任务启动失败前必须经 reportStartFailureThrottleStopEvidence 自动签发并上报停机证据");
+
+            TaskThrottleStopEvidenceDto failEv = JSON.readValue(
+                    throttleMock.stopEvidences().get(throttleMock.stopEvidences().size() - 1),
+                    TaskThrottleStopEvidenceDto.class);
+            assertEquals(startFailTaskId, failEv.getTaskId());
+            assertEquals(5L, failEv.getOldRunEpoch());
+            assertTrue(failEv.isWriteSettled(), "启动提交前失败未执行过写入，writeSettled 必须为 true");
+            assertNotNull(failEv.getNote());
+            assertTrue(failEv.getNote().contains("Start task failed"), "启动失败证据 note 必须标明启动失败原因，实际=" + failEv.getNote());
+            assertTrue(AgentThrottleSignature.verify(pubKey, AgentThrottleSignature.stopEvidencePayload(failEv), failEv.getAgentSignature()),
+                    "启动失败路径签发的停机证据必须通过 Ed25519 验签");
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            harness.stopIfRunning(taskId);
+            cleanup.closeAll(primary);
         }
     }
 
@@ -232,9 +355,8 @@ class ThrottleStopEvidencePersistenceMongoIT {
                 assertFalse(syncClient.reportStopEvidence(transientEv));
             }
             @SuppressWarnings("unchecked")
-            Map<String, java.util.concurrent.atomic.AtomicInteger> failureCounters =
-                    (Map<String, java.util.concurrent.atomic.AtomicInteger>) org.springframework.test.util.ReflectionTestUtils
-                            .getField(syncClient, "stopEvidenceFailures");
+            Map<String, AtomicInteger> failureCounters =
+                    (Map<String, AtomicInteger>) ReflectionTestUtils.getField(syncClient, "stopEvidenceFailures");
             assertNotNull(failureCounters);
             assertEquals(7, failureCounters.get("ref-transient").get(),
                     "临时故障 7 次上报失败应精确累计失败计数 7 并保留队列（第 6 次起按 MAX_STOP_EVIDENCE_RETRIES=5 限频）");
@@ -245,7 +367,8 @@ class ThrottleStopEvidencePersistenceMongoIT {
             reg.removeStopEvidence(transientEv);
         }
 
-        // 2. 5 类不可重试永久拒绝错误：全部立即移除队列与磁盘记录
+        // 2. 5 类不可重试永久拒绝错误：全部通过真实 HTTP Client 消费 MockTM 返回错误响应（删除未使用假路由，MINOR 6），
+        //    立即移除队列、清除失败计数器并物理删除空 pending-stop-evidences.json
         List<String> permanentErrors = List.of(
                 ThrottleConstants.ERR_STALE_RUN_EPOCH,
                 ThrottleConstants.ERR_STOP_EVIDENCE_REQUIRED,
@@ -255,28 +378,28 @@ class ThrottleStopEvidencePersistenceMongoIT {
         );
         for (int i = 0; i < permanentErrors.size(); i++) {
             String errCode = permanentErrors.get(i);
-            TaskThrottleStopEvidenceDto permEv = reg.signStopEvidence(buildEvidence("task-perm-" + i, 2L, "ref-perm-" + i));
+            String ref = "ref-perm-" + i;
+            TaskThrottleStopEvidenceDto permEv = reg.signStopEvidence(buildEvidence("task-perm-" + i, 2L, ref));
             reg.requeueStopEvidence(permEv);
             assertTrue(Files.isRegularFile(pendingFile));
 
+            AtomicInteger httpHits = new AtomicInteger(0);
             harness.tm().registerCustomEndpoint("POST", AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE, (m, r, q, body) -> {
-                throw new RuntimeException(errCode);
+                httpHits.incrementAndGet();
+                String errJson = "{\"code\":\"" + errCode + "\",\"message\":\"TM rejected: " + errCode + "\"}";
+                return errJson.getBytes(StandardCharsets.UTF_8);
             });
             try {
-                // 使用带精确异常消息的 ClientMongoOperator 验证非可重试识别与移除
-                ClientMongoOperator failingOp = org.mockito.Mockito.mock(ClientMongoOperator.class);
-                org.mockito.Mockito.doThrow(new RuntimeException("TM rejected: " + errCode))
-                        .when(failingOp)
-                        .postOne(org.mockito.ArgumentMatchers.any(),
-                                org.mockito.ArgumentMatchers.eq(AgentThrottleSyncClient.RESOURCE_STOP_EVIDENCE),
-                                org.mockito.ArgumentMatchers.eq(Object.class));
-                AgentThrottleSyncClient permClient = new AgentThrottleSyncClient(failingOp, reg);
-
-                assertFalse(permClient.reportStopEvidence(permEv));
+                assertFalse(syncClient.reportStopEvidence(permEv));
+                assertEquals(1, httpHits.get(), "永久拒绝错误 [" + errCode + "] 必须经真实 HTTP 路由消费");
                 assertTrue(reg.snapshotPendingStopEvidences().isEmpty(),
                         "永久拒绝错误 [" + errCode + "] 必须立即移除队列记录");
                 assertFalse(Files.exists(pendingFile),
                         "永久拒绝错误 [" + errCode + "] 移除后必须删除空 pending-stop-evidences.json");
+                @SuppressWarnings("unchecked")
+                Map<String, AtomicInteger> counters =
+                        (Map<String, AtomicInteger>) ReflectionTestUtils.getField(syncClient, "stopEvidenceFailures");
+                assertNull(counters.get(ref), "永久拒绝丢弃后必须同步清除 stopEvidenceFailures 计数器");
             } finally {
                 harness.tm().clearCustomEndpoints();
             }
@@ -291,7 +414,6 @@ class ThrottleStopEvidencePersistenceMongoIT {
         Path stateDir = workDir.resolve(".tapdata-throttle").resolve(agentId);
         Files.createDirectories(stateDir);
 
-        // 预置损坏的 agent-identity.properties 与合法的 pending-stop-evidences.json
         Path idFile = stateDir.resolve("agent-identity.properties");
         Files.writeString(idFile, "publicKey=NOT_VALID_BASE64!!!\nprivateKey=CORRUPTED_GARBAGE\n", StandardCharsets.UTF_8);
 
@@ -310,18 +432,24 @@ class ThrottleStopEvidencePersistenceMongoIT {
                 AgentThrottleSignature.capabilityPayload(agentId, caps.getReportedAt(), caps.getPublicKey(), caps.getProcessSessionId()),
                 caps.getRegistrationSignature()), "新生成密钥对必须可正常签名并验签");
 
-        // 确认磁盘文件已被新密钥覆写恢复，且未确认的待补报证据完整加载
         String healedText = Files.readString(idFile, StandardCharsets.UTF_8);
         assertFalse(healedText.contains("CORRUPTED_GARBAGE"));
         assertTrue(healedText.contains("publicKey="), "自愈后磁盘文件必须已覆写持久化新公钥");
+        assertTrue(healedText.contains("privateKey="), "自愈后磁盘文件必须已覆写持久化新私钥");
         List<TaskThrottleStopEvidenceDto> loaded = reg.snapshotPendingStopEvidences();
         assertEquals(1, loaded.size(), "身份文件损坏自愈时必须完整保留未确认的待补报证据");
         assertEquals("task-keep-05", loaded.get(0).getTaskId());
         assertEquals(9L, loaded.get(0).getOldRunEpoch());
+
+        // 二次挂载同一目录验证已自愈落盘的新密钥稳定复用，不会再次再生
+        TaskThrottleRuntimeRegistry regAfterHeal = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), MonotonicClock.SYSTEM);
+        regAfterHeal.configurePersistence(agentId, workDir);
+        assertEquals(caps.getPublicKey(), regAfterHeal.buildCapabilities().getPublicKey(),
+                "自愈覆写后的身份文件必须可被后续重启稳定加载复用");
     }
 
     @Test
-    @DisplayName("ENG-15.4-06 applyDelta fullSync=true 围栏多跳迁移孤儿运行态且豁免同窗新建任务")
+    @DisplayName("ENG-15.4-06 applyDelta fullSync=true 围栏多跳迁移孤儿运行态且豁免同窗新建任务（含精确等于边界）")
     void eng15_4_06_applyDeltaFullSyncFencesOrphanMultiHopRuntimeAndExemptsConcurrentNewTask() {
         AtomicLong monoNanos = new AtomicLong(1_000_000L);
         MonotonicClock fakeClock = new MonotonicClock() {
@@ -338,13 +466,17 @@ class ThrottleStopEvidencePersistenceMongoIT {
         TaskThrottleRuntimeRegistry reg = new TaskThrottleRuntimeRegistry(new AgentMemoryBudgetPool(), fakeClock);
         reg.setAgentId("agent-A");
 
-        // T=1ms：创建受保护孤儿任务（模拟 A->B->C 多跳迁移后已不在 TM 发给 A 的活跃列表）与仍在活跃列表中的任务
+        // T=1ms：创建受保护孤儿任务、仍在活跃列表中的任务及非受保护任务
         TaskThrottleRuntime orphanRuntime = reg.openRuntime(new TaskRunKey("t1", "sync", "task-orphan", 4L), null, true);
         TaskThrottleRuntime activeRuntime = reg.openRuntime(new TaskRunKey("t1", "sync", "task-active", 2L), null, true);
         TaskThrottleRuntime unprotectedRuntime = reg.openRuntime(new TaskRunKey("t1", "sync", "task-unprot", 0L), null, false);
 
-        // T=5ms：记录 pullStartedMonoNanos，随后在 T=6ms（>= pullStartedMonoNanos）同窗新建受保护任务
+        // T=5ms（精确等于 pullStartedMonoNanos 边界）：新建受保护任务，验证 >= 豁免边界
         long pullStartedMonoNanos = 5_000_000L;
+        monoNanos.set(pullStartedMonoNanos);
+        TaskThrottleRuntime exactBoundaryRuntime = reg.openRuntime(new TaskRunKey("t1", "sync", "task-exact-eq", 1L), null, true);
+
+        // T=6ms（大于 pullStartedMonoNanos）：同窗新建受保护任务
         monoNanos.set(6_000_000L);
         TaskThrottleRuntime sameWindowNewRuntime = reg.openRuntime(new TaskRunKey("t1", "sync", "task-same-win", 1L), null, true);
 
@@ -366,8 +498,10 @@ class ThrottleStopEvidencePersistenceMongoIT {
                 "fullSync=true 中缺席且 createdMonoNanos < pullStartedMonoNanos 的受保护孤儿运行态必须被自动围栏");
         assertTrue(orphanRuntime.getFenceReason().contains("Full-sync reconciliation fenced orphaned local runEpoch 4"));
         assertFalse(activeRuntime.isFenced(), "出现在 fullSync 活跃列表的受保护任务不得被围栏");
+        assertFalse(exactBoundaryRuntime.isFenced(),
+                "createdMonoNanos == pullStartedMonoNanos 精确等于边界的受保护任务必须豁免围栏");
         assertFalse(sameWindowNewRuntime.isFenced(),
-                "createdMonoNanos >= pullStartedMonoNanos 的同窗新建受保护任务必须豁免围栏");
+                "createdMonoNanos > pullStartedMonoNanos 的同窗新建受保护任务必须豁免围栏");
         assertFalse(unprotectedRuntime.isFenced(), "非受保护（runEpoch=0）任务不走孤儿围栏");
     }
 
@@ -379,7 +513,6 @@ class ThrottleStopEvidencePersistenceMongoIT {
         reg.configurePersistence("agent-154-07", workDir);
         Path pendingFile = workDir.resolve(".tapdata-throttle").resolve("agent-154-07").resolve("pending-stop-evidences.json");
 
-        // 1. 受保护任务存在未释放 ActiveWriterHandle 且超 settleTimeoutMillis=80ms → writeSettled=false + note 追加提示
         TaskThrottleRuntime protectedRt = reg.openRuntime(new TaskRunKey("t1", "migrate", "task-unsettled", 5L), null, true);
         TaskThrottleRuntime.ActiveWriterHandle stuckWriter = protectedRt.trackActiveTargetWriter("tgt-node-1");
         try {
@@ -399,7 +532,6 @@ class ThrottleStopEvidencePersistenceMongoIT {
         }
         assertFalse(Files.exists(pendingFile));
 
-        // 2. 非受保护任务（protectedRun=false）停机 → 返回 null、不签发、不入队、不落盘
         reg.openRuntime(new TaskRunKey("t1", "migrate", "task-unprotected", 0L), null, false);
         TaskThrottleStopEvidenceDto none = reg.closeRuntime("task-unprotected", true, 50L, "Normal stop");
         assertNull(none, "protectedRun=false 任务 closeRuntime 必须返回 null");

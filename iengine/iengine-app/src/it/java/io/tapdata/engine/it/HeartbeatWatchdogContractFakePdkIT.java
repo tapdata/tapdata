@@ -36,6 +36,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @DisplayName("ENG-16.6 HeartbeatWatchdog 门控矩阵、fingerprint 与防伪刷新检测（Fake-PDK）")
 class HeartbeatWatchdogContractFakePdkIT {
 
+    /**
+     * 独立预计算的标准 SHA-256 测试向量（防止仅凭 64 位长度掩盖摘要算法漂移，MINOR 5）：
+     * - {@code JsonUtil.parseJson}（Gson）将 JSON 数值解析为 Double，再经 Jackson 规范化为 {@code {"lsn":100.0}}；
+     * - 字符串位点直接规范化为 {@code "fixed-lsn-100"}。
+     */
+    private static final String KNOWN_SHA256_LSN_100_OBJ =
+            "ddd422b1ba3aea962ba812da4c7940b03ca1ea1e0dde24792e7b31f83b765ba5";
+    private static final String KNOWN_SHA256_STR_OFFSET =
+            "1c4ddf49cf9e1602b9159fada072cdc3ad10d5f9c51dbdba3c3a2d5c5909fee9";
+
     @Test
     @DisplayName("ENG-16.6-01 HeartbeatWatchdog#enabled 全门控条件与全量期 invalidUnits 防误报契约")
     void eng16_6_01_enabledGatingMatrixAndInitialSyncInvalidUnitsNoFalsePositive() {
@@ -115,6 +125,11 @@ class HeartbeatWatchdogContractFakePdkIT {
 
         assertNotNull(fp1);
         assertEquals(64, fp1.length(), "fingerprint 必须为 SHA-256 64 位十六进制串");
+        assertEquals(KNOWN_SHA256_LSN_100_OBJ, fp1,
+                "固定对象输入 {\"lsn\":100}（Gson->Jackson 规范化为 {\"lsn\":100.0}）的 fingerprint 必须与标准 SHA-256 摘要值完全一致");
+        assertEquals(KNOWN_SHA256_STR_OFFSET,
+                HeartbeatWatchdog.fingerprint("{\"syncStage\":\"CDC\",\"streamOffset\":\"fixed-lsn-100\",\"eventTime\":42}"),
+                "固定字符串输入 \"fixed-lsn-100\" 的 fingerprint 必须与标准 SHA-256 摘要值完全一致");
         assertEquals(fp1, fp2, "相同 streamOffset 仅刷新时间戳时 fingerprint 必须完全相同");
         assertEquals(fp1, fp4, "streamOffset 缺失时必须兼容回退到 legacy offset 字段并产出相同指纹");
         assertNotEquals(fp1, fp3, "streamOffset 真实推进时 fingerprint 必须变化");
@@ -125,13 +140,9 @@ class HeartbeatWatchdogContractFakePdkIT {
         long t0 = 1_000_000L;
         HeartbeatWatchdog.Detector detector = new HeartbeatWatchdog.Detector(t0);
 
-        // T=0：首次观测记录基线
         assertTrue(detector.inspect(task, Map.of("src,tgt", snap1), t0).isEmpty());
-        // T=30s：仍在 timeoutMs(60s) 之内且伪刷新时间戳 → 不报警
         assertTrue(detector.inspect(task, Map.of("src,tgt", snap2SameOffsetNewTime), t0 + 30_000L).isEmpty());
-        // T=59.999s：尚未达到 timeoutMs(60s) → 不报警
         assertTrue(detector.inspect(task, Map.of("src,tgt", snap2SameOffsetNewTime), t0 + 59_999L).isEmpty());
-        // T=75s (>= graceMs(15s) 且距 lastAdvance >= timeoutMs(60s))，即便再次上报新时间戳快照 → 精准检出 STALLED
         Map<String, String> stuck = detector.inspect(task, Map.of("src,tgt", snap2SameOffsetNewTime), t0 + 75_000L);
         assertEquals(Map.of("src,tgt", fp1), stuck,
                 "经过 graceMs+timeoutMs 后重复上报同位点伪刷新必须精准检出 STALLED");

@@ -18,10 +18,10 @@ import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastPdkSourceAndTa
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
 import io.tapdata.observable.logging.ObsLogger;
+import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -58,8 +58,8 @@ import static org.mockito.Mockito.when;
 
 /**
  * ENG-01.5 中继表节点（{@link HazelcastPdkSourceAndTargetTableNode}）{@code startTarget}/{@code startSource}
- * 初始化失败错误码 {@code 38003}/{@code 38002} 与双侧 {@code doClose} 释放，以及强停时
- * {@code callCompleteMethodThreadPool} 未关闭泄漏缺陷回归与预览态透传（PostgreSQL 真库）。
+ * 初始化失败错误码 {@code 38003}/{@code 38002} 与双侧 {@code doClose} 释放，以及经真实 {@code close()} 生命周期收敛
+ * {@code callCompleteMethodThreadPool} 终止与预览态透传（PostgreSQL 真库）。
  *
  * <p>覆盖 {@code tapdata/tapdata-baseit#115} 2 条 PostgreSQL 用例：
  * {@code ENG-01.5-10}、{@code ENG-01.5-11}。
@@ -69,7 +69,7 @@ import static org.mockito.Mockito.when;
 @Tag(ItTags.ENGINE_L1)
 @Tag(ItTags.CARRIER_POSTGRES)
 @Tag(ItTags.PR_ON_CHANGE)
-@DisplayName("ENG-01.5 中继表节点初始化错码 38003/38002、双侧释放与线程池泄漏回归（PostgreSQL）")
+@DisplayName("ENG-01.5 中继表节点初始化错码 38003/38002、双侧释放与 close 生命周期收敛（PostgreSQL）")
 class RelayNodeErrorAndClosePostgresIT {
 
     private static EngineFeatureHarness harness;
@@ -108,14 +108,14 @@ class RelayNodeErrorAndClosePostgresIT {
             assertEquals(SourceAndTargetNodeExCode_38.INIT_TARGET_ERROR, tgtCodeEx.getCode(),
                     "目标初始化失败必须报 38003，实际=" + tgtCodeEx.getCode());
 
-            tgtFailNode.doClose();
+            tgtFailNode.close();
             verify(mockSrc1, times(1)).close();
             verify(mockTgt1, times(1)).close();
         } finally {
-            shutdownCompletePoolQuietly(tgtFailNode);
+            shutdownCompletePoolStrict(tgtFailNode);
         }
 
-        // 2. 验证 startSource 初始化失败抛 INIT_SOURCE_ERROR(38002)、复位 sourceStartFlag=false 且 doClose 释放双侧
+        // 2. 验证 startSource 初始化失败抛 INIT_SOURCE_ERROR(38002)、复位 sourceStartFlag=false 且 close 释放双侧
         AtomicReference<Throwable> sourceErrRef = new AtomicReference<>();
         DataProcessorContext srcFailCtx = buildRelayContext(TaskDto.SYNC_TYPE_SYNC, "relay-pg-src-fail");
         HazelcastPdkSourceAndTargetTableNode srcFailNode = new CapturingRelayNode(srcFailCtx, sourceErrRef);
@@ -137,11 +137,11 @@ class RelayNodeErrorAndClosePostgresIT {
             assertNotNull(flag);
             assertFalse(flag.get(), "startSource 初始化异常后必须复位 sourceStartFlag=false");
 
-            srcFailNode.doClose();
+            srcFailNode.close();
             verify(mockSrc2, times(1)).close();
             verify(mockTgt2, times(1)).close();
         } finally {
-            shutdownCompletePoolQuietly(srcFailNode);
+            shutdownCompletePoolStrict(srcFailNode);
         }
 
         // 3. 真 PG 端到端中继表（pg_src -> pg_tgt 表 A -> pg_tgt 表 B）验证真实 PG 中继节点正常运行与干净关闭
@@ -158,9 +158,19 @@ class RelayNodeErrorAndClosePostgresIT {
         String tgtUrl = pgJdbcUrl(pair.targetSpec());
         String tgtUser = String.valueOf(pair.targetSpec().config.get("user"));
         String tgtPwd = String.valueOf(pair.targetSpec().config.get("password"));
-        List<String> srcSlotsBefore = Stage6ALifecycleSupport.listPgLogicalSlots(srcUrl, srcUser, srcPwd);
-        List<String> tgtSlotsBefore = Stage6ALifecycleSupport.listPgLogicalSlots(tgtUrl, tgtUser, tgtPwd);
-        String taskId = null;
+        String taskId = harness.newObjectIdHex();
+
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        Throwable primary = null;
+        harness.trackTask(taskId);
+        cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.targetJdbc(), relayTable, tgtTable));
+        cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(pair.sourceJdbc(), srcTable));
+        cleanup.register(() -> Stage6ALifecycleSupport.cleanupPgSlotsForTaskStrict(
+                pair.sourceJdbc(), harness.tm(), taskId, srcUrl, srcUser, srcPwd));
+        cleanup.register(() -> Stage6ALifecycleSupport.cleanupPgSlotsForTaskStrict(
+                pair.targetJdbc(), harness.tm(), taskId, tgtUrl, tgtUser, tgtPwd));
+        cleanup.register(() -> harness.stopIfRunning(taskId));
+
         try {
             pair.sourceJdbc().execute("CREATE TABLE \"" + srcTable + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + srcTable + "\" (id, name) VALUES (?, ?)", 1, "pg_relay_1");
@@ -171,7 +181,7 @@ class RelayNodeErrorAndClosePostgresIT {
             TableNode nRelay = pgTableNode(relayNodeId, "pgRelay", pair.targetSpec().id, relayTable);
             TableNode nTgt = pgTableNode(tgtNodeId, "pgTgt", pair.targetSpec().id, tgtTable);
             TaskDto pgRelayTask = new TaskDto();
-            pgRelayTask.setId(new ObjectId(harness.newObjectIdHex()));
+            pgRelayTask.setId(new ObjectId(taskId));
             pgRelayTask.setName("it-eng015-10-pg-relay");
             pgRelayTask.setType(TaskDto.TYPE_INITIAL_SYNC);
             pgRelayTask.setSyncType(TaskDto.SYNC_TYPE_SYNC);
@@ -185,33 +195,24 @@ class RelayNodeErrorAndClosePostgresIT {
                     Map.of(
                             srcNodeId, List.of(TaskFixture.TableModelSpec.table(srcTable, Stage6ALifecycleSupport.pgIntPkFields())),
                             relayNodeId, List.of(TaskFixture.TableModelSpec.table(relayTable, Stage6ALifecycleSupport.pgIntPkFields()))));
-            taskId = harness.runtime().submitTask(pgRelayTask);
-            harness.trackTask(taskId);
+            harness.runtime().submitTask(pgRelayTask);
             harness.runtime().awaitTaskStatus(taskId, 120, TaskDto.STATUS_COMPLETE);
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tgtTable, "id", 1, Map.of("name", "pg_relay_1"), Duration.ofSeconds(60));
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            harness.stopIfRunning(taskId);
-            Stage6ALifecycleSupport.dropPgTablesQuietly(pair.sourceJdbc(), srcTable);
-            Stage6ALifecycleSupport.dropPgTablesQuietly(pair.targetJdbc(), relayTable, tgtTable);
-            for (String s : Stage6ALifecycleSupport.listPgLogicalSlots(srcUrl, srcUser, srcPwd)) {
-                if (!srcSlotsBefore.contains(s)) {
-                    Stage6ALifecycleSupport.dropPgSlotQuietly(srcUrl, srcUser, srcPwd, s);
-                }
-            }
-            for (String s : Stage6ALifecycleSupport.listPgLogicalSlots(tgtUrl, tgtUser, tgtPwd)) {
-                if (!tgtSlotsBefore.contains(s)) {
-                    Stage6ALifecycleSupport.dropPgSlotQuietly(tgtUrl, tgtUser, tgtPwd, s);
-                }
-            }
+            cleanup.closeAll(primary);
         }
     }
 
     @Test
-    @DisplayName("ENG-01.5-11 中继表节点强停时 callCompleteMethodThreadPool 未关闭泄漏回归与预览态透传")
-    void eng01_5_11_relayForceStopLeaksCompleteThreadPoolAndPreviewModePassesThrough() throws Exception {
-        // 1. 强停泄漏回归：sourceStartFlag==true 且 source.complete()==false 时执行 doClose()，
-        //    实证 doClose() 完全未 shutdown callCompleteMethodThreadPool 导致定时线程池与工作线程残留
-        DataProcessorContext normalCtx = buildRelayContext(TaskDto.SYNC_TYPE_SYNC, "relay-pg-leak");
+    @DisplayName("ENG-01.5-11 中继表节点经真实 close() 生命周期终止 callCompleteMethodThreadPool 与预览态透传")
+    void eng01_5_11_relayForceStopTerminatesCompleteThreadPoolViaCloseAndPreviewModePassesThrough() throws Exception {
+        // 1. 走生产真实 final close() 生命周期（HazelcastBaseNode#close 先置 running=false 再调 doClose()），
+        //    定时轮询线程下一次调用 complete() 时观测到 !running.get() 返回 true 并执行 callCompleteMethodThreadPool.shutdownNow()，
+        //    有界等待线程池彻底进入 terminated（撤销此前绕过 close() 直接调用 doClose() 产生的 6A-03 误报）
+        DataProcessorContext normalCtx = buildRelayContext(TaskDto.SYNC_TYPE_SYNC, "relay-pg-close-lifecycle");
         HazelcastPdkSourceAndTargetTableNode normalNode = new HazelcastPdkSourceAndTargetTableNode(normalCtx);
         HazelcastSourcePdkDataNode mockSrc = mock(HazelcastSourcePdkDataNode.class);
         HazelcastTargetPdkDataNode mockTgt = mock(HazelcastTargetPdkDataNode.class);
@@ -233,18 +234,19 @@ class RelayNodeErrorAndClosePostgresIT {
         try {
             ReflectionTestUtils.invokeMethod(normalNode, "startSource", mock(Processor.Context.class));
             assertTrue(pollStarted.await(5, TimeUnit.SECONDS), "callCompleteMethodThreadPool 定时轮询线程应已启动");
+            assertFalse(pool.isShutdown(), "关闭前定时轮询线程池应保持活跃运行");
 
-            normalNode.doClose();
+            // 经真实生产关闭入口 HazelcastBaseNode#close() 驱动停机生命周期
+            normalNode.close();
 
-            // Strict XFAIL 锁死真实缺陷：doClose() 未 shutdown callCompleteMethodThreadPool
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-03",
-                    "HazelcastPdkSourceAndTargetTableNode#doClose (L123-L135) 未 shutdown callCompleteMethodThreadPool，导致强停或异常关闭时定时线程泄漏",
-                    "callCompleteMethodThreadPool must be shut down in doClose",
-                    () -> assertTrue(pool.isShutdown(),
-                            "callCompleteMethodThreadPool must be shut down in doClose(), actual isShutdown=" + pool.isShutdown()));
+            verify(mockSrc, times(1)).close();
+            verify(mockTgt, times(1)).close();
+            ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(20),
+                    () -> pool.isShutdown() && pool.isTerminated(),
+                    "经真实 close() 置 running=false 后，callCompleteMethodThreadPool 必须在下轮 complete() 轮询中自动 shutdownNow 并彻底 terminated");
         } finally {
             pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
         }
 
         // 2. 对照：非正常任务（预览态 SYNC_TYPE_TEST_RUN -> isNormalTask()==false）时 target==null，
@@ -314,10 +316,11 @@ class RelayNodeErrorAndClosePostgresIT {
         return n;
     }
 
-    private static void shutdownCompletePoolQuietly(HazelcastPdkSourceAndTargetTableNode node) {
+    private static void shutdownCompletePoolStrict(HazelcastPdkSourceAndTargetTableNode node) throws InterruptedException {
         Object pool = ReflectionTestUtils.getField(node, "callCompleteMethodThreadPool");
         if (pool instanceof ScheduledExecutorService es) {
             es.shutdownNow();
+            es.awaitTermination(5, TimeUnit.SECONDS);
         }
     }
 

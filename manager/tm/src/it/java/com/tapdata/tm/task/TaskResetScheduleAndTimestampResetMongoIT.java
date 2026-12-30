@@ -1,5 +1,6 @@
 package com.tapdata.tm.task;
 
+import com.tapdata.tm.commons.task.dto.DataSyncMq;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.commons.task.dto.TaskResetEventDto;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
@@ -7,8 +8,8 @@ import com.tapdata.tm.it.harness.MultiTenantAuthFixture;
 import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.schedule.TaskResetSchedule;
 import com.tapdata.tm.task.service.TaskServiceImpl;
-import io.tapdata.testsupport.util.ItAssertions;
 import io.tapdata.testsupport.RequiresMongo;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -121,14 +122,20 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
                         .set("attrs.milestone", Map.of("SNAPSHOT", Map.of("status", "FINISH"))),
                 TmTestData.COLL_TASK);
 
-        // 发起 renew 进入 renewing
+        // 1. 发起 renew 进入 renewing，验证已向在线引擎下发 OP_TYPE_RENEW MQ
         taskService.renew(taskId, adminId.user());
         assertEquals(TaskDto.STATUS_RENEWING, seed.findTaskDoc(taskId).getString("status"));
+        assertEquals(1L, countMqByTaskAndOp(agentId, taskId.toHexString(), DataSyncMq.OP_TYPE_RESET),
+                "renew 必须向引擎下发 1 条 OP_TYPE_RESET MQ");
 
-        // 模拟 Engine 经 TaskCleanerReporterImplV1#addEvent 上报 TASK_SUCCEED 至 TaskResetLogs 触发 afterRenew -> resetUpdate()
-        postTaskResetLog(taskId.toHexString(), TaskResetEventDto.ResetStatusEnum.TASK_SUCCEED);
+        // 2. 消费与 Engine 侧 TaskCleanerReporterImplV1#addEvent 完全一致的契约样本（START + TASK_SUCCEED），
+        //    经 POST /api/TaskResetLogs 触发真实 TaskResetLogServiceImpl#save -> taskService.afterRenew -> resetUpdate()
+        postEngineResetContractEvent(taskId.toHexString(), TaskResetEventDto.ResetStatusEnum.START,
+                "task_reset_start", null, null, null, null);
+        postEngineResetContractEvent(taskId.toHexString(), TaskResetEventDto.ResetStatusEnum.TASK_SUCCEED,
+                "task_reset_end", 4, 4, 0, 125L);
 
-        // 旁路直查真 MongoDB Task 文档验证所有进度与重试字段全部被 $unset 清除
+        // 3. 旁路直查真 MongoDB Task 文档验证所有进度与重试字段全部被 $unset 清除
         Document afterReset = seed.findTaskDoc(taskId);
         Document attrsAfter = afterReset.get("attrs", Document.class);
         assertAll("TAP-13132: resetUpdate() 必须 $unset 清零全部历史时间戳、进度与重试字段",
@@ -144,6 +151,18 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
                 () -> assertNull(afterReset.get("nodeCurrentEventTimestamp")),
                 () -> assertFalse(attrsAfter != null && attrsAfter.containsKey("syncProgress"), "syncProgress 必须清除"),
                 () -> assertFalse(attrsAfter != null && attrsAfter.containsKey("milestone"), "milestone 必须清除")
+        );
+
+        // 4. 触发重启（start 进入调度态），复查 MongoDB 确认旧时间戳与旧重试字段不会重新残留
+        taskService.start(taskId, adminId.user());
+        Document afterRestart = seed.findTaskDoc(taskId);
+        assertAll("重置后重新启动任务不得恢复旧 nodeCurrentEventTimestamp 或旧重试字段",
+                () -> assertTrue(List.of(TaskDto.STATUS_SCHEDULING, TaskDto.STATUS_WAIT_RUN, TaskDto.STATUS_RUNNING)
+                        .contains(afterRestart.getString("status")), "重启后状态应进入调度/运行态，实际=" + afterRestart.getString("status")),
+                () -> assertNull(afterRestart.get("nodeCurrentEventTimestamp"), "重启后不得残留旧 nodeCurrentEventTimestamp"),
+                () -> assertNull(afterRestart.get("snapshotDoneAt"), "重启后不得残留旧 snapshotDoneAt"),
+                () -> assertNull(afterRestart.get("currentEventTimestamp"), "重启后不得残留旧 currentEventTimestamp"),
+                () -> assertNull(afterRestart.get("functionRetryEx"), "重启后不得残留旧 functionRetryEx")
         );
     }
 
@@ -201,7 +220,6 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
                     new Update().set("resetTimes", 1), TmTestData.COLL_TASK);
             mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(failedDelId)),
                     new Update().set("resetTimes", 1), TmTestData.COLL_TASK);
-            // 暂将其他失败任务标记 resetTimes=3 以聚焦断言
             mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(overtimeRenewId)),
                     new Update().set("resetTimes", 3), TmTestData.COLL_TASK);
             mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(overtimeDelId)),
@@ -211,28 +229,33 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
 
             Document retriedRenew = seed.findTaskDoc(failedRenewId);
             Document retriedDel = seed.findTaskDoc(failedDelId);
+            // 按 taskId 与 opType 分别统计 MQ，确保修复后补发删除 MQ 不会撞到依赖缺陷现状的总量断言（保证 XPASS 可达）
+            long renewMqCount = countMqByTaskAndOp(agentId, failedRenewId.toHexString(), DataSyncMq.OP_TYPE_RESET);
+            long deleteMqCount = countMqByTaskAndOp(agentId, failedDelId.toHexString(), DataSyncMq.OP_TYPE_DELETE);
+
             assertEquals(2, retriedRenew.getInteger("resetTimes"), "renew_failed 重试必须递增 resetTimes");
             assertEquals(TaskDto.STATUS_RENEWING, retriedRenew.getString("status"), "resetRetry 必须重新触发 renew 进入 renewing");
-            assertEquals(1, seed.findMessageQueueDocs(agentId).size(), "renew_failed 重试必须下发 1 条 OP_TYPE_RENEW MQ");
+            assertEquals(1L, renewMqCount, "renew_failed 重试必须针对 failedRenewId 下发 1 条 OP_TYPE_RESET MQ");
             assertEquals(2, retriedDel.getInteger("resetTimes"), "delete_failed 重试必须递增 resetTimes");
 
-            // 锁住真实生产缺陷 ENG-DEF-TBD-6A-10：
-            // TaskResetSchedule#resetRetry:L222 对 delete_failed 调用 taskService.remove(id, user)，
-            // 进而触发 stateMachineService.executeAboutTask(taskDto, DataFlowEvent.DELETE, user)（TaskServiceImpl:L1741），
-            // 但 TaskStateMachineConfig:L101-108 仅配置了 RENEW_FAILED -> RENEW/DELETE，完全漏配 DELETE_FAILED 的任何出边（包括 DELETE -> DELETING），
-            // 导致每次删除重试均抛出 "Failed to change status from delete_failed,transition does not exist" 并被 resetRetry catch 吞掉，
-            // 从未进入 deleting 也未向引擎补发删除 MQ，空转 resetAllTimes 次后直接被强置软删遗留孤儿复制槽/外存。
+            // 锁住真实生产缺陷 ENG-DEF-TBD-6A-10（P1，删除重试策略与状态机 DELETE_FAILED 零出边终态契约冲突）：
+            // TaskResetSchedule#resetRetry:L222 对 delete_failed 调用 taskService.remove(id, user) ->
+            // TaskServiceImpl:L1741 触发 DataFlowEvent.DELETE，但 TaskStateMachineConfig:L101-108 将 DELETE_FAILED
+            // 配成零出边终态（且既有状态机 IT TaskStateMachineTopologyIT / TaskStateMachineMongoIT 亦断言其拒绝全部事件），
+            // 致每次删除重试必被状态机拒绝并吞掉、从未进入 deleting 也未补发 OP_TYPE_DELETE MQ。
+            // 修复时需同步统一状态机 DELETE_FAILED 终态契约并更新既有状态机 IT。
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#114/ENG-DEF-TBD-6A-10",
-                    "TaskStateMachineConfig:L101-108 漏配 DELETE_FAILED --(DELETE)--> DELETING 迁移边，致 TaskResetSchedule#resetRetry 对 delete_failed 调用 taskService.remove 必定失败被吞、无法补发删除 MQ",
+                    "删除重试策略与状态机 DELETE_FAILED 零出边终态契约冲突（P1）：TaskResetSchedule#resetRetry:L222 对 delete_failed 调 taskService.remove 触发 DELETE，但 TaskStateMachineConfig:L101-108 零出边导致重试被拒绝且不补发 OP_TYPE_DELETE MQ（修复时需同步统一状态机终态契约并更新既有状态机 IT）",
                     "expected: <deleting> but was: <delete_failed>",
-                    () -> assertEquals(TaskDto.STATUS_DELETING, retriedDel.getString("status"),
-                            "resetRetry 对 delete_failed 重新触发 remove 必须进入 deleting"));
-            assertEquals(1, seed.findMessageQueueDocs(agentId).size(),
-                    "缺陷现状实证：delete_failed 重试被状态机拒绝，未向引擎补发删除 MQ（仍仅有 renew_failed 的 1 条 MQ）");
+                    () -> {
+                        assertEquals(TaskDto.STATUS_DELETING, retriedDel.getString("status"),
+                                "resetRetry 对 delete_failed 重新触发 remove 必须进入 deleting");
+                        assertEquals(1L, deleteMqCount,
+                                "resetRetry 对 delete_failed 重新触发 remove 必须下发 1 条 OP_TYPE_DELETE MQ");
+                    });
 
             // (4) delete_failed 达到 resetTimes >= 3 且无待重试任务时，由 resetRetry() 调用 checkMoreThanResetTimes() 置 is_deleted=true 收口
-            // 先将因 ENG-DEF-TBD-6A-10 仍滞留 delete_failed (resetTimes=2 < 3) 的 failedDelId 移出待重试集合，以隔离验证超限任务收口
             mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(failedDelId)),
                     new Update().set("status", TaskDto.STATUS_STOP), TmTestData.COLL_TASK);
 
@@ -254,12 +277,47 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
         }
     }
 
-    private void postTaskResetLog(String taskId, TaskResetEventDto.ResetStatusEnum statusEnum) throws Exception {
-        String payload = "{\"taskId\":\"" + taskId + "\",\"status\":\"" + statusEnum.name()
-                + "\",\"describe\":\"task_reset_end\",\"level\":\"INFO\",\"totalEvent\":2,\"succeedEvent\":2,\"failedEvent\":0}";
+    private long countMqByTaskAndOp(String agentId, String taskIdHex, String opType) {
+        return seed.findMessageQueueDocs(agentId).stream()
+                .filter(doc -> {
+                    Document data = doc.get("data", Document.class);
+                    return data != null
+                            && taskIdHex.equals(String.valueOf(data.get("taskId")))
+                            && opType.equals(String.valueOf(data.get("opType")));
+                })
+                .count();
+    }
+
+    /** 构造与 Engine 侧 TaskCleanerReporterImplV1#addEvent 完全一致的 TaskResetLogs 上报契约报文并走真实 REST + TaskResetLogServiceImpl 回调。 */
+    private void postEngineResetContractEvent(
+            String taskId,
+            TaskResetEventDto.ResetStatusEnum statusEnum,
+            String describe,
+            Integer totalEvent,
+            Integer succeedEvent,
+            Integer failedEvent,
+            Long elapsedTime) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"taskId\":\"").append(taskId)
+                .append("\",\"status\":\"").append(statusEnum.name())
+                .append("\",\"describe\":\"").append(describe)
+                .append("\",\"level\":\"INFO\"");
+        if (totalEvent != null) {
+            sb.append(",\"totalEvent\":").append(totalEvent);
+        }
+        if (succeedEvent != null) {
+            sb.append(",\"succeedEvent\":").append(succeedEvent);
+        }
+        if (failedEvent != null) {
+            sb.append(",\"failedEvent\":").append(failedEvent);
+        }
+        if (elapsedTime != null) {
+            sb.append(",\"elapsedTime\":").append(elapsedTime);
+        }
+        sb.append("}");
         mockMvc.perform(asUser(post("/api/TaskResetLogs")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(payload), adminId.user()))
+                        .content(sb.toString()), adminId.user()))
                 .andExpect(status().isOk());
     }
 

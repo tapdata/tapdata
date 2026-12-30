@@ -27,15 +27,21 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
@@ -51,9 +57,13 @@ public final class Stage6ALifecycleSupport {
     public static final String NOOP_CLEANER_PDK_HASH = "stage6anoop-pdk-hash";
     public static final String NOOP_CLEANER_JAR_NAME = NOOP_CLEANER_PDK_ID + "-connector-1.0-SNAPSHOT.jar";
     public static final String CLEANER_HUB_PROP = Stage6ACleanerPdkConnector.CLEANER_HUB_PROP;
+    private static final Pattern PG_SLOT_NAME_LOG_PATTERN = Pattern.compile("slotName:([A-Za-z0-9_]+)");
 
     private static volatile byte[] cachedCleanerJar;
     private static volatile byte[] cachedNoopJar;
+    private static Object previousHubProperty;
+    private static boolean hubPropertyOwned;
+    private static ConcurrentHashMap<String, Map<String, Object>> ownedHubMap;
 
     private static final String CLEANER_SPEC_JSON = """
             {
@@ -230,17 +240,94 @@ public final class Stage6ALifecycleSupport {
         }
     }
 
-    public static List<String> listPgLogicalSlots(String jdbcUrl, String username, String password) throws SQLException {
-        List<String> slots = new ArrayList<>();
-        try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT slot_name FROM pg_replication_slots WHERE database = current_database() AND slot_type = 'logical' ORDER BY slot_name");
-             ResultSet rs = ps.executeQuery()) {
-            while (rs.next()) {
-                slots.add(rs.getString(1));
+    /**
+     * 严格异常传播的逆序清理作用域：保证所有已注册清理动作全部执行，
+     * 绝不静默吞掉任何清理异常，亦不因前一项清理失败而跳过后续资源释放。
+     */
+    public static final class CleanupScope implements AutoCloseable {
+        private final List<ThrowingRunnable> actions = new ArrayList<>();
+
+        public void register(ThrowingRunnable action) {
+            if (action != null) {
+                actions.add(action);
+            }
+        }
+
+        public void closeAll(Throwable primary) throws Exception {
+            Throwable first = primary;
+            for (int i = actions.size() - 1; i >= 0; i--) {
+                try {
+                    actions.get(i).run();
+                } catch (Throwable t) {
+                    if (first == null) {
+                        first = t;
+                    } else if (first != t) {
+                        first.addSuppressed(t);
+                    }
+                }
+            }
+            actions.clear();
+            if (first != null && primary == null) {
+                if (first instanceof Exception ex) {
+                    throw ex;
+                }
+                if (first instanceof Error err) {
+                    throw err;
+                }
+                throw new RuntimeException(first);
+            }
+        }
+
+        @Override
+        public void close() throws Exception {
+            closeAll(null);
+        }
+    }
+
+    /** 从本任务 {@code MonitoringLogs} 精确提取归属该任务的 PG 逻辑复制槽名（绝不枚举全库槽做差集）。 */
+    public static Set<String> extractPgSlotsForTask(MockTM mockTM, String taskId) {
+        Set<String> slots = new LinkedHashSet<>();
+        if (mockTM == null || StringUtils.isBlank(taskId)) {
+            return slots;
+        }
+        for (Map<String, Object> log : mockTM.getMonitoringLogs(taskId)) {
+            String text = String.valueOf(log);
+            Matcher m = PG_SLOT_NAME_LOG_PATTERN.matcher(text);
+            while (m.find()) {
+                slots.add(m.group(1));
             }
         }
         return slots;
+    }
+
+    /** 等待本任务在 {@code MonitoringLogs} 中上报归属自身的 PG 逻辑复制槽（排除指定旧槽），并校验其在 PG 中真实存在。 */
+    public static String awaitPgSlotForTask(
+            MockTM mockTM,
+            String taskId,
+            Collection<String> excludeSlots,
+            String jdbcUrl,
+            String username,
+            String password,
+            Duration timeout) {
+        Set<String> excluded = excludeSlots == null ? Collections.emptySet() : new LinkedHashSet<>(excludeSlots);
+        AtomicReference<String> found = new AtomicReference<>();
+        ItAwait.awaitUntil(timeout, Duration.ofMillis(250), () -> {
+            for (String candidate : extractPgSlotsForTask(mockTM, taskId)) {
+                if (excluded.contains(candidate)) {
+                    continue;
+                }
+                try {
+                    if (pgSlotExists(jdbcUrl, username, password, candidate)) {
+                        found.set(candidate);
+                        return true;
+                    }
+                } catch (SQLException e) {
+                    return false;
+                }
+            }
+            return false;
+        }, "等待任务 " + taskId + " 在 MonitoringLogs 中上报并创建归属自身的 PG 逻辑复制槽");
+        return found.get();
     }
 
     public static boolean pgSlotExists(String jdbcUrl, String username, String password, String slotName) throws SQLException {
@@ -253,31 +340,125 @@ public final class Stage6ALifecycleSupport {
         }
     }
 
-    public static void dropPgSlotQuietly(String jdbcUrl, String username, String password, String slotName) {
-        if (StringUtils.isBlank(slotName)) {
-            return;
-        }
+    public static boolean pgSlotActive(String jdbcUrl, String username, String password, String slotName) throws SQLException {
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
-             PreparedStatement ps = conn.prepareStatement(
-                     "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = ?")) {
+             PreparedStatement ps = conn.prepareStatement("SELECT active FROM pg_replication_slots WHERE slot_name = ?")) {
             ps.setString(1, slotName);
-            ps.execute();
-        } catch (Exception ignored) {
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getBoolean(1);
+            }
         }
     }
 
-    public static void dropPgTablesQuietly(DirectDbVerifiers.DirectJdbcVerifier jdbc, String... tables) {
+    /**
+     * 严格精确回收指定 PG 任务的逻辑复制槽：仅处理 {@code extraSlotNames} 与本任务 {@code MonitoringLogs} 中提取的归属槽，
+     * 复用 {@link EngineFeatureHarness#cleanupPgReplicationSlotsForTask} 后强制核验全部归属槽已从 {@code pg_replication_slots} 清除；
+     * 仅容忍明确槽不存在，任何删除失败或残留均抛出异常。
+     */
+    public static void cleanupPgSlotsForTaskStrict(
+            DirectDbVerifiers.DirectJdbcVerifier sourceJdbc,
+            MockTM mockTM,
+            String taskId,
+            String jdbcUrl,
+            String username,
+            String password,
+            String... extraSlotNames) throws Exception {
+        Set<String> slotNames = new LinkedHashSet<>();
+        if (extraSlotNames != null) {
+            for (String s : extraSlotNames) {
+                if (StringUtils.isNotBlank(s)) {
+                    slotNames.add(s.trim());
+                }
+            }
+        }
+        slotNames.addAll(extractPgSlotsForTask(mockTM, taskId));
+        if (slotNames.isEmpty()) {
+            return;
+        }
+        if (sourceJdbc != null) {
+            EngineFeatureHarness.cleanupPgReplicationSlotsForTask(
+                    sourceJdbc, mockTM, taskId, slotNames.toArray(new String[0]));
+        }
+        Throwable first = null;
+        for (String slotName : slotNames) {
+            try {
+                dropPgSlotStrict(jdbcUrl, username, password, slotName);
+            } catch (Throwable t) {
+                if (first == null) {
+                    first = t;
+                } else {
+                    first.addSuppressed(t);
+                }
+            }
+        }
+        if (first != null) {
+            if (first instanceof Exception ex) {
+                throw ex;
+            }
+            if (first instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(first);
+        }
+    }
+
+    /** 精确删除单条 PG 逻辑复制槽：等待非活跃后删除并验证无残留，仅容忍明确不存在（42704），其余错误抛出。 */
+    public static void dropPgSlotStrict(String jdbcUrl, String username, String password, String slotName) throws SQLException {
+        if (StringUtils.isBlank(slotName)) {
+            return;
+        }
+        if (!pgSlotExists(jdbcUrl, username, password, slotName)) {
+            return;
+        }
+        ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200), () -> {
+            try {
+                return !pgSlotExists(jdbcUrl, username, password, slotName)
+                        || !pgSlotActive(jdbcUrl, username, password, slotName);
+            } catch (SQLException e) {
+                return false;
+            }
+        }, "等待 PG 复制槽 " + slotName + " 释放为非活跃状态以便精确删除");
+        if (!pgSlotExists(jdbcUrl, username, password, slotName)) {
+            return;
+        }
+        try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
+             PreparedStatement ps = conn.prepareStatement("SELECT pg_drop_replication_slot(?)")) {
+            ps.setString(1, slotName);
+            ps.execute();
+        } catch (SQLException e) {
+            if (!"42704".equals(e.getSQLState()) && pgSlotExists(jdbcUrl, username, password, slotName)) {
+                throw new SQLException("精确删除 PG 复制槽失败: slot=" + slotName + ", sqlState=" + e.getSQLState(), e);
+            }
+        }
+        if (pgSlotExists(jdbcUrl, username, password, slotName)) {
+            throw new IllegalStateException("PG 复制槽删除后仍有残留: " + slotName);
+        }
+    }
+
+    /** 严格清理指定 PG 表：仅容忍明确表不存在（42P01），其余异常按 suppressed 聚合抛出。 */
+    public static void dropPgTablesStrict(DirectDbVerifiers.DirectJdbcVerifier jdbc, String... tables) throws SQLException {
         if (jdbc == null || tables == null) {
             return;
         }
+        SQLException first = null;
         for (String t : tables) {
             if (StringUtils.isBlank(t)) {
                 continue;
             }
             try {
                 jdbc.execute("DROP TABLE IF EXISTS \"" + t + "\" CASCADE");
-            } catch (Exception ignored) {
+            } catch (SQLException e) {
+                if (!"42P01".equals(e.getSQLState())) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
+                }
             }
+        }
+        if (first != null) {
+            throw first;
         }
     }
 
@@ -376,21 +557,42 @@ public final class Stage6ALifecycleSupport {
         tm.upsert(ConnectorConstant.CONNECTION_COLLECTION, doc);
     }
 
-    @SuppressWarnings("unchecked")
-    private static ConcurrentHashMap<String, Map<String, Object>> cleanerHub() {
+    private static void registerCleanerHubEntry(String key, Map<String, Object> state) {
         synchronized (Stage6ALifecycleSupport.class) {
-            Object existing = System.getProperties().get(CLEANER_HUB_PROP);
-            if (existing instanceof ConcurrentHashMap<?, ?> map) {
-                return (ConcurrentHashMap<String, Map<String, Object>>) map;
+            if (ownedHubMap == null) {
+                previousHubProperty = System.getProperties().get(CLEANER_HUB_PROP);
+                ownedHubMap = new ConcurrentHashMap<>();
+                System.getProperties().put(CLEANER_HUB_PROP, ownedHubMap);
+                hubPropertyOwned = true;
             }
-            ConcurrentHashMap<String, Map<String, Object>> created = new ConcurrentHashMap<>();
-            System.getProperties().put(CLEANER_HUB_PROP, created);
-            return created;
+            ownedHubMap.put(key, state);
+        }
+    }
+
+    private static void unregisterCleanerHubEntry(String key) {
+        synchronized (Stage6ALifecycleSupport.class) {
+            if (ownedHubMap == null) {
+                return;
+            }
+            ownedHubMap.remove(key);
+            if (ownedHubMap.isEmpty() && hubPropertyOwned) {
+                if (System.getProperties().get(CLEANER_HUB_PROP) == ownedHubMap) {
+                    if (previousHubProperty != null) {
+                        System.getProperties().put(CLEANER_HUB_PROP, previousHubProperty);
+                    } else {
+                        System.getProperties().remove(CLEANER_HUB_PROP);
+                    }
+                }
+                ownedHubMap = null;
+                previousHubProperty = null;
+                hubPropertyOwned = false;
+            }
         }
     }
 
     public static final class CleanerEndpoint implements AutoCloseable {
         private final String hubKey;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Map<String, Object> state = new ConcurrentHashMap<>();
         private final AtomicInteger releaseCalls = new AtomicInteger(0);
         private final AtomicReference<Throwable> releaseError = new AtomicReference<>();
@@ -412,7 +614,7 @@ public final class Stage6ALifecycleSupport {
         public static CleanerEndpoint create(String prefix) {
             String key = prefix + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
             CleanerEndpoint ep = new CleanerEndpoint(key);
-            cleanerHub().put(key, ep.state);
+            registerCleanerHubEntry(key, ep.state);
             return ep;
         }
 
@@ -452,7 +654,9 @@ public final class Stage6ALifecycleSupport {
 
         @Override
         public void close() {
-            cleanerHub().remove(hubKey);
+            if (closed.compareAndSet(false, true)) {
+                unregisterCleanerHubEntry(hubKey);
+            }
         }
     }
 }

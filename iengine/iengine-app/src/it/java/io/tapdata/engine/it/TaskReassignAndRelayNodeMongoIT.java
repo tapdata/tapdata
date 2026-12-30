@@ -1,5 +1,6 @@
 package io.tapdata.engine.it;
 
+import com.hazelcast.jet.core.JobStatus;
 import com.hazelcast.jet.core.Processor;
 import com.tapdata.constant.ConnectorConstant;
 import com.tapdata.entity.Connections;
@@ -7,20 +8,20 @@ import com.tapdata.entity.task.context.DataProcessorContext;
 import com.tapdata.mongo.HttpClientMongoOperator;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Edge;
-import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.flow.engine.V2.monitor.impl.TaskPingTimeMonitor;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastPdkSourceAndTargetTableNode;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode;
-import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
 import io.tapdata.flow.engine.V2.schedule.TapdataTaskScheduler;
 import io.tapdata.flow.engine.V2.task.TaskClient;
 import io.tapdata.flow.engine.V2.task.TerminalMode;
+import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskClient;
 import io.tapdata.flow.engine.V2.util.ConsumerImpl;
 import io.tapdata.flow.engine.V2.util.SupplierImpl;
 import io.tapdata.observable.logging.ObsLogger;
+import com.tapdata.entity.task.config.TaskGlobalVariable;
 import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.LogCapture;
 import io.tapdata.testsupport.MongoTestGate;
@@ -37,10 +38,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -55,6 +58,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -104,44 +108,75 @@ class TaskReassignAndRelayNodeMongoIT {
         String coll = pair.table();
         pair.sourceMongo().collection(coll).insertOne(new Document("_id", 1).append("name", "seed_reassign"));
 
+        String taskId = harness.newObjectIdHex();
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
-                harness.newObjectIdHex(), "it-eng01-08-reassign",
+                taskId, "it-eng01-08-reassign",
                 pair.sourceSpec().id, pair.targetSpec().id, List.of(coll));
-        String taskId = harness.prepareAndStartCdc(pair, task, Stage6ALifecycleSupport.mongoIntPkFields());
         TapdataTaskScheduler scheduler = harness.runtime().getBean(TapdataTaskScheduler.class);
+        @SuppressWarnings("unchecked")
+        Map<String, TaskClient<TaskDto>> internalStopMap =
+                (Map<String, TaskClient<TaskDto>>) ReflectionTestUtils.getField(scheduler, "internalStopTaskClientMap");
+        assertNotNull(internalStopMap);
 
         AtomicInteger stoppedApiHits = new AtomicInteger(0);
+        AtomicInteger pingHitsAfterStop = new AtomicInteger(0);
+        AtomicBoolean countPingsNow = new AtomicBoolean(false);
+
+        harness.trackTask(taskId);
         try {
+            harness.prepareAndStartCdc(pair, task, Stage6ALifecycleSupport.mongoIntPkFields());
             EngineFeatureHarness.awaitMongoCount(pair.targetMongo(), coll, 1L, Duration.ofSeconds(45));
+
+            TaskClient<TaskDto> originalClient = scheduler.getTaskClient(taskId);
+            assertNotNull(originalClient, "运行中任务必须存在本地 TaskClient");
+
             harness.tm().registerCustomEndpoint("POST", "Task/stopped/" + taskId, (m, r, q, body) -> {
                 stoppedApiHits.incrementAndGet();
                 return "{\"code\":\"ok\",\"data\":{}}".getBytes(StandardCharsets.UTF_8);
+            });
+            harness.tm().registerCustomEndpoint("POST", ConnectorConstant.TASK_COLLECTION + "/update", (m, r, q, body) -> {
+                String bodyStr = body != null ? new String(body, StandardCharsets.UTF_8) : "";
+                if (countPingsNow.get() && bodyStr.contains(taskId) && bodyStr.contains("pingTime")) {
+                    pingHitsAfterStop.incrementAndGet();
+                }
+                return null;
             });
 
             String newAgentId = "agent-peer-takeover";
             String newRecordId = "rec-takeover-" + taskId.substring(16);
             harness.tm().atomicReassignTask(taskId, newAgentId, newRecordId);
-            // 模拟新引擎已认领并处于 running 态
             harness.tm().updateField(ConnectorConstant.TASK_COLLECTION, taskId, "status", TaskDto.STATUS_RUNNING);
 
-            // 等待本引擎通过心跳/扫描感知改派并静默自停释放本地 TaskClient
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
-                    () -> !scheduler.getTaskClientMap().containsKey(taskId),
-                    "被 TM 改派新引擎后本引擎必须静默自停并释放 TaskClient");
+            // 完整等待：主 taskClientMap、internalStopTaskClientMap 均彻底释放，且原 TaskClient 与 Jet Job 均已停止（禁止提前伪造 STOP 绕过清理！）
+            ItAwait.awaitUntil(Duration.ofSeconds(45), Duration.ofMillis(200), () -> {
+                boolean removedFromBoth = !scheduler.getTaskClientMap().containsKey(taskId)
+                        && !internalStopMap.containsKey(taskId);
+                boolean clientStopped = !originalClient.isRunning();
+                boolean jetDone = !(originalClient instanceof HazelcastTaskClient htc)
+                        || htc.getJetStatus() == null
+                        || htc.getJetStatus() == JobStatus.COMPLETED
+                        || htc.getJetStatus() == JobStatus.FAILED;
+                return removedFromBoth && clientStopped && jetDone;
+            }, "被 TM 改派新引擎后本引擎必须静默自停并彻底退出 taskClientMap、internalStopTaskClientMap 及原 TaskClient/连接器");
 
-            // 红线 #12：持续观察 2s 确认未调用 Task/stopped 且 TM 保持 running + 新 agentId
+            // 红线 #12：释放完毕后再观察 2s，确认零 Task/stopped 调用、零残留心跳串扰、且 TM 仍保持 running + 新 agentId/taskRecordId
+            countPingsNow.set(true);
             ItAssertions.assertRemainsTrue(Duration.ofSeconds(2), Duration.ofMillis(200), () -> {
                 Map<String, Object> doc = harness.tm().findById(ConnectorConstant.TASK_COLLECTION, taskId);
                 return stoppedApiHits.get() == 0
+                        && pingHitsAfterStop.get() == 0
                         && doc != null
                         && TaskDto.STATUS_RUNNING.equals(doc.get("status"))
                         && newAgentId.equals(doc.get("agentId"))
                         && newRecordId.equals(doc.get("taskRecordId"));
-            }, "红线 #12：静默自停绝不得调用 TM Task/stopped 或覆写新引擎归属");
+            }, "红线 #12：静默自停完成后绝不得调用 Task/stopped、不得再发残留心跳或覆写新引擎归属");
         } finally {
+            // 仅在彻底等待原客户端退出后再撤销探针与清理 MockTM 残留文档
             harness.tm().clearCustomEndpoints();
-            harness.tm().updateField(ConnectorConstant.TASK_COLLECTION, taskId, "status", TaskDto.STATUS_STOP);
-            harness.stopIfRunning(taskId);
+            if (scheduler.getTaskClientMap().containsKey(taskId) || internalStopMap.containsKey(taskId)) {
+                harness.stopIfRunning(taskId);
+            }
+            harness.tm().deleteById(ConnectorConstant.TASK_COLLECTION, taskId);
         }
     }
 
@@ -152,75 +187,100 @@ class TaskReassignAndRelayNodeMongoIT {
         String taskId = harness.newObjectIdHex();
         String agentId = harness.runtime().getInstanceNo();
 
-        Map<String, Object> doc = new LinkedHashMap<>();
-        doc.put("_id", taskId);
-        doc.put("name", "it-eng015-03-heart-window");
-        doc.put("status", TaskDto.STATUS_RUNNING);
-        doc.put("agentId", agentId);
-        doc.put("taskRecordId", "rec-03");
-        harness.tm().upsert(ConnectorConstant.TASK_COLLECTION, doc);
+        // 保存 jobHeartTimeout 原始设置值（绝不硬编码恢复 60000）
+        String originalJobHeartTimeout = readSetting("jobHeartTimeout");
+        TaskPingTimeMonitor monitor = null;
 
-        // 缩短 jobHeartTimeout 至 1500ms（finally 必还原 60000ms）
-        updateSetting("jobHeartTimeout", "1500");
-        TaskDto localTask = new TaskDto();
-        localTask.setId(new ObjectId(taskId));
-        localTask.setName("it-eng015-03-heart-window");
-        localTask.setAgentId(agentId);
-        localTask.setTaskRecordId("rec-03");
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        Throwable primary = null;
+        try {
+            cleanup.register(() -> harness.tm().deleteById(ConnectorConstant.TASK_COLLECTION, taskId));
+            cleanup.register(() -> restoreSetting("jobHeartTimeout", originalJobHeartTimeout));
+            cleanup.register(() -> harness.tm().clearHttpFaults());
 
-        AtomicBoolean stopped = new AtomicBoolean(false);
-        AtomicReference<TerminalMode> terminalRef = new AtomicReference<>();
-        TaskPingTimeMonitor monitor = new TaskPingTimeMonitor(
-                localTask,
-                httpOp,
-                new SupplierImpl<>(() -> {
-                    stopped.set(true);
-                    return true;
-                }),
-                new ConsumerImpl<>(terminalRef::set));
+            Map<String, Object> doc = new LinkedHashMap<>();
+            doc.put("_id", taskId);
+            doc.put("name", "it-eng015-03-heart-window");
+            doc.put("status", TaskDto.STATUS_RUNNING);
+            doc.put("agentId", agentId);
+            doc.put("taskRecordId", "rec-03");
+            harness.tm().upsert(ConnectorConstant.TASK_COLLECTION, doc);
 
-        Query query = new Query(where("_id").is(localTask.getId())
-                .and("status").nin(TaskDto.STATUS_ERROR, TaskDto.STATUS_SCHEDULE_FAILED)
-                .and("agentId").is(agentId)
-                .and("taskRecordId").is("rec-03"));
-        Update update = new Update().set("pingTime", System.currentTimeMillis());
+            updateSetting("jobHeartTimeout", "1500");
+            TaskDto localTask = new TaskDto();
+            localTask.setId(new ObjectId(taskId));
+            localTask.setName("it-eng015-03-heart-window");
+            localTask.setAgentId(agentId);
+            localTask.setTaskRecordId("rec-03");
 
-        try (LogCapture logs = LogCapture.start(TaskPingTimeMonitor.class)) {
-            // 1. 首次健康 ping 建立 latestSuccessPingTime
-            monitor.taskPingTimeUseHttp(query, update);
-            long firstSuccessTs = (long) ReflectionTestUtils.getField(monitor, "latestSuccessPingTime");
-            assertTrue(firstSuccessTs > 0L);
+            AtomicBoolean stopped = new AtomicBoolean(false);
+            AtomicReference<TerminalMode> terminalRef = new AtomicReference<>();
+            AtomicReference<TaskPingTimeMonitor> monitorRef = new AtomicReference<>();
+            monitor = new TaskPingTimeMonitor(
+                    localTask,
+                    httpOp,
+                    new SupplierImpl<>(() -> {
+                        stopped.set(true);
+                        TaskPingTimeMonitor self = monitorRef.get();
+                        if (self != null) {
+                            try {
+                                self.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        return true;
+                    }),
+                    new ConsumerImpl<>(terminalRef::set));
+            monitorRef.set(monitor);
+            TaskPingTimeMonitor finalMonitor = monitor;
+            cleanup.register(finalMonitor::close);
 
-            // 2. 瞬断（<=1500ms）：记录 ping_failed_retry 且任务存活
-            harness.tm().injectHttpFault("Task/update", 500, 1);
-            monitor.taskPingTimeUseHttp(query, update);
-            harness.tm().clearHttpFaults();
+            Query query = new Query(where("_id").is(localTask.getId())
+                    .and("status").nin(TaskDto.STATUS_ERROR, TaskDto.STATUS_SCHEDULE_FAILED)
+                    .and("agentId").is(agentId)
+                    .and("taskRecordId").is("rec-03"));
+            Update update = new Update().set("pingTime", System.currentTimeMillis());
 
-            assertTrue(logs.contains("WARN", "TaskHA event=ping_failed_retry"), "窗口内异常应记录 ping_failed_retry");
-            assertFalse(stopped.get(), "窗口内瞬断绝不得自停");
+            try (LogCapture logs = LogCapture.start(TaskPingTimeMonitor.class)) {
+                // 1. 首次健康 ping 建立 latestSuccessPingTime
+                monitor.taskPingTimeUseHttp(query, update);
+                long firstSuccessTs = (long) ReflectionTestUtils.getField(monitor, "latestSuccessPingTime");
+                assertTrue(firstSuccessTs > 0L);
 
-            // 3. 恢复连通后刷新 latestSuccessPingTime
-            ReflectionTestUtils.setField(monitor, "latestSuccessPingTime", firstSuccessTs - 500L);
-            monitor.taskPingTimeUseHttp(query, update);
-            long refreshedTs = (long) ReflectionTestUtils.getField(monitor, "latestSuccessPingTime");
-            assertTrue(refreshedTs >= firstSuccessTs, "恢复后必须刷新 latestSuccessPingTime");
+                // 2. 瞬断（<=1500ms）：记录 ping_failed_retry 且任务存活
+                harness.tm().injectHttpFault("Task/update", 500, 1);
+                monitor.taskPingTimeUseHttp(query, update);
+                harness.tm().clearHttpFaults();
 
-            // 4. 异常持续超 jobHeartTimeout（回拨 latestSuccessPingTime 模拟已持续 2500ms > 1500ms）→ giveup + INTERNAL_STOP
-            ReflectionTestUtils.setField(monitor, "latestSuccessPingTime", System.currentTimeMillis() - 2500L);
-            harness.tm().injectHttpFault("Task/update", 500, 1);
-            monitor.taskPingTimeUseHttp(query, update);
-            harness.tm().clearHttpFaults();
+                assertTrue(logs.contains("WARN", "TaskHA event=ping_failed_retry"), "窗口内异常应记录 ping_failed_retry");
+                assertFalse(stopped.get(), "窗口内瞬断绝不得自停");
 
-            assertTrue(logs.contains("WARN", "TaskHA event=ping_failed_giveup"), "超窗异常必须记录 ping_failed_giveup");
-            assertEquals(TerminalMode.INTERNAL_STOP, terminalRef.get());
-            assertTrue(stopped.get(), "超窗异常必须触发本地自停");
-            assertEquals(TaskDto.STATUS_RUNNING, harness.tm().findById(ConnectorConstant.TASK_COLLECTION, taskId).get("status"),
-                    "心跳超窗本地自停不得覆写 TM status");
+                // 3. 恢复连通后刷新 latestSuccessPingTime
+                ReflectionTestUtils.setField(monitor, "latestSuccessPingTime", firstSuccessTs - 500L);
+                monitor.taskPingTimeUseHttp(query, update);
+                long refreshedTs = (long) ReflectionTestUtils.getField(monitor, "latestSuccessPingTime");
+                assertTrue(refreshedTs >= firstSuccessTs, "恢复后必须刷新 latestSuccessPingTime");
+
+                // 4. 异常持续超 jobHeartTimeout → giveup + INTERNAL_STOP + 真实释放心跳监控资源（threadPool shutdown）
+                ReflectionTestUtils.setField(monitor, "latestSuccessPingTime", System.currentTimeMillis() - 2500L);
+                harness.tm().injectHttpFault("Task/update", 500, 1);
+                monitor.taskPingTimeUseHttp(query, update);
+                harness.tm().clearHttpFaults();
+
+                assertTrue(logs.contains("WARN", "TaskHA event=ping_failed_giveup"), "超窗异常必须记录 ping_failed_giveup");
+                assertEquals(TerminalMode.INTERNAL_STOP, terminalRef.get());
+                assertTrue(stopped.get(), "超窗异常必须触发本地自停");
+                Object pool = ReflectionTestUtils.getField(monitor, "executorService");
+                assertNotNull(pool, "TaskPingTimeMonitor 必须持有 executorService");
+                assertTrue(((ExecutorService) pool).isShutdown(), "触发自停回调后心跳线程池资源必须真实释放");
+                assertEquals(TaskDto.STATUS_RUNNING, harness.tm().findById(ConnectorConstant.TASK_COLLECTION, taskId).get("status"),
+                        "心跳超窗本地自停不得覆写 TM status");
+            }
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            monitor.close();
-            harness.tm().clearHttpFaults();
-            updateSetting("jobHeartTimeout", "60000");
-            harness.tm().deleteById(ConnectorConstant.TASK_COLLECTION, taskId);
+            cleanup.closeAll(primary);
         }
     }
 
@@ -230,7 +290,6 @@ class TaskReassignAndRelayNodeMongoIT {
         HttpClientMongoOperator httpOp = (HttpClientMongoOperator) harness.runtime().getBean(com.tapdata.mongo.ClientMongoOperator.class);
         String agentId = harness.runtime().getInstanceNo();
 
-        // 覆盖 3 种 agentId 保持不变但条件失配场景：新 taskRecordId、status=error、status=schedule_failed
         List<Map<String, String>> cases = List.of(
                 Map.of("label", "new_record_id", "tmStatus", TaskDto.STATUS_RUNNING, "tmRecordId", "rec-new-run"),
                 Map.of("label", "status_error", "tmStatus", TaskDto.STATUS_ERROR, "tmRecordId", "rec-local"),
@@ -269,7 +328,6 @@ class TaskReassignAndRelayNodeMongoIT {
                         () -> stopped.get() && mode.get() == TerminalMode.INTERNAL_STOP,
                         "场景 " + c.get("label") + " 必须因心跳查询失配返回 modifiedCount=0 触发静默自停");
 
-                // TM 上新 taskRecordId 或错误终态不被干扰覆写
                 Map<String, Object> docAfter = harness.tm().findById(ConnectorConstant.TASK_COLLECTION, taskId);
                 assertEquals(c.get("tmStatus"), docAfter.get("status"));
                 assertEquals(c.get("tmRecordId"), docAfter.get("taskRecordId"));
@@ -301,7 +359,6 @@ class TaskReassignAndRelayNodeMongoIT {
         TaskClient<TaskDto> newClient = mock(TaskClient.class);
         when(newClient.getTask()).thenReturn(newDto);
 
-        // TM 端将任务标记为改派给另一引擎，并在引擎执行 GET Task 校验期间并发替换 taskClientMap 为 newClient
         Map<String, Object> tmDoc = new LinkedHashMap<>();
         tmDoc.put("_id", taskId);
         tmDoc.put("name", oldDto.getName());
@@ -310,8 +367,12 @@ class TaskReassignAndRelayNodeMongoIT {
         harness.tm().upsert(ConnectorConstant.TASK_COLLECTION, tmDoc);
 
         AtomicBoolean swapped = new AtomicBoolean(false);
+        // 仅拦截命中目标 taskId 的 GET Task 请求，其他非目标查询返回 null 交回 MockTM 默认路由（MINOR 修复）
         harness.tm().registerCustomEndpoint("GET", "Task", (m, r, q, body) -> {
-            if (String.valueOf(q).contains(taskId) && swapped.compareAndSet(false, true)) {
+            if (!String.valueOf(q).contains(taskId)) {
+                return null;
+            }
+            if (swapped.compareAndSet(false, true)) {
                 scheduler.getTaskClientMap().put(taskId, newClient);
             }
             String json = "{\"code\":\"ok\",\"data\":[{\"_id\":\"" + taskId
@@ -348,6 +409,7 @@ class TaskReassignAndRelayNodeMongoIT {
     @DisplayName("ENG-01.5-06 internalStopTask 遇 taskLock 冲突留待下轮重试且不阻塞单线程 taskControlScheduler")
     void eng01_5_06_internalStopDefersOnTaskLockContentionAndDoesNotBlockControlScheduler() throws Exception {
         TapdataTaskScheduler scheduler = harness.runtime().getBean(TapdataTaskScheduler.class);
+        TaskScheduler controlScheduler = harness.runtime().getContext().getBean("taskControlScheduler", TaskScheduler.class);
         String taskId = harness.newObjectIdHex();
         TaskDto dto = new TaskDto();
         dto.setId(new ObjectId(taskId));
@@ -367,197 +429,263 @@ class TaskReassignAndRelayNodeMongoIT {
 
         CountDownLatch lockAcquired = new CountDownLatch(1);
         CountDownLatch releaseLock = new CountDownLatch(1);
+        AtomicBoolean lockStillHeld = new AtomicBoolean(false);
         ExecutorService lockHolder = Executors.newSingleThreadExecutor();
-        internalStopMap.put(taskId, stoppedClient);
+        String healthyId = harness.newObjectIdHex();
+
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        Throwable primary = null;
+        cleanup.register(() -> internalStopMap.remove(taskId));
+        cleanup.register(() -> harness.stopIfRunning(healthyId));
+        cleanup.register(() -> {
+            releaseLock.countDown();
+            lockHolder.shutdownNow();
+            lockHolder.awaitTermination(5, TimeUnit.SECONDS);
+        });
 
         try (LogCapture logs = LogCapture.start(TapdataTaskScheduler.class)) {
-            // 在独立线程中占住同一 taskId 的 taskLock 超过 1s
-            CompletableFuture<Void> holderFuture = CompletableFuture.runAsync(() -> {
-                try {
+            internalStopMap.put(taskId, stoppedClient);
+
+            // 1. 独立线程持续占住 taskLock(taskId)，直到健康任务在持锁期间被单线程 taskControlScheduler 真实认领才释放，
+            //    并严禁吞掉锁线程异常（通过 holderFuture.get 传播）
+            CompletableFuture<Void> holderFuture = CompletableFuture.runAsync(() ->
                     ReflectionTestUtils.invokeMethod(taskLockObj, "run", taskId, (Runnable) () -> {
+                        lockStillHeld.set(true);
                         lockAcquired.countDown();
                         try {
-                            releaseLock.await(10, TimeUnit.SECONDS);
+                            if (!releaseLock.await(60, TimeUnit.SECONDS)) {
+                                throw new AssertionError("等待健康任务认领释放 taskLock 超时");
+                            }
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
+                            throw new RuntimeException("持锁线程意外中断", e);
+                        } finally {
+                            lockStillHeld.set(false);
                         }
-                    });
-                } catch (Exception ignored) {
-                }
-            }, lockHolder);
+                    }), lockHolder);
             assertTrue(lockAcquired.await(5, TimeUnit.SECONDS), "测试线程应成功占住 taskLock");
 
-            // 第 1 轮调用 internalStopTask：拿不到锁（1s 超时）打 warn 并保留在 map 中等待下轮重试
-            ReflectionTestUtils.invokeMethod(scheduler, "internalStopTask");
+            // 2. 在真实的单线程 taskControlScheduler 线程上触发第 1 轮 internalStopTask
+            CountDownLatch firstRoundDone = new CountDownLatch(1);
+            controlScheduler.schedule(() -> {
+                try {
+                    ReflectionTestUtils.invokeMethod(scheduler, "internalStopTask");
+                } finally {
+                    firstRoundDone.countDown();
+                }
+            }, Instant.now());
+            assertTrue(firstRoundDone.await(15, TimeUnit.SECONDS),
+                    "单线程 taskControlScheduler 上执行 internalStopTask 遇锁冲突必须在 1s tryRun 超时后立即让出线程");
             assertTrue(logs.contains("WARN", "failed because of task lock, will retry later"),
                     "遇 taskLock 冲突必须记录 failed because of task lock, will retry later");
             assertTrue(internalStopMap.containsKey(taskId),
                     "本轮未拿到 taskLock 的条目必须保留至下轮重试");
 
-            // 验证单线程 taskControlScheduler 仍正常推进另一健康 MongoDB 任务的启动
+            // 3. 仍保持 taskLock 未释放，提交另一健康任务，证明单线程 taskControlScheduler 在持锁期间依然正常认领并推进健康任务
             EngineFeatureHarness.DbPair pair = harness.mongoToMongoWithGate("lock_nonblock");
             pair.sourceMongo().collection(pair.table()).insertOne(new Document("_id", 1).append("name", "alive"));
             TaskDto healthyTask = TaskDtoBuilder.buildFullSyncTask(
-                    harness.newObjectIdHex(), "it-eng015-06-healthy",
+                    healthyId, "it-eng015-06-healthy",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(pair.table()));
             TaskFixture.prepareCustom(harness.runtime(), healthyTask,
                     List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(
                             TaskFixture.TableModelSpec.table(pair.table(), Stage6ALifecycleSupport.mongoIntPkFields()))));
-            String healthyId = harness.runtime().submitTask(healthyTask);
             harness.trackTask(healthyId);
-            harness.runtime().awaitTaskStatus(healthyId, 60, TaskDto.STATUS_COMPLETE);
-            assertEquals(1L, pair.targetMongo().count(pair.table()), "单线程控制调度器未被阻塞，其他任务正常推进完成");
+            harness.runtime().submitTask(healthyTask);
 
-            // 释放锁后第 2 轮调用 internalStopTask：成功清理并从 internalStopTaskClientMap 移除
+            // 等待健康任务在锁仍持有期间被单线程控制调度器真实认领进入 running 或 complete
+            harness.runtime().awaitTaskStatus(healthyId, 45, TaskDto.STATUS_RUNNING, TaskDto.STATUS_COMPLETE);
+            assertTrue(lockStillHeld.get(), "健康任务被单线程 taskControlScheduler 认领时 taskLock 仍必须处于持有状态");
+
+            // 4. 释放锁并传播持锁线程执行结果，随后在真实 taskControlScheduler 上执行第 2 轮 internalStopTask 完成清理
             releaseLock.countDown();
-            holderFuture.get(5, TimeUnit.SECONDS);
-            ReflectionTestUtils.invokeMethod(scheduler, "internalStopTask");
+            holderFuture.get(10, TimeUnit.SECONDS);
+
+            CountDownLatch secondRoundDone = new CountDownLatch(1);
+            controlScheduler.schedule(() -> {
+                try {
+                    ReflectionTestUtils.invokeMethod(scheduler, "internalStopTask");
+                } finally {
+                    secondRoundDone.countDown();
+                }
+            }, Instant.now());
+            assertTrue(secondRoundDone.await(15, TimeUnit.SECONDS), "释放锁后第 2 轮 internalStopTask 应及时完成");
             assertFalse(internalStopMap.containsKey(taskId), "释放 taskLock 后下一轮 internalStopTask 必须完成清理并移除条目");
+
+            // 同步确认健康任务最终完成并落库
+            harness.runtime().awaitTaskStatus(healthyId, 60, TaskDto.STATUS_COMPLETE);
+            assertEquals(1L, pair.targetMongo().count(pair.table()), "单线程控制调度器未被阻塞，健康任务正常同步完成");
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            releaseLock.countDown();
-            lockHolder.shutdownNow();
-            internalStopMap.remove(taskId);
+            cleanup.closeAll(primary);
         }
     }
 
     @Test
     @DisplayName("ENG-01.5-07 中继表节点首启须待前段全量完成再启动后段源读（A -> Relay B -> C 真 MongoDB）")
-    void eng01_5_07_relayTableNodeStartsSourceOnlyAfterFrontPipelineInitialSyncCompletes() {
-        // 构建物理隔离的 3 副本集库 A(源) -> B(中继表) -> C(目标)
-        MongoTestGate.IsolatedMongoDatabase dbA = MongoTestGate.openReplicaSetDatabase("relay_a");
-        MongoTestGate.IsolatedMongoDatabase dbB = MongoTestGate.openReplicaSetDatabase("relay_b");
-        MongoTestGate.IsolatedMongoDatabase dbC = MongoTestGate.openReplicaSetDatabase("relay_c");
-        harness.onClose(dbA::close);
-        harness.onClose(dbB::close);
-        harness.onClose(dbC::close);
+    void eng01_5_07_relayTableNodeStartsSourceOnlyAfterFrontPipelineInitialSyncCompletes() throws Exception {
+        // 逐个创建隔离库与直连校验器并立即登记清理，确保任一中间创建失败不遗留先前资源（B14）
+        Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
+        Throwable primary = null;
+        try {
+            MongoTestGate.IsolatedMongoDatabase dbA = MongoTestGate.openReplicaSetDatabase("relay_a");
+            cleanup.register(dbA::close);
+            MongoTestGate.IsolatedMongoDatabase dbB = MongoTestGate.openReplicaSetDatabase("relay_b");
+            cleanup.register(dbB::close);
+            MongoTestGate.IsolatedMongoDatabase dbC = MongoTestGate.openReplicaSetDatabase("relay_c");
+            cleanup.register(dbC::close);
 
-        String uriA = MongoTestGate.withDatabase(dbA.uri(), dbA.databaseName());
-        String uriB = MongoTestGate.withDatabase(dbB.uri(), dbB.databaseName());
-        String uriC = MongoTestGate.withDatabase(dbC.uri(), dbC.databaseName());
-        DirectDbVerifiers.DirectMongoVerifier mongoA = DirectDbVerifiers.mongo(uriA, dbA.databaseName());
-        DirectDbVerifiers.DirectMongoVerifier mongoB = DirectDbVerifiers.mongo(uriB, dbB.databaseName());
-        DirectDbVerifiers.DirectMongoVerifier mongoC = DirectDbVerifiers.mongo(uriC, dbC.databaseName());
-        harness.onClose(mongoA::close);
-        harness.onClose(mongoB::close);
-        harness.onClose(mongoC::close);
+            String uriA = MongoTestGate.withDatabase(dbA.uri(), dbA.databaseName());
+            String uriB = MongoTestGate.withDatabase(dbB.uri(), dbB.databaseName());
+            String uriC = MongoTestGate.withDatabase(dbC.uri(), dbC.databaseName());
+            DirectDbVerifiers.DirectMongoVerifier mongoA = DirectDbVerifiers.mongo(uriA, dbA.databaseName());
+            cleanup.register(mongoA::close);
+            DirectDbVerifiers.DirectMongoVerifier mongoB = DirectDbVerifiers.mongo(uriB, dbB.databaseName());
+            cleanup.register(mongoB::close);
+            DirectDbVerifiers.DirectMongoVerifier mongoC = DirectDbVerifiers.mongo(uriC, dbC.databaseName());
+            cleanup.register(mongoC::close);
 
-        String coll = harness.uniqueTable("relay");
-        mongoA.collection(coll).insertMany(List.of(
-                new Document("_id", 1).append("name", "relay_1"),
-                new Document("_id", 2).append("name", "relay_2")));
+            String coll = harness.uniqueTable("relay");
+            mongoA.collection(coll).insertMany(List.of(
+                    new Document("_id", 1).append("name", "relay_1"),
+                    new Document("_id", 2).append("name", "relay_2")));
 
-        TaskFixture.ConnSpec specA = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriA, dbA.databaseName()).name("src-A");
-        TaskFixture.ConnSpec specB = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriB, dbB.databaseName()).name("relay-B");
-        TaskFixture.ConnSpec specC = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriC, dbC.databaseName()).name("tgt-C");
+            TaskFixture.ConnSpec specA = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriA, dbA.databaseName()).name("src-A");
+            TaskFixture.ConnSpec specB = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriB, dbB.databaseName()).name("relay-B");
+            TaskFixture.ConnSpec specC = TaskFixture.ConnSpec.mongodbUri(harness.newObjectIdHex(), uriC, dbC.databaseName()).name("tgt-C");
 
-        // --- 对照 1：TYPE_INITIAL_SYNC 中继表 A -> B -> C（initSourceInitialCounter 正常初始化）---
-        String fullTaskId = harness.newObjectIdHex();
-        String fullColl = coll + "_full";
-        mongoA.collection(fullColl).insertMany(List.of(
-                new Document("_id", 1).append("name", "relay_full_1"),
-                new Document("_id", 2).append("name", "relay_full_2")));
+            // --- 对照 1：TYPE_INITIAL_SYNC 中继表 A -> B -> C（initSourceInitialCounter 正常初始化）---
+            String fullTaskId = harness.newObjectIdHex();
+            String fullColl = coll + "_full";
+            mongoA.collection(fullColl).insertMany(List.of(
+                    new Document("_id", 1).append("name", "relay_full_1"),
+                    new Document("_id", 2).append("name", "relay_full_2")));
 
-        TableNode fA = tableNode("fn-src-a", "srcA", specA.id, fullColl);
-        TableNode fB = tableNode("fn-relay-b", "relayB", specB.id, fullColl);
-        TableNode fC = tableNode("fn-tgt-c", "tgtC", specC.id, fullColl);
-        TaskDto fullTask = new TaskDto();
-        fullTask.setId(new ObjectId(fullTaskId));
-        fullTask.setName("it-eng015-07-relay-full-ctrl");
-        fullTask.setType(TaskDto.TYPE_INITIAL_SYNC);
-        fullTask.setSyncType(TaskDto.SYNC_TYPE_SYNC);
-        fullTask.setShareCdcEnable(false);
-        fullTask.setDag(DAG.build(new Dag(
-                List.of(new Edge("fn-src-a", "fn-relay-b"), new Edge("fn-relay-b", "fn-tgt-c")),
-                List.of(fA, fB, fC))));
+            TableNode fA = tableNode("fn-src-a", "srcA", specA.id, fullColl);
+            TableNode fB = tableNode("fn-relay-b", "relayB", specB.id, fullColl);
+            TableNode fC = tableNode("fn-tgt-c", "tgtC", specC.id, fullColl);
+            TaskDto fullTask = new TaskDto();
+            fullTask.setId(new ObjectId(fullTaskId));
+            fullTask.setName("it-eng015-07-relay-full-ctrl");
+            fullTask.setType(TaskDto.TYPE_INITIAL_SYNC);
+            fullTask.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+            fullTask.setShareCdcEnable(false);
+            fullTask.setDag(DAG.build(new Dag(
+                    List.of(new Edge("fn-src-a", "fn-relay-b"), new Edge("fn-relay-b", "fn-tgt-c")),
+                    List.of(fA, fB, fC))));
 
-        TaskFixture.prepareCustom(harness.runtime(), fullTask, List.of(specA, specB, specC),
-                Map.of(
-                        "fn-src-a", List.of(TaskFixture.TableModelSpec.table(fullColl, Stage6ALifecycleSupport.mongoIntPkFields())),
-                        "fn-relay-b", List.of(TaskFixture.TableModelSpec.table(fullColl, Stage6ALifecycleSupport.mongoIntPkFields()))));
+            TaskFixture.prepareCustom(harness.runtime(), fullTask, List.of(specA, specB, specC),
+                    Map.of(
+                            "fn-src-a", List.of(TaskFixture.TableModelSpec.table(fullColl, Stage6ALifecycleSupport.mongoIntPkFields())),
+                            "fn-relay-b", List.of(TaskFixture.TableModelSpec.table(fullColl, Stage6ALifecycleSupport.mongoIntPkFields()))));
 
-        try (LogCapture fullLogs = LogCapture.startByNames("io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + fullTaskId)) {
-            harness.runtime().submitTask(fullTask);
             harness.trackTask(fullTaskId);
-            harness.runtime().awaitTaskStatus(fullTaskId, 90, TaskDto.STATUS_COMPLETE);
+            cleanup.register(() -> harness.stopIfRunning(fullTaskId));
+            try (LogCapture fullLogs = LogCapture.startByNames("io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + fullTaskId)) {
+                harness.runtime().submitTask(fullTask);
+                harness.runtime().awaitTaskStatus(fullTaskId, 90, TaskDto.STATUS_COMPLETE);
 
-            // 前段全量完后触发 targetAllInitialCompleteNotifyExecute 启动后段源读，A -> B -> C 全量送达
-            assertEquals(2L, mongoB.count(fullColl), "中继表 B 必须收到前段 2 行全量");
-            assertEquals(2L, mongoC.count(fullColl), "后段目标 C 必须经中继表后段源读收到 2 行");
-            assertTrue(fullLogs.contains("INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started"),
-                    "TYPE_INITIAL_SYNC 对照组前段全量完后必须记录启动后段源读日志");
-        } finally {
-            harness.stopIfRunning(fullTaskId);
-        }
+                assertEquals(2L, mongoB.count(fullColl), "中继表 B 必须收到前段 2 行全量");
+                assertEquals(2L, mongoC.count(fullColl), "后段目标 C 必须经中继表后段源读收到 2 行");
+                assertTrue(fullLogs.contains("INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started"),
+                        "TYPE_INITIAL_SYNC 对照组前段全量完后必须记录启动后段源读日志");
+                harness.stopIfRunning(fullTaskId);
+            }
 
-        // --- 对照 2（真实生产缺陷回归）：TYPE_INITIAL_SYNC_CDC 无 MergeNode 的 A -> B -> C 中继表任务 ---
-        // HazelcastTaskService#initSourceInitialCounter (L1172) 仅在 TYPE_INITIAL_SYNC 或含 MergeNode 时初始化
-        // SOURCE_INITIAL_COUNTER_<nodeId>，导致 initial_sync+cdc 中继表前段全量完成后永不触发 allInitialCompleteNotify()！
-        String taskId = harness.newObjectIdHex();
-        TableNode nodeA = tableNode("node-src-a", "srcA", specA.id, coll);
-        TableNode nodeB = tableNode("node-relay-b", "relayB", specB.id, coll);
-        TableNode nodeC = tableNode("node-tgt-c", "tgtC", specC.id, coll);
-        Dag dagDef = new Dag(
-                List.of(new Edge("node-src-a", "node-relay-b"), new Edge("node-relay-b", "node-tgt-c")),
-                List.of(nodeA, nodeB, nodeC));
+            // --- 对照 2（6A-07 生产缺陷回归）：TYPE_INITIAL_SYNC_CDC 无 MergeNode 的 A -> B -> C 中继表任务 ---
+            // 分别验证因果证据链（绝不把任意超时重包装为已知缺陷）：
+            // (a) HazelcastTaskService#initSourceInitialCounter(L1172) 是否初始化 SOURCE_INITIAL_COUNTER_node-relay-b；
+            // (b) 前段 A->B 全量完成落库 2 行并触发 handleTapdataCompleteSnapshotEvent；
+            // (c) 是否触发 targetAllInitialCompleteNotifyExecute 拉起后段源读并将 2 行写入 C。
+            String taskId = harness.newObjectIdHex();
+            TableNode nodeA = tableNode("node-src-a", "srcA", specA.id, coll);
+            TableNode nodeB = tableNode("node-relay-b", "relayB", specB.id, coll);
+            TableNode nodeC = tableNode("node-tgt-c", "tgtC", specC.id, coll);
+            Dag dagDef = new Dag(
+                    List.of(new Edge("node-src-a", "node-relay-b"), new Edge("node-relay-b", "node-tgt-c")),
+                    List.of(nodeA, nodeB, nodeC));
 
-        TaskDto task = new TaskDto();
-        task.setId(new ObjectId(taskId));
-        task.setName("it-eng015-07-relay-e2e");
-        task.setType(TaskDto.TYPE_INITIAL_SYNC_CDC);
-        task.setSyncType(TaskDto.SYNC_TYPE_SYNC);
-        task.setShareCdcEnable(false);
-        task.setDag(DAG.build(dagDef));
+            TaskDto task = new TaskDto();
+            task.setId(new ObjectId(taskId));
+            task.setName("it-eng015-07-relay-e2e");
+            task.setType(TaskDto.TYPE_INITIAL_SYNC_CDC);
+            task.setSyncType(TaskDto.SYNC_TYPE_SYNC);
+            task.setShareCdcEnable(false);
+            task.setDag(DAG.build(dagDef));
 
-        TaskFixture.prepareCustom(harness.runtime(), task, List.of(specA, specB, specC),
-                Map.of(
-                        "node-src-a", List.of(TaskFixture.TableModelSpec.table(coll, Stage6ALifecycleSupport.mongoIntPkFields())),
-                        "node-relay-b", List.of(TaskFixture.TableModelSpec.table(coll, Stage6ALifecycleSupport.mongoIntPkFields()))));
+            TaskFixture.prepareCustom(harness.runtime(), task, List.of(specA, specB, specC),
+                    Map.of(
+                            "node-src-a", List.of(TaskFixture.TableModelSpec.table(coll, Stage6ALifecycleSupport.mongoIntPkFields())),
+                            "node-relay-b", List.of(TaskFixture.TableModelSpec.table(coll, Stage6ALifecycleSupport.mongoIntPkFields()))));
 
-        try (LogCapture logs = LogCapture.startByNames("io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + taskId)) {
-            harness.runtime().submitTask(task);
             harness.trackTask(taskId);
-            harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+            cleanup.register(() -> harness.stopIfRunning(taskId));
+            try (LogCapture logs = LogCapture.startByNames("io.tapdata.flow.engine.V2.node.hazelcast.data.pdk", "job-file-log-" + taskId)) {
+                harness.runtime().submitTask(task);
+                harness.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
 
-            // 前段 A -> B 全量完成并落入 B，且 relayB 打印 "Process after all table(s) initial sync are finished"
-            EngineFeatureHarness.awaitMongoCount(mongoB, coll, 2L, Duration.ofSeconds(45));
-            ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
-                    () -> logs.contains("INFO", "Process after all table(s) initial sync are finished"),
-                    "前段 A->B 全量应已完成并回调 handleTapdataCompleteSnapshotEvent");
+                // 前段 A -> B 全量完成并落入 B，且 relayB 收到全量完成事件
+                EngineFeatureHarness.awaitMongoCount(mongoB, coll, 2L, Duration.ofSeconds(45));
+                ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200),
+                        () -> logs.contains("INFO", "Process after all table(s) initial sync are finished"),
+                        "前段 A->B 全量应已完成并回调 handleTapdataCompleteSnapshotEvent");
 
-            // 观察 3s 确认后段是否被触发启动（当前缺陷下永不启动，C 保持 0 行且未打印启动后段源读日志）
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-07",
-                    "HazelcastTaskService#initSourceInitialCounter (L1172) 仅对 TYPE_INITIAL_SYNC 或含 MergeNode 初始化 SOURCE_INITIAL_COUNTER_<nodeId>，导致 initial_sync+cdc 中继表任务首启前段全量完后永不触发 targetAllInitialCompleteNotifyExecute，后段源读永久卡死",
-                    "initial_sync+cdc relay node must start downstream source after front snapshot completes",
-                    () -> {
-                        try {
-                            ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(200),
-                                    () -> mongoC.count(coll) == 2L
-                                            && logs.contains("INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started"),
-                                    "initial_sync+cdc relay node must start downstream source after front snapshot completes");
-                        } catch (AssertionError e) {
-                            throw new AssertionError("initial_sync+cdc relay node must start downstream source after front snapshot completes (mongoC.count="
-                                    + mongoC.count(coll) + ")", e);
-                        }
-                    });
-            harness.stopCleanly(taskId);
+                String counterKey = String.join("_", TaskGlobalVariable.SOURCE_INITIAL_COUNTER_KEY, "node-relay-b");
+                Map<String, Object> globalVar = TaskGlobalVariable.INSTANCE.getTaskGlobalVariable(taskId);
+                Object relayCounter = globalVar != null ? globalVar.get(counterKey) : null;
+
+                // 若计数器已初始化（修复后），给足够时间等待后段实际完成同步并逐行核对；
+                // 若计数器为 null（已知缺陷现状），观察有界静默窗口确认未拉起后段且 C 保持 0 行，再进 Strict XFAIL
+                if (relayCounter != null) {
+                    EngineFeatureHarness.awaitMongoCount(mongoC, coll, 2L, Duration.ofSeconds(45));
+                } else {
+                    ItAssertions.assertRemainsTrue(Duration.ofSeconds(3), Duration.ofMillis(200),
+                            () -> mongoC.count(coll) == 0L
+                                    && !logs.contains("INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started"),
+                            "缺陷现状下计数器未初始化，前段完成后中继节点不得半路产出残缺数据");
+                }
+
+                boolean downstreamStartedLogged = logs.contains(
+                        "INFO", "Full synchronization of the front pipeline has been completed and subsequent reading is started");
+                long targetCount = mongoC.count(coll);
+
+                // 仅接纳精确旧缺陷签名（counter==null && 未拉起日志 && C==0）或修复后完整签名（counter!=null && 已拉起 && C==2）
+                boolean exactOldDefect = relayCounter == null && !downstreamStartedLogged && targetCount == 0L;
+                boolean exactFixed = relayCounter != null && downstreamStartedLogged && targetCount == 2L;
+                assertTrue(exactOldDefect || exactFixed,
+                        "中继表任务处于非预期中间态（排除慢写/部分数据误匹配）: relayCounter=" + relayCounter
+                                + ", downstreamStartedLogged=" + downstreamStartedLogged + ", mongoC.count=" + targetCount);
+
+                ItAssertions.expectKnownDefectAssertion(
+                        "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-07",
+                        "HazelcastTaskService#initSourceInitialCounter (L1172) 仅对 TYPE_INITIAL_SYNC 或含 MergeNode 初始化 SOURCE_INITIAL_COUNTER_<nodeId>，导致 initial_sync+cdc 中继表任务首启前段全量完后永不触发 targetAllInitialCompleteNotifyExecute，后段源读永久卡死",
+                        "initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
+                        () -> assertAll("initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
+                                () -> assertNotNull(relayCounter, "SOURCE_INITIAL_COUNTER_node-relay-b 必须已初始化"),
+                                () -> assertTrue(downstreamStartedLogged, "前段全量完后必须触发 targetAllInitialCompleteNotifyExecute 启动后段源读"),
+                                () -> assertEquals(2L, targetCount, "后段目标 C 必须收到全部 2 行数据")));
+                harness.stopCleanly(taskId);
+            }
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            harness.stopIfRunning(taskId);
+            cleanup.closeAll(primary);
         }
     }
 
     @Test
     @DisplayName("ENG-01.5-08 中继表节点在 TYPE_CDC 或 isSourceHaveSyncProgress()==true 时 doInit 直启后段源读（含非本节点前缀对照）")
     void eng01_5_08_relayNodeDoInitStartsSourceDirectlyOnCdcOrOwnSyncProgressOnly() {
-        // 场景 A：TYPE_CDC → doInit 直启 startSource
         ProbeRelayNode cdcNode = buildProbeRelayNode(TaskDto.TYPE_CDC, "relay-n8", null);
         Processor.Context jetCtx = mock(Processor.Context.class);
         cdcNode.doInit(jetCtx);
         assertEquals(1, cdcNode.targetStarts.get());
         assertEquals(1, cdcNode.sourceStarts.get(), "TYPE_CDC 时 doInit 必须直接调用 startSource");
 
-        // 场景 B：initial_sync+cdc 且 attrs.syncProgress 含 "<relayNodeId>,..." 键 → 直启 startSource
         Map<String, Object> ownAttrs = new LinkedHashMap<>();
         ownAttrs.put("syncProgress", Map.of(
                 "[\"relay-n8\",\"tgt-node\"]", "{\"syncStage\":\"CDC\",\"streamOffset\":\"off1\"}"));
@@ -566,7 +694,6 @@ class TaskReassignAndRelayNodeMongoIT {
         assertEquals(1, withOwnProgress.targetStarts.get());
         assertEquals(1, withOwnProgress.sourceStarts.get(), "存在以本节点 ID 为前缀的 syncProgress 时 doInit 必须直启 startSource");
 
-        // 场景 C 对照：initial_sync+cdc 但 attrs.syncProgress 仅含其他节点前缀键 → 保持等待不直启 startSource
         Map<String, Object> otherAttrs = new LinkedHashMap<>();
         otherAttrs.put("syncProgress", Map.of(
                 "[\"other-src\",\"relay-n8\"]", "{\"syncStage\":\"CDC\",\"streamOffset\":\"off1\"}"));
@@ -604,9 +731,12 @@ class TaskReassignAndRelayNodeMongoIT {
                 futures.add(CompletableFuture.runAsync(() -> {
                     ready.countDown();
                     try {
-                        go.await(5, TimeUnit.SECONDS);
+                        if (!go.await(5, TimeUnit.SECONDS)) {
+                            throw new AssertionError("等待并发启动门闩超时");
+                        }
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
+                        throw new RuntimeException(e);
                     }
                     ReflectionTestUtils.invokeMethod(node, "startSource", jetCtx);
                 }, pool));
@@ -617,30 +747,39 @@ class TaskReassignAndRelayNodeMongoIT {
             verify(mockSource, times(1)).init(jetCtx);
         } finally {
             pool.shutdownNow();
+            pool.awaitTermination(5, TimeUnit.SECONDS);
             Object completePool = ReflectionTestUtils.getField(node, "callCompleteMethodThreadPool");
             if (completePool instanceof ExecutorService es) {
                 es.shutdownNow();
+                es.awaitTermination(5, TimeUnit.SECONDS);
             }
         }
 
-        // 2. 缺陷回归：startSource 内部 TimeUnit.SECONDS.sleep(1L) 被中断直接 return 时，
-        //    既未将 sourceStartFlag 复回 false，也未恢复 Thread.currentThread().interrupt() 中断位！
+        // 2. 缺陷回归（6A-02）：通过 ExecutorService + Future.get 传播探针线程异常，分别核验 sourceStartFlag 复位与中断位恢复
         DataProcessorContext intCtx = newRelayDataProcessorContext(TaskDto.TYPE_INITIAL_SYNC_CDC, "relay-09-int", null);
         HazelcastPdkSourceAndTargetTableNode intNode = new HazelcastPdkSourceAndTargetTableNode(intCtx);
         HazelcastSourcePdkDataNode intSource = mock(HazelcastSourcePdkDataNode.class);
         ReflectionTestUtils.setField(intNode, "source", intSource);
 
-        AtomicBoolean interruptedAfterReturn = new AtomicBoolean(false);
-        Thread worker = new Thread(() -> {
-            Thread.currentThread().interrupt();
-            ReflectionTestUtils.invokeMethod(intNode, "startSource", jetCtx);
-            interruptedAfterReturn.set(Thread.currentThread().isInterrupted());
-        }, "it-eng015-09-interrupt-probe");
-        worker.start();
-        worker.join(5_000L);
-        assertFalse(worker.isAlive(), "中断探针线程应立即退出");
-        verify(intSource, times(0)).init(any());
+        ExecutorService probeExec = Executors.newSingleThreadExecutor(r -> new Thread(r, "it-eng015-09-interrupt-probe"));
+        boolean interruptedAfterReturn;
+        try {
+            interruptedAfterReturn = probeExec.submit(() -> {
+                Thread.currentThread().interrupt();
+                ReflectionTestUtils.invokeMethod(intNode, "startSource", jetCtx);
+                return Thread.currentThread().isInterrupted();
+            }).get(5, TimeUnit.SECONDS);
+        } finally {
+            probeExec.shutdownNow();
+            probeExec.awaitTermination(5, TimeUnit.SECONDS);
+            Object intCompletePool = ReflectionTestUtils.getField(intNode, "callCompleteMethodThreadPool");
+            if (intCompletePool instanceof ExecutorService es) {
+                es.shutdownNow();
+                es.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        }
 
+        verify(intSource, times(0)).init(any());
         AtomicBoolean flagAfterInterrupt = (AtomicBoolean) ReflectionTestUtils.getField(intNode, "sourceStartFlag");
         assertNotNull(flagAfterInterrupt);
 
@@ -648,13 +787,37 @@ class TaskReassignAndRelayNodeMongoIT {
                 "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-02",
                 "HazelcastPdkSourceAndTargetTableNode#startSource (L87-L91) 捕获 InterruptedException 直接 return，既未复位 sourceStartFlag=false 也未恢复中断位，导致后段源读永久卡死",
                 "sourceStartFlag must reset to false and preserve interrupt status",
-                () -> assertTrue(!flagAfterInterrupt.get() && interruptedAfterReturn.get(),
-                        "sourceStartFlag must reset to false and preserve interrupt status: flag="
-                                + flagAfterInterrupt.get() + ", interrupted=" + interruptedAfterReturn.get()));
+                () -> assertAll("sourceStartFlag must reset to false and preserve interrupt status",
+                        () -> assertFalse(flagAfterInterrupt.get(), "InterruptedException 退出后必须将 sourceStartFlag 复回 false"),
+                        () -> assertTrue(interruptedAfterReturn, "InterruptedException 退出后必须恢复当前线程中断位")));
+    }
+
+    private String readSetting(String key) {
+        for (Map<String, Object> s : harness.tm().find("Settings")) {
+            if (key.equals(s.get("key"))) {
+                Object val = s.get("value");
+                return val != null ? String.valueOf(val) : null;
+            }
+        }
+        return null;
+    }
+
+    private void restoreSetting(String key, String originalValue) {
+        if (originalValue != null) {
+            updateSetting(key, originalValue);
+            return;
+        }
+        List<Map<String, Object>> settings = new ArrayList<>(harness.tm().find("Settings"));
+        settings.removeIf(s -> key.equals(s.get("key")));
+        harness.tm().put("Settings", settings);
+        io.tapdata.common.SettingService settingService = harness.runtime().getBean(io.tapdata.common.SettingService.class);
+        if (settingService != null) {
+            settingService.loadSettings();
+        }
     }
 
     private void updateSetting(String key, String value) {
-        List<Map<String, Object>> settings = harness.tm().find("Settings");
+        List<Map<String, Object>> settings = new ArrayList<>(harness.tm().find("Settings"));
         boolean found = false;
         for (Map<String, Object> s : settings) {
             if (key.equals(s.get("key"))) {
