@@ -129,21 +129,56 @@ public class UriRootConvertUtils {
   }
 
   public static String hidePassword(String uri) {
+    return hidePassword(uri, mongoHiddenPwd);
+  }
+
+  public static String hidePassword(String uri, String mask) {
     if (StringUtils.isBlank(uri)) {
       throw new BizException("Datasource.MongoUriIsBlank", "Uri is blank.");
     }
 
     uri = uri.trim();
 
-    int indexStart = uri.indexOf("://");
-    int indexEnd = uri.indexOf("@");
-    if (indexEnd == -1) {
+    int schemeEnd = uri.indexOf("://");
+    int authorityStart = schemeEnd == -1 ? 0 : schemeEnd + 3;
+    int pathStart = uri.length();
+    int slashIdx = uri.indexOf('/', authorityStart);
+    int queryIdx = uri.indexOf('?', authorityStart);
+    int hashIdx = uri.indexOf('#', authorityStart);
+    if (slashIdx != -1) {
+      pathStart = Math.min(pathStart, slashIdx);
+    }
+    if (queryIdx != -1) {
+      pathStart = Math.min(pathStart, queryIdx);
+    }
+    if (hashIdx != -1) {
+      pathStart = Math.min(pathStart, hashIdx);
+    }
+    int atIdx = uri.lastIndexOf('@', pathStart - 1);
+    if (atIdx < authorityStart) {
       return uri;
     }
+    int colonIdx = uri.indexOf(':', authorityStart);
+    if (colonIdx == -1 || colonIdx >= atIdx) {
+      return uri;
+    }
+    return uri.substring(0, colonIdx + 1) + mask + uri.substring(atIdx);
+  }
 
-    String userNameAndPassword = uri.substring(indexStart + 3, indexEnd);
-    int indexPasswd = userNameAndPassword.indexOf(":");
-    return uri.substring(0, indexStart + 4 + indexPasswd) + mongoHiddenPwd + uri.substring(indexEnd);
+  public static String hidePasswordFailClosed(String uri, String mask) {
+    String masked = hidePassword(uri, mask);
+    if (!masked.equals(uri.trim())) {
+      return masked;
+    }
+    String trimmed = uri.trim();
+    int schemeEnd = trimmed.indexOf("://");
+    int start = schemeEnd == -1 ? 0 : schemeEnd + 3;
+    int lastAt = trimmed.lastIndexOf('@');
+    int colon = trimmed.indexOf(':', start);
+    if (lastAt > colon && colon >= start) {
+      return trimmed.substring(0, colon + 1) + mask + trimmed.substring(lastAt);
+    }
+    return masked;
   }
 
   public static String constructUri(DataSourceConnectionDto connectionDto) {

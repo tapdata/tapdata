@@ -394,12 +394,8 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
                 leakedEndpoints.add(path + " (HTTP " + crossResp.statusCode() + ", bytes=" + crossResp.body().length + ")");
             }
         }
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#35/TM-DEF-100",
-                "PkdSourceService#uploadAndView(L950-960,L976) 与 downloadDoc(L1066-1075) 投影缺失 scope 与 customId 导致跨租户私有 PDK 下载隔离 100% 失效",
-                "跨租户下载私有 PDK",
-                () -> assertTrue(leakedEndpoints.isEmpty(),
-                        "跨租户下载私有 PDK 必须全部返回 PDK.DOWNLOAD.SOURCE.FAILED，实际泄露端点: " + leakedEndpoints));
+        assertTrue(leakedEndpoints.isEmpty(),
+                "跨租户下载私有 PDK 必须全部返回 PDK.DOWNLOAD.SOURCE.FAILED，实际泄露端点: " + leakedEndpoints);
 
         // 4. admin@admin.com 上传写入 scope=public，租户 B 跨租户可正常下载且 MD5 一致
         UserDetail sysAdmin = cloneAsPublicUploader(tenantA.user(), "admin@admin.com", "sys-admin-" + tag);

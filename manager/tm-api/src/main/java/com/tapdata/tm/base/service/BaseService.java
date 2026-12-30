@@ -256,6 +256,7 @@ public abstract class BaseService<Dto extends BaseDto, Entity extends BaseEntity
         return repository.deleteById(id);
     }
 
+    @Deprecated
     public UpdateResult deleteLogicsById(String id) {
         Assert.notNull(id, "Id must not be null!");
         Update update = Update.update("is_deleted", true);
@@ -263,6 +264,15 @@ public abstract class BaseService<Dto extends BaseDto, Entity extends BaseEntity
         query.addCriteria(Criteria.where("id").is(id));
         UpdateResult updateResult = repository.getMongoOperations().updateMulti(query, update, entityClass);
         return updateResult;
+    }
+
+    public UpdateResult deleteLogicsById(String id, UserDetail userDetail) {
+        Assert.notNull(id, "Id must not be null!");
+        Update update = Update.update("is_deleted", true);
+        Query query = new Query();
+        query.addCriteria(Criteria.where("id").is(id));
+        repository.applyUserDetail(query, userDetail);
+        return repository.getMongoOperations().updateMulti(query, update, entityClass);
     }
 
 
@@ -603,8 +613,12 @@ public abstract class BaseService<Dto extends BaseDto, Entity extends BaseEntity
     }
 
     public Dto replaceOrInsert(Dto dto, UserDetail userDetail) {
-        Entity entity = repository.replaceOrInsert(new Query(Criteria.where("_id").is(dto.getId())), convertToEntity(entityClass, dto), userDetail);
-        return convertToDto(entity, dtoClass);
+        Entity entity = convertToEntity(entityClass, dto);
+        if (dto.getId() == null) {
+            return convertToDto(repository.insert(entity, userDetail), dtoClass);
+        }
+        Entity saved = repository.replaceOrInsert(new Query(Criteria.where("_id").is(dto.getId())), entity, userDetail);
+        return convertToDto(saved, dtoClass);
     }
 
     protected TmPageable filterToTmPageable(Filter filter) {
