@@ -843,6 +843,20 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.impl.LdpConnectionVisibilityIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.task.service.ScriptNodeDdlSchemaTransformIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
