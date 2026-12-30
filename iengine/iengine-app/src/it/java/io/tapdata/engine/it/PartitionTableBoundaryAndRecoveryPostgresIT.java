@@ -384,8 +384,8 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
             assertTrue(finalErr == null || hitHandleNewTables,
                     "异常必须源自 HazelcastSourcePdkBaseNode#handleNewTables，实际=" + finalErr);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
-                    "ENG-DEF-TBD-7B-01 filterSubTableIfMasterExists 仅传入 [sub2] 被过滤后 handleNewTables L1326 抛 NPE",
+                    "tapdata/tapdata-baseit#136/ENG-DEF-133",
+                    "ENG-DEF-133 filterSubTableIfMasterExists 仅传入 [sub2] 被过滤后 handleNewTables L1326 抛 NPE",
                     "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null",
                     () -> {
                         if (finalErr != null) {
@@ -728,8 +728,8 @@ class PartitionTableBoundaryAndRecoveryPostgresIT {
                                 && "handleNewTables".equals(f.getMethodName()));
                 assertTrue(hitHandleNewTables || finalErr == null, "异常必须源于 HazelcastSourcePdkBaseNode#handleNewTables，实际=" + finalErr);
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
-                        "ENG-DEF-TBD-7B-01 handleNewTables wrapTapdataEvent returns null should enter errorHandle instead of NPE",
+                        "tapdata/tapdata-baseit#136/ENG-DEF-133",
+                        "ENG-DEF-133 handleNewTables wrapTapdataEvent returns null should enter errorHandle instead of NPE",
                         "Cannot invoke \"com.tapdata.entity.TapdataEvent.setBatchOffset(Object)\" because \"tapdataEvent\" is null",
                         () -> {
                             assertFalse(finalErr instanceof NullPointerException,

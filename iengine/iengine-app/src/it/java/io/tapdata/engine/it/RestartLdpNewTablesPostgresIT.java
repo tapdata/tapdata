@@ -327,11 +327,11 @@ class RestartLdpNewTablesPostgresIT {
             long yCount = pair.targetJdbc().count(tY);
 
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#129/ENG-DEF-TBD-7A-03",
+                    "tapdata/tapdata-baseit#129/ENG-DEF-130",
                     "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 与 startSourceRunner:330-333 同源：将 this.newTables 直接传入 doSnapshot(newTables)，doSnapshot:533-536 执行 tableList.clear() 导致并发追加的新表 Y 被连带清空漏读",
-                    "ENG-DEF-TBD-7A-03 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读",
+                    "ENG-DEF-130 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读",
                     () -> assertEquals(1L, yCount,
-                            "ENG-DEF-TBD-7A-03 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读"));
+                            "ENG-DEF-130 补扫 ldpNewTables 期间并发追加的新表 " + tY + " 不得被 newTables.clear() 引用别名连带清空漏读"));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;
@@ -781,7 +781,7 @@ class RestartLdpNewTablesPostgresIT {
             harness.stopCleanly(taskId);
 
             // 边界说明：TM 侧可通过 TAP-13760 / cleanRemoveTableBatchOffset 清理已移出旧表 batchOffset；
-            // 本用例先验证清理残留 batchOffset 后正向加回可完整恢复历史与间隔变更，再验证残留 OVER 下 Engine 防御兜底缺陷 ENG-DEF-TBD-7A-06。
+            // 本用例先验证清理残留 batchOffset 后正向加回可完整恢复历史与间隔变更，再验证残留 OVER 下 Engine 防御兜底缺陷 ENG-DEF-131。
             Map<String, Object> attrs2 = copyAttrs(taskId);
             Map<String, Object> cleanedAttrs = removeTableFromBatchOffset(attrs2, tToggle);
             TaskDto task3Clean = buildRestartWithLdp(taskId, "it-eng045-10-r3-clean", pair, srcNodeId,
@@ -791,7 +791,7 @@ class RestartLdpNewTablesPostgresIT {
             EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), tToggle, "id", 2, Map.of("name", "new_gap"), Duration.ofSeconds(60));
             harness.stopCleanly(taskId);
 
-            // 再验证未清理残留 OVER（Engine 单独防御兜底路径）重新加回 tToggle 时的缺陷 ENG-DEF-TBD-7A-06
+            // 再验证未清理残留 OVER（Engine 单独防御兜底路径）重新加回 tToggle 时的缺陷 ENG-DEF-131
             TaskDto task3 = buildRestartWithLdp(taskId, "it-eng045-10-r3-stale", pair, srcNodeId,
                     List.of(tKeep, tToggle), List.of(tToggle), attrs2, "dropTable");
             boolean skippedDueToStaleOver;
@@ -806,13 +806,13 @@ class RestartLdpNewTablesPostgresIT {
             Map<String, Object> row1 = pair.targetJdbc().queryRowByPk(tToggle, "id", 1);
             Map<String, Object> row2 = pair.targetJdbc().queryRowByPk(tToggle, "id", 2);
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#132/ENG-DEF-TBD-7A-06",
+                    "tapdata/tapdata-baseit#132/ENG-DEF-131",
                     "HazelcastSourcePdkDataNode#addLdpNewTablesIfNeed:397-406 未清除 syncProgress.batchOffsetObj 中已移出旧表残留的 OVER 状态（Engine 防御兜底缺失，需与 TM TAP-13760/cleanRemoveTableBatchOffset 协同），停机删表再加回时目标端 initTargetDB 执行 DROP+CREATE 清空表，源端 doSnapshot:501-509 却误判 OVER 跳过全量，导致历史与间隔变更 100% 静默丢失",
-                    "ENG-DEF-TBD-7A-06 停机删旧表再加回 " + tToggle + " 时因残留 OVER 跳过全量丢失历史与间隔数据",
+                    "ENG-DEF-131 停机删旧表再加回 " + tToggle + " 时因残留 OVER 跳过全量丢失历史与间隔数据",
                     () -> {
                         if (skippedDueToStaleOver && row1 == null && row2 == null) {
                             org.junit.jupiter.api.Assertions.fail(
-                                    "ENG-DEF-TBD-7A-06 停机删旧表再加回 " + tToggle + " 时因残留 OVER 跳过全量丢失历史与间隔数据");
+                                    "ENG-DEF-131 停机删旧表再加回 " + tToggle + " 时因残留 OVER 跳过全量丢失历史与间隔数据");
                         }
                         assertNotNull(row1, "修复后目标表必须恢复 id=1");
                         assertEquals("v2_gap", row1.get("name"));

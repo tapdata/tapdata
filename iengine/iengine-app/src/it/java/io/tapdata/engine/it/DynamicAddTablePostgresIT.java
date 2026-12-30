@@ -729,11 +729,11 @@ class DynamicAddTablePostgresIT {
             long yCount = pair.targetJdbc().count(tY);
 
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#129/ENG-DEF-TBD-7A-03",
+                    "tapdata/tapdata-baseit#129/ENG-DEF-130",
                     "HazelcastSourcePdkDataNode#doSnapshot:533-536 在调用方传入 this.newTables 作为 tableList 时，先执行 tableList.clear() 再 addAll(newTables) 导致并发追加的新表 tY 被连带清空漏读",
-                    "ENG-DEF-TBD-7A-03 并发追加的新表 " + tY + " 不得被 doSnapshot(newTables) 中的 tableList.clear() 连带清空漏读",
+                    "ENG-DEF-130 并发追加的新表 " + tY + " 不得被 doSnapshot(newTables) 中的 tableList.clear() 连带清空漏读",
                     () -> assertEquals(1L, yCount,
-                            "ENG-DEF-TBD-7A-03 并发追加的新表 " + tY + " 不得被 doSnapshot(newTables) 中的 tableList.clear() 连带清空漏读"));
+                            "ENG-DEF-130 并发追加的新表 " + tY + " 不得被 doSnapshot(newTables) 中的 tableList.clear() 连带清空漏读"));
             harness.stopCleanly(taskId);
         } catch (Throwable t) {
             primary = t;

@@ -278,13 +278,13 @@ class DynamicNoPkAndViewFilterPostgresIT {
 
             boolean onlyPkExists = pair.targetJdbc().tableExists(tOnlyPk);
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#130/ENG-DEF-TBD-7A-02",
+                    "tapdata/tapdata-baseit#130/ENG-DEF-132",
                     "HazelcastSourcePdkBaseNode#handleNewTables:1225-1226 的 OnlyPrimaryKey 分支未排除 primary=true 的主键自身索引，PG 主键索引同时标 primary=true,unique=true，导致纯主键表也被全部误杀",
-                    "ENG-DEF-TBD-7A-02 OnlyPrimaryKey 策略在 PG 上误杀了纯主键表 " + tOnlyPk,
+                    "ENG-DEF-132 OnlyPrimaryKey 策略在 PG 上误杀了纯主键表 " + tOnlyPk,
                     () -> {
                         if (!onlyPkExists && loggedIgnore) {
                             org.junit.jupiter.api.Assertions.fail(
-                                    "ENG-DEF-TBD-7A-02 OnlyPrimaryKey 策略在 PG 上误杀了纯主键表 " + tOnlyPk);
+                                    "ENG-DEF-132 OnlyPrimaryKey 策略在 PG 上误杀了纯主键表 " + tOnlyPk);
                         }
                         assertTrue(onlyPkExists, "修复后目标 PG 必须创建纯主键表 " + tOnlyPk);
                         EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), tOnlyPk, 1L, Duration.ofSeconds(30));

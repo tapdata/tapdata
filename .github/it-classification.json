@@ -4699,7 +4699,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/Stage7BPartitionPdkConnector.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/Stage7BNoPartDdlPdkConnector.java"
       ],
-      "note": "含 ENG-DEF-TBD-7B-02 (DatabaseNode.java:190-192); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 仅声明 source_support_partition，未注册目标端 CreatePartitionTableFunction/CreatePartitionSubTableFunction/DropPartitionTableFunction",
+      "note": "含 ENG-DEF-135 (DatabaseNode.java:190-192); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 仅声明 source_support_partition，未注册目标端 CreatePartitionTableFunction/CreatePartitionSubTableFunction/DropPartitionTableFunction",
       "editions": [
         "oss",
         "enterprise"
@@ -4793,7 +4793,7 @@
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/PartitionTableBoundaryAndRecoveryPostgresIT.java",
         "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7BPartTableSupport.java"
       ],
-      "note": "含 ENG-DEF-TBD-7B-01 (HazelcastSourcePdkBaseNode.java:1324-1332 先解引用 tapdataEvent.setBatchOffset 后判空 NPE); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 单独 discoverSchema([sub]) 未回填 partitionInfo/partitionMasterTableId",
+      "note": "含 ENG-DEF-133 (HazelcastSourcePdkBaseNode.java:1324-1332 先解引用 tapdataEvent.setBatchOffset 后判空 NPE); 外仓 tapdata-connectors postgres-connector-2.12.0.jar 单独 discoverSchema([sub]) 未回填 partitionInfo/partitionMasterTableId",
       "editions": [
         "oss",
         "enterprise"

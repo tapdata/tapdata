@@ -592,7 +592,7 @@ class DynamicTableMonitorFakePdkIT {
             }
 
             // 对照：migrateTableSelectType='custom' 时 filterTableByNoPrimaryKey 恒返回 false；
-            // 同源覆盖 tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01（与 Stage 7A #130 ENG-04.3-10 合并去重）：
+            // 同源覆盖 tapdata/tapdata-baseit#136/ENG-DEF-133（与 Stage 7A #130 ENG-04.3-10 合并去重）：
             // 默认 ddlConfiguration=null 下 wrapTapdataEvent 返回 null，HazelcastSourcePdkBaseNode#handleNewTables:1324-1333
             // 在判空 if (null == tapdataEvent) 之前调用 tapdataEvent.setBatchOffset(...) 触发 NullPointerException。
             DatabaseNode node = (DatabaseNode) srcNode.getNode();
@@ -624,9 +624,9 @@ class DynamicTableMonitorFakePdkIT {
                 assertFalse(loggedIgnoreBypass, "非 expression 模式不得命中主键策略过滤日志");
 
                 io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#136/ENG-DEF-TBD-7B-01",
+                        "tapdata/tapdata-baseit#136/ENG-DEF-133",
                         "HazelcastSourcePdkBaseNode#handleNewTables:1324-1333 在 if (null == tapdataEvent) 判空之前调用 tapdataEvent.setBatchOffset(snapshotEntireBatchOffset()) 触发 NullPointerException（同源覆盖 #130 ENG-04.3-10 与 #136）",
-                        "ENG-DEF-TBD-7B-01 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException",
+                        "ENG-DEF-133 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException",
                         () -> {
                             if (thrown instanceof NullPointerException npe
                                     && String.valueOf(npe.getMessage()).contains("setBatchOffset")
@@ -634,7 +634,7 @@ class DynamicTableMonitorFakePdkIT {
                                     .anyMatch(f -> f.getClassName().endsWith("HazelcastSourcePdkBaseNode")
                                             && "handleNewTables".equals(f.getMethodName()))) {
                                 org.junit.jupiter.api.Assertions.fail(
-                                        "ENG-DEF-TBD-7B-01 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException: " + npe.getMessage());
+                                        "ENG-DEF-133 handleNewTables:1324-1333 应在判空后调用 setBatchOffset，不得抛 NullPointerException: " + npe.getMessage());
                             }
                             if (thrown != null) {
                                 throw new AssertionError("非预期异常（非已知 NPE）", thrown);

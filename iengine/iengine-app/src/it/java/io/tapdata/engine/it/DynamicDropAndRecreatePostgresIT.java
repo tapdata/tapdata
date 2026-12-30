@@ -584,13 +584,13 @@ class DynamicDropAndRecreatePostgresIT {
             String diag = Stage7ADynTableSupport.collectTaskDiagnostics(harness.tm(), taskId);
             assertFalse(diag.contains("11011"), "不得抛 GET_NODE_METADATA_BY_TABLE_NAME_FAILED(11011)");
             io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#131/ENG-DEF-TBD-7A-05",
+                    "tapdata/tapdata-baseit#131/ENG-DEF-134",
                     "HazelcastTargetPdkDataNode#executeCreateTableFunction 在动态删表后重建同名新列时因目标物理表仍存在直接跳过，不补齐新增列 f_ext_col，导致 writeRecord 报 15019（column does not exist）并陷入重试",
-                    "ENG-DEF-TBD-7A-05 重建带新列表 " + t2 + " 因目标物理表已存在未补列 f_ext_col 报 15019",
+                    "ENG-DEF-134 重建带新列表 " + t2 + " 因目标物理表已存在未补列 f_ext_col 报 15019",
                     () -> {
                         if (diag.contains("15019") && diag.contains("column \"f_ext_col\" of relation \"" + t2 + "\" does not exist")) {
                             org.junit.jupiter.api.Assertions.fail(
-                                    "ENG-DEF-TBD-7A-05 重建带新列表 " + t2 + " 因目标物理表已存在未补列 f_ext_col 报 15019");
+                                    "ENG-DEF-134 重建带新列表 " + t2 + " 因目标物理表已存在未补列 f_ext_col 报 15019");
                         }
                         EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), t2, "f_id", 2,
                                 Map.of("f_name", "newv", "f_ext_col", "ext_val", "derived", "newv_js"), Duration.ofSeconds(45));

@@ -347,11 +347,11 @@ class PartitionTableRoutingPostgresIT {
             EngineFeatureHarness.awaitRowCount(pair.targetJdbc(), master, 4L, Duration.ofSeconds(45));
             assertFalse(pair.targetJdbc().tableExists(sub3), "目标关闭分区同步时 CDC 新增子分区 sub3 不得建表");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#133/ENG-DEF-TBD-7B-02",
-                    "ENG-DEF-TBD-7B-02 DatabaseNode.java:190-192 清空 partitionMasterTableId 穿透目标 createTable(810-814) 跳过守卫",
-                    "ENG-DEF-TBD-7B-02 target sub tables must not be created, sub1Exists=true, sub2Exists=true",
+                    "tapdata/tapdata-baseit#133/ENG-DEF-135",
+                    "ENG-DEF-135 DatabaseNode.java:190-192 清空 partitionMasterTableId 穿透目标 createTable(810-814) 跳过守卫",
+                    "ENG-DEF-135 target sub tables must not be created, sub1Exists=true, sub2Exists=true",
                     () -> assertFalse(sub1Exists || sub2Exists,
-                            "ENG-DEF-TBD-7B-02 target sub tables must not be created, sub1Exists=" + sub1Exists + ", sub2Exists=" + sub2Exists));
+                            "ENG-DEF-135 target sub tables must not be created, sub1Exists=" + sub1Exists + ", sub2Exists=" + sub2Exists));
             h.stopCleanly(taskId);
         }
     }
