@@ -4365,6 +4365,297 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicTableMonitorFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicTableMonitorFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/Stage7A*"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicTableMonitorMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicTableMonitorMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicTableMonitorPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicTableMonitorPostgresIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicAddTableMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicAddTableMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicAddTablePostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicAddTablePostgresIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicNoPkAndViewFilterPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicNoPkAndViewFilterPostgresIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicDropAndRecreateMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicDropAndRecreateMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicDropAndRecreatePostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DynamicDropAndRecreatePostgresIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.RestartLdpNewTablesMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/RestartLdpNewTablesMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.RestartLdpNewTablesPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/HazelcastBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/monitor/impl/TableMonitor.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/Runnable/LoadSchemaRunner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/ddl/DDLFilter.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/processor/HazelcastRenameTableProcessorNode.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyTableSelectType.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/MetaType.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage7ADynTableSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/EngineFeatureHarness.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/RestartLdpNewTablesPostgresIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
     }
   ]
 }
