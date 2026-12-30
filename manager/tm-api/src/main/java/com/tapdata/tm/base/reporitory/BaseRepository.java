@@ -336,11 +336,23 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
         Update update = new Update();
         Field[] files = ReflectionUtils.getAllDeclaredFields(entityClass);
         for (Field field : files) {
-            if (field.getName().equals("id")) {
+            String fieldName = field.getName();
+            if ("id".equals(fieldName) || "$jacocoData".equals(fieldName)
+                    || java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                    || field.isSynthetic()) {
+                continue;
+            }
+            org.springframework.data.mongodb.core.mapping.Field fieldAnno =
+                    field.getAnnotation(org.springframework.data.mongodb.core.mapping.Field.class);
+            String mappedName = fieldAnno != null && !fieldAnno.value().isBlank()
+                    ? fieldAnno.value() : fieldName;
+            if ("customId".equals(mappedName) || "user_id".equals(mappedName)
+                    || "createTime".equals(mappedName) || "createUser".equals(mappedName)
+                    || "customerId".equals(mappedName) || "createBy".equals(mappedName)) {
                 continue;
             }
             Object value = ReflectionUtils.getField(field, entity);
-            update.set(field.getName(), value);
+            update.set(fieldName, value);
         }
         return update;
     }
@@ -987,43 +999,75 @@ public abstract class BaseRepository<Entity extends BaseEntity, ID> {
         if (result.getMatchedCount() == 0) {
             return null;
         }
-        return findOne(query).orElse(null);
+        Object id = extractQueryId(query);
+        return findOne(id != null ? Query.query(Criteria.where("_id").is(id)) : query).orElse(null);
     }
 
     public Entity replaceOrInsert(Query query, Entity entity, UserDetail userDetail) {
         applyUserDetail(query, userDetail);
         Update update = buildReplaceSet(entity);
         stripReplaceConflictFields(update, true);
-        beforeUpsert(update, userDetail);
-        Object id = query.getQueryObject().get("_id");
+        Object setObj = update.getUpdateObject().get("$set");
+        Document setDoc = setObj instanceof Document d ? d : null;
+        if (setDoc == null || setDoc.get("createAt") == null) {
+            update.setOnInsert("createAt", new Date());
+        }
+        if (setDoc == null || setDoc.get("createBy") == null) {
+            update.setOnInsert("createBy", userDetail.getUserId());
+        }
+        if (setDoc == null || setDoc.get("createUser") == null) {
+            update.setOnInsert("createUser", userDetail.getUsername());
+        }
+        if (setDoc == null || setDoc.get("username") == null) {
+            update.setOnInsert("username", userDetail.getUsername());
+        }
+        update.setOnInsert("customerId", userDetail.getCustomerId());
+        update.setOnInsert("customId", userDetail.getCustomerId());
+        update.setOnInsert("user_id", userDetail.getUserId());
+        update.set("lastUpdAt", new Date());
+        update.set("lastUpdBy", userDetail.getUserId());
+        Object id = extractQueryId(query);
         if (id != null
                 && mongoOperations.exists(Query.query(Criteria.where("_id").is(id)), entityClass)
                 && !mongoOperations.exists(query, entityClass)) {
             return null;
         }
-        update.setOnInsert("customId", userDetail.getCustomerId());
-        update.setOnInsert("user_id", userDetail.getUserId());
-        mongoOperations.upsert(query, update, entityClass);
-        return findOne(query).orElse(null);
+        UpdateResult result;
+        try {
+            result = mongoOperations.upsert(query, update, entityClass);
+        } catch (org.springframework.dao.DuplicateKeyException dupEx) {
+            if (!mongoOperations.exists(query, entityClass)) {
+                return null;
+            }
+            result = mongoOperations.updateFirst(query, update, entityClass);
+        }
+        Object targetId = id;
+        if (targetId == null && result.getUpsertedId() != null) {
+            BsonValue upserted = result.getUpsertedId();
+            targetId = upserted.isObjectId() ? upserted.asObjectId().getValue() : upserted;
+        }
+        return findOne(targetId != null ? Query.query(Criteria.where("_id").is(targetId)) : query).orElse(null);
+    }
+
+    private static Object extractQueryId(Query query) {
+        Document qo = query.getQueryObject();
+        Object id = qo.get("_id");
+        return id != null ? id : qo.get("id");
     }
 
     private void stripReplaceConflictFields(Update update, boolean forUpsert) {
         Object setObj = update.getUpdateObject().get("$set");
         if (setObj instanceof Document setDoc) {
             setDoc.remove("customId");
+            setDoc.remove("customerId");
             setDoc.remove("userId");
             setDoc.remove("user_id");
             setDoc.remove("createAt");
             setDoc.remove("createTime");
             setDoc.remove("createBy");
             setDoc.remove("createUser");
-            if (forUpsert) {
-                if (setDoc.get("customerId") == null) {
-                    setDoc.remove("customerId");
-                }
-                if (setDoc.get("username") == null) {
-                    setDoc.remove("username");
-                }
+            if (forUpsert && setDoc.get("username") == null) {
+                setDoc.remove("username");
             }
             if (setDoc.isEmpty()) {
                 update.getUpdateObject().remove("$set");

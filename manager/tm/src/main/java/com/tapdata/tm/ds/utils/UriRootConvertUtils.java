@@ -144,11 +144,15 @@ public class UriRootConvertUtils {
     int pathStart = uri.length();
     int slashIdx = uri.indexOf('/', authorityStart);
     int queryIdx = uri.indexOf('?', authorityStart);
+    int hashIdx = uri.indexOf('#', authorityStart);
     if (slashIdx != -1) {
       pathStart = Math.min(pathStart, slashIdx);
     }
     if (queryIdx != -1) {
       pathStart = Math.min(pathStart, queryIdx);
+    }
+    if (hashIdx != -1) {
+      pathStart = Math.min(pathStart, hashIdx);
     }
     int atIdx = uri.lastIndexOf('@', pathStart - 1);
     if (atIdx < authorityStart) {
@@ -159,6 +163,22 @@ public class UriRootConvertUtils {
       return uri;
     }
     return uri.substring(0, colonIdx + 1) + mask + uri.substring(atIdx);
+  }
+
+  public static String hidePasswordFailClosed(String uri, String mask) {
+    String masked = hidePassword(uri, mask);
+    if (!masked.equals(uri.trim())) {
+      return masked;
+    }
+    String trimmed = uri.trim();
+    int schemeEnd = trimmed.indexOf("://");
+    int start = schemeEnd == -1 ? 0 : schemeEnd + 3;
+    int lastAt = trimmed.lastIndexOf('@');
+    int colon = trimmed.indexOf(':', start);
+    if (lastAt > colon && colon >= start) {
+      return trimmed.substring(0, colon + 1) + mask + trimmed.substring(lastAt);
+    }
+    return masked;
   }
 
   public static String constructUri(DataSourceConnectionDto connectionDto) {

@@ -160,6 +160,7 @@ public class TypeMappingsService extends BaseService<TypeMappingsDto, TypeMappin
     @CacheEvict(cacheManager = "memoryCache", cacheNames = "TypeMapping")
     public void clearTypeMappingCache(){}
 
+    @Deprecated
     public void deleteAll(Where where) {
         Criteria criteria = repository.whereToCriteria(where);
         deleteAll(new Query(criteria));

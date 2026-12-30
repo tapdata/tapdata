@@ -590,6 +590,7 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         insertPut.put("config", Map.of("host", "10.2.5.2", "password", "FreshPwd#05"));
         JsonNode insertResp = parseJson(httpPutJson("/api/Connections", toJson(insertPut), browserHeaders(browserTokenA)).body());
         assertEquals("ok", insertResp.path("code").asText(), insertResp.toString());
+        assertNoSecretLeak(insertResp.toString(), "FreshPwd#05");
         Document insertedRaw = seed.findDocById(TmTestData.COLL_CONNECTIONS, freshId);
         assertNull(insertedRaw.get("config"));
         assertNotNull(insertedRaw.getString("encryptConfig"));
