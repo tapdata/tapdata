@@ -1205,15 +1205,23 @@ public class 	HazelcastTaskService implements TaskService<TaskDto> {
 	}
 
 	private static boolean hasRelayTableNode(String type, com.tapdata.tm.commons.dag.DAG dag) {
-		return TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type)
-				&& dag != null
-				&& dag.getGraph() != null
-				&& CollectionUtils.isNotEmpty(dag.getNodes())
-				&& dag.getNodes().stream().anyMatch(n ->
-						!n.disabledNode()
-						&& n instanceof TableNode
-						&& CollectionUtils.isNotEmpty(n.predecessors())
-						&& CollectionUtils.isNotEmpty(n.successors()));
+		if (!TaskDto.TYPE_INITIAL_SYNC_CDC.equals(type) || dag == null
+				|| CollectionUtils.isEmpty(dag.getNodes()) || CollectionUtils.isEmpty(dag.getEdges())) {
+			return false;
+		}
+		Set<String> hasIncoming = new HashSet<>();
+		Set<String> hasOutgoing = new HashSet<>();
+		for (com.tapdata.tm.commons.dag.Edge edge : dag.getEdges()) {
+			if (edge != null && edge.getSource() != null && edge.getTarget() != null) {
+				hasOutgoing.add(edge.getSource());
+				hasIncoming.add(edge.getTarget());
+			}
+		}
+		return dag.getNodes().stream().anyMatch(n ->
+				!n.disabledNode()
+				&& n instanceof TableNode
+				&& hasIncoming.contains(n.getId())
+				&& hasOutgoing.contains(n.getId()));
 	}
 
 	protected Map<String, TapTableMap<String, TapTable>> engineTransformSchema(TaskDto taskDto) {
