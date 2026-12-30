@@ -4198,6 +4198,173 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.NoPrimaryKeyHashPostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/util/NoPrimaryKeyVirtualField.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/error/NoPrimaryKeyVirtualFieldExCode_42.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/exception/NoPrimaryKeyException.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/filter/FilterUtil.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/NoPrimaryKeyHashPostgresIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ExactlyOnceCapabilitiesAndRocksDbFakePdkIT",
+      "layer": "engine-l1-lite",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exactlyonce/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exception/TapExactlyOnceWriteExCode_22.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ExactlyOnceCapabilitiesAndRocksDbFakePdkIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ExactlyOnceMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exactlyonce/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exception/TapExactlyOnceWriteExCode_22.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/ExactlyOnceWriteCancelledException.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ExactlyOnceMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.ExactlyOncePostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exactlyonce/**",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exactlyonce/write/ExactlyOnceWriteCleaner.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exactlyonce/write/ExactlyOnceWriteCleanerEntity.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/exception/TapExactlyOnceWriteExCode_22.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdkDataNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/ExactlyOnceWriteCancelledException.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/ExactlyOncePostgresIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/fakepdk/**",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/CuttableLink.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DoubleActivePostgresIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "note": "ENG-DEF-TBD-6D-05 归属外仓 tapdata-connectors (PostgresCdcRunner#watch(Map) L161-L167)，本仓仅以 Hazelcast*Pdk* 节点透传 doubleActive 与辅助文件作为触发源。",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastPdkBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DoubleActivePostgresIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DoubleActiveMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "note": "ENG-DEF-TBD-6D-06 (MongodbWriter#writeRecord L114-L125) 与 ENG-DEF-TBD-6D-07 (MongodbV4StreamReader#emit L261-L271) 均归属外仓 tapdata-connectors，本仓仅以 Hazelcast*Pdk* 节点与辅助文件作为触发源。",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastPdkBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DoubleActiveMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DoubleActiveCrossDbPgMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastPdkBaseNode.java",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastSourcePdk*",
+        "iengine/iengine-app/src/main/java/io/tapdata/flow/engine/V2/node/hazelcast/data/pdk/HazelcastTargetPdk*",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DoubleActiveCrossDbPgMongoIT.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6DEoSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/Stage6ALifecycleSupport.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/DirectDbVerifiers.java",
+        "iengine/iengine-app/src/it/java/io/tapdata/engine/it/mock/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
     }
   ]
 }
