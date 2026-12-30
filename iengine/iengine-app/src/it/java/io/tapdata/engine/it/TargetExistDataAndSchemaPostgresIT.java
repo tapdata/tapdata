@@ -1,25 +1,25 @@
 package io.tapdata.engine.it;
 
-import com.tapdata.entity.dataflow.SyncProgress;
 import com.tapdata.entity.task.ExistsDataProcessEnum;
-import com.tapdata.tm.commons.dag.DmlPolicyEnum;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.dag.vo.SyncObjects;
 import com.tapdata.tm.commons.schema.Field;
+import com.tapdata.tm.commons.schema.TableIndex;
+import com.tapdata.tm.commons.schema.TableIndexColumn;
 import com.tapdata.tm.commons.task.dto.ParentTaskDto;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.engine.it.Stage6CWriteSupport.CleanupScope;
-import io.tapdata.engine.it.Stage6CWriteSupport.WriteEndpoint;
-import io.tapdata.engine.it.fakepdk.FakePdkHub;
-import io.tapdata.engine.it.fakepdk.Stage6CWritePolicyPdkConnector;
+import io.tapdata.engine.it.Stage6CWriteSupport.LogCapture;
+import io.tapdata.engine.it.Stage6CWriteSupport.TempPgRole;
 import io.tapdata.entity.event.ddl.entity.ValueChange;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldAttributesEvent;
 import io.tapdata.entity.event.ddl.table.TapAlterFieldNameEvent;
 import io.tapdata.entity.event.ddl.table.TapCreateTableEvent;
 import io.tapdata.entity.event.ddl.table.TapDropFieldEvent;
 import io.tapdata.entity.event.ddl.table.TapNewFieldEvent;
+import io.tapdata.entity.event.dml.TapInsertRecordEvent;
 import io.tapdata.entity.schema.TapField;
 import io.tapdata.entity.schema.TapIndex;
 import io.tapdata.entity.schema.TapIndexField;
@@ -28,11 +28,18 @@ import io.tapdata.error.TaskTargetProcessorExCode_15;
 import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkBaseNode;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastTargetPdkDataNode;
+import io.tapdata.node.pdk.ConnectorNodeService;
+import io.tapdata.pdk.apis.entity.ConnectorCapabilities;
+import io.tapdata.pdk.apis.entity.ConnectionOptions;
+import io.tapdata.pdk.apis.functions.connection.TableInfo;
+import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.schema.TapTableMap;
+import io.tapdata.testsupport.ItAwait;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
 import io.tapdata.testsupport.util.ItAssertions;
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -42,14 +49,18 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -70,7 +81,6 @@ class TargetExistDataAndSchemaPostgresIT {
     @BeforeAll
     static void setUpHarness() throws Exception {
         h = EngineFeatureHarness.open();
-        Stage6CWriteSupport.registerStage6CSyntheticPdk(h.tm());
     }
 
     @AfterAll
@@ -84,7 +94,7 @@ class TargetExistDataAndSchemaPostgresIT {
     @DisplayName("ENG-04-03 目标已有数据处理首次全量三策略：dropTable 删重建 / removeData 清表 / keepData 保留合并")
     void shouldApplyDropRemoveAndKeepDataOnFirstFullSync() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
-            // 1) dropTable: 删旧表重建（旧扩展列 legacy_col 消失，哨兵 -1 消失，新行写入）
+            // 1) dropTable
             EngineFeatureHarness.DbPair dropPair = h.postgresToPostgres("ex_drop");
             String tDrop = dropPair.table();
             String dropTaskId = h.newObjectIdHex();
@@ -97,6 +107,7 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto dropTask = TaskDtoBuilder.buildFullSyncTask(dropTaskId, "s6c-04-03-drop",
                     dropPair.sourceSpec().id, dropPair.targetSpec().id, List.of(tDrop));
+            Stage6CWriteSupport.initTaskMetrics(dropTask, h);
             TaskDtoBuilder.configureTargetWrite(dropTask, "dropTable", "updateOrInsert", null, false, 1, false);
             TaskFixture.prepareCustom(h.runtime(), dropTask, List.of(dropPair.sourceSpec(), dropPair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(tDrop, Stage6CWriteSupport.pgIdNameFields()))));
@@ -107,7 +118,7 @@ class TargetExistDataAndSchemaPostgresIT {
             assertNull(dropPair.targetJdbc().queryRowByPk(tDrop, "id", -1), "dropTable 必须清除旧哨兵行");
             assertFalse(dropPair.targetJdbc().columnOrder(tDrop).contains("legacy_col"), "dropTable 必须删旧结构按新模型重建");
 
-            // 2) removeData: 保留原表结构（legacy_col 仍在），仅清空旧哨兵行并写入新行
+            // 2) removeData
             EngineFeatureHarness.DbPair rmPair = h.postgresToPostgres("ex_rm");
             String tRm = rmPair.table();
             String rmTaskId = h.newObjectIdHex();
@@ -120,6 +131,7 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto rmTask = TaskDtoBuilder.buildFullSyncTask(rmTaskId, "s6c-04-03-rm",
                     rmPair.sourceSpec().id, rmPair.targetSpec().id, List.of(tRm));
+            Stage6CWriteSupport.initTaskMetrics(rmTask, h);
             TaskDtoBuilder.configureTargetWrite(rmTask, "removeData", "updateOrInsert", null, false, 1, false);
             TaskFixture.prepareCustom(h.runtime(), rmTask, List.of(rmPair.sourceSpec(), rmPair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(tRm, Stage6CWriteSupport.pgIdNameFields()))));
@@ -130,7 +142,7 @@ class TargetExistDataAndSchemaPostgresIT {
             assertNull(rmPair.targetJdbc().queryRowByPk(tRm, "id", -1), "removeData 必须清空旧哨兵行");
             assertTrue(rmPair.targetJdbc().columnOrder(tRm).contains("legacy_col"), "removeData 必须保留原表结构");
 
-            // 3) keepData: 保留旧哨兵行并合并新行
+            // 3) keepData
             EngineFeatureHarness.DbPair keepPair = h.postgresToPostgres("ex_keep");
             String tKeep = keepPair.table();
             String keepTaskId = h.newObjectIdHex();
@@ -143,6 +155,7 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto keepTask = TaskDtoBuilder.buildFullSyncTask(keepTaskId, "s6c-04-03-keep",
                     keepPair.sourceSpec().id, keepPair.targetSpec().id, List.of(tKeep));
+            Stage6CWriteSupport.initTaskMetrics(keepTask, h);
             TaskDtoBuilder.configureTargetWrite(keepTask, "keepData", "updateOrInsert", null, false, 1, false);
             TaskFixture.prepareCustom(h.runtime(), keepTask, List.of(keepPair.sourceSpec(), keepPair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(tKeep, Stage6CWriteSupport.pgIdNameFields()))));
@@ -172,8 +185,10 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto dto1 = TaskDtoBuilder.buildPureCdcTask(task1, "s6c-04-04-cdc-drop",
                     cdcDrop.sourceSpec().id, cdcDrop.targetSpec().id, List.of(t1));
+            Stage6CWriteSupport.initTaskMetrics(dto1, h);
             TaskDtoBuilder.configureTargetWrite(dto1, "dropTable", "updateOrInsert", null, false, 1, false);
             h.prepareAndStartCdc(cdcDrop, dto1, Stage6CWriteSupport.pgIdNameFields(), "src-" + t1);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), task1, Duration.ofSeconds(30));
             cdcDrop.sourceJdbc().execute("INSERT INTO \"" + t1 + "\" VALUES (1, 'cdc1')");
             EngineFeatureHarness.awaitRowEquals(cdcDrop.targetJdbc(), t1, "id", 1, Map.of("name", "cdc1"), Duration.ofSeconds(30));
             assertEquals("sentinel_drop", cdcDrop.targetJdbc().queryRowByPk(t1, "id", -1).get("name"),
@@ -192,61 +207,20 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto dto2 = TaskDtoBuilder.buildPureCdcTask(task2, "s6c-04-04-cdc-rm",
                     cdcRm.sourceSpec().id, cdcRm.targetSpec().id, List.of(t2));
+            Stage6CWriteSupport.initTaskMetrics(dto2, h);
             TaskDtoBuilder.configureTargetWrite(dto2, "removeData", "updateOrInsert", null, false, 1, false);
             h.prepareAndStartCdc(cdcRm, dto2, Stage6CWriteSupport.pgIdNameFields(), "src-" + t2);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), task2, Duration.ofSeconds(30));
             cdcRm.sourceJdbc().execute("INSERT INTO \"" + t2 + "\" VALUES (2, 'cdc2')");
             EngineFeatureHarness.awaitRowEquals(cdcRm.targetJdbc(), t2, "id", 2, Map.of("name", "cdc2"), Duration.ofSeconds(30));
             assertEquals("sentinel_rm", cdcRm.targetJdbc().queryRowByPk(t2, "id", -1).get("name"),
                     "纯增量配置 removeData 绝不能清空哨兵行");
             h.stopCleanly(task2);
 
-            // 3) 无重置重启（带 syncProgress）+ dropTable
-            EngineFeatureHarness.DbPair restartPair = h.postgresToPostgres("rst_drop");
-            String t3 = restartPair.table();
-            String task3 = h.newObjectIdHex();
-            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(restartPair.sourceJdbc(), h.tm(), task3));
-            cleanup.register(() -> h.stopIfRunning(task3));
-            restartPair.sourceJdbc().execute("CREATE TABLE \"" + t3 + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
-            restartPair.sourceJdbc().execute("INSERT INTO \"" + t3 + "\" VALUES (1, 'init')");
-            TaskDto dto3 = TaskDtoBuilder.buildMigrateTask(task3, "s6c-04-04-restart",
-                    restartPair.sourceSpec().id, restartPair.targetSpec().id, List.of(t3));
-            TaskDtoBuilder.configureTargetWrite(dto3, "dropTable", "updateOrInsert", null, false, 1, false);
-            h.prepareAndStartCdc(restartPair, dto3, Stage6CWriteSupport.pgIdNameFields(), "src-" + t3);
-            EngineFeatureHarness.awaitRowEquals(restartPair.targetJdbc(), t3, "id", 1, Map.of("name", "init"), Duration.ofSeconds(30));
-            // 停机前向目标写入哨兵行，无重置重启后不得误删
-            h.stopCleanly(task3);
-            restartPair.targetJdbc().execute("INSERT INTO \"" + t3 + "\" VALUES (-1, 'sentinel_restart')");
-            Map<String, Object> savedTask = h.tm().findById(EngineRuntime.TASK_COLLECTION, task3);
-            assertNotNull(savedTask.get("syncProgress"), "停机后必须存在 syncProgress 以模拟无重置重启");
-            long prevReuseCount = Stage6CWriteSupport.extractTaskMonitoringMessages(h.tm(), task3).stream()
-                    .filter(s -> s.contains("Using an existing logical replication slot"))
-                    .count();
-            java.util.Set<String> task3Slots = Stage6CWriteSupport.extractPgSlotsForTask(h.tm(), task3);
-            assertFalse(task3Slots.isEmpty(), "停机前 MonitoringLogs 必须记录任务归属 PG 复制槽");
-            String task3Slot = task3Slots.iterator().next();
-            h.runtime().resubmitExistingTask(task3);
-            h.trackTask(task3);
-            h.runtime().awaitTaskStatus(task3, 90, TaskDto.STATUS_RUNNING);
-            io.tapdata.testsupport.ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250), () -> {
-                boolean logSeen = Stage6CWriteSupport.extractTaskMonitoringMessages(h.tm(), task3).stream()
-                        .filter(s -> s.contains("Using an existing logical replication slot"))
-                        .count() > prevReuseCount;
-                if (!logSeen) {
-                    return false;
-                }
-                try {
-                    java.util.List<Map<String, Object>> rows = restartPair.sourceJdbc().queryRows(
-                            "SELECT active FROM pg_replication_slots WHERE slot_name = ?", task3Slot);
-                    return !rows.isEmpty() && Boolean.TRUE.equals(rows.get(0).get("active"));
-                } catch (java.sql.SQLException e) {
-                    return false;
-                }
-            }, "等待无重置重启后 PG 源连接器复用复制槽 " + task3Slot + " 并变为 active");
-            restartPair.sourceJdbc().execute("INSERT INTO \"" + t3 + "\" VALUES (2, 'after_restart')");
-            EngineFeatureHarness.awaitRowEquals(restartPair.targetJdbc(), t3, "id", 2, Map.of("name", "after_restart"), Duration.ofSeconds(60));
-            assertEquals("sentinel_restart", restartPair.targetJdbc().queryRowByPk(t3, "id", -1).get("name"),
-                    "无重置重启（syncProgress 非空）配置 dropTable 绝不能误删哨兵行");
-            h.stopCleanly(task3);
+            // 3) 无重置重启 + dropTable
+            verifyRestartWithoutResetKeepsSentinel(cleanup, "rst_drop", "dropTable");
+            // 4) 无重置重启 + removeData
+            verifyRestartWithoutResetKeepsSentinel(cleanup, "rst_rm", "removeData");
         }
     }
 
@@ -261,7 +235,7 @@ class TargetExistDataAndSchemaPostgresIT {
                     TaskFixture.field("col_m", "integer", "{\"type\":8}", false, 4)
             );
 
-            // 1) 新建表：物理列序等于推演序
+            // 1) 新建表
             EngineFeatureHarness.DbPair newPair = h.postgresToPostgres("ord_new");
             String tNew = newPair.table();
             String taskNew = h.newObjectIdHex();
@@ -272,6 +246,7 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto dtoNew = TaskDtoBuilder.buildFullSyncTask(taskNew, "s6c-04-17-new",
                     newPair.sourceSpec().id, newPair.targetSpec().id, List.of(tNew));
+            Stage6CWriteSupport.initTaskMetrics(dtoNew, h);
             TaskDtoBuilder.configureTargetWrite(dtoNew, "dropTable", "updateOrInsert", null, false, 1, false);
             TaskFixture.prepareCustom(h.runtime(), dtoNew, List.of(newPair.sourceSpec(), newPair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(tNew, deducedFields))));
@@ -281,7 +256,7 @@ class TargetExistDataAndSchemaPostgresIT {
             assertEquals(List.of("id", "col_z", "col_a", "col_m"), newPair.targetJdbc().columnOrder(tNew),
                     "新建目标表物理列序必须严格等于推演序");
 
-            // 2) 已有表列序倒置：不重建表结构，全量+CDC 按名落列零错位
+            // 2) 已有表列序倒置
             EngineFeatureHarness.DbPair revPair = h.postgresToPostgres("ord_rev");
             String tRev = revPair.table();
             String taskRev = h.newObjectIdHex();
@@ -293,8 +268,10 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto dtoRev = TaskDtoBuilder.buildMigrateTask(taskRev, "s6c-04-17-rev",
                     revPair.sourceSpec().id, revPair.targetSpec().id, List.of(tRev));
+            Stage6CWriteSupport.initTaskMetrics(dtoRev, h);
             TaskDtoBuilder.configureTargetWrite(dtoRev, "keepData", "updateOrInsert", null, false, 1, false);
             h.prepareAndStartCdc(revPair, dtoRev, deducedFields, "src-" + tRev);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskRev, Duration.ofSeconds(30));
             EngineFeatureHarness.awaitRowEquals(revPair.targetJdbc(), tRev, "id", 1,
                     Map.of("col_z", "z_init", "col_a", "a_init", "col_m", 11), Duration.ofSeconds(30));
 
@@ -311,14 +288,10 @@ class TargetExistDataAndSchemaPostgresIT {
     @DisplayName("ENG-07.2-01 existDataProcessMode 缺省/空白时默认回退 keepData 不误删目标存量数据")
     void shouldFallbackToKeepDataWhenExistDataProcessModeNullOrBlank() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
-            // TableNode: null
-            runBlankExistModeCase(h, cleanup, true, null, "tn_null");
-            // TableNode: blank
-            runBlankExistModeCase(h, cleanup, true, "   ", "tn_blank");
-            // DatabaseNode: null
-            runBlankExistModeCase(h, cleanup, false, null, "db_null");
-            // DatabaseNode: blank
-            runBlankExistModeCase(h, cleanup, false, "", "db_blank");
+            runBlankExistModeCase(cleanup, true, null, "tn_null");
+            runBlankExistModeCase(cleanup, true, "   ", "tn_blank");
+            runBlankExistModeCase(cleanup, false, null, "db_null");
+            runBlankExistModeCase(cleanup, false, "", "db_blank");
         }
     }
 
@@ -343,6 +316,7 @@ class TargetExistDataAndSchemaPostgresIT {
 
             TaskDto task = TaskDtoBuilder.buildMigrateTask(taskId, "s6c-072-02",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(oldTable, newTable));
+            Stage6CWriteSupport.initTaskMetrics(task, h);
             Stage6CWriteSupport.isolateSourceNodeId(task, "src-" + pair.table());
             TaskDtoBuilder.configureTargetWrite(task, "dropTable", "updateOrInsert", null, false, 1, false);
             TaskDtoBuilder.configureLdpNewTables(task, List.of(newTable));
@@ -356,7 +330,6 @@ class TargetExistDataAndSchemaPostgresIT {
             syncObjects.setTableNameRelation(relation);
             tgtDb.setSyncObjects(List.of(syncObjects));
 
-            // 预置非空 syncProgress（模拟续跑重启）
             Map<String, Object> spMap = new HashMap<>();
             spMap.put("[\"src-" + pair.table() + "\",\"" + TaskDtoBuilder.TARGET_NODE_ID + "\"]",
                     "{\"syncStage\":\"CDC\",\"streamOffset\":\"\"}");
@@ -370,6 +343,7 @@ class TargetExistDataAndSchemaPostgresIT {
             h.trackTask(taskId);
             h.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
             h.runtime().awaitSyncStage(taskId, "CDC", 120);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
             assertTrue(pair.targetJdbc().tableExists(newTable),
                     "syncProgress 非空时 ldpNewTables 匹配的新表仍必须自动创建");
@@ -386,11 +360,11 @@ class TargetExistDataAndSchemaPostgresIT {
     @DisplayName("ENG-07.2-03 建表/删表/清表异常精准错误码暴露：15002 / 15004 / 15006")
     void shouldExposePreciseErrorCodes15002And15004And15006() throws Exception {
         try (CleanupScope cleanup = new CleanupScope()) {
-            // 15002: tapTable == null
             EngineFeatureHarness.DbPair pair = h.postgresToPostgres("ex_codes");
             String table = pair.table();
             String childTable = table + "_fk_child";
             String taskNull = h.newObjectIdHex();
+            // 先登记删表，后登记角色/槽/停任务，确保 LIFO：停任务 -> 清槽 -> 撤销授权/删角色 -> 删表
             cleanup.register(() -> Stage6CWriteSupport.dropPgTablesStrict(pair.targetJdbc(), childTable, table));
             cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskNull));
             cleanup.register(() -> h.stopIfRunning(taskNull));
@@ -401,12 +375,16 @@ class TargetExistDataAndSchemaPostgresIT {
             pair.targetJdbc().execute("INSERT INTO \"" + table + "\" VALUES (1, 'p1')");
             pair.targetJdbc().execute("INSERT INTO \"" + childTable + "\" VALUES (10, 1)");
 
-            TaskDto baseDto = TaskDtoBuilder.buildPureCdcTask(taskNull, "s6c-072-03-15002",
+            // 15002: tapTable == null（任务名不含任何错误码）
+            TaskDto baseDto = TaskDtoBuilder.buildPureCdcTask(taskNull, "s6c-null-tbl-err",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(baseDto, h);
             h.prepareAndStartCdc(pair, baseDto, Stage6CWriteSupport.pgIdNameFields(), "src-" + table);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskNull, Duration.ofSeconds(30));
 
-            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(h.runtime(), taskNull, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
-            assertNotNull(targetNode, "应能定位运行中 HazelcastTargetPdkDataNode");
+            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(
+                    h.runtime(), taskNull, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
+            assertNotNull(targetNode);
             Method createTblMethod = HazelcastTargetPdkDataNode.class.getDeclaredMethod(
                     "createTable", TapTableMap.class, io.tapdata.aspect.TableInitFuncAspect.class,
                     Node.class, ExistsDataProcessEnum.class, String.class, boolean.class);
@@ -416,69 +394,100 @@ class TargetExistDataAndSchemaPostgresIT {
                             null, targetNode.getNode(), ExistsDataProcessEnum.KEEP_DATE, "non_existent_table_xyz", true));
             h.stopCleanly(taskNull);
 
-            // 15004: 无表所有权/DROP 权限执行 dropTable 失败（注：PG connector 默认 DROP TABLE ... CASCADE，外键引用不会阻断）
-            String noDropUser = "it_s6c_nodrop_" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8);
-            String noDropPass = "ItNoDrop!123";
-            cleanup.register(() -> Stage6CWriteSupport.dropPgRoleStrict(pair.targetJdbc(), noDropUser));
-            cleanup.register(() -> pair.targetJdbc().setWritePrivilege(noDropUser, table, true));
-            pair.targetJdbc().createReadOnlyUserForObject(noDropUser, noDropPass, table);
-            pair.targetJdbc().setWritePrivilege(noDropUser, table, true);
-            Map<String, Object> limitedCfg = new LinkedHashMap<>(pair.targetSpec().config);
-            limitedCfg.put("user", noDropUser);
-            limitedCfg.put("password", noDropPass);
-            TaskFixture.ConnSpec noDropTarget = new TaskFixture.ConnSpec()
-                    .id(h.newObjectIdHex())
-                    .name("pg-nodrop-" + table)
-                    .connectionType("source_target")
-                    .databaseType(pair.targetSpec().databaseType)
-                    .pdkHash(pair.targetSpec().pdkHash)
-                    .pdkType(pair.targetSpec().pdkType)
-                    .config(limitedCfg);
+            // 15004: 无表所有权执行 dropTable（随机口令、不预删同名角色、先停任务清槽再撤销授权/删角色）
+            TempPgRole noDropRole = Stage6CWriteSupport.createLimitedPgRoleStrict(
+                    pair.targetJdbc(), "it_s6c_nodrop", table, true, cleanup);
+            TaskFixture.ConnSpec noDropTarget = clonePgSpecWithCreds(
+                    pair.targetSpec(), h.newObjectIdHex(), noDropRole.username(), noDropRole.password());
 
             String taskDropErr = h.newObjectIdHex();
             cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskDropErr));
             cleanup.register(() -> h.stopIfRunning(taskDropErr));
-            TaskDto dropErrDto = TaskDtoBuilder.buildFullSyncTask(taskDropErr, "s6c-072-03-15004",
+            TaskDto dropErrDto = TaskDtoBuilder.buildFullSyncTask(taskDropErr, "s6c-drop-err",
                     pair.sourceSpec().id, noDropTarget.id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(dropErrDto, h);
             TaskDtoBuilder.configureTargetWrite(dropErrDto, "dropTable", "updateOrInsert", null, false, 1, false);
             TaskFixture.prepareCustom(h.runtime(), dropErrDto, List.of(pair.sourceSpec(), noDropTarget),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, Stage6CWriteSupport.pgIdNameFields()))));
             h.runtime().submitTask(dropErrDto);
             h.trackTask(taskDropErr);
             h.awaitTaskError(taskDropErr, 60);
-            String dropErrs = String.valueOf(h.awaitErrorEvents(taskDropErr, Duration.ofSeconds(15)))
-                    + h.tm().getMonitoringLogs(taskDropErr);
-            assertTrue(dropErrs.contains(TaskTargetProcessorExCode_15.DROP_TABLE_FAILED) && dropErrs.contains(table),
-                    "dropTable 无权限必须暴露 15004 与表名，实际=" + dropErrs);
+            Map<String, Object> dropEv = Stage6CWriteSupport.awaitMatchingErrorEvent(h.tm(), taskDropErr, Duration.ofSeconds(15), ev -> {
+                String txt = String.valueOf(ev).toLowerCase(Locale.ROOT);
+                return String.valueOf(ev).contains(TaskTargetProcessorExCode_15.DROP_TABLE_FAILED)
+                        && txt.contains(table.toLowerCase(Locale.ROOT))
+                        && (txt.contains("must be owner") || txt.contains("permission denied"));
+            }, "等待单条 errorEvent 精确匹配 15004 + 表名 + owner/permission 原因");
+            assertNotNull(dropEv);
+            h.stopIfRunning(taskDropErr);
 
-            // 15006: 外键引用（默认 cascadeTruncate=false）导致 clearData 失败
-            String taskClearErr = h.newObjectIdHex();
-            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskClearErr));
-            cleanup.register(() -> h.stopIfRunning(taskClearErr));
-            TaskDto clearErrDto = TaskDtoBuilder.buildFullSyncTask(taskClearErr, "s6c-072-03-15006",
+            // 15006(a): 外键引用（默认 cascadeTruncate=false）导致 clearData 失败（任务名不含 15006）
+            String taskClearFkErr = h.newObjectIdHex();
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskClearFkErr));
+            cleanup.register(() -> h.stopIfRunning(taskClearFkErr));
+            TaskDto clearFkDto = TaskDtoBuilder.buildFullSyncTask(taskClearFkErr, "s6c-clear-fk-err",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
-            TaskDtoBuilder.configureTargetWrite(clearErrDto, "removeData", "updateOrInsert", null, false, 1, false);
-            TaskFixture.prepareCustom(h.runtime(), clearErrDto, List.of(pair.sourceSpec(), pair.targetSpec()),
+            Stage6CWriteSupport.initTaskMetrics(clearFkDto, h);
+            TaskDtoBuilder.configureTargetWrite(clearFkDto, "removeData", "updateOrInsert", null, false, 1, false);
+            TaskFixture.prepareCustom(h.runtime(), clearFkDto, List.of(pair.sourceSpec(), pair.targetSpec()),
                     Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, Stage6CWriteSupport.pgIdNameFields()))));
-            h.runtime().submitTask(clearErrDto);
-            h.trackTask(taskClearErr);
-            h.awaitTaskError(taskClearErr, 60);
-            String clearErrs = String.valueOf(h.awaitErrorEvents(taskClearErr, Duration.ofSeconds(15)))
-                    + h.tm().getMonitoringLogs(taskClearErr);
-            assertTrue(clearErrs.contains(TaskTargetProcessorExCode_15.CLEAR_TABLE_FAILED) && clearErrs.contains(table),
-                    "clearData 被外键引用阻塞必须暴露 15006 与表名，实际=" + clearErrs);
+            h.runtime().submitTask(clearFkDto);
+            h.trackTask(taskClearFkErr);
+            h.awaitTaskError(taskClearFkErr, 60);
+            Map<String, Object> clearFkEv = Stage6CWriteSupport.awaitMatchingErrorEvent(h.tm(), taskClearFkErr, Duration.ofSeconds(15), ev -> {
+                String txt = String.valueOf(ev).toLowerCase(Locale.ROOT);
+                return String.valueOf(ev).contains(TaskTargetProcessorExCode_15.CLEAR_TABLE_FAILED)
+                        && txt.contains(table.toLowerCase(Locale.ROOT))
+                        && (txt.contains("foreign key") || txt.contains("0a000"));
+            }, "等待单条 errorEvent 精确匹配 15006 + 表名 + foreign key 原因");
+            assertNotNull(clearFkEv);
+            h.stopIfRunning(taskClearFkErr);
 
-            // 15002 缺陷实证：HazelcastTargetPdkDataNode#createTable(270) 在判空 tapTable==null 前调用 getUpdateConditionFields -> NPE
+            // 15006(b): 无 TRUNCATE/DELETE 权限受限角色执行 clearData 失败
+            TempPgRole noClearRole = Stage6CWriteSupport.createLimitedPgRoleStrict(
+                    pair.targetJdbc(), "it_s6c_noclr", table, false, cleanup);
+            TaskFixture.ConnSpec noClearTarget = clonePgSpecWithCreds(
+                    pair.targetSpec(), h.newObjectIdHex(), noClearRole.username(), noClearRole.password());
+
+            String taskClearPermErr = h.newObjectIdHex();
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskClearPermErr));
+            cleanup.register(() -> h.stopIfRunning(taskClearPermErr));
+            TaskDto clearPermDto = TaskDtoBuilder.buildFullSyncTask(taskClearPermErr, "s6c-clear-perm-err",
+                    pair.sourceSpec().id, noClearTarget.id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(clearPermDto, h);
+            TaskDtoBuilder.configureTargetWrite(clearPermDto, "removeData", "updateOrInsert", null, false, 1, false);
+            TaskFixture.prepareCustom(h.runtime(), clearPermDto, List.of(pair.sourceSpec(), noClearTarget),
+                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, Stage6CWriteSupport.pgIdNameFields()))));
+            h.runtime().submitTask(clearPermDto);
+            h.trackTask(taskClearPermErr);
+            h.awaitTaskError(taskClearPermErr, 60);
+            Map<String, Object> clearPermEv = Stage6CWriteSupport.awaitMatchingErrorEvent(h.tm(), taskClearPermErr, Duration.ofSeconds(15), ev -> {
+                String txt = String.valueOf(ev).toLowerCase(Locale.ROOT);
+                return String.valueOf(ev).contains(TaskTargetProcessorExCode_15.CLEAR_TABLE_FAILED)
+                        && txt.contains(table.toLowerCase(Locale.ROOT))
+                        && (txt.contains("permission denied") || txt.contains("42501"));
+            }, "等待单条 errorEvent 精确匹配 15006 + 表名 + permission denied 原因");
+            assertNotNull(clearPermEv);
+            h.stopIfRunning(taskClearPermErr);
+
+            // 15002 缺陷实证：仅精确匹配首帧 getUpdateConditionFields 的 NullPointerException；修复后用 assertArrayEquals 验证参数并触发 XPASS
+            Throwable cause = invEx.getCause();
+            boolean isExactNpe = cause instanceof NullPointerException npe
+                    && npe.getStackTrace().length > 0
+                    && "getUpdateConditionFields".equals(npe.getStackTrace()[0].getMethodName());
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#143/ENG-DEF-TBD-6C-07",
                     "HazelcastTargetPdkDataNode#createTable 在判空 tapTable==null 之前调用 getUpdateConditionFields(node, tapTable)，导致 DatabaseNode 下直接抛 NPE 而无法抛出 15002",
-                    "java.lang.NullPointerException",
+                    "NPE_AT_getUpdateConditionFields",
                     () -> {
-                        if (!(invEx.getCause() instanceof TapCodeException nullTblEx)) {
-                            throw new AssertionError("15002 未触发，实际抛出 " + invEx.getCause());
+                        if (isExactNpe) {
+                            throw new AssertionError("NPE_AT_getUpdateConditionFields", cause);
+                        }
+                        if (!(cause instanceof TapCodeException nullTblEx)) {
+                            throw new RuntimeException("15002 出现非预期异常（非目标缺陷首帧）: " + cause, cause);
                         }
                         assertEquals(TaskTargetProcessorExCode_15.INIT_TARGET_TABLE_TAP_TABLE_NULL, nullTblEx.getCode());
-                        assertTrue(String.valueOf(nullTblEx.getDynamicDescriptionParameters()).contains("non_existent_table_xyz"));
+                        assertArrayEquals(new String[]{"non_existent_table_xyz"}, nullTblEx.getDynamicDescriptionParameters());
                     });
         }
     }
@@ -493,15 +502,22 @@ class TargetExistDataAndSchemaPostgresIT {
             cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskId));
             cleanup.register(() -> h.stopIfRunning(taskId));
 
-            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64))");
-            // 目标表列序倒置且 name 为 TEXT（与逻辑模型 varchar(64) 不同）
-            pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" (name TEXT, id INT PRIMARY KEY)");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(64), ts TIMESTAMP(6))");
+            // 目标表列序倒置且物理类型不同：name=TEXT、ts=TIMESTAMP(0)
+            pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" (ts TIMESTAMP(0), name TEXT, id INT PRIMARY KEY)");
 
+            List<Field> logicalFields = Arrays.asList(
+                    pkField("id", 1),
+                    TaskFixture.field("name", "character varying(128)", "{\"type\":10,\"bytes\":128}", false, 2),
+                    TaskFixture.field("ts", "timestamp(6) without time zone", "{\"type\":1,\"fraction\":6}", false, 3));
             TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-04",
                     pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
-            h.prepareAndStartCdc(pair, task, Stage6CWriteSupport.pgIdNameFields(), "src-" + table);
+            Stage6CWriteSupport.initTaskMetrics(task, h);
+            h.prepareAndStartCdc(pair, task, logicalFields, "src-" + table);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
 
-            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.findRunningTargetDataNode(h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID);
+            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(
+                    h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
             assertNotNull(targetNode);
             @SuppressWarnings("unchecked")
             Map<String, Map<String, TapField>> discovered =
@@ -509,13 +525,14 @@ class TargetExistDataAndSchemaPostgresIT {
             assertNotNull(discovered);
             assertTrue(discovered.containsKey(table), "init 后 discoveredTargetFieldMaps 必须缓存目标物理表字段");
             Map<String, TapField> physicalMap = discovered.get(table);
-            assertEquals("text", physicalMap.get("name").getDataType().toLowerCase(),
-                    "discoveredTargetFieldMaps 应反映 PG 目标物理类型 text");
+            assertEquals("text", physicalMap.get("name").getDataType().toLowerCase(Locale.ROOT));
+            assertTrue(physicalMap.get("ts").getDataType().toLowerCase(Locale.ROOT).contains("timestamp(0)"),
+                    "物理缓存必须反映 ts 的 timestamp(0) 类型，实际=" + physicalMap.get("ts").getDataType());
 
-            // 逻辑模型 TapTableMap 未被原地篡改
+            // 逻辑模型未原地篡改
             TapTable logicalTable = targetNode.getDataProcessorContext().getTapTableMap().get(table);
-            assertEquals("character varying(128)", logicalTable.getNameFieldMap().get("name").getDataType(),
-                    "逻辑模型字段类型绝不能被 discoverTargetPhysicalFields 原地篡改");
+            assertEquals("character varying(128)", logicalTable.getNameFieldMap().get("name").getDataType());
+            assertEquals("timestamp(6) without time zone", logicalTable.getNameFieldMap().get("ts").getDataType());
 
             Method targetFieldMapMethod = HazelcastTargetPdkBaseNode.class.getDeclaredMethod(
                     "targetFieldMapForFromTapValue", String.class, Map.class);
@@ -523,8 +540,14 @@ class TargetExistDataAndSchemaPostgresIT {
             @SuppressWarnings("unchecked")
             Map<String, TapField> merged = (Map<String, TapField>) targetFieldMapMethod.invoke(
                     targetNode, table, logicalTable.getNameFieldMap());
-            assertEquals("text", merged.get("name").getDataType().toLowerCase(),
-                    "targetFieldMapForFromTapValue 必须用物理字段元数据覆盖逻辑字段");
+            assertEquals("text", merged.get("name").getDataType().toLowerCase(Locale.ROOT));
+
+            // 真实 CDC 写入并回读验证物理编解码链路正常落库（timestamp(6) -> 物理 timestamp(0)）
+            pair.sourceJdbc().execute("INSERT INTO \"" + table + "\" VALUES (1, 'phy_ok', TIMESTAMP '2026-05-01 12:30:45.123456')");
+            EngineFeatureHarness.awaitRowEquals(pair.targetJdbc(), table, "id", 1, Map.of("name", "phy_ok"), Duration.ofSeconds(30));
+            Timestamp actualTs = (Timestamp) pair.targetJdbc().queryRowByPk(table, "id", 1).get("ts");
+            assertNotNull(actualTs);
+            assertEquals(0, actualTs.getNanos(), "目标物理列为 timestamp(0)，小数秒应被物理精度约束为 0，实际=" + actualTs);
             h.stopCleanly(taskId);
         }
     }
@@ -532,75 +555,93 @@ class TargetExistDataAndSchemaPostgresIT {
     @Test
     @DisplayName("ENG-07.2-05 目标 writeDDL 成功后按字段或按表精确失效 discoveredTargetFieldMaps 缓存")
     void shouldInvalidateDiscoveredTargetFieldsCacheOnWriteDdl() throws Exception {
-        try (WriteEndpoint tgtEp = WriteEndpoint.create("s6c_072_05")) {
-            String table = h.uniqueTable("inv_ddl");
-            tgtEp.withDefaultTable(table);
-            FakePdkHub.Endpoint srcEp = FakePdkHub.createEndpoint("src_072_05").withDefaultTable(table);
-            h.onClose(srcEp::close);
-
-            TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.fakePdk(h.newObjectIdHex(), srcEp.hubKey());
-            TaskFixture.ConnSpec tgtSpec = Stage6CWriteSupport.stage6CWriteConnSpec(h.newObjectIdHex(), tgtEp.hubKey(), null);
+        try (CleanupScope cleanup = new CleanupScope()) {
+            EngineFeatureHarness.DbPair pair = h.postgresToPostgres("inv_ddl_pg");
+            String table = pair.table();
             String taskId = h.newObjectIdHex();
-            TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-05", srcSpec.id, tgtSpec.id, List.of(table));
-            TaskFixture.prepareCustom(h.runtime(), task, List.of(srcSpec, tgtSpec),
-                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, List.of(
-                            TaskFixture.field("id", "INT", "{\"type\":8}", true, 1),
-                            TaskFixture.field("name", "STRING", "{\"type\":10,\"bytes\":65535}", false, 2))))));
-            h.runtime().submitTask(task);
-            h.trackTask(taskId);
-            h.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_RUNNING);
-            h.runtime().awaitSyncStage(taskId, "CDC", 60);
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskId));
+            cleanup.register(() -> h.stopIfRunning(taskId));
 
-            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
+            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(16))");
+            pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(16))");
+
+            List<Field> initFields = Arrays.asList(
+                    pkField("id", 1),
+                    TaskFixture.field("name", "character varying(16)", "{\"type\":10,\"bytes\":16}", false, 2));
+            TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-05",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(task, h);
+            h.prepareAndStartCdc(pair, task, initFields, "src-" + table);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
+
+            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(
+                    h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
             assertNotNull(targetNode);
             @SuppressWarnings("unchecked")
             Map<String, Map<String, TapField>> discovered =
                     (Map<String, Map<String, TapField>>) ReflectionTestUtils.getField(targetNode, "discoveredTargetFieldMaps");
+            assertTrue(discovered.containsKey(table));
             Method writeDdl = HazelcastTargetPdkDataNode.class.getDeclaredMethod("writeDDL", List.class);
             writeDdl.setAccessible(true);
-
-            // 1) TapNewFieldEvent 精确失效新增字段
-            seedDiscoveredCache(discovered, table, "id", "name", "col_new");
             TapTable model = targetNode.getDataProcessorContext().getTapTableMap().get(table);
-            model.add(new TapField("col_new", "STRING"));
+
+            // 1) TapNewFieldEvent：真实在 PG 加列 col_new，仅失效 col_new
+            discovered.get(table).put("col_new", new TapField("col_new", "character varying(16)"));
+            TapField colNewField = new TapField("col_new", "character varying(64)");
+            model.add(colNewField);
             TapNewFieldEvent newFieldEv = new TapNewFieldEvent();
             newFieldEv.setTableId(table);
-            newFieldEv.setNewFields(List.of(new TapField("col_new", "STRING")));
+            newFieldEv.setNewFields(List.of(colNewField));
             writeDdl.invoke(targetNode, List.of(newFieldEv));
             assertFalse(discovered.get(table).containsKey("col_new"));
             assertTrue(discovered.get(table).containsKey("name"));
 
-            // 2) TapAlterFieldAttributesEvent 失效目标字段
-            seedDiscoveredCache(discovered, table, "id", "name");
+            // 2) TapAlterFieldAttributesEvent：同步更新内存模型并真实将 PG 列 name 从 varchar(16) 扩至 varchar(128)，失效后写入长文本成功
+            model.getNameFieldMap().get("name").setDataType("character varying(128)");
             TapAlterFieldAttributesEvent attrEv = new TapAlterFieldAttributesEvent();
             attrEv.setTableId(table);
             attrEv.setFieldName("name");
-            attrEv.setDataTypeChange(new ValueChange<>("STRING", "STRING"));
+            attrEv.setDataTypeChange(new ValueChange<>("character varying(16)", "character varying(128)"));
             writeDdl.invoke(targetNode, List.of(attrEv));
-            assertFalse(discovered.get(table).containsKey("name"));
+            assertFalse(discovered.get(table).containsKey("name"), "属性变更后必须失效 name 物理缓存");
             assertTrue(discovered.get(table).containsKey("id"));
+            String longName = "expanded_value_over_sixteen_chars_ok";
+            ConnectorNode cn = ConnectorNodeService.getInstance().getConnectorNode(
+                    Stage6CWriteSupport.findTargetAssociateId(taskId, TaskDtoBuilder.TARGET_NODE_ID));
+            try {
+                cn.getConnectorFunctions().getWriteRecordFunction().writeRecord(
+                        cn.getConnectorContext(),
+                        List.of(TapInsertRecordEvent.create().table(table).after(
+                                Stage6CWriteSupport.row("id", 1, "name", longName, "col_new", "new_ok"))),
+                        model, res -> {});
+            } catch (Throwable t) {
+                throw new AssertionError("物理缓存失效并扩列后写入长文本失败", t);
+            }
+            assertEquals(longName, pair.targetJdbc().queryRowByPk(table, "id", 1).get("name"),
+                    "物理缓存失效并真实扩列后，超原 16 字节文本 DML 必须成功落库");
+            assertEquals("new_ok", pair.targetJdbc().queryRowByPk(table, "id", 1).get("col_new"));
 
-            // 3) TapAlterFieldNameEvent 失效前后双列名
-            seedDiscoveredCache(discovered, table, "id", "old_col", "new_col");
+            // 3) TapAlterFieldNameEvent：真实改名 col_new -> col_renamed，前后双列名均失效
+            discovered.get(table).put("col_new", new TapField("col_new", "character varying(64)"));
+            discovered.get(table).put("col_renamed", new TapField("col_renamed", "character varying(64)"));
             TapAlterFieldNameEvent renameEv = new TapAlterFieldNameEvent();
             renameEv.setTableId(table);
-            renameEv.setNameChange(new ValueChange<>("old_col", "new_col"));
+            renameEv.setNameChange(new ValueChange<>("col_new", "col_renamed"));
             writeDdl.invoke(targetNode, List.of(renameEv));
-            assertFalse(discovered.get(table).containsKey("old_col"));
-            assertFalse(discovered.get(table).containsKey("new_col"));
+            assertFalse(discovered.get(table).containsKey("col_new"));
+            assertFalse(discovered.get(table).containsKey("col_renamed"));
             assertTrue(discovered.get(table).containsKey("id"));
 
-            // 4) TapDropFieldEvent 失效删除字段
-            seedDiscoveredCache(discovered, table, "id", "drop_col");
+            // 4) TapDropFieldEvent：真实删列 col_renamed 并失效
+            discovered.get(table).put("col_renamed", new TapField("col_renamed", "character varying(64)"));
             TapDropFieldEvent dropEv = new TapDropFieldEvent();
             dropEv.setTableId(table);
-            dropEv.setFieldName("drop_col");
+            dropEv.setFieldName("col_renamed");
             writeDdl.invoke(targetNode, List.of(dropEv));
-            assertFalse(discovered.get(table).containsKey("drop_col"));
+            assertFalse(discovered.get(table).containsKey("col_renamed"));
             assertTrue(discovered.get(table).containsKey("id"));
 
             // 5) 跳过建表不失效整表缓存
-            seedDiscoveredCache(discovered, table, "id", "name");
             TapCreateTableEvent skipCreate = new TapCreateTableEvent();
             skipCreate.setTableId(table);
             skipCreate.setTable(model);
@@ -621,127 +662,253 @@ class TargetExistDataAndSchemaPostgresIT {
     @Test
     @DisplayName("ENG-07.2-06 createTargetIndex 跳过与降级边界：appendWrite、超 16 列与 uniqueIndexEnable=false")
     void shouldSkipOrDowngradeCreateTargetIndexAtBoundaries() throws Exception {
-        try (WriteEndpoint tgtEp = WriteEndpoint.create("s6c_072_06")) {
-            String table = h.uniqueTable("crt_idx");
-            tgtEp.withDefaultTable(table);
-            FakePdkHub.Endpoint srcEp = FakePdkHub.createEndpoint("src_072_06").withDefaultTable(table);
-            h.onClose(srcEp::close);
+        try (CleanupScope cleanup = new CleanupScope()) {
+            // 参考 DdlForeignKeyAndIndexSyncPostgresIT：真实 PG 目标表验证 pg_indexes
+            EngineFeatureHarness.DbPair pair = h.postgresToPostgres("idx06");
+            String tblOver16 = pair.table() + "_o16";
+            String tblNonUniq = pair.table() + "_nu";
+            String tblPkSkip = pair.table() + "_pk";
+            String tblAppend = pair.table() + "_app";
+            String taskA = h.newObjectIdHex();
+            String taskB = h.newObjectIdHex();
+            cleanup.register(() -> Stage6CWriteSupport.dropPgTablesStrict(pair.sourceJdbc(), tblOver16, tblNonUniq, tblPkSkip, tblAppend));
+            cleanup.register(() -> Stage6CWriteSupport.dropPgTablesStrict(pair.targetJdbc(), tblOver16, tblNonUniq, tblPkSkip, tblAppend));
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskA));
+            cleanup.register(() -> h.stopIfRunning(taskA));
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskB));
+            cleanup.register(() -> h.stopIfRunning(taskB));
 
-            TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.fakePdk(h.newObjectIdHex(), srcEp.hubKey());
-            TaskFixture.ConnSpec tgtSpec = Stage6CWriteSupport.stage6CWriteConnSpec(h.newObjectIdHex(), tgtEp.hubKey(), null);
-            String taskId = h.newObjectIdHex();
-            TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-06", srcSpec.id, tgtSpec.id, List.of(table));
-            Field fakeId1 = TaskFixture.field("id", "INT", "{\"type\":8}", true, 1);
-            fakeId1.setPrimaryKeyPosition(1);
-            TaskFixture.prepareCustom(h.runtime(), task, List.of(srcSpec, tgtSpec),
-                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, List.of(
-                            fakeId1,
-                            TaskFixture.field("name", "STRING", "{\"type\":10,\"bytes\":65535}", false, 2))))));
-            h.runtime().submitTask(task);
-            h.trackTask(taskId);
-            h.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_RUNNING);
-            h.runtime().awaitSyncStage(taskId, "CDC", 60);
-
-            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.findRunningTargetDataNode(h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID);
-            assertNotNull(targetNode);
-            TapTable tapTable = targetNode.getDataProcessorContext().getTapTableMap().get(table);
-            Method createTargetIdx = HazelcastTargetPdkDataNode.class.getDeclaredMethod(
-                    "createTargetIndex", List.class, boolean.class, String.class, TapTable.class, boolean.class, List.class);
-            createTargetIdx.setAccessible(true);
-
-            // 1) appendWrite 直接 return 不建索引
-            ReflectionTestUtils.setField(targetNode, "writeStrategy", "appendWrite");
-            createTargetIdx.invoke(targetNode, List.of("name"), true, table, tapTable, true, null);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "appendWrite 不得创建目标索引");
-
-            // 2) 超 16 列仅 warn 不建索引
-            ReflectionTestUtils.setField(targetNode, "writeStrategy", "updateOrInsert");
-            List<String> seventeen = new ArrayList<>();
+            List<String> cols17 = new ArrayList<>();
+            StringBuilder colDdl = new StringBuilder("id INT PRIMARY KEY");
+            List<Field> fields18 = new ArrayList<>();
+            fields18.add(pkField("id", 1));
             for (int i = 1; i <= 17; i++) {
-                seventeen.add("c" + i);
+                String cn = "c" + i;
+                cols17.add(cn);
+                colDdl.append(", ").append(cn).append(" VARCHAR(32)");
+                fields18.add(TaskFixture.field(cn, "character varying(32)", "{\"type\":10,\"bytes\":32}", false, i + 1));
             }
-            createTargetIdx.invoke(targetNode, seventeen, true, table, tapTable, true, null);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "超过 MAX_INDEX_FIELDS_COUNT(16) 不得自动创建索引");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + tblOver16 + "\" (" + colDdl + ")");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + tblNonUniq + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + tblPkSkip + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
+            pair.sourceJdbc().execute("CREATE TABLE \"" + tblAppend + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
 
-            // 3) 新建表且 updateConditionFields 等于主键集合时跳过重复建索引
-            createTargetIdx.invoke(targetNode, List.of("id"), true, table, tapTable, true, null);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "新建表且 updateConditionFields 等于主键时不得重复建索引");
+            TaskDto dtoA = TaskDtoBuilder.buildMigrateTask(taskA, "s6c-072-06-a",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(tblOver16, tblNonUniq, tblPkSkip));
+            Stage6CWriteSupport.initTaskMetrics(dtoA, h);
+            Stage6CWriteSupport.isolateSourceNodeId(dtoA, "src-" + pair.table() + "_a");
+            DatabaseNode tgtA = (DatabaseNode) TaskDtoBuilder.findNode(dtoA, TaskDtoBuilder.TARGET_NODE_ID);
+            tgtA.setUniqueIndexEnable(false);
+            tgtA.setUpdateConditionFieldMap(new LinkedHashMap<>(Map.of(
+                    tblOver16, cols17,
+                    tblNonUniq, List.of("name"),
+                    tblPkSkip, List.of("id"))));
 
-            // 4) uniqueIndexEnable=false 降级创建非唯一索引
-            ((DatabaseNode) targetNode.getNode()).setUniqueIndexEnable(false);
-            createTargetIdx.invoke(targetNode, List.of("name"), true, table, tapTable, true, null);
-            assertEquals(1, tgtEp.createdIndexes().size(), "非主键 updateConditionFields 应创建索引");
-            assertEquals(Boolean.FALSE, tgtEp.createdIndexes().get(0).get("unique"),
-                    "uniqueIndexEnable=false 必须降级为非唯一索引");
-            h.stopCleanly(taskId);
+            TaskFixture.prepareCustom(h.runtime(), dtoA, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of("src-" + pair.table() + "_a", List.of(
+                            TaskFixture.TableModelSpec.table(tblOver16, fields18),
+                            TaskFixture.TableModelSpec.table(tblNonUniq, Stage6CWriteSupport.pgIdNameFields()),
+                            TaskFixture.TableModelSpec.table(tblPkSkip, Stage6CWriteSupport.pgIdNameFields()))));
+            h.runtime().submitTask(dtoA);
+            h.trackTask(taskA);
+            h.runtime().awaitTaskStatus(taskA, 90, TaskDto.STATUS_RUNNING);
+            h.runtime().awaitSyncStage(taskA, "CDC", 120);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskA, Duration.ofSeconds(30));
+
+            // 17 列超 16 上限：无业务索引，且 obsLogger（MonitoringLogs）真实打出超限警告
+            Map<String, String> over16Defs = pair.targetJdbc().pgIndexDefs(tblOver16);
+            assertTrue(over16Defs.isEmpty(), "更新条件超 16 列不应在 PG 自动建索引，实际=" + over16Defs);
+            List<String> taskALogs = Stage6CWriteSupport.extractTaskMonitoringMessages(h.tm(), taskA);
+            assertTrue(taskALogs.stream().anyMatch(m -> m.contains(tblOver16) && m.contains("16")),
+                    "超 16 列必须在 MonitoringLogs 记录 warn 告警");
+
+            // uniqueIndexEnable=false：PG 实际创建非唯一索引 (name)
+            Map<String, String> nonUniqDefs = pair.targetJdbc().pgIndexDefs(tblNonUniq);
+            assertTrue(nonUniqDefs.values().stream()
+                    .anyMatch(d -> d.toLowerCase(Locale.ROOT).contains("(name)") && !d.toUpperCase(Locale.ROOT).contains("UNIQUE")),
+                    "uniqueIndexEnable=false 应在 PG 创建非唯一索引，实际=" + nonUniqDefs);
+
+            // 新建表且 updateConditionFields==主键集合：仅主键索引，无额外冗余索引
+            Map<String, String> pkSkipDefs = pair.targetJdbc().pgIndexDefs(tblPkSkip);
+            assertEquals(1, pkSkipDefs.size(), "新建表且 updateConditionFields==PK 应跳过重复建索引，实际=" + pkSkipDefs);
+            h.stopCleanly(taskA);
+
+            // appendWrite：跳过建索引（即使配置了非主键 updateConditionFields=[name]）
+            TaskDto dtoB = TaskDtoBuilder.buildMigrateTask(taskB, "s6c-072-06-b",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(tblAppend));
+            Stage6CWriteSupport.initTaskMetrics(dtoB, h);
+            Stage6CWriteSupport.isolateSourceNodeId(dtoB, "src-" + pair.table() + "_b");
+            DatabaseNode tgtB = (DatabaseNode) TaskDtoBuilder.findNode(dtoB, TaskDtoBuilder.TARGET_NODE_ID);
+            tgtB.setWriteStrategy("appendWrite");
+            tgtB.setUpdateConditionFieldMap(new LinkedHashMap<>(Map.of(tblAppend, List.of("name"))));
+            TaskFixture.prepareCustom(h.runtime(), dtoB, List.of(pair.sourceSpec(), pair.targetSpec()),
+                    Map.of("src-" + pair.table() + "_b", List.of(
+                            TaskFixture.TableModelSpec.table(tblAppend, Stage6CWriteSupport.pgIdNameFields()))));
+            h.runtime().submitTask(dtoB);
+            h.trackTask(taskB);
+            h.runtime().awaitTaskStatus(taskB, 90, TaskDto.STATUS_RUNNING);
+            h.runtime().awaitSyncStage(taskB, "CDC", 120);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskB, Duration.ofSeconds(30));
+
+            Map<String, String> appendDefs = pair.targetJdbc().pgIndexDefs(tblAppend);
+            assertTrue(appendDefs.values().stream().noneMatch(d -> d.toLowerCase(Locale.ROOT).contains("(name)")),
+                    "appendWrite 不得在 PG name 列建索引，实际=" + appendDefs);
+            h.stopCleanly(taskB);
         }
     }
 
     @Test
     @DisplayName("ENG-07.2-07 syncIndex 跳过阈值与物理索引去重：已存在表、未知行数、超 500 万行与同名/同序去重")
     void shouldSkipSyncIndexByThresholdsAndDeduplicateExistingIndexes() throws Exception {
-        try (WriteEndpoint tgtEp = WriteEndpoint.create("s6c_072_07")) {
-            String table = h.uniqueTable("sync_idx");
-            tgtEp.withDefaultTable(table);
-            FakePdkHub.Endpoint srcEp = FakePdkHub.createEndpoint("src_072_07").withDefaultTable(table);
-            h.onClose(srcEp::close);
-
-            TaskFixture.ConnSpec srcSpec = TaskFixture.ConnSpec.fakePdk(h.newObjectIdHex(), srcEp.hubKey());
-            TaskFixture.ConnSpec tgtSpec = Stage6CWriteSupport.stage6CWriteConnSpec(h.newObjectIdHex(), tgtEp.hubKey(), null);
+        try (CleanupScope cleanup = new CleanupScope()) {
+            EngineFeatureHarness.DbPair pair = h.postgresToPostgres("idx07");
+            String table = pair.table();
             String taskId = h.newObjectIdHex();
-            TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-07", srcSpec.id, tgtSpec.id, List.of(table));
-            Stage6CWriteSupport.setSyncIndexEnable(task, true);
-            Field fakeId2 = TaskFixture.field("id", "INT", "{\"type\":8}", true, 1);
-            fakeId2.setPrimaryKeyPosition(1);
-            TaskFixture.prepareCustom(h.runtime(), task, List.of(srcSpec, tgtSpec),
-                    Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(table, List.of(
-                            fakeId2,
-                            TaskFixture.field("name", "STRING", "{\"type\":10,\"bytes\":65535}", false, 2))))));
-            h.runtime().submitTask(task);
-            h.trackTask(taskId);
-            h.runtime().awaitTaskStatus(taskId, 60, TaskDto.STATUS_RUNNING);
-            h.runtime().awaitSyncStage(taskId, "CDC", 60);
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), taskId));
+            cleanup.register(() -> h.stopIfRunning(taskId));
 
-            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.findRunningTargetDataNode(h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID);
+            pair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(128), note VARCHAR(128))");
+            pair.targetJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(128), note VARCHAR(128))");
+            // 目标预置同名索引（定义不同：name DESC）与异名同序索引（note ASC）
+            pair.targetJdbc().execute("CREATE INDEX idx_same_name_" + table + " ON \"" + table + "\" (name DESC)");
+            pair.targetJdbc().execute("CREATE INDEX idx_existing_other_" + table + " ON \"" + table + "\" (note ASC)");
+
+            List<Field> fields = Arrays.asList(
+                    pkField("id", 1),
+                    TaskFixture.field("name", "character varying(128)", "{\"type\":10,\"bytes\":128}", false, 2),
+                    TaskFixture.field("note", "character varying(128)", "{\"type\":10,\"bytes\":128}", false, 3));
+            TaskDto task = TaskDtoBuilder.buildPureCdcTask(taskId, "s6c-072-07",
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(task, h);
+            Stage6CWriteSupport.setSyncIndexEnable(task, true);
+            h.prepareAndStartCdc(pair, task, fields, "src-" + table);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
+
+            HazelcastTargetPdkDataNode targetNode = Stage6CWriteSupport.awaitRunningTargetDataNode(
+                    h.runtime(), taskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
             assertNotNull(targetNode);
             TapTable tapTable = targetNode.getDataProcessorContext().getTapTableMap().get(table);
             Method syncIdx = HazelcastTargetPdkDataNode.class.getDeclaredMethod(
                     "syncIndex", String.class, TapTable.class, List.class, boolean.class);
             syncIdx.setAccessible(true);
 
-            TapIndex idxSameName = tapIndex("idx_same_name", false, "name", true);
-            TapIndex idxSameOrder = tapIndex("idx_new_name_same_order", false, "id", true);
-            TapIndex idxUniqueNew = tapIndex("idx_unique_new", true, "name", true);
-            List<TapIndex> sourceIndexes = List.of(idxSameName, idxSameOrder, idxUniqueNew);
+            String sameName = "idx_same_name_" + table;
+            String sameOrderNewName = "idx_new_note_asc_" + table;
+            String oppDirName = "idx_opp_name_asc_" + table;
+            String physNewName = "idx_phys_note_id_" + table;
+            TapIndex physNewIdx = new TapIndex().name(physNewName).unique(false).primary(false);
+            physNewIdx.setIndexFields(List.of(
+                    new TapIndexField().name("note").fieldAsc(true),
+                    new TapIndexField().name("id").fieldAsc(true)));
+            List<TapIndex> sourceIndexes = List.of(
+                    tapIndex(sameName, true, "id", true),
+                    tapIndex(sameOrderNewName, false, "note", true),
+                    tapIndex(oppDirName, false, "name", true),
+                    physNewIdx);
 
-            // 1) autoCreateTable=false 跳过
+            // 1) autoCreateTable=false -> 跳过（PG 不新增物理索引）
             syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, false);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "已存在表（autoCreateTable=false）必须跳过 syncIndex");
+            assertFalse(pair.targetJdbc().pgIndexDefs(table).containsKey(physNewName));
 
-            // 2) numOfRows=null 跳过
-            tgtEp.tableInfoRows(table, Stage6CWritePolicyPdkConnector.SENTINEL_NUM_ROWS_NULL);
-            syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "numOfRows=null 未知行数必须跳过 syncIndex");
+            // 2) 通过 CreateIndexFuncAspect 捕获引擎 syncIndex 下发索引列表，结合真实 PG pg_indexes 验证
+            List<String> dispatchedIndexes = new ArrayList<>();
+            io.tapdata.entity.aspect.AspectManager am = io.tapdata.entity.utils.InstanceFactory.instance(io.tapdata.entity.aspect.AspectManager.class);
+            io.tapdata.entity.aspect.AspectObserver<io.tapdata.aspect.CreateIndexFuncAspect> idxObs = aspect -> {
+                if (aspect != null && aspect.getState() == io.tapdata.aspect.CreateIndexFuncAspect.STATE_START
+                        && aspect.getDataProcessorContext() != null
+                        && taskId.equals(aspect.getDataProcessorContext().getTaskDto().getId().toHexString())
+                        && aspect.getCreateIndexEvent() != null
+                        && aspect.getCreateIndexEvent().getIndexList() != null) {
+                    aspect.getCreateIndexEvent().getIndexList().forEach(i -> dispatchedIndexes.add(i.getName()));
+                }
+            };
+            am.registerAspectObserver(io.tapdata.aspect.CreateIndexFuncAspect.class, 1, idxObs);
 
-            // 3) numOfRows > 5000000 跳过
-            tgtEp.tableInfoRows(table, HazelcastTargetPdkDataNode.CREATE_INDEX_THRESHOLD + 1L);
-            syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
-            assertTrue(tgtEp.createdIndexes().isEmpty(), "超过 CREATE_INDEX_THRESHOLD(5000000) 必须跳过 syncIndex");
+            ConnectorNode cn = ConnectorNodeService.getInstance().getConnectorNode(
+                    Stage6CWriteSupport.findTargetAssociateId(taskId, TaskDtoBuilder.TARGET_NODE_ID));
+            var origTableInfoFn = cn.getConnectorFunctions().getGetTableInfoFunction();
+            try {
+                cn.getConnectorFunctions().supportGetTableInfoFunction((ctx, t) -> TableInfo.create().numOfRows(null));
+                syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
+                assertTrue(dispatchedIndexes.isEmpty(), "numOfRows=null 必须跳过");
 
-            // 4) 行数合规，已有同名索引（定义不同）与同字段升序索引被去重，仅创建 idx_unique_new
-            tgtEp.tableInfoRows(table, 100L);
-            tgtEp.existingIndexes(table, List.of(
-                    tapIndex("idx_same_name", true, "id", false),
-                    tapIndex("idx_existing_other_name", false, "id", true)));
-            syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
-            assertEquals(1, tgtEp.createdIndexes().size(), "同名与同序索引去重后应仅创建 1 个新索引");
-            assertEquals("idx_unique_new", tgtEp.createdIndexes().get(0).get("name"));
+                // 固定字面量 5_000_001L（严禁用 CREATE_INDEX_THRESHOLD + 1 自证）
+                cn.getConnectorFunctions().supportGetTableInfoFunction((ctx, t) -> TableInfo.create().numOfRows(5_000_001L));
+                syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
+                assertTrue(dispatchedIndexes.isEmpty(), "numOfRows=5000001 必须跳过");
+
+                // 固定字面量 5_000_000L（恰等于上限不跳过）
+                cn.getConnectorFunctions().supportGetTableInfoFunction((ctx, t) -> TableInfo.create().numOfRows(5_000_000L));
+                syncIdx.invoke(targetNode, table, tapTable, sourceIndexes, true);
+            } finally {
+                cn.getConnectorFunctions().supportGetTableInfoFunction(origTableInfoFn);
+                am.unregisterAspectObserver(io.tapdata.aspect.CreateIndexFuncAspect.class, idxObs);
+            }
+
+            // 引擎侧 tapIndexEquals 精确去重：拦截 sameName 与 sameOrderNewName，放行相反方向 oppDirName 与新索引 physNewName
+            assertEquals(List.of(oppDirName, physNewName), dispatchedIndexes,
+                    "tapIndexEquals 必须拦截同名与同序索引，并放行相反排序方向(name ASC vs DESC)与全新复合索引");
+            // 注：postgres-connector-2.12.0 DbKit.ignoreCreateIndex 仅比对列名忽略 fieldAsc，因此连接器层跳过 oppDirName，而新索引 physNewName 真实落入 PG
+            Map<String, String> afterDefs = pair.targetJdbc().pgIndexDefs(table);
+            assertFalse(afterDefs.containsKey(sameOrderNewName), "PG 已存在同字段同升序索引，不得重复创建");
+            assertTrue(afterDefs.containsKey(physNewName), "PG 必须真实创建全新物理索引 " + physNewName + "，实际=" + afterDefs);
+            assertFalse(afterDefs.get(sameName).toUpperCase(Locale.ROOT).contains("UNIQUE"),
+                    "同名索引已存在时不得重建覆盖原定义，实际=" + afterDefs.get(sameName));
             h.stopCleanly(taskId);
         }
     }
 
+    private static void verifyRestartWithoutResetKeepsSentinel(CleanupScope cleanup, String prefix, String mode) throws Exception {
+        EngineFeatureHarness.DbPair restartPair = h.postgresToPostgres(prefix);
+        String table = restartPair.table();
+        String taskId = h.newObjectIdHex();
+        cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(restartPair.sourceJdbc(), h.tm(), taskId));
+        cleanup.register(() -> h.stopIfRunning(taskId));
+        restartPair.sourceJdbc().execute("CREATE TABLE \"" + table + "\" (id INT PRIMARY KEY, name VARCHAR(128))");
+        restartPair.sourceJdbc().execute("INSERT INTO \"" + table + "\" VALUES (1, 'init')");
+        TaskDto dto = TaskDtoBuilder.buildMigrateTask(taskId, "s6c-04-04-" + prefix,
+                restartPair.sourceSpec().id, restartPair.targetSpec().id, List.of(table));
+        Stage6CWriteSupport.initTaskMetrics(dto, h);
+        TaskDtoBuilder.configureTargetWrite(dto, mode, "updateOrInsert", null, false, 1, false);
+        h.prepareAndStartCdc(restartPair, dto, Stage6CWriteSupport.pgIdNameFields(), "src-" + table);
+        Set<String> slots = Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), taskId, Duration.ofSeconds(30));
+        String slot = slots.iterator().next();
+        EngineFeatureHarness.awaitRowEquals(restartPair.targetJdbc(), table, "id", 1, Map.of("name", "init"), Duration.ofSeconds(30));
+
+        h.stopCleanly(taskId);
+        restartPair.targetJdbc().execute("INSERT INTO \"" + table + "\" VALUES (-1, 'sentinel_" + mode + "')");
+        Map<String, Object> savedTask = h.tm().findById(EngineRuntime.TASK_COLLECTION, taskId);
+        assertNotNull(savedTask.get("syncProgress"), "停机后必须存在 syncProgress 以模拟无重置重启");
+        long prevReuseCount = Stage6CWriteSupport.extractTaskMonitoringMessages(h.tm(), taskId).stream()
+                .filter(s -> s.contains("Using an existing logical replication slot"))
+                .count();
+        h.runtime().resubmitExistingTask(taskId);
+        h.trackTask(taskId);
+        h.runtime().awaitTaskStatus(taskId, 90, TaskDto.STATUS_RUNNING);
+        ItAwait.awaitUntil(Duration.ofSeconds(60), Duration.ofMillis(250), () -> {
+            boolean logSeen = Stage6CWriteSupport.extractTaskMonitoringMessages(h.tm(), taskId).stream()
+                    .filter(s -> s.contains("Using an existing logical replication slot"))
+                    .count() > prevReuseCount;
+            if (!logSeen) {
+                return false;
+            }
+            try {
+                List<Map<String, Object>> rows = restartPair.sourceJdbc().queryRows(
+                        "SELECT active FROM pg_replication_slots WHERE slot_name = ?", slot);
+                return !rows.isEmpty() && Boolean.TRUE.equals(rows.get(0).get("active"));
+            } catch (java.sql.SQLException e) {
+                return false;
+            }
+        }, "等待无重置重启(" + mode + ")复用复制槽 " + slot + " 并变为 active");
+        restartPair.sourceJdbc().execute("INSERT INTO \"" + table + "\" VALUES (2, 'after_restart_" + mode + "')");
+        EngineFeatureHarness.awaitRowEquals(restartPair.targetJdbc(), table, "id", 2,
+                Map.of("name", "after_restart_" + mode), Duration.ofSeconds(60));
+        assertEquals("sentinel_" + mode, restartPair.targetJdbc().queryRowByPk(table, "id", -1).get("name"),
+                "无重置重启配置 " + mode + " 绝不能误删哨兵行");
+        h.stopCleanly(taskId);
+    }
+
     private static void runBlankExistModeCase(
-            EngineFeatureHarness h,
             CleanupScope cleanup,
             boolean useTableNode,
             String mode,
@@ -762,6 +929,7 @@ class TargetExistDataAndSchemaPostgresIT {
                         pair.sourceSpec().id, table, pair.targetSpec().id, table, ParentTaskDto.TYPE_INITIAL_SYNC)
                 : TaskDtoBuilder.buildFullSyncTask(taskId, "s6c-072-01-" + prefix,
                         pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+        Stage6CWriteSupport.initTaskMetrics(task, h);
         Node<?> tgt = TaskDtoBuilder.findNode(task, TaskDtoBuilder.TARGET_NODE_ID);
         if (tgt instanceof TableNode tn) {
             tn.setExistDataProcessMode(mode);
@@ -776,6 +944,41 @@ class TargetExistDataAndSchemaPostgresIT {
         assertEquals(2L, pair.targetJdbc().count(table), prefix + " 缺省/空白必须回退 keepData 保留哨兵并合并");
         assertEquals("sentinel", pair.targetJdbc().queryRowByPk(table, "id", -1).get("name"));
         assertEquals("new_row", pair.targetJdbc().queryRowByPk(table, "id", 1).get("name"));
+
+        // 反射调用真实私有方法 getExistsDataProcess 直接校验返回 KEEP_DATE
+        if (mode == null || mode.isBlank()) {
+            Method m = HazelcastTargetPdkDataNode.class.getDeclaredMethod("getExistsDataProcess", Node.class);
+            m.setAccessible(true);
+            String probeTaskId = h.newObjectIdHex();
+            cleanup.register(() -> Stage6CWriteSupport.cleanupPgSlotsStrict(pair.sourceJdbc(), h.tm(), probeTaskId));
+            cleanup.register(() -> h.stopIfRunning(probeTaskId));
+            TaskDto probeDto = TaskDtoBuilder.buildPureCdcTask(probeTaskId, "s6c-072-01-probe-" + prefix,
+                    pair.sourceSpec().id, pair.targetSpec().id, List.of(table));
+            Stage6CWriteSupport.initTaskMetrics(probeDto, h);
+            h.prepareAndStartCdc(pair, probeDto, Stage6CWriteSupport.pgIdNameFields(), "src-" + table);
+            Stage6CWriteSupport.awaitPgSlotsForTask(h.tm(), probeTaskId, Duration.ofSeconds(30));
+            HazelcastTargetPdkDataNode dn = Stage6CWriteSupport.awaitRunningTargetDataNode(
+                    h.runtime(), probeTaskId, TaskDtoBuilder.TARGET_NODE_ID, Duration.ofSeconds(15));
+            assertNotNull(dn);
+            assertEquals(ExistsDataProcessEnum.KEEP_DATE, m.invoke(dn, tgt),
+                    prefix + " getExistsDataProcess 返回值必须精确为 KEEP_DATE");
+            h.stopCleanly(probeTaskId);
+        }
+    }
+
+    private static TaskFixture.ConnSpec clonePgSpecWithCreds(
+            TaskFixture.ConnSpec base, String newId, String user, String pass) {
+        Map<String, Object> cfg = new LinkedHashMap<>(base.config);
+        cfg.put("user", user);
+        cfg.put("password", pass);
+        return new TaskFixture.ConnSpec()
+                .id(newId)
+                .name("pg-limited-" + newId)
+                .connectionType("source_target")
+                .databaseType(base.databaseType)
+                .pdkHash(base.pdkHash)
+                .pdkType(base.pdkType)
+                .config(cfg);
     }
 
     private static Field pkField(String name, int pos) {
@@ -789,13 +992,5 @@ class TargetExistDataAndSchemaPostgresIT {
         TapIndexField f = new TapIndexField().name(fieldName).fieldAsc(asc);
         idx.setIndexFields(List.of(f));
         return idx;
-    }
-
-    private static void seedDiscoveredCache(Map<String, Map<String, TapField>> discovered, String table, String... fieldNames) {
-        Map<String, TapField> map = new LinkedHashMap<>();
-        for (String fn : fieldNames) {
-            map.put(fn, new TapField(fn, "STRING"));
-        }
-        discovered.put(table, map);
     }
 }

@@ -68,6 +68,10 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
             int tableSize,
             Consumer<List<TapTable>> consumer) {
         Map<String, Object> st = resolveState(ctx);
+        List<String> discovered = (List<String>) st.get("discoveredTableRequests");
+        if (discovered != null && tables != null) {
+            discovered.addAll(tables);
+        }
         Object errRef = st.get("discoverSchemaError");
         if (errRef instanceof AtomicReference<?> ref && ref.get() instanceof RuntimeException re) {
             throw re;
@@ -127,14 +131,18 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
         if (key == null && ctx != null && ctx.getConnectionConfig() != null) {
             key = ctx.getConnectionConfig().getString("hubKey");
         }
-        Object hubObj = System.getProperties().get(WRITE_HUB_PROP);
-        if (hubObj instanceof Map<?, ?> hub && key != null) {
-            Object st = hub.get(key);
-            if (st instanceof Map<?, ?> m) {
-                return (Map<String, Object>) m;
-            }
+        if (key == null || key.isBlank()) {
+            throw new IllegalStateException("Stage6CWritePolicyPdkConnector missing hubKey in connection config");
         }
-        return Collections.emptyMap();
+        Object hubObj = System.getProperties().get(WRITE_HUB_PROP);
+        if (!(hubObj instanceof Map<?, ?> hub)) {
+            throw new IllegalStateException("Stage6CWritePolicyPdkConnector hub registry not initialized for key=" + key);
+        }
+        Object st = hub.get(key);
+        if (!(st instanceof Map<?, ?> m)) {
+            throw new IllegalStateException("Stage6CWritePolicyPdkConnector endpoint state not found for hubKey=" + key);
+        }
+        return (Map<String, Object>) m;
     }
 
     @SuppressWarnings("unchecked")
@@ -155,7 +163,10 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
                 : null;
         String tableId = table != null ? table.getId() : null;
 
+        List<Map<String, Object>> starts = (List<Map<String, Object>>) st.get("writeCallStarts");
         List<Map<String, Object>> calls = (List<Map<String, Object>>) st.get("writeCalls");
+        List<Map<String, Object>> failures = (List<Map<String, Object>>) st.get("writeFailures");
+        List<String> timeline = (List<String>) st.get("timeline");
         List<Map<String, Object>> eventSnapshots = new ArrayList<>();
         if (events != null) {
             for (TapRecordEvent ev : events) {
@@ -173,26 +184,38 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
                 eventSnapshots.add(snap);
             }
         }
-        if (calls != null) {
-            Map<String, Object> call = new LinkedHashMap<>();
-            call.put("tableId", tableId);
-            call.put("size", events == null ? 0 : events.size());
-            call.put("insertPolicy", insertPolicy);
-            call.put("updatePolicy", updatePolicy);
-            call.put("deletePolicy", deletePolicy);
-            call.put("events", eventSnapshots);
-            calls.add(call);
+        Map<String, Object> call = new LinkedHashMap<>();
+        call.put("tableId", tableId);
+        call.put("size", events == null ? 0 : events.size());
+        call.put("insertPolicy", insertPolicy);
+        call.put("updatePolicy", updatePolicy);
+        call.put("deletePolicy", deletePolicy);
+        call.put("events", eventSnapshots);
+        if (starts != null) {
+            starts.add(call);
         }
 
         Object errQueueObj = st.get("writeErrorQueue");
         if (errQueueObj instanceof Queue<?> q) {
             Object next = q.poll();
             if (next instanceof Throwable t) {
+                if (failures != null) {
+                    failures.add(Map.of("tableId", String.valueOf(tableId), "error", String.valueOf(t)));
+                }
+                if (timeline != null) {
+                    timeline.add("DML_ERR:" + tableId + ":" + (events == null ? 0 : events.size()));
+                }
                 throw t;
             }
         }
         Object persistentRef = st.get("writeErrorPersistent");
         if (persistentRef instanceof AtomicReference<?> ref && ref.get() instanceof Throwable t) {
+            if (failures != null) {
+                failures.add(Map.of("tableId", String.valueOf(tableId), "error", String.valueOf(t)));
+            }
+            if (timeline != null) {
+                timeline.add("DML_ERR:" + tableId + ":" + (events == null ? 0 : events.size()));
+            }
             throw t;
         }
         Object dupCounterObj = st.get("duplicateKeyFailRemaining");
@@ -201,10 +224,22 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
             boolean onlyOnJustInsert = !Boolean.FALSE.equals(st.get("duplicateKeyOnlyOnJustInsert"));
             if (remaining > 0 && (!onlyOnJustInsert || ConnectionOptions.DML_INSERT_POLICY_JUST_INSERT.equals(insertPolicy))) {
                 if (dupRem.compareAndSet(remaining, remaining - 1)) {
+                    if (failures != null) {
+                        failures.add(Map.of("tableId", String.valueOf(tableId), "error", "TapPdkViolateUniqueEx"));
+                    }
+                    if (timeline != null) {
+                        timeline.add("DML_ERR:" + tableId + ":" + (events == null ? 0 : events.size()));
+                    }
                     throw new TapPdkViolateUniqueEx("stage6cwrite", "id", null, "id",
                             new IllegalStateException("Injected duplicate key for policy=" + insertPolicy));
                 }
             }
+        }
+        if (calls != null) {
+            calls.add(call);
+        }
+        if (timeline != null) {
+            timeline.add("DML:" + tableId + ":" + (events == null ? 0 : events.size()));
         }
 
         WriteListResult<TapRecordEvent> result = new WriteListResult<>();
@@ -239,6 +274,10 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
         Set<String> created = (Set<String>) st.get("createdTables");
         if (created != null && event != null && event.getTableId() != null) {
             created.add(event.getTableId());
+        }
+        List<String> createCalls = (List<String>) st.get("createTableCalls");
+        if (createCalls != null && event != null && event.getTableId() != null) {
+            createCalls.add(event.getTableId());
         }
         List<String> ddlLog = (List<String>) st.get("ddlLog");
         if (ddlLog != null && event != null) {
@@ -339,33 +378,53 @@ public class Stage6CWritePolicyPdkConnector implements TapConnector {
 
     @SuppressWarnings("unchecked")
     private void newField(TapConnectorContext ctx, TapNewFieldEvent event) {
-        List<String> ddlLog = (List<String>) resolveState(ctx).get("ddlLog");
+        Map<String, Object> st = resolveState(ctx);
+        List<String> ddlLog = (List<String>) st.get("ddlLog");
         if (ddlLog != null && event != null) {
             ddlLog.add("NEW_FIELD:" + event.getTableId());
+        }
+        List<String> timeline = (List<String>) st.get("timeline");
+        if (timeline != null && event != null) {
+            timeline.add("NEW_FIELD:" + event.getTableId());
         }
     }
 
     @SuppressWarnings("unchecked")
     private void dropField(TapConnectorContext ctx, TapDropFieldEvent event) {
-        List<String> ddlLog = (List<String>) resolveState(ctx).get("ddlLog");
+        Map<String, Object> st = resolveState(ctx);
+        List<String> ddlLog = (List<String>) st.get("ddlLog");
         if (ddlLog != null && event != null) {
             ddlLog.add("DROP_FIELD:" + event.getTableId() + ":" + event.getFieldName());
+        }
+        List<String> timeline = (List<String>) st.get("timeline");
+        if (timeline != null && event != null) {
+            timeline.add("DROP_FIELD:" + event.getTableId() + ":" + event.getFieldName());
         }
     }
 
     @SuppressWarnings("unchecked")
     private void alterFieldName(TapConnectorContext ctx, TapAlterFieldNameEvent event) {
-        List<String> ddlLog = (List<String>) resolveState(ctx).get("ddlLog");
+        Map<String, Object> st = resolveState(ctx);
+        List<String> ddlLog = (List<String>) st.get("ddlLog");
         if (ddlLog != null && event != null && event.getNameChange() != null) {
             ddlLog.add("RENAME_FIELD:" + event.getTableId() + ":" + event.getNameChange().getBefore() + "->" + event.getNameChange().getAfter());
+        }
+        List<String> timeline = (List<String>) st.get("timeline");
+        if (timeline != null && event != null && event.getNameChange() != null) {
+            timeline.add("RENAME_FIELD:" + event.getTableId() + ":" + event.getNameChange().getBefore() + "->" + event.getNameChange().getAfter());
         }
     }
 
     @SuppressWarnings("unchecked")
     private void alterFieldAttributes(TapConnectorContext ctx, TapAlterFieldAttributesEvent event) {
-        List<String> ddlLog = (List<String>) resolveState(ctx).get("ddlLog");
+        Map<String, Object> st = resolveState(ctx);
+        List<String> ddlLog = (List<String>) st.get("ddlLog");
         if (ddlLog != null && event != null) {
             ddlLog.add("ALTER_ATTR:" + event.getTableId() + ":" + event.getFieldName());
+        }
+        List<String> timeline = (List<String>) st.get("timeline");
+        if (timeline != null && event != null) {
+            timeline.add("ALTER_ATTR:" + event.getTableId() + ":" + event.getFieldName());
         }
     }
 }

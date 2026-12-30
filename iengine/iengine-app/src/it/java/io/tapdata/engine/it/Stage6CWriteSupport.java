@@ -13,6 +13,7 @@ import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.schema.Field;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.aspect.PDKNodeInitAspect;
+import io.tapdata.engine.it.fakepdk.Stage6CMqPdkConnector;
 import io.tapdata.engine.it.fakepdk.Stage6CNoWritePdkConnector;
 import io.tapdata.engine.it.fakepdk.Stage6CWritePolicyPdkConnector;
 import io.tapdata.engine.it.mock.MockTM;
@@ -70,11 +71,16 @@ public final class Stage6CWriteSupport {
     public static final String NO_WRITE_PDK_HASH = "stage6cnowrite-pdk-hash";
     public static final String NO_WRITE_JAR_NAME = NO_WRITE_PDK_ID + "-connector-1.0-SNAPSHOT.jar";
 
+    public static final String MQ_PDK_ID = "stage6cmq";
+    public static final String MQ_PDK_HASH = "stage6cmq-pdk-hash";
+    public static final String MQ_JAR_NAME = MQ_PDK_ID + "-connector-1.0-SNAPSHOT.jar";
+
     public static final String WRITE_HUB_PROP = Stage6CWritePolicyPdkConnector.WRITE_HUB_PROP;
     private static final Pattern PG_SLOT_NAME_LOG_PATTERN = Pattern.compile("slotName:([A-Za-z0-9_]+)");
 
     private static volatile byte[] cachedWriteJar;
     private static volatile byte[] cachedNoWriteJar;
+    private static volatile byte[] cachedMqJar;
     private static Object previousHubProperty;
     private static boolean hubPropertyOwned;
     private static ConcurrentHashMap<String, Map<String, Object>> ownedHubMap;
@@ -192,12 +198,64 @@ public final class Stage6CWriteSupport {
         return cachedNoWriteJar;
     }
 
+    private static final String MQ_SPEC_JSON = """
+            {
+              "properties": {
+                "name": "Stage6CMqPDK",
+                "realName": "Stage6CMqPDK",
+                "id": "stage6cmq",
+                "tags": ["MessageQueue", "schema-free"]
+              },
+              "configOptions": {
+                "capabilities": [
+                  {"id": "source_support_exactly_once"}
+                ],
+                "connection": {
+                  "type": "object",
+                  "properties": {
+                    "hubKey": {"type": "string", "title": "Hub Key"}
+                  }
+                }
+              },
+              "dataTypes": {
+                "STRING": {"to": "TapString", "byte": 65535},
+                "INT": {"to": "TapNumber", "min": -2147483648, "max": 2147483647},
+                "BIGINT": {"to": "TapNumber", "min": -9223372036854775808, "max": 9223372036854775807}
+              }
+            }
+            """;
+
+    public static byte[] mqPdkJarBytes() {
+        if (cachedMqJar == null) {
+            synchronized (Stage6CWriteSupport.class) {
+                if (cachedMqJar == null) {
+                    cachedMqJar = TestJarBuilder.create()
+                            .manifestAttribute("Implementation-Vendor", "io.tapdata")
+                            .manifestAttribute("Implementation-Version", "1.0-SNAPSHOT")
+                            .manifestAttribute("Git-Build-Time", "2026-12-30T00:00:00+0800")
+                            .manifestAttribute("Git-Build-Version", "1.0-SNAPSHOT")
+                            .manifestAttribute("PDK-API-Version", "1.0-SNAPSHOT")
+                            .manifestAttribute("Git-Commit-Id", "0000000")
+                            .addClassWithInnerClasses(Stage6CMqPdkConnector.class)
+                            .addSpecJson("spec_stage6c_mq.json", MQ_SPEC_JSON)
+                            .addTextEntry("git.properties",
+                                    "git.build.version=1.0-SNAPSHOT\ngit.commit.id=0000000000000000000000000000000000000000\ngit.commit.id.abbrev=0000000\ngit.branch=it\n")
+                            .buildBytes();
+                }
+            }
+        }
+        return cachedMqJar;
+    }
+
     public static void registerStage6CSyntheticPdk(MockTM tm) {
         tm.registerSyntheticJar(WRITE_JAR_NAME, writePdkJarBytes());
         tm.registerSyntheticJar(NO_WRITE_JAR_NAME, noWritePdkJarBytes());
+        tm.registerSyntheticJar(MQ_JAR_NAME, mqPdkJarBytes());
         registerDatabaseTypeDoc(tm, WRITE_PDK_ID, WRITE_PDK_HASH, WRITE_JAR_NAME,
                 List.of("dynamic_schema", "dml_insert_policy", "dml_update_policy", "dml_delete_policy"));
         registerDatabaseTypeDoc(tm, NO_WRITE_PDK_ID, NO_WRITE_PDK_HASH, NO_WRITE_JAR_NAME, List.of());
+        registerDatabaseTypeDoc(tm, MQ_PDK_ID, MQ_PDK_HASH, MQ_JAR_NAME,
+                List.of("source_support_exactly_once"));
     }
 
     private static void registerDatabaseTypeDoc(
@@ -291,7 +349,12 @@ public final class Stage6CWriteSupport {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Map<String, Object> state = new ConcurrentHashMap<>();
         private final Map<String, TapTable> tables = new ConcurrentHashMap<>();
+        private final List<Map<String, Object>> writeCallStarts = new CopyOnWriteArrayList<>();
         private final List<Map<String, Object>> writeCalls = new CopyOnWriteArrayList<>();
+        private final List<Map<String, Object>> writeFailures = new CopyOnWriteArrayList<>();
+        private final List<String> timeline = new CopyOnWriteArrayList<>();
+        private final List<String> createTableCalls = new CopyOnWriteArrayList<>();
+        private final List<String> discoveredTableRequests = new CopyOnWriteArrayList<>();
         private final Queue<Throwable> writeErrorQueue = new ConcurrentLinkedQueue<>();
         private final AtomicReference<Throwable> writeErrorPersistent = new AtomicReference<>();
         private final AtomicInteger duplicateKeyFailRemaining = new AtomicInteger(0);
@@ -311,7 +374,12 @@ public final class Stage6CWriteSupport {
         private WriteEndpoint(String hubKey) {
             this.hubKey = hubKey;
             state.put("tables", tables);
+            state.put("writeCallStarts", writeCallStarts);
             state.put("writeCalls", writeCalls);
+            state.put("writeFailures", writeFailures);
+            state.put("timeline", timeline);
+            state.put("createTableCalls", createTableCalls);
+            state.put("discoveredTableRequests", discoveredTableRequests);
             state.put("writeErrorQueue", writeErrorQueue);
             state.put("writeErrorPersistent", writeErrorPersistent);
             state.put("duplicateKeyFailRemaining", duplicateKeyFailRemaining);
@@ -436,6 +504,34 @@ public final class Stage6CWriteSupport {
             return new LinkedHashSet<>(clearedTables);
         }
 
+        public List<Map<String, Object>> writeCallStarts() {
+            return new ArrayList<>(writeCallStarts);
+        }
+
+        public List<Map<String, Object>> writeFailures() {
+            return new ArrayList<>(writeFailures);
+        }
+
+        public List<String> timeline() {
+            return new ArrayList<>(timeline);
+        }
+
+        public void clearTimeline() {
+            timeline.clear();
+        }
+
+        public List<String> createTableCalls() {
+            return new ArrayList<>(createTableCalls);
+        }
+
+        public List<String> discoveredTableRequests() {
+            return new ArrayList<>(discoveredTableRequests);
+        }
+
+        public void clearDiscoveredTableRequests() {
+            discoveredTableRequests.clear();
+        }
+
         public List<String> ddlLog() {
             return new ArrayList<>(ddlLog);
         }
@@ -542,64 +638,170 @@ public final class Stage6CWriteSupport {
                 }
             }
         }
-        if (mockTM != null && StringUtils.isNotBlank(taskId)) {
-            for (Map<String, Object> log : mockTM.getMonitoringLogs(taskId)) {
-                String text = String.valueOf(log);
-                Matcher m = PG_SLOT_NAME_LOG_PATTERN.matcher(text);
-                while (m.find()) {
-                    slots.add(m.group(1));
-                }
-            }
-        }
+        slots.addAll(extractPgSlotsForTask(mockTM, taskId));
         if (slots.isEmpty()) {
             return;
         }
-        EngineFeatureHarness.cleanupPgReplicationSlotsForTask(
-                sourceJdbc, mockTM, taskId, slots.toArray(new String[0]));
-        SQLException first = null;
+        Throwable first = null;
         try (Connection conn = sourceJdbc.openConnection()) {
             for (String slot : slots) {
                 try {
-                    boolean exists;
-                    try (PreparedStatement ps = conn.prepareStatement(
-                            "SELECT 1 FROM pg_replication_slots WHERE slot_name = ?")) {
-                        ps.setString(1, slot);
-                        try (ResultSet rs = ps.executeQuery()) {
-                            exists = rs.next();
-                        }
-                    }
-                    if (!exists) {
+                    if (!pgSlotExists(conn, slot)) {
                         continue;
                     }
                     ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(200), () -> {
-                        try (PreparedStatement ps = conn.prepareStatement(
-                                "SELECT active FROM pg_replication_slots WHERE slot_name = ?")) {
-                            ps.setString(1, slot);
-                            try (ResultSet rs = ps.executeQuery()) {
-                                return !rs.next() || !rs.getBoolean(1);
-                            }
+                        try {
+                            return !pgSlotExists(conn, slot) || !pgSlotActive(conn, slot);
                         } catch (SQLException e) {
-                            return false;
+                            throw new IllegalStateException("查询 PG 复制槽状态失败: slot=" + slot, e);
                         }
                     }, "等待 PG 复制槽 " + slot + " 释放为非活跃");
+                    if (!pgSlotExists(conn, slot)) {
+                        continue;
+                    }
                     try (PreparedStatement ps = conn.prepareStatement("SELECT pg_drop_replication_slot(?)")) {
                         ps.setString(1, slot);
                         ps.execute();
                     }
-                } catch (SQLException e) {
-                    if (!"42704".equals(e.getSQLState())) {
-                        if (first == null) {
-                            first = e;
-                        } else {
-                            first.addSuppressed(e);
-                        }
+                    if (pgSlotExists(conn, slot)) {
+                        throw new IllegalStateException("PG 复制槽删除后仍有残留: " + slot);
+                    }
+                } catch (Throwable t) {
+                    if (t instanceof SQLException se && "42704".equals(se.getSQLState())) {
+                        continue;
+                    }
+                    if (first == null) {
+                        first = t;
+                    } else {
+                        first.addSuppressed(t);
                     }
                 }
             }
         }
         if (first != null) {
-            throw first;
+            if (first instanceof SQLException se) {
+                throw se;
+            }
+            if (first instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new IllegalStateException("精确回收 PG 复制槽失败", first);
         }
+    }
+
+    public static Set<String> awaitPgSlotsForTask(MockTM mockTM, String taskId, Duration timeout) {
+        return ItAwait.awaitValue(timeout, Duration.ofMillis(200),
+                () -> extractPgSlotsForTask(mockTM, taskId),
+                s -> s != null && !s.isEmpty(),
+                "等待任务 " + taskId + " MonitoringLogs 上报归属 PG 复制槽名");
+    }
+
+    private static boolean pgSlotExists(Connection conn, String slot) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM pg_replication_slots WHERE slot_name = ?")) {
+            ps.setString(1, slot);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private static boolean pgSlotActive(Connection conn, String slot) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT active FROM pg_replication_slots WHERE slot_name = ?")) {
+            ps.setString(1, slot);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getBoolean(1);
+            }
+        }
+    }
+
+    public record TempPgRole(String username, String password) {
+    }
+
+    /**
+     * 安全创建测试专用 PG 受限账号：随机口令、不预删同名角色、CREATE ROLE 成功后立即登记精确 REVOKE 与 DROP ROLE，
+     * 绝不执行 DROP OWNED BY ... CASCADE 或全 schema REVOKE。
+     */
+    public static TempPgRole createLimitedPgRoleStrict(
+            DirectDbVerifiers.DirectJdbcVerifier adminJdbc,
+            String rolePrefix,
+            String table,
+            boolean grantDml,
+            CleanupScope cleanup) throws SQLException {
+        String username = rolePrefix + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+        String password = "Tmp" + UUID.randomUUID().toString().replace("-", "") + "!9";
+        List<Map<String, Object>> existing = adminJdbc.queryRows("SELECT 1 FROM pg_roles WHERE rolname = ?", username);
+        if (!existing.isEmpty()) {
+            throw new IllegalStateException("测试 PG 角色名冲突，拒绝覆盖已有角色: " + username);
+        }
+        String quotedRole = "\"" + username + "\"";
+        String quotedTable = "\"" + table + "\"";
+        adminJdbc.execute("CREATE ROLE " + quotedRole + " LOGIN PASSWORD '" + password + "'");
+        // 创建成功确认归属后立即注册精确清理（后注册先执行：先 REVOKE 本次授权，再 DROP 本次角色）
+        cleanup.register(() -> {
+            SQLException first = null;
+            try {
+                adminJdbc.execute("REVOKE ALL PRIVILEGES ON " + quotedTable + " FROM " + quotedRole);
+            } catch (SQLException e) {
+                if (!"42704".equals(e.getSQLState()) && !"42P01".equals(e.getSQLState())) {
+                    first = e;
+                }
+            }
+            try {
+                adminJdbc.execute("REVOKE USAGE ON SCHEMA public FROM " + quotedRole);
+            } catch (SQLException e) {
+                if (!"42704".equals(e.getSQLState())) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
+                }
+            }
+            try {
+                adminJdbc.execute("DROP ROLE " + quotedRole);
+            } catch (SQLException e) {
+                if (!"42704".equals(e.getSQLState())) {
+                    if (first == null) {
+                        first = e;
+                    } else {
+                        first.addSuppressed(e);
+                    }
+                }
+            }
+            if (first != null) {
+                throw first;
+            }
+        });
+        adminJdbc.execute("GRANT USAGE ON SCHEMA public TO " + quotedRole);
+        String privs = grantDml ? "SELECT, INSERT, UPDATE, DELETE" : "SELECT";
+        adminJdbc.execute("GRANT " + privs + " ON " + quotedTable + " TO " + quotedRole);
+        return new TempPgRole(username, password);
+    }
+
+    public static TaskDto initTaskMetrics(TaskDto task, EngineFeatureHarness harness) {
+        if (task.getTaskRecordId() == null) {
+            task.setTaskRecordId(harness.newObjectIdHex());
+        }
+        if (task.getStartTime() == null) {
+            task.setStartTime(new java.util.Date());
+        }
+        return task;
+    }
+
+    public static Map<String, Object> awaitMatchingErrorEvent(
+            MockTM tm,
+            String taskId,
+            Duration timeout,
+            java.util.function.Predicate<Map<String, Object>> matcher,
+            String description) {
+        return ItAwait.awaitValue(timeout, Duration.ofMillis(100), () -> {
+            for (Map<String, Object> ev : tm.getErrorEvents(taskId)) {
+                if (matcher.test(ev)) {
+                    return ev;
+                }
+            }
+            return null;
+        }, java.util.Objects::nonNull, description);
     }
 
     public static void dropPgTablesStrict(DirectDbVerifiers.DirectJdbcVerifier jdbc, String... tables) throws SQLException {
@@ -854,6 +1056,19 @@ public final class Stage6CWriteSupport {
                 .config(new LinkedHashMap<>());
     }
 
+    public static TaskFixture.ConnSpec stage6CMqConnSpec(String connId, String hubKey) {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("hubKey", hubKey);
+        return new TaskFixture.ConnSpec()
+                .id(connId)
+                .name("stage6c-mq-" + connId)
+                .connectionType("source_target")
+                .databaseType(MQ_PDK_ID)
+                .pdkHash(MQ_PDK_HASH)
+                .pdkType("pdk")
+                .config(cfg);
+    }
+
     public static List<TapIndex> emptyIndexes() {
         return Collections.emptyList();
     }
@@ -874,27 +1089,65 @@ public final class Stage6CWriteSupport {
     }
 
     @SuppressWarnings("unchecked")
-    public static String readCapabilityAlternative(io.tapdata.pdk.apis.entity.ConnectorCapabilities caps, String id) {
-        if (caps == null || id == null) {
+    public static String readCapabilityAlternativeOnThread(
+            io.tapdata.pdk.apis.entity.ConnectorCapabilities caps, String id, String threadNamePrefix) {
+        if (caps == null || id == null || StringUtils.isBlank(threadNamePrefix)) {
             return null;
-        }
-        String direct = caps.getCapabilityAlternative(id);
-        if (direct != null) {
-            return direct;
-        }
-        Map<String, String> globalMap = caps.getCapabilityAlternativeMap();
-        if (globalMap != null && globalMap.get(id) != null) {
-            return globalMap.get(id);
         }
         Object threadMapObj = org.springframework.test.util.ReflectionTestUtils.getField(caps, "capabilityAlternativeThreadMap");
         if (threadMapObj instanceof Map<?, ?> threadMap) {
-            for (Object entryVal : threadMap.values()) {
-                if (entryVal instanceof Map<?, ?> inner && inner.get(id) != null) {
-                    return String.valueOf(inner.get(id));
+            for (Map.Entry<?, ?> entry : threadMap.entrySet()) {
+                String tName = String.valueOf(entry.getKey());
+                if (tName.contains(threadNamePrefix) && entry.getValue() instanceof Map<?, ?> inner) {
+                    Object v = inner.get(id);
+                    if (v != null) {
+                        return String.valueOf(v);
+                    }
                 }
             }
         }
         return null;
+    }
+
+    public static final class LogCapture implements AutoCloseable {
+        private final org.apache.logging.log4j.core.Logger logger;
+        private final org.apache.logging.log4j.Level prevLevel;
+        private final org.apache.logging.log4j.core.appender.AbstractAppender appender;
+        private final List<String> messages = new CopyOnWriteArrayList<>();
+
+        private LogCapture(String loggerName, org.apache.logging.log4j.Level tempLevel) {
+            this.logger = (org.apache.logging.log4j.core.Logger) org.apache.logging.log4j.LogManager.getLogger(loggerName);
+            this.prevLevel = this.logger.getLevel();
+            String appName = "s6c-capture-" + UUID.randomUUID().toString().replace("-", "");
+            this.appender = new org.apache.logging.log4j.core.appender.AbstractAppender(appName, null, null, false, null) {
+                @Override
+                public void append(org.apache.logging.log4j.core.LogEvent event) {
+                    if (event != null && event.getMessage() != null) {
+                        messages.add(event.getMessage().getFormattedMessage());
+                    }
+                }
+            };
+            this.appender.start();
+            this.logger.addAppender(this.appender);
+            if (tempLevel != null) {
+                this.logger.setLevel(tempLevel);
+            }
+        }
+
+        public static LogCapture start(String loggerName, org.apache.logging.log4j.Level tempLevel) {
+            return new LogCapture(loggerName, tempLevel);
+        }
+
+        public List<String> messages() {
+            return new ArrayList<>(messages);
+        }
+
+        @Override
+        public void close() {
+            logger.removeAppender(appender);
+            appender.stop();
+            logger.setLevel(prevLevel);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -979,5 +1232,131 @@ public final class Stage6CWriteSupport {
             }
         }
         return null;
+    }
+
+    public static io.tapdata.observable.logging.ObsLogger wrapObsLogger(
+            io.tapdata.observable.logging.ObsLogger delegate,
+            boolean forceDebugEnabled,
+            List<String> traceLogs,
+            List<String> debugLogs) {
+        return new DelegatingObsLogger(delegate, forceDebugEnabled, traceLogs, debugLogs);
+    }
+
+    private static final class DelegatingObsLogger extends io.tapdata.observable.logging.ObsLogger {
+        private final io.tapdata.observable.logging.ObsLogger delegate;
+        private final boolean forceDebugEnabled;
+        private final List<String> traceLogs;
+        private final List<String> debugLogs;
+
+        private DelegatingObsLogger(
+                io.tapdata.observable.logging.ObsLogger delegate,
+                boolean forceDebugEnabled,
+                List<String> traceLogs,
+                List<String> debugLogs) {
+            this.delegate = delegate;
+            this.forceDebugEnabled = forceDebugEnabled;
+            this.traceLogs = traceLogs;
+            this.debugLogs = debugLogs;
+        }
+
+        private static String render(String message, Object... params) {
+            if (params == null || params.length == 0) {
+                return message;
+            }
+            return new org.apache.logging.log4j.message.ParameterizedMessage(message, params).getFormattedMessage();
+        }
+
+        @Override
+        public com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder logBaseBuilder() {
+            return delegate == null ? null : delegate.logBaseBuilder();
+        }
+
+        @Override
+        public void trace(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, String message, Object... params) {
+            if (traceLogs != null) {
+                traceLogs.add(render(message, params));
+            }
+            if (delegate != null) {
+                delegate.trace(builder, message, params);
+            }
+        }
+
+        @Override
+        public void debug(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, String message, Object... params) {
+            if (debugLogs != null) {
+                debugLogs.add(render(message, params));
+            }
+            if (delegate != null) {
+                delegate.debug(builder, message, params);
+            }
+        }
+
+        @Override
+        public void info(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, String message, Object... params) {
+            if (delegate != null) {
+                delegate.info(builder, message, params);
+            }
+        }
+
+        @Override
+        public void warn(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, String message, Object... params) {
+            if (delegate != null) {
+                delegate.warn(builder, message, params);
+            }
+        }
+
+        @Override
+        public void error(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, Throwable throwable, String message, Object... params) {
+            if (delegate != null) {
+                delegate.error(builder, throwable, message, params);
+            }
+        }
+
+        @Override
+        public void fatal(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, Throwable throwable, String message, Object... params) {
+            if (delegate != null) {
+                delegate.fatal(builder, throwable, message, params);
+            }
+        }
+
+        @Override
+        public void alert(java.util.concurrent.Callable<com.tapdata.tm.commons.schema.MonitoringLogsDto.MonitoringLogsDtoBuilder> builder, Throwable throwable, String message, Object... params) {
+            if (delegate != null) {
+                delegate.alert(builder, throwable, message, params);
+            }
+        }
+
+        @Override
+        public boolean isEnabled(io.tapdata.observable.logging.LogLevel level) {
+            if (forceDebugEnabled && level == io.tapdata.observable.logging.LogLevel.DEBUG) {
+                return true;
+            }
+            return delegate != null && delegate.isEnabled(level);
+        }
+
+        @Override
+        public boolean isInfoEnabled() {
+            return delegate != null && delegate.isInfoEnabled();
+        }
+
+        @Override
+        public boolean isWarnEnabled() {
+            return delegate != null && delegate.isWarnEnabled();
+        }
+
+        @Override
+        public boolean isErrorEnabled() {
+            return delegate != null && delegate.isErrorEnabled();
+        }
+
+        @Override
+        public boolean isDebugEnabled() {
+            return forceDebugEnabled || (delegate != null && delegate.isDebugEnabled());
+        }
+
+        @Override
+        public boolean isFatalEnabled() {
+            return delegate != null && delegate.isFatalEnabled();
+        }
     }
 }
