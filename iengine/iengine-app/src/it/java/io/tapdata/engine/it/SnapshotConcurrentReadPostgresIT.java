@@ -732,7 +732,7 @@ class SnapshotConcurrentReadPostgresIT {
             // 严格正确期望：修复后 startConcurrentReadConsumer 应把原始 TapCodeException(36001) 交给 errorHandle，
             // 令节点停机（running=false）、保留原始异常且不向队列发射 TapdataCompleteSnapshotEvent
             ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#117/ENG-DEF-TBD-6B-01",
+                    "tapdata/tapdata-baseit#117/ENG-DEF-98",
                     "HazelcastSourceConcurrentReadDataNode#startConcurrentReadConsumer:68-71 调 errorHandle(e.getCause()) 对无 cause 的 TapCodeException 传 null，触发 wrapTapCodeException 抛 IllegalArgumentException('Input exception cannot be null')",
                     CompletionException.class,
                     "Input exception cannot be null",

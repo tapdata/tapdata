@@ -474,7 +474,7 @@ class SnapshotBasicAndProgressPostgresIT {
                 // 仅允许已证实的唯一缺陷组合（complete + observedBatchSize == badBatchSize + 无错误 + 正确落库 1 行）触发固定 snippet 命中 XFAIL；
                 // 修复后可走参数校验快败或正数默认值回退并成功落库 1 行两条正向分支；其余任何无关故障、漏写或未调用连接器组合均硬失败不放行
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#116/ENG-DEF-TBD-6B-15",
+                        "tapdata/tapdata-baseit#116/ENG-DEF-111",
                         "HazelcastSourcePdkBaseNode#initSourceReadBatchSize:575-586 缺少 readBatchSize<=0 校验或默认回退，且 DynamicLinkedBlockingQueue#fixCapacity:56-64 静默将 capacity<=0 钳制为 100，导致 readBatchSize<=0 逃逸启动校验、原样穿透至连接器 batchRead 并静默跑完 complete",
                         "已知缺陷 6B-15：非正 readBatchSize 未被校验或回退而原样透传并静默 complete",
                         () -> {

@@ -190,7 +190,7 @@ class SnapshotPartitionReadMongoIT {
         handler.deleteFromPartition(oldKeyDelete, new LinkedHashMap<>(Map.of("_id", 10)));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-03",
+                "tapdata/tapdata-baseit#118/ENG-DEF-100",
                 "ReadPartitionUnKVStorageHandler#deleteFromPartition:235-237 为空实现，调用旧键删除时静默丢弃 TapDeleteRecordEvent",
                 "旧主键 DELETE 事件必须转发清理旧键",
                 () -> {
@@ -419,7 +419,7 @@ class SnapshotPartitionReadMongoIT {
 
             // 独立 Strict XFAIL (6B-16)：handleFinishedPartition:273-276 将墓碑 Map 无条件强转为 TapRecordEvent 抛 ClassCastException
             ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-16",
+                    "tapdata/tapdata-baseit#118/ENG-DEF-105",
                     "ReadPartitionKVStorageHandler#deleteFromKVStorage:82-86 在发送期间将墓碑 Map 写入 kvStorageDuringSending，但 handleFinishedPartition:273-276 无条件强转为 TapRecordEvent 抛出 ClassCastException",
                     ClassCastException.class,
                     "TapRecordEvent",

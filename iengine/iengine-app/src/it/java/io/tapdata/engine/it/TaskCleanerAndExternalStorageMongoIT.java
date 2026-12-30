@@ -337,7 +337,7 @@ class TaskCleanerAndExternalStorageMongoIT {
                     ? "clearAndDestroyCacheErrorMessage(L2125 cache.exists)"
                     : "checkBuildConstructIMap(L943 constructIMapV2.isEmpty)";
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#114/ENG-DEF-TBD-6A-05",
+                    "tapdata/tapdata-baseit#114/ENG-DEF-93",
                     "HazelcastMergeNode 清理外存断开时在 " + defectPhase
                             + " 再次访问已断 Mongo 外存，裸抛 MongoException 未包装为 TapCodeException(16058)",
                     "must wrap as TapCodeException(16058)",

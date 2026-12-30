@@ -437,7 +437,7 @@ class SnapshotRawDataProxyFakePdkIT {
                         throw new AssertionError("probeThread 抛出非预期异常", probeUnexpectedError.get());
                     }
                     io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#121/ENG-DEF-TBD-6B-09",
+                            "tapdata/tapdata-baseit#121/ENG-DEF-97",
                             "StreamReadFuncAspect#waitRawData:191-199 未检查 waitRawData==false 即无条件 wait()，同步/快速失败回调先调 noMoreWaitRawData 时发生永久丢失唤醒死锁",
                             "noMoreWaitRawData 先行后 waitRawData() 必须立刻返回 false 而非阻塞在 waitRawData",
                             () -> {

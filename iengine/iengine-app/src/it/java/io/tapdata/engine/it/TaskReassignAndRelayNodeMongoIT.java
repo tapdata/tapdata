@@ -660,7 +660,7 @@ class TaskReassignAndRelayNodeMongoIT {
                                 + ", downstreamStartedLogged=" + downstreamStartedLogged + ", mongoC.count=" + targetCount);
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-07",
+                        "tapdata/tapdata-baseit#115/ENG-DEF-90",
                         "HazelcastTaskService#initSourceInitialCounter (L1172) 仅对 TYPE_INITIAL_SYNC 或含 MergeNode 初始化 SOURCE_INITIAL_COUNTER_<nodeId>，导致 initial_sync+cdc 中继表任务首启前段全量完后永不触发 targetAllInitialCompleteNotifyExecute，后段源读永久卡死",
                         "initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
                         () -> assertAll("initial_sync+cdc relay node must initialize SOURCE_INITIAL_COUNTER and start downstream source",
@@ -784,7 +784,7 @@ class TaskReassignAndRelayNodeMongoIT {
         assertNotNull(flagAfterInterrupt);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#115/ENG-DEF-TBD-6A-02",
+                "tapdata/tapdata-baseit#115/ENG-DEF-92",
                 "HazelcastPdkSourceAndTargetTableNode#startSource (L87-L91) 捕获 InterruptedException 直接 return，既未复位 sourceStartFlag=false 也未恢复中断位，导致后段源读永久卡死",
                 "sourceStartFlag must reset to false and preserve interrupt status",
                 () -> assertAll("sourceStartFlag must reset to false and preserve interrupt status",

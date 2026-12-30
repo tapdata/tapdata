@@ -181,7 +181,7 @@ class SnapshotPartitionReadFakePdkIT {
                         "消费增量事件期间任务不得存在任何其他错误");
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-08",
+                        "tapdata/tapdata-baseit#118/ENG-DEF-96",
                         "HazelcastSourcePartitionReadDataNode#handleBatchReadForTables:227-233 缺 GetReadPartitionsFunction 回落 doSnapshot 后漏调 enterCDCStageFinally() 且 L260 空覆写 enterCDCStage()，导致永不切入 CDC 且增量事件被静默丢弃",
                         "回落 doSnapshot 后应切入 CDC 并将增量 id=2 同步落库",
                         () -> ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(200),

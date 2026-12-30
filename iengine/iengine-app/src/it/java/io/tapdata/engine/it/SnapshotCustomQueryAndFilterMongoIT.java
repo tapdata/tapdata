@@ -607,7 +607,7 @@ class SnapshotCustomQueryAndFilterMongoIT {
 
             // Strict XFAIL 锁住真实缺陷：doSnapshotInvoke:747 将 batchSize 放入外层 customCommand Map，但未透传给 TapExecuteCommand.params
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#119/ENG-DEF-TBD-6B-04",
+                    "tapdata/tapdata-baseit#119/ENG-DEF-107",
                     "HazelcastSourcePdkDataNode#doSnapshotInvoke:747 将 readBatchSize 写入外层 customCommand Map 而未透传至 TapExecuteCommand.params，连接器无法读取 batchSize",
                     "TapExecuteCommand.params 应透传 readBatchSize=77",
                     () -> assertEquals(77, capturedCmd.get().getParams().get("batchSize"),

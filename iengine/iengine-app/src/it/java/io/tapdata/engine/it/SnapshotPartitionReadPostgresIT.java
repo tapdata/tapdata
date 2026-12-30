@@ -884,7 +884,7 @@ class SnapshotPartitionReadPostgresIT {
 
         // 核验新键 id=50 路由：旧分片不得再收到多余 INSERT，新键必须按序路由至目标分片 p1
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-10",
+                "tapdata/tapdata-baseit#118/ENG-DEF-102",
                 "TapEventPartitionDispatcher#handleUpdateRecordEvent:87-90 跨分片主键变更时未按 after 重新计算新 key 与目标分片，误用旧分片 handler 与旧 key 写入 after",
                 "新键 id=50 应路由至目标分片 p1 并以新 key {id=50} 写入",
                 () -> {
@@ -919,7 +919,7 @@ class SnapshotPartitionReadPostgresIT {
 
         // 外部仓 tapdata-common-lib (ReadPartition#compareTo) 缺陷：无右边界末分片自比返回 -1 且破坏 ConcurrentSkipListMap 导致 CoreException(19004)
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-14",
+                "tapdata/tapdata-baseit#118/ENG-DEF-104",
                 "外部仓 tapdata-common-lib ReadPartition#compareTo 对仅有 leftBoundary 无 rightBoundary 的末分片返回 -1 且 p.compareTo(p)==-1，破坏 ConcurrentSkipListMap 有序性导致 get(readPartition) 返回 null 抛 CoreException(19004)",
                 "不应抛 CoreException(19004)",
                 () -> {
@@ -1149,7 +1149,7 @@ class SnapshotPartitionReadPostgresIT {
                     // 但 TapEventPartitionDispatcher#handleInsertRecordEvent:55,75,100,118 仍无条件传入 ConcurrentSkipListMap.ceilingKey，
                     // 触发 ReadPartition#compareTo:68 抛 CoreException(1003)，精确限定 CoreException(1003) + 目标消息（不单靠文字）
                     ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-18",
+                            "tapdata/tapdata-baseit#118/ENG-DEF-106",
                             "无主键/无分区索引表开启分片读并在分片窗口内收到并发 CDC 时，TapEventPartitionDispatcher:55,75,100,118 仍将 {md5:...} 构造的临时 ReadPartition 传入 ConcurrentSkipListMap.ceilingKey，触发 ReadPartition#compareTo:68 抛 CoreException(1003: at least exist one partitionIndex for readPartition)，导致无主键表分片期 CDC 崩溃无法完成 KV MD5 去重合并（注：本 IT 由测试钩子注入 PG 分片函数）",
                             "CoreException(1003): at least exist one partitionIndex for readPartition",
                             () -> {
@@ -1258,7 +1258,7 @@ class SnapshotPartitionReadPostgresIT {
         // (b) 真实入口对 TapNewFieldEvent 路由至 dispatcher -> Strict XFAIL 锁住 6B-12 生产缺陷（精确校验 19001）
         directlyForwarded.clear();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#118/ENG-DEF-TBD-6B-12",
+                "tapdata/tapdata-baseit#118/ENG-DEF-103",
                 "TapEventPartitionDispatcher:40 向精确类匹配的 TypeHandlers 注册抽象基类 TapDDLEvent.class，导致经真实入口路由进来的 TapNewFieldEvent 被静默吞掉未抛 CoreException(19001)",
                 "Expected io.tapdata.entity.error.CoreException to be thrown, but nothing was thrown.",
                 () -> {

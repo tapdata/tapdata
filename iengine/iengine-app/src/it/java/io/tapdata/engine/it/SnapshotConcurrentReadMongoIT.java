@@ -160,7 +160,7 @@ class SnapshotConcurrentReadMongoIT {
                     .filter(m -> String.valueOf(m.get("message")).contains("Process after all table(s) initial sync are finished"))
                     .count();
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#117/ENG-DEF-TBD-6B-02",
+                    "tapdata/tapdata-baseit#117/ENG-DEF-99",
                     "HazelcastSourceConcurrentReadDataNode:81-82 与父类 startSourceRunner:353-354 重复发射 2 次 TapdataCompleteSnapshotEvent 与 notifyThrottleSourceInitialSyncCompleted",
                     "已知缺陷 6B-02：并发全量读重复发射完成事件与节流通知（expected=1, actual=2）",
                     () -> {

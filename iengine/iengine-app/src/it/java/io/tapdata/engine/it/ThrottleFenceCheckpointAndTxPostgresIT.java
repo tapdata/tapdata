@@ -428,7 +428,7 @@ class ThrottleFenceCheckpointAndTxPostgresIT {
                                 + ", err=" + execErr);
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#210/ENG-DEF-TBD-6A-04",
+                        "tapdata/tapdata-baseit#210/ENG-DEF-89",
                         "HazelcastTargetPdkDataNode#ensureExactlyOnceWriteRunning (L1670-L1676) 未复查 activeRuntime.isFenced()，阻塞写期间切代后仍执行 transactionCommit() 导致旧 runEpoch 脏写提交至 PG",
                         "stale runEpoch dirty write must be rolled back before PG commit",
                         () -> assertAll("stale runEpoch dirty write must be rolled back before PG commit",

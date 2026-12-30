@@ -560,7 +560,7 @@ class SnapshotViewPollingPostgresIT {
             // 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致该条绑定心跳进度的 type 仍为 NORMAL 而非 POLLING_CDC
             String actualProgressType = hbNode.path("type").asText();
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-13",
+                    "tapdata/tapdata-baseit#120/ENG-DEF-110",
                     "HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致空视图轮询心跳上报的 syncProgress.type 停留在 NORMAL 而非 POLLING_CDC",
                     "绑定空视图心跳进度记录的 type 应为 POLLING_CDC",
                     () -> assertEquals(SyncProgress.Type.POLLING_CDC.name(), actualProgressType,
@@ -914,7 +914,7 @@ class SnapshotViewPollingPostgresIT {
         // Strict XFAIL 锁住真实缺陷：doPollingCDC:1724-1737 原样透传 isFastQuery=true 的 QueryOperator（value==null），
         // 正向与同一条件的全量 batchFilterRead 展开结果逐项精确比较 GTE/LTE 时间值（替代宽窗口）
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#120/ENG-DEF-TBD-6B-05",
+                "tapdata/tapdata-baseit#120/ENG-DEF-101",
                 "HazelcastSourcePdkDataNode#doPollingCDC:1724-1737 未调用 timeTransformation/getConvertValue，导致 isFastQuery=true 静态条件在轮询增量阶段未展开且 value 为 null",
                 "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界",
                 () -> {

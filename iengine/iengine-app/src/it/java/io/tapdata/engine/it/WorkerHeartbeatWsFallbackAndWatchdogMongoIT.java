@@ -331,7 +331,7 @@ class WorkerHeartbeatWsFallbackAndWatchdogMongoIT {
                             + startActiveAfterStable + ", stopActive=" + stopActiveAfterStable);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#216/ENG-DEF-TBD-6A-06",
+                    "tapdata/tapdata-baseit#216/ENG-DEF-94",
                     "ManagementWebsocketHandler 将 PING_INTERVAL 缩至 5s 后，handleWhenPingSucceed() 的 10s DebounceUtil 每次 pong 均被取消重置，导致 WS 稳定后 HTTP start/stop 轮询永不停止（注：EngineRuntime.java:198-206 历史依赖该持续轮询，修复须同步验证底座调度）",
                     "HTTP polling must stop after 10s of stable WS",
                     () -> assertAll("HTTP polling must stop after 10s of stable WS",

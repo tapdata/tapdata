@@ -238,14 +238,14 @@ class TaskResetScheduleAndTimestampResetMongoIT extends AbstractTmIntegrationTes
             assertEquals(1L, renewMqCount, "renew_failed 重试必须针对 failedRenewId 下发 1 条 OP_TYPE_RESET MQ");
             assertEquals(2, retriedDel.getInteger("resetTimes"), "delete_failed 重试必须递增 resetTimes");
 
-            // 锁住真实生产缺陷 ENG-DEF-TBD-6A-10（P1，删除重试策略与状态机 DELETE_FAILED 零出边终态契约冲突）：
+            // 锁住真实生产缺陷 TM-DEF-114（P1，删除重试策略与状态机 DELETE_FAILED 零出边终态契约冲突）：
             // TaskResetSchedule#resetRetry:L222 对 delete_failed 调用 taskService.remove(id, user) ->
             // TaskServiceImpl:L1741 触发 DataFlowEvent.DELETE，但 TaskStateMachineConfig:L101-108 将 DELETE_FAILED
             // 配成零出边终态（且既有状态机 IT TaskStateMachineTopologyIT / TaskStateMachineMongoIT 亦断言其拒绝全部事件），
             // 致每次删除重试必被状态机拒绝并吞掉、从未进入 deleting 也未补发 OP_TYPE_DELETE MQ。
             // 修复时需同步统一状态机 DELETE_FAILED 终态契约并更新既有状态机 IT。
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#114/ENG-DEF-TBD-6A-10",
+                    "tapdata/tapdata-baseit#114/TM-DEF-114",
                     "删除重试策略与状态机 DELETE_FAILED 零出边终态契约冲突（P1）：TaskResetSchedule#resetRetry:L222 对 delete_failed 调 taskService.remove 触发 DELETE，但 TaskStateMachineConfig:L101-108 零出边导致重试被拒绝且不补发 OP_TYPE_DELETE MQ（修复时需同步统一状态机终态契约并更新既有状态机 IT）",
                     "expected: <deleting> but was: <delete_failed>",
                     () -> {

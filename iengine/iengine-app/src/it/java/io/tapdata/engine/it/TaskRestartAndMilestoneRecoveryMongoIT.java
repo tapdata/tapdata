@@ -476,7 +476,7 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
                         "SNAPSHOT 里程碑出现预期外状态（既非已知缺陷 RUNNING 1/2 也非修复后 FINISH 2/2）: " + snapMs);
 
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#113/ENG-DEF-TBD-6A-08",
+                        "tapdata/tapdata-baseit#113/ENG-DEF-95",
                         "HazelcastSourcePdkDataNode#doSnapshot (L501-L508) 跳过已 OVER 表时未触发 SnapshotReadTableEndAspect，致 MilestoneAspectTask (L233) snapshotTableProgress=1 < snapshotTableCounts=2，任务 complete 后 SNAPSHOT 里程碑永久卡在 RUNNING",
                         "SNAPSHOT milestone must reach FINISH with progress=2/2 after task completes",
                         () -> assertTrue("FINISH".equals(status) && progress == 2L,

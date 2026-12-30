@@ -377,7 +377,7 @@ class TaskCleanerAndReplicationSlotPostgresIT {
                             + ", slotStillExistsAfterRetry=" + slotStillExistsAfterRetry + ", slot=" + createdSlot);
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#114/ENG-DEF-TBD-6A-09",
+                    "tapdata/tapdata-baseit#114/ENG-DEF-91",
                     "TaskCleaner#dataNodeDestroy (L214-L233) 在 ReleaseExternalFunction 失败后仍继续执行 stateMap.clear()/reset() 清空持久化状态，致恢复连通重试 TaskDeleteCleaner 误报 TASK_SUCCEED 但孤儿 PG 复制槽永久残留",
                     "orphan PG replication slot still exists after retry",
                     () -> {
