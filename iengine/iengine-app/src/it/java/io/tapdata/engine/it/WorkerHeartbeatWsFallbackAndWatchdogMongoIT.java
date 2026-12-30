@@ -9,6 +9,7 @@ import com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog;
 import io.tapdata.Schedule.ConnectorManager;
 import io.tapdata.Schedule.Stage6AWorkerExitHook;
 import io.tapdata.Schedule.WorkerHeatBeatReports;
+import io.tapdata.engine.it.mock.MockTM;
 import io.tapdata.flow.engine.V2.monitor.heartbeat.HeartbeatProgressRegistry;
 import io.tapdata.flow.engine.V2.monitor.heartbeat.HeartbeatProgressWatchdog;
 import io.tapdata.flow.engine.V2.monitor.impl.TaskPingTimeMonitor;
@@ -208,13 +209,9 @@ class WorkerHeartbeatWsFallbackAndWatchdogMongoIT {
 
         Stage6ALifecycleSupport.CleanupScope cleanup = new Stage6ALifecycleSupport.CleanupScope();
         Throwable primary = null;
+        // 拆分为 3 个独立 CleanupScope 动作（逆序执行：先停任务与等在飞重连，再取消两个静态防抖键，最后按原值恢复轮询状态），
+        // 避免等待在飞重连异常跳过后两项全局状态恢复（B15）。
         cleanup.register(() -> {
-            // 先等待在飞重连结束并取消两个静态防抖键，再按原值恢复轮询状态（杜绝跨例执行窗口）
-            ItAwait.awaitUntil(Duration.ofSeconds(15), Duration.ofMillis(100),
-                    () -> !reconnectInFlight.get(),
-                    "清理退出前应等待 WS 异步重连任务结束");
-            DebounceUtil.cancel(DEBOUNCE_STOP_ON_DISCONNECT, true);
-            DebounceUtil.cancel(DEBOUNCE_START_ON_CONNECTED, true);
             if (origStartActive) {
                 scheduler.startScheduleTask(TapdataTaskScheduler.SCHEDULE_START_TASK_NAME);
             } else {
@@ -226,6 +223,13 @@ class WorkerHeartbeatWsFallbackAndWatchdogMongoIT {
                 scheduler.stopScheduleTask(TapdataTaskScheduler.SCHEDULE_STOP_TASK_NAME);
             }
         });
+        cleanup.register(() -> {
+            DebounceUtil.cancel(DEBOUNCE_STOP_ON_DISCONNECT, true);
+            DebounceUtil.cancel(DEBOUNCE_START_ON_CONNECTED, true);
+        });
+        cleanup.register(() -> ItAwait.awaitUntil(Duration.ofSeconds(35), Duration.ofMillis(100),
+                () -> !reconnectInFlight.get(),
+                "清理退出前应等待 WS 异步重连任务结束（覆盖 30s 重连预算）"));
         cleanup.register(() -> harness.stopIfRunning(reconcileTaskId));
 
         try {
@@ -299,19 +303,32 @@ class WorkerHeartbeatWsFallbackAndWatchdogMongoIT {
 
             AtomicInteger pingFailTime = (AtomicInteger) ReflectionTestUtils.getField(wsHandler, "pingFailTime");
             assertNotNull(pingFailTime);
-            // 先触发一次 handleWhenPingSucceed，等待持续健康 WS 超过 11.5s（经历至少 2 次 5s 健康 Pong，且期间 WS 一直在线、pingFailTime==0）
+            // 触发一次 handleWhenPingSucceed 后等待持续不间断健康 WS 超过 11.5s，且要求期间真实经历至少 2 次连续成功的 WEBSOCKET_HEALTH
+            // ping/pong（若期间任意健康中断则重置连续计时与基准计数）
             ReflectionTestUtils.invokeMethod(wsHandler, "handleWhenPingSucceed");
-            long stableWindowStart = System.nanoTime();
-            ItAwait.awaitUntil(Duration.ofSeconds(14), Duration.ofMillis(250), () -> {
+            long[] continuousHealthyStartNs = {System.nanoTime()};
+            int[] continuousPingBase = {countWsHealthPings(harness.tm())};
+            ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(250), () -> {
                 boolean wsHealthy = harness.tm().getWsConnectedAgentIds().contains(harness.runtime().getInstanceNo())
                         && pingFailTime.get() == 0;
-                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stableWindowStart);
-                return wsHealthy && elapsedMs >= 11_500L;
-            }, "等待健康 WS 持续稳定超过 10s 防抖窗口（至少经历 2 次 5s Pong）");
+                if (!wsHealthy) {
+                    continuousHealthyStartNs[0] = System.nanoTime();
+                    continuousPingBase[0] = countWsHealthPings(harness.tm());
+                    return false;
+                }
+                int consecutivePings = countWsHealthPings(harness.tm()) - continuousPingBase[0];
+                long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - continuousHealthyStartNs[0]);
+                return consecutivePings >= 2 && elapsedMs >= 11_500L;
+            }, "等待健康 WS 持续不间断超过 10s 防抖窗口且真实经历至少 2 次连续成功的 5s Pong");
 
-            // 采集稳定窗口后的确定双路状态（等待已完全结束，不把任何等待/中断异常放进 XFAIL）
+            // 采集稳定窗口后的确定双路状态，并在 XFAIL 外明确区分双路均活跃、双路均停止与混合态（杜绝单路回归误匹配）
             boolean startActiveAfterStable = isScheduleActive(scheduleMap, TapdataTaskScheduler.SCHEDULE_START_TASK_NAME);
             boolean stopActiveAfterStable = isScheduleActive(scheduleMap, TapdataTaskScheduler.SCHEDULE_STOP_TASK_NAME);
+            boolean bothStillActive = startActiveAfterStable && stopActiveAfterStable;
+            boolean bothStopped = !startActiveAfterStable && !stopActiveAfterStable;
+            assertTrue(bothStillActive || bothStopped,
+                    "WS 持续健康超过 10s 后 start/stop 双路轮询出现异常混合态（非已知双路均未停缺陷亦非双路均停修复态）：startActive="
+                            + startActiveAfterStable + ", stopActive=" + stopActiveAfterStable);
 
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#216/ENG-DEF-TBD-6A-06",
@@ -870,6 +887,16 @@ class WorkerHeartbeatWsFallbackAndWatchdogMongoIT {
         Map<String, Object> rm = readRecoveryMap(taskId);
         Object st = rm.get("state");
         return st != null ? String.valueOf(st) : null;
+    }
+
+    private static int countWsHealthPings(MockTM tm) {
+        int count = 0;
+        for (String msg : tm.getWsMessages(0)) {
+            if (msg != null && msg.contains("WEBSOCKET_HEALTH")) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static void invokeWatchdogInspect(HeartbeatProgressWatchdog wd, TaskClient<TaskDto> client) {

@@ -331,24 +331,27 @@ class TaskCleanerAndReplicationSlotPostgresIT {
 
             List<Map<String, Object>> logsAfterFail = findResetLogs(taskId);
             assertTrue(logsAfterFail.stream().anyMatch(l ->
-                            NodeResetDesc.task_reset_pdk_node_external_resource.name().equals(l.get("describe"))
+                            srcNodeId.equals(l.get("nodeId"))
+                                    && NodeResetDesc.task_reset_pdk_node_external_resource.name().equals(l.get("describe"))
                                     && TaskResetEventDto.ResetStatusEnum.FAILED.name().equals(l.get("status"))),
-                    "PG 不可达释槽失败必须记录 task_reset_pdk_node_external_resource(FAILED)，实际=" + logsAfterFail);
+                    "PG 不可达释槽失败必须记录失败源节点 " + srcNodeId + " 的 task_reset_pdk_node_external_resource(FAILED)，实际=" + logsAfterFail);
             assertEquals(TaskResetEventDto.ResetStatusEnum.TASK_FAILED.name(),
                     logsAfterFail.get(logsAfterFail.size() - 1).get("status"),
                     "释槽失败绝不能静默吞错报 TASK_SUCCEED 导致孤儿复制槽残留");
             assertTrue(Stage6ALifecycleSupport.pgSlotExists(srcUrl, srcUser, srcPwd, createdSlot),
                     "断连状态下 PG 复制槽尚未释放");
 
-            // 检查首次外部释槽失败后是否继续执行了 stateMap 清理（TaskResetLogs 记录 task_reset_pdk_node_state=SUCCEED）
-            // 以及直接读取清理前后 PdkStateMap 中哨兵键与槽状态键的变化作为直接证据
+            // 仅检查失败源节点 srcNodeId 的 stateMap 清理事件（排除健康目标节点 target-db-node 的 state SUCCEED 干扰，保障修复后 XPASS 可达），
+            // 并直接读取清理前后失败源节点 PdkStateMap 中哨兵键与槽状态键的变化作为直接证据
             boolean stateCleanRanAfterExternalFail = logsAfterFail.stream().anyMatch(l ->
-                    NodeResetDesc.task_reset_pdk_node_state.name().equals(l.get("describe"))
+                    srcNodeId.equals(l.get("nodeId"))
+                            && NodeResetDesc.task_reset_pdk_node_state.name().equals(l.get("describe"))
                             && TaskResetEventDto.ResetStatusEnum.SUCCEED.name().equals(l.get("status")));
             PdkStateMap stateMapAfterFail = new PdkStateMap(HazelcastTaskService.getHazelcastInstance(), srcNode);
             Object probeAfterFail = stateMapAfterFail.get(probeKey);
             Object slotAfterFail = stateMapAfterFail.get("tapdata_pg_slot");
             boolean stateEntriesWipedAfterFail = probeAfterFail == null && slotAfterFail == null;
+            boolean stateEntriesIntactAfterFail = "alive_before_fail".equals(probeAfterFail) && createdSlot.equals(slotAfterFail);
 
             // 2. 恢复 PG 连通性后重试 TaskDeleteCleaner → 终态转 TASK_SUCCEED，但孤儿槽是否残留
             srcLink.restore();
@@ -363,11 +366,11 @@ class TaskCleanerAndReplicationSlotPostgresIT {
 
             boolean slotStillExistsAfterRetry = Stage6ALifecycleSupport.pgSlotExists(srcUrl, srcUser, srcPwd, createdSlot);
             // 仅接纳两种确定签名：
-            // (a) 修复后：外部释槽失败后不清理 stateMap，恢复重试后复制槽物理删除；
-            // (b) 已知缺陷 6A-09：外部释槽失败后仍执行了 stateMap.clear()/reset() 销毁状态（stateCleanRanAfterExternalFail && stateEntriesWipedAfterFail），
+            // (a) 修复后：失败源节点外部释槽失败后不清理 stateMap，原哨兵值与原槽名完整保留，恢复重试后复制槽物理删除；
+            // (b) 已知缺陷 6A-09：失败源节点外部释槽失败后仍执行了 stateMap.clear()/reset() 销毁状态（stateCleanRanAfterExternalFail && stateEntriesWipedAfterFail），
             //     恢复连通重试误报 TASK_SUCCEED 但真实 PG 孤儿复制槽残留。
             boolean exactOldDefect = stateCleanRanAfterExternalFail && stateEntriesWipedAfterFail && slotStillExistsAfterRetry;
-            boolean exactFixed = !stateCleanRanAfterExternalFail && !stateEntriesWipedAfterFail && !slotStillExistsAfterRetry;
+            boolean exactFixed = !stateCleanRanAfterExternalFail && stateEntriesIntactAfterFail && !slotStillExistsAfterRetry;
             assertTrue(exactOldDefect || exactFixed,
                     "释槽断连重试状态异常：stateCleanRanAfterExternalFail=" + stateCleanRanAfterExternalFail
                             + ", probeAfterFail=" + probeAfterFail + ", slotAfterFail=" + slotAfterFail
@@ -380,8 +383,8 @@ class TaskCleanerAndReplicationSlotPostgresIT {
                     () -> {
                         assertFalse(stateCleanRanAfterExternalFail,
                                 "orphan PG replication slot still exists after retry: external release failure must not execute stateMap clear/reset");
-                        assertFalse(stateEntriesWipedAfterFail,
-                                "orphan PG replication slot still exists after retry: external release failure must not wipe stateMap entries");
+                        assertTrue(stateEntriesIntactAfterFail,
+                                "orphan PG replication slot still exists after retry: external release failure must preserve probeKey and slotName");
                         assertFalse(slotStillExistsAfterRetry,
                                 "orphan PG replication slot still exists after retry: " + createdSlot);
                     });

@@ -38,10 +38,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -284,18 +284,20 @@ class TaskPingAndWatchdogClockPostgresIT {
             harness.tm().upsert(ConnectorConstant.TASK_COLLECTION, wdDoc);
             cleanup.register(() -> harness.tm().deleteById(ConnectorConstant.TASK_COLLECTION, wdTaskId));
 
-            AtomicLong localClock = new AtomicLong(50_000_000L);
             TapdataTaskScheduler mockSched = mock(TapdataTaskScheduler.class);
             when(mockSched.getTaskClientMap()).thenReturn(new ConcurrentHashMap<>());
-            HeartbeatProgressWatchdog wd = new HeartbeatProgressWatchdog() {
-                @Override
-                protected long observationTime() {
-                    return localClock.get();
-                }
-            };
+            HeartbeatProgressWatchdog wd = new HeartbeatProgressWatchdog();
             ReflectionTestUtils.setField(wd, "scheduler", mockSched);
             ReflectionTestUtils.setField(wd, "mongo", op);
             cleanup.register(wd::close);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object[]> requestFirstObservedAt =
+                    (Map<String, Object[]>) ReflectionTestUtils.getField(wd, "requestFirstObservedAt");
+            @SuppressWarnings("unchecked")
+            Set<String> inFlight = (Set<String>) ReflectionTestUtils.getField(wd, "inFlight");
+            assertNotNull(requestFirstObservedAt);
+            assertNotNull(inFlight);
 
             @SuppressWarnings("unchecked")
             TaskClient<TaskDto> wdClient = mock(TaskClient.class);
@@ -303,13 +305,27 @@ class TaskPingAndWatchdogClockPostgresIT {
             HeartbeatProgressRegistry.State localState = HeartbeatProgressRegistry.open(wdTask);
             cleanup.register(() -> HeartbeatProgressRegistry.close(wdTask, localState));
 
-            // 首次经真实 HeartbeatProgressWatchdog 观测：虽 TM requestedAt 偏移 10 分钟，但本机 elapsed=0ms，绝不取消
-            long firstObserved = ReflectionTestUtils.invokeMethod(wd, "requestObservedSince", wdTaskId, "req-skewed-clock", localClock.get());
-            assertEquals(localClock.get(), firstObserved, "首次观测 REQUESTED 必须记录本机单调时钟");
-            long elapsedAtStart = localClock.get() - firstObserved;
-            Map<String, Object> proposalAtStart = HeartbeatWatchdog.propose(
-                    wdTask, Map.of(), "ENGINE", localClock.get(), elapsedAtStart, localClock.get());
-            assertEquals(null, proposalAtStart, "本机时钟首次观测 elapsed=0ms 绝不得因 TM requestedAt 偏移 10 分钟误取消");
+            // 首次经真实 HeartbeatProgressWatchdog#inspect 观测（统一使用当前 System.currentTimeMillis() 基准）：
+            // 虽 TM requestedAt 偏移 10 分钟，但本引擎首次观测 elapsed≈0ms，绝不得提前取消 REQUESTED！
+            long beforeFirstInspect = System.currentTimeMillis();
+            ReflectionTestUtils.invokeMethod(wd, "inspect", wdClient);
+            long afterFirstInspect = System.currentTimeMillis();
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                    () -> !inFlight.contains(wdTaskId),
+                    "等待首次 inspect 异步周期结束");
+
+            Object[] firstEntry = requestFirstObservedAt.get(wdTaskId);
+            assertNotNull(firstEntry, "首次真实 inspect() 必须写入 requestFirstObservedAt");
+            assertEquals("req-skewed-clock", firstEntry[0], "requestFirstObservedAt 必须绑定当前 requestId");
+            long observedEpoch = ((Number) firstEntry[1]).longValue();
+            assertTrue(observedEpoch >= beforeFirstInspect && observedEpoch <= afterFirstInspect,
+                    "首次观测必须记录当前真实 epoch 毫秒而非 TM requestedAt，actual=" + observedEpoch
+                            + ", window=[" + beforeFirstInspect + "," + afterFirstInspect + "]");
+            Map<String, Object> recoveryAfterFirst = readRecoveryMap(wdTaskId);
+            assertEquals("REQUESTED", recoveryAfterFirst.get("state"),
+                    "TM requestedAt 偏移 10 分钟下首次经真实 inspect() 观测绝不得提前取消 REQUESTED");
+            assertTrue(HeartbeatWatchdog.recentAttempts(recoveryAfterFirst, System.currentTimeMillis()).isEmpty(),
+                    "未超时 REQUESTED 绝不得扣减熔断预算");
 
             // 2. 写入真实 PG 增量 id=3 推进精确边上的 PG WAL LSN → 经真实 HeartbeatProgressWatchdog#inspect 取消 REQUESTED 且不扣预算
             pair.sourceJdbc().executeUpdate("INSERT INTO \"" + table + "\" (id, name) VALUES (?, ?)", 3, "wd_cdc_lsn_2_advance");
@@ -331,7 +347,6 @@ class TaskPingAndWatchdogClockPostgresIT {
             updateSyncProgressInTm(wdTaskId, exactEdgeKey, advancedCpJson);
             wdTask.getAttrs().put("syncProgress", Map.of(exactEdgeKey, advancedCpJson));
             assertTrue(HeartbeatWatchdog.advanced(wdTask, skewedRequest), "PG streamOffset 推进后 advanced() 必须为 true");
-            localClock.addAndGet(5_000L);
             ReflectionTestUtils.invokeMethod(wd, "inspect", wdClient);
 
             Map<String, Object> recoveryAfterAdvance = readRecoveryMap(wdTaskId);
@@ -340,19 +355,41 @@ class TaskPingAndWatchdogClockPostgresIT {
             assertTrue(HeartbeatWatchdog.recentAttempts(recoveryAfterAdvance, System.currentTimeMillis()).isEmpty(),
                     "advanced 恢复取消绝不得扣减 1 小时 3 次熔断预算（attempts 保持 0）");
 
-            // 3. 对照：无人认领超时取消（advanced==false 且本地单调时钟推进 >= 120s RECOVERY_TIMEOUT_MS）→ 精确扣减 1 次熔断预算
+            // 3. 对照：无人认领超时取消（统一当前 epoch 基准，保持同一 requestId 依次经真实 inspect 验证超时前与超时后）
+            String timeoutReqId = "req-unclaimed-timeout";
             Map<String, Object> unadvancedReq = new LinkedHashMap<>(skewedRequest);
-            unadvancedReq.put("id", "req-unclaimed-timeout");
+            unadvancedReq.put("id", timeoutReqId);
+            unadvancedReq.put("requestedAt", System.currentTimeMillis() - 600_000L);
             updateSyncProgressInTm(wdTaskId, exactEdgeKey, firstCpJson);
             updateRecoveryInTm(wdTaskId, unadvancedReq);
             wdTask.getAttrs().put("syncProgress", Map.of(exactEdgeKey, firstCpJson));
             wdTask.getAttrs().put(HeartbeatWatchdog.RECOVERY, unadvancedReq);
             assertFalse(HeartbeatWatchdog.advanced(wdTask, unadvancedReq));
 
-            // 首次观测登记本地起点，随后仅推进本机单调时钟至 >= RECOVERY_TIMEOUT_MS 再执行真实 inspect 取消扣 1 次预算
-            long tStart = localClock.addAndGet(1_000L);
-            ReflectionTestUtils.invokeMethod(wd, "requestObservedSince", wdTaskId, "req-unclaimed-timeout", tStart);
-            localClock.addAndGet(HeartbeatWatchdog.RECOVERY_TIMEOUT_MS + 1_000L);
+            // 3a. 首次真实 inspect 建立当前 epoch 观测起点
+            ReflectionTestUtils.invokeMethod(wd, "inspect", wdClient);
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                    () -> !inFlight.contains(wdTaskId),
+                    "等待 timeoutReqId 首次观测异步周期结束");
+            assertEquals("REQUESTED", readRecoveryMap(wdTaskId).get("state"),
+                    "timeoutReqId 首次观测时必须保持 REQUESTED");
+
+            // 3b. 超时前（同一 requestId，距首次观测仅 RECOVERY_TIMEOUT_MS - 30s）→ 真实 inspect 不得提前取消，attempts 仍为 0
+            requestFirstObservedAt.put(wdTaskId,
+                    new Object[]{timeoutReqId, System.currentTimeMillis() - (HeartbeatWatchdog.RECOVERY_TIMEOUT_MS - 30_000L)});
+            ReflectionTestUtils.invokeMethod(wd, "inspect", wdClient);
+            ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                    () -> !inFlight.contains(wdTaskId),
+                    "等待超时前 inspect 异步周期结束");
+            Map<String, Object> recoveryBeforeTimeout = readRecoveryMap(wdTaskId);
+            assertEquals("REQUESTED", recoveryBeforeTimeout.get("state"),
+                    "距本地首次观测未满 RECOVERY_TIMEOUT_MS 前真实 inspect() 必须维持 REQUESTED");
+            assertTrue(HeartbeatWatchdog.recentAttempts(recoveryBeforeTimeout, System.currentTimeMillis()).isEmpty(),
+                    "未超时前绝不得扣减熔断预算");
+
+            // 3c. 超时后（保持同一 requestId，距首次观测已超 RECOVERY_TIMEOUT_MS + 5s）→ 真实 inspect 取消并精确扣减 1 次预算
+            requestFirstObservedAt.put(wdTaskId,
+                    new Object[]{timeoutReqId, System.currentTimeMillis() - (HeartbeatWatchdog.RECOVERY_TIMEOUT_MS + 5_000L)});
             ReflectionTestUtils.invokeMethod(wd, "inspect", wdClient);
 
             Map<String, Object> recoveryAfterTimeout = readRecoveryMap(wdTaskId);

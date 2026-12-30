@@ -426,7 +426,7 @@ public final class Stage6ALifecycleSupport {
             ps.setString(1, slotName);
             ps.execute();
         } catch (SQLException e) {
-            if (!"42704".equals(e.getSQLState()) && pgSlotExists(jdbcUrl, username, password, slotName)) {
+            if (!"42704".equals(e.getSQLState())) {
                 throw new SQLException("精确删除 PG 复制槽失败: slot=" + slotName + ", sqlState=" + e.getSQLState(), e);
             }
         }

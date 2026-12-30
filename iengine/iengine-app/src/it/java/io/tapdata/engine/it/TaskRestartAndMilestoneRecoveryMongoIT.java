@@ -762,6 +762,7 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
         task.setStatus(TaskDto.STATUS_RUNNING);
         task.setAgentId(harness.runtime().getInstanceNo());
         task.setTaskRecordId("rec-run-1");
+        task.setStartTime(new java.util.Date(now - 60_000L));
         task.setLastStartDate(now - 60_000L);
 
         Map<String, Object> staleRecovery = new LinkedHashMap<>();
@@ -783,6 +784,7 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
         doc.put("status", TaskDto.STATUS_RUNNING);
         doc.put("agentId", harness.runtime().getInstanceNo());
         doc.put("taskRecordId", "rec-run-1");
+        doc.put("startTime", now - 60_000L);
         doc.put("lastStartDate", now - 60_000L);
         harness.tm().upsert(ConnectorConstant.TASK_COLLECTION, doc);
 
@@ -961,6 +963,7 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
         AtomicBoolean blockFirstRun = new AtomicBoolean(true);
         AtomicInteger readStartCount = new AtomicInteger(0);
         AtomicInteger firstRunReadRows = new AtomicInteger(0);
+        AtomicInteger secondRunReadRows = new AtomicInteger(0);
         CountDownLatch firstBatchEnqueued = new CountDownLatch(1);
         CountDownLatch releaseSourceRead = new CountDownLatch(1);
 
@@ -972,8 +975,12 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
             }
             int runNo = readStartCount.incrementAndGet();
             aspect.enqueuedConsumer(enqueuedEvents -> {
-                if (runNo == 1 && enqueuedEvents != null) {
-                    firstRunReadRows.addAndGet(enqueuedEvents.size());
+                if (enqueuedEvents != null) {
+                    if (runNo == 1) {
+                        firstRunReadRows.addAndGet(enqueuedEvents.size());
+                    } else {
+                        secondRunReadRows.addAndGet(enqueuedEvents.size());
+                    }
                 }
                 if (runNo == 1 && blockFirstRun.get()) {
                     firstBatchEnqueued.countDown();
@@ -1036,6 +1043,8 @@ class TaskRestartAndMilestoneRecoveryMongoIT {
 
             assertTrue(readStartCount.get() >= 2,
                     "无重置重启必须再次进入表 " + coll + " 执行全量读取，实际 readStartCount=" + readStartCount.get());
+            assertEquals(totalRows, secondRunReadRows.get(),
+                    "重启第二轮源端必须完整重读全部 " + totalRows + " 行，实际 secondRunReadRows=" + secondRunReadRows.get());
             for (int i = 1; i <= totalRows; i++) {
                 Document d = pair.targetMongo().findFirstByField(coll, "_id", i);
                 assertNotNull(d, "重启后应补齐行 _id=" + i);

@@ -9,6 +9,7 @@ import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.aspect.BatchReadFuncAspect;
 import io.tapdata.dbforge.sdk.model.DbType;
+import io.tapdata.engine.it.mock.MockTM;
 import io.tapdata.entity.aspect.AspectManager;
 import io.tapdata.entity.aspect.AspectObserver;
 import io.tapdata.entity.event.dml.TapInsertRecordEvent;
@@ -29,7 +30,6 @@ import io.tapdata.testsupport.RealConnectorGate;
 import io.tapdata.testsupport.annotation.ItTags;
 import io.tapdata.testsupport.annotation.RequiresConnector;
 import io.tapdata.testsupport.annotation.RequiresDbForge;
-import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -119,6 +119,7 @@ class TaskRestartBatchOffsetPostgresIT {
             String srcNodeId = "pg-src-" + table;
             String taskId = new ObjectId().toHexString();
             final EngineRuntime[] rtHolder = new EngineRuntime[1];
+            final MockTM[] tmHolder = new MockTM[1];
             final String[] capturedSlot = new String[1];
 
             // 释放类级 harness 以便在单 JVM 内做干净的独立 EngineRuntime 同外存重启，并立即注册重建兜底
@@ -132,12 +133,11 @@ class TaskRestartBatchOffsetPostgresIT {
             cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(tgtDb, table));
             cleanup.register(() -> Stage6ALifecycleSupport.dropPgTablesStrict(srcDb, table));
             cleanup.register(() -> Stage6ALifecycleSupport.cleanupPgSlotsForTaskStrict(
-                    srcDb, rtHolder[0] != null ? rtHolder[0].tm() : null, taskId,
+                    srcDb, tmHolder[0], taskId,
                     srcJdbcUrl, srcEp.username(), srcEp.password(), capturedSlot[0]));
             cleanup.register(() -> {
                 if (rtHolder[0] != null) {
                     rtHolder[0].close();
-                    rtHolder[0] = null;
                 }
             });
 
@@ -160,6 +160,7 @@ class TaskRestartBatchOffsetPostgresIT {
             cfg.port = 0;
 
             rtHolder[0] = EngineRuntime.start(cfg);
+            tmHolder[0] = rtHolder[0].tm();
             TaskDto task = TaskDtoBuilder.buildMigrateTask(
                     taskId, "it-eng01-14-pg-restart",
                     srcSpec.id, tgtSpec.id, List.of(table));
@@ -191,6 +192,7 @@ class TaskRestartBatchOffsetPostgresIT {
             srcDb.executeUpdate("DELETE FROM \"" + table + "\" WHERE id = ?", 2);
 
             rtHolder[0] = rtHolder[0].restartWithSameStorage();
+            tmHolder[0] = rtHolder[0].tm();
             rtHolder[0].resubmitExistingTask(taskId);
             rtHolder[0].awaitTaskStatus(taskId, 120, TaskDto.STATUS_RUNNING);
             Stage6ALifecycleSupport.awaitMilestoneStatus(rtHolder[0].tm(), taskId, "SNAPSHOT", "SKIP", Duration.ofSeconds(45));
@@ -218,23 +220,27 @@ class TaskRestartBatchOffsetPostgresIT {
 
     @Test
     @Order(1)
-    @DisplayName("ENG-01.3-05 tableId != tableName 时 syncProgress 写 OVER 键名不一致（L774 vs L501/L656）缺陷回归")
-    void eng01_3_05_tableIdVsTableNameOverKeyMismatchDefectRegression() throws Throwable {
-        // 经正常 TM 元数据加载入口 TapTableUtil.getTapTableMapByNodeId(nodeId) 还原真实 tableName != tableId 组合
-        // （与 MetadataInstancesServiceImpl#getNodeMapping L1625-1652 对含命名空间表生成 "schema.table" -> qualifiedName，
-        //   而 PdkSchemaConvert.toPdk L89 按 originalName 构造 TapTable 使 tapTable.getId()="orders_physical" 一致），
-        // 再走真实外层入口 doSnapshot(tableList) 首轮全量 + 重启第二轮 doSnapshot 验证重复全量问题。
+    @DisplayName("ENG-01.3-05 正常 TM 模型下 tableName == tableId 全量写 OVER 与重启跳过已完成表回归")
+    void eng01_3_05_normalModelOverMarkerAndRestartSkipRegression() throws Throwable {
+        // 事实核实记录（撤回原 6A-01 生产缺陷 XFAIL）：
+        //   HazelcastSourcePdkDataNode#doSnapshotInvoke L774 写 OVER 使用 tableName 而 L501/L656 使用 tableId，
+        //   虽存在参数变量命名不对称，但核实 TM/Engine 完整模型链路证实该异键组合在生产全量快照路径不可达：
+        //   1) MetadataInstancesServiceImpl#getNodeMapping (L1607-1665) 对所有可走 doSnapshot 的 DatabaseNode / TableNode
+        //      统一以 MetadataInstancesDto#getOriginalName 为 tableMap 键；
+        //   2) PdkSchemaConvert.toPdk (L89, L184) 同样以 schema.getOriginalName() 构造 TapTable（id == name == originalName）；
+        //   3) 唯一拼接 "<namespace>.<originalName>" 键的 LogCollectorNode 在 HazelcastTaskService (L959-960) 实例化为
+        //      HazelcastSourcePdkShareCDCNode，其 doInit (L56) 硬编码 this.syncType = SyncTypeEnum.CDC，绝不执行 doSnapshot。
+        //   因此撤回 6A-01 生产缺陷 XFAIL，改以正常 TM 模型加载 + 真实外层 doSnapshot 两轮正向硬断言锁死 OVER 写入与重启跳过行为。
         String nodeId = "node-013-05-" + new ObjectId().toHexString().substring(16);
-        String tableMapKey = "pg_db.public.orders_physical";
-        String originalTableId = "orders_physical";
-        String qualifiedName = "T_" + nodeId + "_" + originalTableId;
+        String originalTableName = "orders_physical";
+        String qualifiedName = "T_" + nodeId + "_" + originalTableName;
 
         Map<String, Object> tableMapDoc = new LinkedHashMap<>();
         tableMapDoc.put("_id", nodeId + "_tmap");
         tableMapDoc.put("nodeId", nodeId);
-        tableMapDoc.put("tableMap", Map.of(tableMapKey, qualifiedName));
+        tableMapDoc.put("tableMap", Map.of(originalTableName, qualifiedName));
 
-        TapTable loadedSchema = new TapTable(originalTableId);
+        TapTable loadedSchema = new TapTable(originalTableName);
         Map<String, Object> tapTableDoc = new LinkedHashMap<>();
         tapTableDoc.put("_id", nodeId + "_ttbl");
         tapTableDoc.put("qualified_name", qualifiedName);
@@ -243,17 +249,16 @@ class TaskRestartBatchOffsetPostgresIT {
         harness.tm().upsert("MetadataInstances/node/tableMap", tableMapDoc);
         harness.tm().upsert("MetadataInstances/tapTables", tapTableDoc);
         try {
-            // 1. 走生产真实模型加载入口 TapTableUtil.getTapTableMapByNodeId 验证加载出 tableName != tableId
+            // 1. 走生产真实模型加载入口 TapTableUtil.getTapTableMapByNodeId 验证 DatabaseNode/TableNode 键与 TapTable.id 对齐
             TapTableMap<String, TapTable> tableMap = TapTableUtil.getTapTableMapByNodeId(nodeId);
-            assertTrue(tableMap.containsKey(tableMapKey), "正常模型加载应含命名空间键 " + tableMapKey);
-            TapTable resolved = tableMap.get(tableMapKey);
-            assertNotNull(resolved, "TapTableMap.get(tableMapKey) 必须经 MetadataInstances/tapTables 解析出 TapTable");
-            assertEquals(originalTableId, resolved.getId(), "经正常元数据加载后 tableId 应为 originalName");
-            assertTrue(!tableMapKey.equals(resolved.getId()), "前置前提：正常模型加载产生 tableName != tableId");
+            assertTrue(tableMap.containsKey(originalTableName), "正常模型加载应含 originalName 键 " + originalTableName);
+            TapTable resolved = tableMap.get(originalTableName);
+            assertNotNull(resolved, "TapTableMap.get(originalName) 必须经 MetadataInstances/tapTables 解析出 TapTable");
+            assertEquals(originalTableName, resolved.getId(), "经正常元数据加载后 tableId 应与 tableMap 键一致");
 
             TaskDto task = new TaskDto();
             task.setId(new ObjectId());
-            task.setName("it-eng013-05-key-mismatch");
+            task.setName("it-eng013-05-over-skip");
             task.setType(TaskDto.TYPE_INITIAL_SYNC);
             task.setSyncType(TaskDto.SYNC_TYPE_MIGRATE);
             task.setDynamicAdjustMemoryUsage(false);
@@ -326,24 +331,16 @@ class TaskRestartBatchOffsetPostgresIT {
                 // 首轮全量（走完整 doSnapshot 外层入口）
                 ReflectionTestUtils.invokeMethod(node, "doSnapshot", new ArrayList<>(tableList));
                 assertEquals(1, batchReadInvocations.get(), "首轮全量应执行恰好 1 次 batchRead");
+                assertTrue(BatchOffsetUtil.batchIsOverOfTable(syncProgress, originalTableName),
+                        "首轮全量完成后 syncProgress.batchOffsetObj 必须在表键 " + originalTableName
+                                + " 下写入 OVER，实际=" + syncProgress.getBatchOffsetObj());
 
-                // 模拟重启复用同一 syncProgress 再进 doSnapshot：L501 检查 batchIsOverOfTable(syncProgress, tableId)
+                // 模拟重启复用同一 syncProgress 再进 doSnapshot：L501 检查 batchIsOverOfTable 必须直接跳过
                 ReflectionTestUtils.setField(node, "endSnapshotLoop", new AtomicBoolean(false));
                 ReflectionTestUtils.invokeMethod(node, "doSnapshot", new ArrayList<>(tableList));
+                assertEquals(1, batchReadInvocations.get(),
+                        "重启复用已标 OVER 的 syncProgress 再进 doSnapshot 必须跳过已完成表，不得重复全量读取");
             }
-
-            // 3. 绝不放依赖缺陷现状的反向前置断言（确保修复后直接 XPASS）；
-            //    仅把正确的业务预期（tableId 标 OVER 且重启二轮跳过重扫）放进 Strict XFAIL
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#113/ENG-DEF-TBD-6A-01",
-                    "HazelcastSourcePdkDataNode#doSnapshotInvoke L774 写 OVER 使用 tableName 而非 tableId，与 L501/L656 键名错位导致重启无法跳过已完成表并重复全量扫描",
-                    "expected OVER under tableId",
-                    () -> {
-                        assertTrue(BatchOffsetUtil.batchIsOverOfTable(syncProgress, originalTableId),
-                                "expected OVER under tableId=" + originalTableId + ", actual batchOffsetObj=" + syncProgress.getBatchOffsetObj());
-                        assertEquals(1, batchReadInvocations.get(),
-                                "expected OVER under tableId to skip duplicate snapshot read on restart");
-                    });
         } finally {
             harness.tm().deleteById("MetadataInstances/node/tableMap", nodeId + "_tmap");
             harness.tm().deleteById("MetadataInstances/tapTables", nodeId + "_ttbl");

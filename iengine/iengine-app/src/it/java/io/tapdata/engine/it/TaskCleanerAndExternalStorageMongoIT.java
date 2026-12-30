@@ -316,19 +316,20 @@ class TaskCleanerAndExternalStorageMongoIT {
                             CleanTypeEnum.MERGE_NODE_EXTERNAL_STORAGE.name()),
                     "清理期间外存断开绝不能静默返回 CleanResult.success()");
 
-            // 精确校验异常类型与实际调用栈帧：排除 NPE 或无关异常误匹配；
+            // 精确校验顶层异常类型与该同一异常自身调用栈帧：排除 NPE 或被包装为 INIT_CACHE_FAILED 等无关异常误收；
             // 仅接纳两种确定状态：
             //   (a) 正确修复态：TapCodeException(16058 CLEAR_AND_DESTROY_CACHE_FAILED)；
-            //   (b) 已知缺陷旧签名：裸 MongoException 从 HazelcastMergeNode.checkBuildConstructIMap(isEmpty L943)
-            //       或 HazelcastMergeNode.clearAndDestroyCacheErrorMessage(exists L2125) 逸出覆盖了 16058 包装。
+            //   (b) 已知缺陷旧签名：顶层抛出异常本身为裸 MongoException，且其自身栈帧命中
+            //       HazelcastMergeNode.checkBuildConstructIMap(isEmpty L943) 或
+            //       HazelcastMergeNode.clearAndDestroyCacheErrorMessage(exists L2125)。
             boolean isFixed16058 = observed instanceof TapCodeException tce
                     && TaskMergeProcessorExCode_16.CLEAR_AND_DESTROY_CACHE_FAILED.equals(tce.getCode());
-            boolean hitErrorMessageExistsFrame = hasStackFrame(observed, HazelcastMergeNode.class.getName(), "clearAndDestroyCacheErrorMessage");
-            boolean hitCheckBuildIsEmptyFrame = hasStackFrame(observed, HazelcastMergeNode.class.getName(), "checkBuildConstructIMap");
-            boolean isExactMongoEscapeDefect = hasCauseOfType(observed, MongoException.class)
+            boolean hitErrorMessageExistsFrame = hasOwnStackFrame(observed, HazelcastMergeNode.class.getName(), "clearAndDestroyCacheErrorMessage");
+            boolean hitCheckBuildIsEmptyFrame = hasOwnStackFrame(observed, HazelcastMergeNode.class.getName(), "checkBuildConstructIMap");
+            boolean isExactMongoEscapeDefect = observed instanceof MongoException
                     && (hitErrorMessageExistsFrame || hitCheckBuildIsEmptyFrame);
             assertTrue(isFixed16058 || isExactMongoEscapeDefect,
-                    "外存断开异常既非 16058 也非预期 MongoException 逸出栈帧（checkBuildConstructIMap/clearAndDestroyCacheErrorMessage），实际="
+                    "外存断开异常既非 16058 也非顶层裸 MongoException 预期逸出栈帧（checkBuildConstructIMap/clearAndDestroyCacheErrorMessage），实际="
                             + observed.getClass().getName() + ": " + observed.getMessage()
                             + ", frames=" + Arrays.toString(observed.getStackTrace()));
 
@@ -565,28 +566,14 @@ class TaskCleanerAndExternalStorageMongoIT {
         }
     }
 
-    private static boolean hasStackFrame(Throwable t, String className, String methodName) {
-        Throwable cur = t;
-        int depth = 0;
-        while (cur != null && depth++ < 16) {
-            for (StackTraceElement el : cur.getStackTrace()) {
-                if (className.equals(el.getClassName()) && methodName.equals(el.getMethodName())) {
-                    return true;
-                }
-            }
-            cur = cur.getCause();
+    private static boolean hasOwnStackFrame(Throwable t, String className, String methodName) {
+        if (t == null) {
+            return false;
         }
-        return false;
-    }
-
-    private static boolean hasCauseOfType(Throwable t, Class<? extends Throwable> type) {
-        Throwable cur = t;
-        int depth = 0;
-        while (cur != null && depth++ < 16) {
-            if (type.isInstance(cur)) {
+        for (StackTraceElement el : t.getStackTrace()) {
+            if (className.equals(el.getClassName()) && methodName.equals(el.getMethodName())) {
                 return true;
             }
-            cur = cur.getCause();
         }
         return false;
     }
