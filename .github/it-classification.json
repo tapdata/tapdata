@@ -66,7 +66,7 @@
       "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.RowFilterProcessorMongoIT",
       "layer": "engine-l2",
-      "policy": "pr-required",
+      "policy": "pr-on-change",
       "triggers": [
         "iengine/**"
       ],
