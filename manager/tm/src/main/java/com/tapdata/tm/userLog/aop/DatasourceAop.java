@@ -125,15 +125,25 @@ public class DatasourceAop {
      *
      * @return
      */
-    @After("updateByWherePointCut()||upsertByWherePointCut()")
-    public Object afterUpdateByWherePointcut(JoinPoint joinPoint) {
+    @org.aspectj.lang.annotation.AfterReturning("updateByWherePointCut()||upsertByWherePointCut()")
+    public void afterUpdateByWherePointcut(JoinPoint joinPoint) {
         if (!shouldRecord()) {
             log.debug("不是来自用户操作");
-            return null;
+            return;
         }
         Object[] args = joinPoint.getArgs();
-        Where where = (Where) args[0];
-        UserDetail userDetail = (UserDetail) args[3];
+        Where where = null;
+        UserDetail userDetail = null;
+        for (Object arg : args) {
+            if (where == null && arg instanceof Where w) {
+                where = w;
+            } else if (userDetail == null && arg instanceof UserDetail u) {
+                userDetail = u;
+            }
+        }
+        if (where == null || userDetail == null) {
+            return;
+        }
 
         List<DataSourceConnectionDto> datasourceList = dataSourceService.findAll(where, userDetail);
 
@@ -154,7 +164,6 @@ public class DatasourceAop {
 
             userLogService.addUserLog(Modular.CONNECTION, operationType, userDetail, resetIds, resetNames);
         }
-        return null;
     }
 
 

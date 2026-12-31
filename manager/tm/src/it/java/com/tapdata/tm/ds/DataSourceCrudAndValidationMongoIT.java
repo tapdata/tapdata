@@ -471,15 +471,11 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
         JsonNode legacyDiff = parseJson(httpPostJson("/api/Connections", toJson(legacyPayload),
                 browserHeaders(browserTokenA)).body());
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-64",
-                "DataSourceServiceImpl#checkConn(L1990-2007) 在 PDK 分支未拼任何条件直接 findOne({})，且非 Mongo 分支误将 .is 写为 .ne，导致 CONNECTIONS_CREAT_DUPLICATE_SOURCE=false 时任意第二条连接均误抛 Datasource.DuplicateSource",
-                "Datasource.DuplicateSource",
-                () -> assertAll("禁重复源开关下不同配置的 PDK 与 legacy 非 Mongo 连接均应允许创建",
-                        () -> assertEquals("ok", secondPdk.path("code").asText(),
-                                "不同 host/port/database 的 PDK 连接不应被误判为重复源: " + secondPdk),
-                        () -> assertEquals("ok", legacyDiff.path("code").asText(),
-                                "不同类型/主机的 legacy 非 Mongo 连接不应因 .ne 误写被判为重复源: " + legacyDiff)));
+        assertAll("禁重复源开关下不同配置的 PDK 与 legacy 非 Mongo 连接均应允许创建",
+                () -> assertEquals("ok", secondPdk.path("code").asText(),
+                        "不同 host/port/database 的 PDK 连接不应被误判为重复源: " + secondPdk),
+                () -> assertEquals("ok", legacyDiff.path("code").asText(),
+                        "不同类型/主机的 legacy 非 Mongo 连接不应因 .ne 误写被判为重复源: " + legacyDiff));
     }
 
     // ==================== TM-06.1-05 ====================
@@ -529,15 +525,11 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
         boolean leakedInListAll = containsName(listAllResp.path("data"), sysName);
         JsonNode findAllConnItem = findByName(findAllResp.path("data"), connName);
         assertNotNull(findAllConnItem, "前置哨兵：findAll 必须包含普通连接 " + connName);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-65",
-                "DataSourceController#findAll(L247-263) 与 listAll(L280-296) 因 Filter 默认初始化非空 Where 且局部变量未回写至 filter，导致无 filter 查询时 createType.$ne=System 未生效并泄漏 System 内置连接（且 findAll 在 deepCloneList 后才调 buildPdkRealName）",
-                "泄漏了 System 连接",
-                () -> assertAll("findAll/listAll 必须排除 System 连接且 findAll VO 保留 pdkRealName",
-                        () -> assertFalse(leakedInFindAll, "findAll 泄漏了 System 连接: " + sysName),
-                        () -> assertFalse(leakedInListAll, "listAll 泄漏了 System 连接: " + sysName),
-                        () -> assertEquals(mysqlRealName, findAllConnItem.path("pdkRealName").asText(),
-                                "findAll VO 必须包含 buildPdkRealName 填充的 pdkRealName")));
+        assertAll("findAll/listAll 必须排除 System 连接且 findAll VO 保留 pdkRealName",
+                () -> assertFalse(leakedInFindAll, "findAll 泄漏了 System 连接: " + sysName),
+                () -> assertFalse(leakedInListAll, "listAll 泄漏了 System 连接: " + sysName),
+                () -> assertEquals(mysqlRealName, findAllConnItem.path("pdkRealName").asText(),
+                        "findAll VO 必须包含 buildPdkRealName 填充的 pdkRealName"));
     }
 
     // ==================== TM-06.1-06 ====================
@@ -585,12 +577,8 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
         assertEquals("ok", byTable.path("code").asText(), byTable.toString());
         assertEquals(dbMetaId.toHexString(), byTable.path("data").path("connMetadataInstanceId").asText());
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-66",
-                "DataSourceServiceImpl#customQuery(L1655) 构造了 query1 但误传外层 database 查询 query 给 metadataInstancesService.findOne(query, user)，导致 tableMetadataInstanceId 错取为 connMetadataInstanceId",
-                "tableMetadataInstanceId 应等于表模型 ID",
-                () -> assertEquals(tableMetaId.toHexString(), byTable.path("data").path("tableMetadataInstanceId").asText(),
-                        "tableMetadataInstanceId 应等于表模型 ID"));
+        assertEquals(tableMetaId.toHexString(), byTable.path("data").path("tableMetadataInstanceId").asText(),
+                "tableMetadataInstanceId 应等于表模型 ID");
     }
 
     // ==================== TM-06.1-07 ====================
@@ -630,11 +618,7 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
 
         // 无 where 参数调用 GET /count（标注 required=false）暴露 DataSourceController.java:496 where.put NPE 缺陷
         JsonNode countNoWhere = parseJson(httpGet("/api/Connections/count", browserHeaders(browserTokenA)).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-70",
-                "DataSourceController#count(L492-496) 声明 where 为 required=false，但无参时 parseWhere(null) 返回 null 后 L496 直接调用 where.put 抛出 NullPointerException",
-                "Where.put",
-                () -> assertEquals("ok", countNoWhere.path("code").asText(), "缺省 where 参数不应 NPE: " + countNoWhere));
+        assertEquals("ok", countNoWhere.path("code").asText(), "缺省 where 参数不应 NPE: " + countNoWhere);
 
         // GET /stats 仅按当前用户 user_id + customId 聚合三态与 total（含 sysId 在内共 2 ready + 1 invalid + 1 testing = 4）
         JsonNode statsResp = parseJson(httpGet("/api/Connections/stats", browserHeaders(browserTokenA)).body());
@@ -716,12 +700,8 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
                 () -> assertEquals(TaskDto.SYNC_TYPE_MIGRATE, syncTypeById.get(normalTaskId.toHexString())),
                 () -> assertEquals(TaskDto.SYNC_TYPE_LOG_COLLECTOR, syncTypeById.get(digRunningId.toHexString()))
         );
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-71",
-                "DataSourceServiceImpl#getTaskQuery(L2956) 仅投影 _id/name/syncType 遗漏 shareCache 字段，导致 DataSourceController#findTaskByConnectionId(L733) 读到 shareCache 恒为 false、共享缓存任务无法标注为 mem_cache",
-                "mem_cache",
-                () -> assertEquals(TaskDto.SYNC_TYPE_MEM_CACHE, syncTypeById.get(cacheTaskId.toHexString()),
-                        "shareCache 任务必须标注为 mem_cache"));
+        assertEquals(TaskDto.SYNC_TYPE_MEM_CACHE, syncTypeById.get(cacheTaskId.toHexString()),
+                "shareCache 任务必须标注为 mem_cache");
 
         // 2. GET /logCollectorTask/{id}/{limit}: 仅计 logCollector
         JsonNode logResp = parseJson(httpGet("/api/Connections/logCollectorTask/" + connId.toHexString() + "/20",
@@ -812,16 +792,10 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
 
         JsonNode whCopyResp = parseJson(httpPostJson("/api/Connections/" + whId + "/copy", "{}",
                 browserHeaders(browserTokenA)).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-68",
-                "DataSourceServiceImpl#copy(L1503) 调用 repository.save(entity, user) 执行 encryptConfig 后将 entity.config 置为 null，紧接 L1513 resetWebHookOnCopy(L1569-1570) 直接调用 entity.getConfig().get(key) 抛出 NullPointerException，且非 proxy 置空分支未回写数据库",
-                "SystemError",
-                () -> {
-                    assertEquals("ok", whCopyResp.path("code").asText(), "复制带 NEW_WEB_HOOK_URL 的连接应成功: " + whCopyResp);
-                    ObjectId copiedId = new ObjectId(whCopyResp.path("data").path("id").asText());
-                    var copied = dataSourceService.findById(copiedId, adminA.user());
-                    assertEquals("", copied.getConfig().get("webhookUrl"), "非 /api/proxy/callback/ URL 必须被置空并落库");
-                });
+        assertEquals("ok", whCopyResp.path("code").asText(), "复制带 NEW_WEB_HOOK_URL 的连接应成功: " + whCopyResp);
+        ObjectId copiedId = new ObjectId(whCopyResp.path("data").path("id").asText());
+        var copied = dataSourceService.findById(copiedId, adminA.user());
+        assertEquals("", copied.getConfig().get("webhookUrl"), "非 /api/proxy/callback/ URL 必须被置空并落库");
 
         // 2b. 直接验证 resetWebHookOnCopy 对合法 SaaS /api/proxy/callback/ URL 在 productList=dfs 且缺 gatewaySecret 时抛 BizException
         Object origProducts = ReflectionTestUtils.getField(dataSourceService, "productList");
@@ -889,14 +863,8 @@ class DataSourceCrudAndValidationMongoIT extends AbstractTmIntegrationTest {
                 new Document("$set", new Document("isInit", null)));
         JsonNode nullInitDel = parseJson(httpRequest("DELETE", "/api/Connections/" + nullInitId.toHexString(), null,
                 browserHeaders(browserTokenA)).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#31/TM-DEF-69",
-                "DataSourceServiceImpl#delete(L1395) 直接执行 if(connectionDto.getIsInit()) 未判空，存量文档 isInit=null 时抛出 NullPointerException 导致合法连接无法删除",
-                "Boolean.booleanValue()",
-                () -> {
-                    assertEquals("ok", nullInitDel.path("code").asText(), "isInit=null 不应触发 NPE: " + nullInitDel);
-                    assertNull(seed.findDocById(TmTestData.COLL_CONNECTIONS, nullInitId));
-                });
+        assertEquals("ok", nullInitDel.path("code").asText(), "isInit=null 不应触发 NPE: " + nullInitDel);
+        assertNull(seed.findDocById(TmTestData.COLL_CONNECTIONS, nullInitId));
     }
 
     // ==================== 辅助方法 ====================

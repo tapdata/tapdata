@@ -24,5 +24,6 @@ public class AllDataSourceConnectionVo extends BaseVo {
     /** 对应DataSourceDefinition databasetype */
     private String database_type;
     private String status;
+    private String pdkRealName;
 
 }

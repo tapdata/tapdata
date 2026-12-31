@@ -405,12 +405,8 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         String newWhere = urlEncode("{\"_id\":\"" + new ObjectId().toHexString() + "\"}");
         JsonNode upsertHttpResp = parseJson(httpPostJson("/api/Connections/upsertWithWhere?where=" + newWhere,
                 toJson(maskedSsl), browserHeaders(browserTokenA)).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-72",
-                "DatasourceAop#afterUpdateByWherePointcut(L136) 使用 @After 拦截全部 upsertByWhere 重载并硬取 args[3]，调用 3 参数 POST /api/Connections/upsertWithWhere 时必抛 ArrayIndexOutOfBoundsException 覆盖原 BizException",
-                "SystemError",
-                () -> assertEquals("Datasource.SslCredentialRequired", upsertHttpResp.path("code").asText(),
-                        "HTTP /upsertWithWhere 应返回 Datasource.SslCredentialRequired 而非 AOP 越界: " + upsertHttpResp));
+        assertEquals("Datasource.SslCredentialRequired", upsertHttpResp.path("code").asText(),
+                "HTTP /upsertWithWhere 应返回 Datasource.SslCredentialRequired 而非 AOP 越界: " + upsertHttpResp);
 
         // 2. 传含 ****** 或 ********* 的 database_uri / config.uri -> Datasource.MongoUriPasswordRequired
         for (String mask : List.of("******", "*********")) {

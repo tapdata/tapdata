@@ -1416,7 +1416,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             throw new BizException("Datasource.NotFound", "connections not found or not belong to current user");
         }
 
-        if(connectionDto.getIsInit()){
+        if (Boolean.TRUE.equals(connectionDto.getIsInit())) {
             throw new BizException("Datasource.IsInit");
         }
 
@@ -1516,7 +1516,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         String connectionName = entity.getName() + " - Copy";
         entity.setLastUpdAt(new Date());
         entity.setStatus("testing");
-        Map<String, Object> config = entity.getConfig();
+        Map<String, Object> config = entity.getConfig() != null ? new LinkedHashMap<>(entity.getConfig()) : null;
         while (true) {
             try {
                 //插入复制的数据源
@@ -1535,7 +1535,13 @@ public class DataSourceServiceImpl extends DataSourceService{
                 }
             }
         }
+        if (config != null) {
+            entity.setConfig(new LinkedHashMap<>(config));
+        }
         this.resetWebHookOnCopy(entity, user, requestURI);//重置WebHook URL
+        if (entity.getConfig() != null) {
+            config = new LinkedHashMap<>(entity.getConfig());
+        }
 
         log.debug("copy datasource success, datasource name = {}", connectionName);
 
@@ -1588,6 +1594,11 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
         Map<String, Object> connectionProperties = (Map<String, Object>) connectionPropertiesObj;
         String entityId = copyId.toHexString();
+        Map<String, Object> config = entity.getConfig();
+        if (config == null) {
+            return;
+        }
+        boolean configChanged = false;
         //遍历properties属性，对含有actionOnCopy属性的字段进行重置WebHook操作
         for (Map.Entry<String, Object> entry : connectionProperties.entrySet()) {
             String key = entry.getKey();
@@ -1597,7 +1608,6 @@ public class DataSourceServiceImpl extends DataSourceService{
             if (null == actionOnCopyObj) continue;
             //对actionOnCopy值为NEW_WEB_HOOK_URL的属性进行WebHook重置操作，使用connection Id生成特有的WebHook url
             if ("NEW_WEB_HOOK_URL".equals(String.valueOf(actionOnCopyObj))) {
-                Map<String, Object> config = entity.getConfig();
                 Object keyObjOfCopyConnectionConfig = config.get(key);
                 if (null == keyObjOfCopyConnectionConfig) continue;
                 String keyValue = String.valueOf(keyObjOfCopyConnectionConfig);
@@ -1608,29 +1618,33 @@ public class DataSourceServiceImpl extends DataSourceService{
                 }
                 if (null == keyValue || !keyValue.contains("/api/proxy/callback/") || url == null) {
                     config.put(key, "");
+                    configChanged = true;
                 } else {
                     int lastCharIndex = keyValue.lastIndexOf('/') + 1;
-//						int lenOfToken = keyValue.length();
                     SubscribeDto subscribeDto = new SubscribeDto();
                     subscribeDto.setExpireSeconds(Integer.MAX_VALUE);
                     subscribeDto.setSubscribeId("source#" + entityId);
 
                     ProxyService proxyService = InstanceFactory.bean(ProxyService.class);
 
-						String token = null;
-						if(productList != null && productList.contains("dfs")) {
-							if(!StringUtils.isBlank(gatewaySecret))
-								token = proxyService.generateStaticToken(user.getUserId(), gatewaySecret);
-							else
-								throw new BizException("gatewaySecret can not be read from @Value(\"${gateway.secret}\")");
-						}
-						SubscribeResponseDto subscribeResponseDto = proxyService.generateSubscriptionToken(subscribeDto, token);
-						String webHookUrl = keyValue.substring(0, lastCharIndex) + subscribeResponseDto.getToken();
-						config.put(key, webHookUrl);
-
-                    repository.update(new Query(Criteria.where("_id").is(entityId)), entity);
+                    String token = null;
+                    if (productList != null && productList.contains("dfs")) {
+                        if (!StringUtils.isBlank(gatewaySecret))
+                            token = proxyService.generateStaticToken(user.getUserId(), gatewaySecret);
+                        else
+                            throw new BizException("gatewaySecret can not be read from @Value(\"${gateway.secret}\")");
+                    }
+                    SubscribeResponseDto subscribeResponseDto = proxyService.generateSubscriptionToken(subscribeDto, token);
+                    String webHookUrl = keyValue.substring(0, lastCharIndex) + subscribeResponseDto.getToken();
+                    config.put(key, webHookUrl);
+                    configChanged = true;
                 }
             }
+        }
+        if (configChanged) {
+            entity.setConfig(new LinkedHashMap<>(config));
+            repository.save(entity, user);
+            entity.setConfig(config);
         }
     }
 
@@ -1673,7 +1687,7 @@ public class DataSourceServiceImpl extends DataSourceService{
                     .and("originalName").is(tableName);
             Query query1 = new Query(criteria1);
             query1.fields().include("id");
-            MetadataInstancesDto one1 = metadataInstancesService.findOne(query, user);
+            MetadataInstancesDto one1 = metadataInstancesService.findOne(query1, user);
             if (one1 == null) {
                 log.warn("schema not found, databaseId = {}, originalName = {}", databaseId, tableName);
                 throw new BizException("Datasource.SchemaNotFound", "Schema not found");
@@ -2010,16 +2024,24 @@ public class DataSourceServiceImpl extends DataSourceService{
                 criteria.and("file_type").is(connectionDto.getFile_type());
             }
         } else if (DataSourceDefinitionDto.PDK_TYPE.equals(connectionDto.getPdkType())) {
-            //TODO 由于pdk是自定义配置，所以不太好确定这个判断怎么写。
+            criteria.and(DATABASE_TYPE).is(connectionDto.getDatabase_type())
+                    .and("pdkType").is(DataSourceDefinitionDto.PDK_TYPE);
+            List<DataSourceConnectionDto> candidates = findAllDto(new Query(criteria), user);
+            if (CollectionUtils.isNotEmpty(candidates) && connectionDto.getConfig() != null
+                    && candidates.stream().anyMatch(c -> Objects.equals(connectionDto.getConfig(), c.getConfig()))) {
+                log.info("duplicate source");
+                throw new BizException("Datasource.DuplicateSource", "duplicate source");
+            }
+            return;
         } else {
-            criteria.and(DATABASE_TYPE).ne(connectionDto.getDatabase_type());
-            criteria.and("database_host").ne(connectionDto.getDatabase_host());
-            criteria.and("database_port").ne(connectionDto.getDatabase_port());
-            criteria.and("database_name").ne(connectionDto.getDatabase_name());
-            criteria.and("database_username").ne(connectionDto.getDatabase_username());
+            criteria.and(DATABASE_TYPE).is(connectionDto.getDatabase_type());
+            criteria.and("database_host").is(connectionDto.getDatabase_host());
+            criteria.and("database_port").is(connectionDto.getDatabase_port());
+            criteria.and("database_name").is(connectionDto.getDatabase_name());
+            criteria.and("database_username").is(connectionDto.getDatabase_username());
 
             if (StringUtils.isNotBlank(connectionDto.getDatabase_owner())) {
-                criteria.and("database_owner").ne(connectionDto.getDatabase_owner());
+                criteria.and("database_owner").is(connectionDto.getDatabase_owner());
             }
         }
 
@@ -3040,7 +3062,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             criteria.and("dag.nodes.connectionId").is(connectionId).and("syncType").is(syncType);
         }
         Query query = new Query(criteria);
-        query.fields().include("_id", "name", "syncType");
+        query.fields().include("_id", "name", "syncType", "shareCache");
         return query;
     }
 

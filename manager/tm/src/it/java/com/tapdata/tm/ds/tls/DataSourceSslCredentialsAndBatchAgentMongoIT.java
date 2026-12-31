@@ -656,16 +656,10 @@ class DataSourceSslCredentialsAndBatchAgentMongoIT extends AbstractTmIntegration
                 "被拦截后 MongoDB 中的真实私钥必须完好未受污染");
         String upsertMaskedCode = MAPPER.readTree(upsertMaskedResp.body()).path("code").asText();
         String setMaskedCode = MAPPER.readTree(setMaskedResp.body()).path("code").asText();
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-72",
-                "DatasourceAop#afterUpdateByWherePointcut(L136) 对 3 参数 upsertByWhere/updateByWhere 使用 @After 且硬编码 args[3]，抛 ArrayIndexOutOfBoundsException 覆盖 Datasource.SslCredentialRequired",
-                "Datasource.SslCredentialRequired",
-                () -> {
-                    assertEquals("Datasource.SslCredentialRequired", upsertMaskedCode,
-                            "浏览器 upsertWithWhere 传掩码必须返回 Datasource.SslCredentialRequired，实际=" + upsertMaskedResp.body());
-                    assertEquals("Datasource.SslCredentialRequired", setMaskedCode,
-                            "浏览器 POST /api/Connections/update 传掩码必须返回 Datasource.SslCredentialRequired，实际=" + setMaskedResp.body());
-                });
+        assertEquals("Datasource.SslCredentialRequired", upsertMaskedCode,
+                "浏览器 upsertWithWhere 传掩码必须返回 Datasource.SslCredentialRequired，实际=" + upsertMaskedResp.body());
+        assertEquals("Datasource.SslCredentialRequired", setMaskedCode,
+                "浏览器 POST /api/Connections/update 传掩码必须返回 Datasource.SslCredentialRequired，实际=" + setMaskedResp.body());
 
         // 3. ACCESS_CODE 局部更新提交含 '******' -> 自动剥离 '******' 保留原值并正常更新其他字段
         HttpResponse<String> acUpdateResp = httpPostJson(

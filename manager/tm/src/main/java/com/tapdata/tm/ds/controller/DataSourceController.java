@@ -250,6 +250,9 @@ public class DataSourceController extends BaseController {
         Where where = filter.getWhere();
         if (where == null) {
             where = new Where();
+            filter.setWhere(where);
+        }
+        if (!where.containsKey("createType")) {
             Map<String, Object> createTypeMap = new HashMap<>();
             createTypeMap.put("$ne", CreateTypeEnum.System);
             where.put("createType", createTypeMap);
@@ -261,8 +264,8 @@ public class DataSourceController extends BaseController {
         List<DataSourceConnectionDto> dataSourceConnectionDtoList = DataPermissionMenuEnums.Connections.checkAndSetFilter(
                 userDetail, DataPermissionActionEnums.View, () -> dataSourceService.findAll(finalWhere, userDetail));
         maskSslSecrets(dataSourceConnectionDtoList, userDetail);
-        List<AllDataSourceConnectionVo> allDataSourceConnectionVoList = BeanUtil.deepCloneList(dataSourceConnectionDtoList, AllDataSourceConnectionVo.class);
         dataSourceService.buildPdkRealName(dataSourceConnectionDtoList, userDetail);
+        List<AllDataSourceConnectionVo> allDataSourceConnectionVoList = BeanUtil.deepCloneList(dataSourceConnectionDtoList, AllDataSourceConnectionVo.class);
         return success(allDataSourceConnectionVoList);
     }
 
@@ -285,6 +288,9 @@ public class DataSourceController extends BaseController {
         Where where = filter.getWhere();
         if (where == null) {
             where = new Where();
+            filter.setWhere(where);
+        }
+        if (!where.containsKey("createType")) {
             Map<String, Object> createTypeMap = new HashMap<>();
             createTypeMap.put("$ne", CreateTypeEnum.System);
             where.put("createType", createTypeMap);
@@ -485,15 +491,16 @@ public class DataSourceController extends BaseController {
                     description = "Filter defining fields, where, sort, skip, and limit - must be a JSON-encoded string (`{\"where\":{\"something\":\"value\"},\"field\":{\"something\":true|false},\"sort\": [\"name desc\"],\"page\":1,\"size\":20}`)."
             )
             @RequestParam(value = "where", required = false) String whereJson) {
-        Where where = parseWhere(whereJson);
+        Where parsedWhere = parseWhere(whereJson);
+        Where finalWhere = parsedWhere != null ? parsedWhere : new Where();
 
         Map<String, Object> createTypeMap = new HashMap<>();
         createTypeMap.put("$ne", CreateTypeEnum.System);
-        where.put("createType", createTypeMap);
+        finalWhere.put("createType", createTypeMap);
 
         UserDetail userDetail = getLoginUser();
         long count = DataPermissionMenuEnums.Connections.checkAndSetFilter(
-                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.count(where, userDetail));
+                userDetail, DataPermissionActionEnums.View, () -> dataSourceService.count(finalWhere, userDetail));
 
 
         HashMap<String, Long> returnMap = new HashMap<>();
