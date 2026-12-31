@@ -92,11 +92,11 @@ class TextEncryptionRuleMongoIT {
             assertEquals(4, savedDoc.getInteger("outputCount"));
             assertEquals(RuleType.USER.getCode(), savedDoc.getInteger("type"));
 
-            // 缺陷锁定 TM-DEF-03 (create)：TextEncryptionRuleService.create L173 无条件覆写 outputType 为 AUTO(0)
+            // 缺陷锁定 TAP-14104 (create)：TextEncryptionRuleService.create L173 无条件覆写 outputType 为 AUTO(0)
             Integer persistedCreateOutputType = savedDoc.getInteger("outputType");
             assertEquals(OutputType.AUTO.getCode(), persistedCreateOutputType);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-03",
+                    "tapdata/tapdata-baseit#84/TAP-14104",
                     "TextEncryptionRuleService.create L173 无条件将 outputType 覆写为 AUTO(0)，导致 CUSTOM(1) 无法持久化",
                     "expected: <1>",
                     () -> assertEquals(OutputType.CUSTOM.getCode(), persistedCreateOutputType)
@@ -154,19 +154,19 @@ class TextEncryptionRuleMongoIT {
             assertEquals(6, updatedDoc.getInteger("outputCount"));
             Integer persistedUpdateOutputType = updatedDoc.getInteger("outputType");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-03",
+                    "tapdata/tapdata-baseit#84/TAP-14104",
                     "TextEncryptionRuleService.update L202 无条件将 outputType 覆写为 AUTO(0)，导致 CUSTOM(1) 无法持久化",
                     "expected: <1>",
                     () -> assertEquals(OutputType.CUSTOM.getCode(), persistedUpdateOutputType)
             );
 
-            // 5) 缺陷锁定 TM-DEF-04：verifyFormData 未校验 Java 正则语法，非法正则可成功落库
+            // 5) 缺陷锁定 TAP-14106：verifyFormData 未校验 Java 正则语法，非法正则可成功落库
             TextEncryptionRuleDto badRegexDto = new TextEncryptionRuleDto();
             badRegexDto.setName("非法正则规则");
             badRegexDto.setRegex("[unclosed-group(");
             badRegexDto.setOutputChar("*");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-04",
+                    "tapdata/tapdata-baseit#84/TAP-14106",
                     "TextEncryptionRuleService.verifyFormData 未校验 Java 正则语法合法性，非法正则未抛出 BizException",
                     "BizException",
                     () -> assertThrows(BizException.class, () -> env.ruleController.create(badRegexDto))
@@ -211,10 +211,10 @@ class TextEncryptionRuleMongoIT {
             assertTrue(activePage.getItems().stream().noneMatch(r -> ruleId.equals(r.getId().toHexString())),
                     "软删除后的规则不应出现在 page 分页结果中");
 
-            // 缺陷锁定 TM-DEF-01：getById 误查 "delete" 而非 "deleted"，导致软删规则仍被 getById 与 API 解绑链路加载
+            // 缺陷锁定 TAP-14102：getById 误查 "delete" 而非 "deleted"，导致软删规则仍被 getById 与 API 解绑链路加载
             List<TextEncryptionRuleDto> fetchedAfterDelete = env.ruleController.get(ruleId).getData();
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-01",
+                    "tapdata/tapdata-baseit#84/TAP-14102",
                     "TextEncryptionRuleService.getById L89 误写 Criteria.and(\"delete\").ne(1)（实体字段为 deleted），软删规则仍可被查出",
                     "expected: <true>",
                     () -> assertTrue(fetchedAfterDelete.isEmpty(), "软删除后 getById 应返回空列表")
@@ -223,19 +223,19 @@ class TextEncryptionRuleMongoIT {
             Map<String, List<TextEncryptionRuleDto>> boundAfterDelete =
                     env.ruleService.getFieldEncryptionRuleByApiId(apiId.toHexString());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-01",
+                    "tapdata/tapdata-baseit#84/TAP-14102",
                     "因 getById 软删字段名拼错，getFieldEncryptionRuleByApiId 仍加载已软删规则未完成解绑",
                     "expected: <true>",
                     () -> assertTrue(boundAfterDelete.isEmpty(), "软删除后 API 字段绑定应彻底解绑")
             );
 
-            // 缺陷锁定 TM-DEF-13：create 重名检查未排除 deleted=1，导致软删后同名无法重建
+            // 缺陷锁定 TAP-14115：create 重名检查未排除 deleted=1，导致软删后同名无法重建
             TextEncryptionRuleDto recreateDto = new TextEncryptionRuleDto();
             recreateDto.setName(ruleName);
             recreateDto.setRegex("\\d+");
             recreateDto.setOutputChar("*");
             ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#84/TM-DEF-13",
+                    "tapdata/tapdata-baseit#84/TAP-14115",
                     "TextEncryptionRuleService.create L175 重名查询未排除 deleted=1，软删后无法复用同名创建规则",
                     BizException.class,
                     ruleName,
@@ -263,7 +263,7 @@ class TextEncryptionRuleMongoIT {
             assertEquals(3L, allPage.getTotal());
             assertEquals(3, allPage.getItems().size());
 
-            // 缺陷锁定 TM-DEF-02：page L121 将 RuleType 枚举直接传入 criteria.and("type").is(e) 而非 e.getCode()
+            // 缺陷锁定 TAP-14103：page L121 将 RuleType 枚举直接传入 criteria.and("type").is(e) 而非 e.getCode()
             Filter typeFilter = new Filter();
             Where typeWhere = new Where();
             typeWhere.put("type", RuleType.USER.getCode());
@@ -271,13 +271,13 @@ class TextEncryptionRuleMongoIT {
             Page<TextEncryptionRuleDto> userOnlyPage = env.ruleService.page(typeFilter);
             assertEquals(0, userOnlyPage.getItems().size());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-02",
+                    "tapdata/tapdata-baseit#84/TAP-14103",
                     "TextEncryptionRuleService.page L121 传入 RuleType 枚举对象而非 int code，导致按 type 过滤查询为空",
                     "expected: <1>",
                     () -> assertEquals(1, userOnlyPage.getItems().size())
             );
 
-            // 缺陷锁定 TM-DEF-14：page L123 count 早于 L135-L141 SYSTEM 规则内存过滤，导致 total 失真（items=1 但 total=3）
+            // 缺陷锁定 TAP-14116：page L123 count 早于 L135-L141 SYSTEM 规则内存过滤，导致 total 失真（items=1 但 total=3）
             Filter nameFilter = new Filter();
             Where nameWhere = new Where();
             nameWhere.put("name", "UniqueCustomRuleAlpha");
@@ -286,7 +286,7 @@ class TextEncryptionRuleMongoIT {
             assertEquals(1, nameFilteredPage.getItems().size());
             assertEquals(3L, nameFilteredPage.getTotal());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-14",
+                    "tapdata/tapdata-baseit#84/TAP-14116",
                     "TextEncryptionRuleService.page 先 count 再在内存中过滤 SYSTEM 规则，导致分页 total 与实际匹配数失真",
                     "expected: <1>",
                     () -> assertEquals(1L, nameFilteredPage.getTotal())
@@ -301,7 +301,7 @@ class TextEncryptionRuleMongoIT {
             assertFalse(Integer.valueOf(1).equals(sysAfterDelete.getInteger("deleted")),
                     "batchDelete 不应软删除 SYSTEM(999) 系统规则");
 
-            // 缺陷锁定 TM-DEF-15：update L192 未校验 type != SYSTEM，且 L201 将系统规则覆写降级为 USER(0)
+            // 缺陷锁定 TAP-14117：update L192 未校验 type != SYSTEM，且 L201 将系统规则覆写降级为 USER(0)
             TextEncryptionRuleDto tamperSystem = new TextEncryptionRuleDto();
             tamperSystem.setId(sysId1);
             tamperSystem.setName("被篡改的系统规则");
@@ -317,7 +317,7 @@ class TextEncryptionRuleMongoIT {
             String actualNameAfterUpdate = sysAfterUpdate.getString("name");
             assertEquals(RuleType.USER.getCode(), actualTypeAfterUpdate);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-15",
+                    "tapdata/tapdata-baseit#84/TAP-14117",
                     "TextEncryptionRuleService.update 缺少 SYSTEM(999) 规则保护，允许篡改并将 type 降级为 USER(0)",
                     "expected: <999>",
                     () -> {

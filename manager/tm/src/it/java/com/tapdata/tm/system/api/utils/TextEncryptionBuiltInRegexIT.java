@@ -108,11 +108,11 @@ class TextEncryptionBuiltInRegexIT {
         assertEquals("H123****890", applyRule("护照号（中国大陆）- 港澳回乡证", "H1234567890"));
         assertEquals("K*****78", applyRule("护照号码（香港/英国）", "K12345678"));
 
-        // 缺陷锁定 TM-DEF-05：4.0-2.json L70 身份证正则字符类 [\d{1}|X] 含字面量且漏匹配小写 x
+        // 缺陷锁定 TAP-14105：4.0-2.json L70 身份证正则字符类 [\d{1}|X] 含字面量且漏匹配小写 x
         String idCardLowerX = "11010519900101123x";
         String actualLowerX = applyRule("身份证号码（中国大陆）", idCardLowerX);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-05",
+                "tapdata/tapdata-baseit#84/TAP-14105",
                 "身份证正则字符类 [\\d{1}|X] 未匹配小写 x 校验位且误含字面量字符",
                 "110105********123x",
                 () -> assertEquals("110105********123x", actualLowerX)
@@ -120,7 +120,7 @@ class TextEncryptionBuiltInRegexIT {
         String bogusPipeId = "11010519900101123|";
         String actualBogusPipe = applyRule("身份证号码（中国大陆）", bogusPipeId);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-05",
+                "tapdata/tapdata-baseit#84/TAP-14105",
                 "身份证正则字符类 [\\d{1}|X] 将非法尾字符 '|' 误判为合法身份证号并脱敏",
                 bogusPipeId,
                 () -> assertEquals(bogusPipeId, actualBogusPipe)
@@ -148,22 +148,22 @@ class TextEncryptionBuiltInRegexIT {
         assertEquals("al****@tapdata.io", maskedEmail);
         ItAssertions.assertNoSecretLeaked(maskedEmail, normalEmail);
 
-        // 缺陷锁定 TM-DEF-06：IPv4 描述要求保留前两段后两段替换为 *.*，但 outputChar 为 $1.**.**.$4
+        // 缺陷锁定 TAP-14107：IPv4 描述要求保留前两段后两段替换为 *.*，但 outputChar 为 $1.**.**.$4
         String ipv4 = "192.168.10.25";
         String actualIpv4 = applyRule("IP地址（IPv4）", ipv4);
         assertEquals("192.**.**.25", actualIpv4);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-06",
+                "tapdata/tapdata-baseit#84/TAP-14107",
                 "IPv4 outputChar 为 $1.**.**.$4，与描述“保留前两段，后两段替换为*.*”不符",
                 "192.168.*.*",
                 () -> assertEquals("192.168.*.*", actualIpv4)
         );
 
-        // 缺陷锁定 TM-DEF-07：邮箱正则 (.{2}).*(@)(.*) 无法匹配单字符前缀邮箱导致明文泄露
+        // 缺陷锁定 TAP-14108：邮箱正则 (.{2}).*(@)(.*) 无法匹配单字符前缀邮箱导致明文泄露
         String singleCharEmail = "a@tapdata.io";
         String actualSingleCharEmail = applyRule("邮箱地址", singleCharEmail);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-07",
+                "tapdata/tapdata-baseit#84/TAP-14108",
                 "邮箱正则要求前缀至少 2 字符，单字符前缀邮箱 a@tapdata.io 未脱敏直接泄露明文",
                 "检测到明文凭据泄露",
                 () -> ItAssertions.assertNoSecretLeaked(actualSingleCharEmail, singleCharEmail)
@@ -191,21 +191,21 @@ class TextEncryptionBuiltInRegexIT {
         ItAssertions.assertNoSecretLeaked(maskedMrn, mrn);
         assertEquals("*", applyRule("住址", "北京市朝阳区建国路88号"));
 
-        // 缺陷锁定 TM-DEF-08：车牌号 outputChar 误写为字面量 "S1****" 而非 "$1****"
+        // 缺陷锁定 TAP-14109：车牌号 outputChar 误写为字面量 "S1****" 而非 "$1****"
         String actualPlate = applyRule("车牌号（中国大陆）", "粤B1234");
         assertEquals("S1****", actualPlate);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-08",
+                "tapdata/tapdata-baseit#84/TAP-14109",
                 "车牌号（中国大陆）outputChar 误写为字面量 S1**** 而非分组引用 $1****",
                 "粤B****",
                 () -> assertEquals("粤B****", actualPlate)
         );
 
-        // 缺陷锁定 TM-DEF-09：生日日期 outputChar 误引用 $2 导致 2000-01-01 被替换为 2**00-**-**
+        // 缺陷锁定 TAP-14111：生日日期 outputChar 误引用 $2 导致 2000-01-01 被替换为 2**00-**-**
         String actualBirthday = applyRule("生日日期", "2000-01-01");
         assertEquals("2**00-**-**", actualBirthday);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-09",
+                "tapdata/tapdata-baseit#84/TAP-14111",
                 "生日日期 outputChar 为 $1**$2-**-**（应引用 $3），导致 2000-01-01 误替换为 2**00-**-**",
                 "2**0-**-**",
                 () -> assertEquals("2**0-**-**", actualBirthday)
@@ -241,9 +241,9 @@ class TextEncryptionBuiltInRegexIT {
             descLangCodes.add(descLangCode);
         }
 
-        // 缺陷锁定 TM-DEF-10：住址规则复制粘贴了香港/英国护照的 nameLangCode 与 descriptionLangCode
+        // 缺陷锁定 TAP-14110：住址规则复制粘贴了香港/英国护照的 nameLangCode 与 descriptionLangCode
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-10",
+                "tapdata/tapdata-baseit#84/TAP-14110",
                 "4.0-2.json 中“住址”规则复用“护照号码（香港/英国）”的 nameLangCode/descriptionLangCode，唯一键不足 20 个",
                 "expected: <20>",
                 () -> {

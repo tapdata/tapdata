@@ -85,11 +85,11 @@ class ApiDebugDesensitizationIT {
         assertEquals("ph****@tapdata.io", row.get("combined"));
         ItAssertions.assertNoSecretLeaked(JSON.toJSONString(payload), secretPhone, secretEmail, secretToken);
 
-        // 缺陷锁定 TM-DEF-11 (1/3)：outputType 为 null 或 AUTO 模式下 outputChar 为 null 时未判空抛出 NPE
+        // 缺陷锁定 TAP-14113 (1/3)：outputType 为 null 或 AUTO 模式下 outputChar 为 null 时未判空抛出 NPE
         TextEncryptionRuleDto nullOutputTypeRule = rule("null-type", "\\d+", "*", null, 1);
         List<Map<String, Object>> nullTypeData = mutableRow("v", "12345");
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#84/TM-DEF-11",
+                "tapdata/tapdata-baseit#84/TAP-14113",
                 "TextEncryptionUtil.replace 调用 OutputType.by(rule.getOutputType()) 未判空导致 NullPointerException",
                 NullPointerException.class,
                 null,
@@ -99,24 +99,24 @@ class ApiDebugDesensitizationIT {
         TextEncryptionRuleDto nullOutputCharRule = rule("null-char", "\\d+", null, OutputType.AUTO.getCode(), 1);
         List<Map<String, Object>> nullCharData = mutableRow("v", "12345");
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#84/TM-DEF-11",
+                "tapdata/tapdata-baseit#84/TAP-14113",
                 "TextEncryptionUtil.replace 在 AUTO 模式下未校验 outputChar 判空导致 NullPointerException",
                 NullPointerException.class,
                 null,
                 () -> TextEncryptionUtil.map(Map.of("v", List.of(nullOutputCharRule)), nullCharData)
         );
 
-        // 缺陷锁定 TM-DEF-11 (2/3)：原始类型数组（int[]）强转 (Object[]) 抛出 ClassCastException
+        // 缺陷锁定 TAP-14113 (2/3)：原始类型数组（int[]）强转 (Object[]) 抛出 ClassCastException
         List<Map<String, Object>> primitiveArrayData = mutableRow("nums", new int[]{101, 202});
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#84/TM-DEF-11",
+                "tapdata/tapdata-baseit#84/TAP-14113",
                 "TextEncryptionUtil.mapFieldValue 对原始类型数组强转 (Object[]) 抛出 ClassCastException",
                 ClassCastException.class,
                 "cannot be cast",
                 () -> TextEncryptionUtil.map(Map.of("nums", List.of(phoneAutoRule)), primitiveArrayData)
         );
 
-        // 缺陷锁定 TM-DEF-11 (3/3)：超长 BigInteger 经 Long.parseLong 还原溢出回退为 String
+        // 缺陷锁定 TAP-14113 (3/3)：超长 BigInteger 经 Long.parseLong 还原溢出回退为 String
         BigInteger hugeNumber = new BigInteger("9999999999999999999999999999");
         TextEncryptionRuleDto digitKeepingRule = rule("keep-digits", "^99", "88", OutputType.AUTO.getCode(), 1);
         List<Map<String, Object>> bigIntData = mutableRow("big", hugeNumber);
@@ -124,7 +124,7 @@ class ApiDebugDesensitizationIT {
         Object maskedBigInt = bigIntData.get(0).get("big");
         assertEquals("8899999999999999999999999999", String.valueOf(maskedBigInt));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#84/TM-DEF-11",
+                "tapdata/tapdata-baseit#84/TAP-14113",
                 "TextEncryptionUtil.tryBackNumber 使用 Long.parseLong 还原 BigInteger 在超长整数时溢出回退为 String",
                 "BigInteger",
                 () -> assertInstanceOf(BigInteger.class, maskedBigInt)
@@ -206,7 +206,7 @@ class ApiDebugDesensitizationIT {
             assertNotNull(htmlResp.getData().getError());
             assertTrue(String.valueOf(htmlResp.getData().getError().get("message")).contains("Invalid data:"));
 
-            // 4) 不支持 HTTP 方法报错：锁定异常路径 httpCode 被无条件覆写为 500 缺陷 TM-DEF-12
+            // 4) 不支持 HTTP 方法报错：锁定异常路径 httpCode 被无条件覆写为 500 缺陷 TAP-14114
             DebugDto deleteDto = new DebugDto();
             deleteDto.setApiId("api-bad-method");
             deleteDto.setMethod("DELETE");
@@ -217,7 +217,7 @@ class ApiDebugDesensitizationIT {
             assertNotNull(deleteResp.getData().getError());
             assertEquals(500, deleteResp.getData().getHttpCode());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#84/TM-DEF-12",
+                    "tapdata/tapdata-baseit#84/TAP-14114",
                     "ApiDebugController 对不支持的 HTTP 方法（DELETE）未返回 400/405，反在异常路径被 500 覆写 httpCode",
                     "400/405",
                     () -> {
