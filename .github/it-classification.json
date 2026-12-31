@@ -79,6 +79,36 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.codec.ConcurrentCodecAndDateTimeFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.codec.ConcurrentCodecAndDateTimeMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.EngineHarnessCapabilitiesIT",
       "layer": "engine-l2",
       "policy": "pr-on-change",
