@@ -44,6 +44,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 import java.util.Properties;
@@ -54,6 +55,7 @@ import static com.tapdata.tm.alarm.Stage9BTm10Support.parseJson;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.seedRawTask;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.shortTag;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.toJson;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -336,16 +338,64 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
                             .param("filter", toJson(filter)), admin))
                     .andExpect(status().isOk()).andReturn();
             String httpDecodeBody = httpDecodeRes.getResponse().getContentAsString();
+            assertEquals(1, parseJson(httpDecodeBody).path("data").size(),
+                    "GET /api/Settings?decode=1 应返回目标 smtp.server.password 配置项");
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#54/TBD-9B-01",
                     "SettingsServiceImpl#findALl(decode=1) 与 GET /api/Settings?decode=1 未解密且直接原样返回 smtp.server.password 明文",
                     "decode=1 不应直接暴露未解密的明文密码",
-                    () -> {
-                        assertFalse(secretPass.equals(decoded.get(0).getValue()),
-                                "decode=1 不应直接暴露未解密的明文密码");
-                        assertFalse(httpDecodeBody.contains(secretPass),
-                                "GET /api/Settings?decode=1 响应体不应直接暴露未解密的明文密码");
-                    });
+                    () -> assertAll(
+                            () -> assertFalse(secretPass.equals(decoded.get(0).getValue()),
+                                    "decode=1 不应直接暴露未解密的明文密码"),
+                            () -> assertFalse(httpDecodeBody.contains(secretPass),
+                                    "decode=1 不应直接暴露未解密的明文密码")));
+
+            MailUtils debugProbe = new MailUtils() {
+                Session exposedSession() {
+                    return super.emailSession();
+                }
+            };
+            Method exposedMethod = debugProbe.getClass().getDeclaredMethod("exposedSession");
+            Session session = (Session) exposedMethod.invoke(debugProbe);
+            assertTrue(session.getDebug(), "风险实证：MailUtils.java:752 硬编码 session.setDebug(true)");
+            PrintStream prevDebugOut = session.getDebugOut();
+            ByteArrayOutputStream debugOut = new ByteArrayOutputStream();
+            String b64Pass = Base64.getEncoder().encodeToString(secretPass.getBytes(StandardCharsets.UTF_8));
+            String b64Plain = Base64.getEncoder().encodeToString(("\0smtp-it-user\0" + secretPass).getBytes(StandardCharsets.UTF_8));
+            smtp.requireAuth("smtp-it-user", secretPass);
+            String debugText;
+            Object prevSsl = session.getProperties().get("mail.smtp.ssl.enable");
+            Object prevStartTls = session.getProperties().get("mail.smtp.starttls.enable");
+            try {
+                session.setDebugOut(new PrintStream(debugOut, true, StandardCharsets.UTF_8));
+                session.getProperties().put("mail.smtp.ssl.enable", "false");
+                session.getProperties().put("mail.smtp.starttls.enable", "false");
+                jakarta.mail.Transport transport = session.getTransport("smtp");
+                try {
+                    transport.connect(smtp.host(), smtp.port(), "smtp-it-user", secretPass);
+                } finally {
+                    transport.close();
+                }
+                debugText = debugOut.toString(StandardCharsets.UTF_8);
+            } finally {
+                if (prevSsl == null) {
+                    session.getProperties().remove("mail.smtp.ssl.enable");
+                } else {
+                    session.getProperties().put("mail.smtp.ssl.enable", prevSsl);
+                }
+                if (prevStartTls == null) {
+                    session.getProperties().remove("mail.smtp.starttls.enable");
+                } else {
+                    session.getProperties().put("mail.smtp.starttls.enable", prevStartTls);
+                }
+                session.setDebugOut(prevDebugOut);
+                smtp.clearAuthRequirement();
+            }
+            assertFalse(debugText.isBlank(), "session.setDebug(true) 下真实 SMTP 握手应产生调试输出");
+            boolean leakedInDebug = debugText.contains(secretPass)
+                    || debugText.contains(b64Pass)
+                    || debugText.contains(b64Plain);
+            assertFalse(leakedInDebug, "MailUtils#emailSession setDebug(true) 泄露 SMTP 凭据帧（长度=" + debugText.length() + "）");
 
             TestMailDto testMail = new TestMailDto();
             testMail.setSMTP_Server_Host(smtp.host());
@@ -364,18 +414,6 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
             seed.upsertSetting("SMTP", "smtp.server.password", "");
             TestResponseDto emptyPwdFallback = settingsServiceImpl.testSendMail(testMail);
             assertFalse(emptyPwdFallback.isResult(), "库中密码为空时传入 ***** 应发送失败而非回落硬编码值");
-
-            MailUtils debugProbe = new MailUtils() {
-                Session exposedSession() {
-                    return super.emailSession();
-                }
-            };
-            Method exposedMethod = debugProbe.getClass().getDeclaredMethod("exposedSession");
-            Session session = (Session) exposedMethod.invoke(debugProbe);
-            ByteArrayOutputStream debugOut = new ByteArrayOutputStream();
-            session.setDebugOut(new PrintStream(debugOut, true, StandardCharsets.UTF_8));
-            assertTrue(session.getDebug(), "风险实证：MailUtils.java:752 硬编码 session.setDebug(true)");
-            ItAssertions.assertNoSecretLeaked(debugOut.toString(StandardCharsets.UTF_8), secretPass);
 
             mailLogs.assertNeverContains(secretPass);
         }

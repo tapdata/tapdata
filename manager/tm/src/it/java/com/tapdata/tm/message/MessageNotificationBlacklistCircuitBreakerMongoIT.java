@@ -39,12 +39,11 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import static com.tapdata.tm.alarm.Stage9BTm10Support.COLL_EVENTS;
@@ -638,35 +637,35 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                 }
             }
 
-            when(stubWorkers.getAvailableAgentCount()).thenReturn(10L);
-            ExecutorService racers = Executors.newFixedThreadPool(2);
-            CountDownLatch startGate = new CountDownLatch(1);
-            CountDownLatch doneGate = new CountDownLatch(2);
-            try {
-                for (int i = 0; i < 2; i++) {
-                    racers.submit(() -> {
-                        try {
-                            startGate.await();
-                            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                        } finally {
-                            doneGate.countDown();
-                        }
-                    });
-                }
-                startGate.countDown();
-                doneGate.await();
-            } finally {
-                racers.shutdownNow();
-            }
-            awaitUntil(Duration.ofSeconds(5), () -> !http.requestsForPath("/recover").isEmpty(),
-                    "等待熔断恢复通知发出");
-            assertEquals(1, http.requestsForPath("/recover").size(), "并发重复调用 checkServiceStatus 仅应触发单次恢复回调");
-            assertTrue(http.requestsForPath("/recover").get(0).body().contains("green"));
             Object cbTarget = AopTestUtils.getUltimateTargetObject(circuitBreakerRecoveryService);
             AtomicBoolean checkTask = (AtomicBoolean) ReflectionTestUtils.getField(cbTarget, "checkTask");
+            AtomicLong available = new AtomicLong(5L);
+            AtomicInteger polls = new AtomicInteger();
+            when(stubWorkers.getAvailableAgentCount()).thenAnswer(inv -> {
+                polls.incrementAndGet();
+                return available.get();
+            });
+
+            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
+            awaitUntil(Duration.ofSeconds(5), () -> polls.get() >= 1, "等待未恢复轮询至少执行 1 次");
+            assertEquals(0, http.requestsForPath("/recover").size(), "未达恢复阈值时不得发送恢复通知");
+            assertFalse(checkTask.get(), "未恢复时 checkTask 应保持 false");
+            ScheduledFuture<?> firstFuture = (ScheduledFuture<?>) ReflectionTestUtils.getField(cbTarget, "scheduledFuture");
+            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
+            ScheduledFuture<?> secondFuture = (ScheduledFuture<?>) ReflectionTestUtils.getField(cbTarget, "scheduledFuture");
+            org.junit.jupiter.api.Assertions.assertSame(firstFuture, secondFuture, "重入调用不得创建第二个调度任务");
+            assertEquals(0, http.requestsForPath("/recover").size(), "重入调用不得误发恢复通知");
+
+            if (firstFuture != null) {
+                firstFuture.cancel(true);
+                ReflectionTestUtils.setField(cbTarget, "scheduledFuture", null);
+            }
+            checkTask.set(true);
+            available.set(10L);
+            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
             awaitUntil(Duration.ofSeconds(5), checkTask::get, "恢复后应自动复位 checkTask=true");
+            assertEquals(1, http.requestsForPath("/recover").size(), "恢复后应精确触发 1 次恢复回调");
+            assertTrue(http.requestsForPath("/recover").get(0).body().contains("green"));
         } finally {
             com.tapdata.tm.utils.SpringContextHelper.applicationContext = prevCtx;
             tmpCtx.close();

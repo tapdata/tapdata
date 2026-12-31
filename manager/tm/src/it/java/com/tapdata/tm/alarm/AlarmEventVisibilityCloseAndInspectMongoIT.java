@@ -109,7 +109,6 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
         seedRawInspect(seed, "own-ins-" + tag, member, null);
 
         seed.forceBuildProfile("DAAS");
-        seed.forceBuildProfile("DAAS");
         MvcResult beforeStatsRes = mockMvc.perform(asUser(get("/api/alarms/stats"), admin))
                 .andExpect(status().isOk()).andReturn();
         JsonNode beforeStats = assertMvcOk(beforeStatsRes.getResponse().getContentAsString(), "基线 /api/alarms/stats");
