@@ -122,20 +122,22 @@ public class MetadataUtil {
     public static List<ComparePropertiesResult>  compareProperties (Map<String, Object> baseProperties, Map<String, Object> compareProperties, List<String> descriptions) {
         List<ComparePropertiesResult> compareResults = new ArrayList<>();
         for(Map.Entry<String, Object> entry : baseProperties.entrySet()) {
+            Object baseValue = entry.getValue();
             Object compareValue = compareProperties.get(entry.getKey());
 
             String result = EQUALS;
 
-            if (compareValue != null && !compareValue.equals(entry.getValue())) {
-                result = MODIFY;
-
-                if (!descriptions.contains(MODIFY_PROPERTY)) {
-                    descriptions.add(MODIFY_PROPERTY);
-                }
-            } else {
+            if (java.util.Objects.equals(baseValue, compareValue)) {
+                result = EQUALS;
+            } else if (compareValue == null) {
                 result = ADD;
                 if (!descriptions.contains(ADD_PROPERTY)) {
                     descriptions.add(ADD_PROPERTY);
+                }
+            } else {
+                result = MODIFY;
+                if (!descriptions.contains(MODIFY_PROPERTY)) {
+                    descriptions.add(MODIFY_PROPERTY);
                 }
             }
 
@@ -197,7 +199,7 @@ public class MetadataUtil {
                     Object compareValue = getValueByKey(compareField, fieldKey);
                     String fieldResult = EQUALS;
 
-                    if (baseValue != null && !baseValue.equals(compareValue)) {
+                    if (!java.util.Objects.equals(baseValue, compareValue)) {
                         fieldResult = MODIFY;
                         fieldCompare.put("result", MODIFY);
 
@@ -270,10 +272,20 @@ public class MetadataUtil {
     }
 
 
+    private static final Map<String, String> COMPARE_FIELD_NAME_ALIASES = Map.of(
+            "alias_name", "aliasName",
+            "field_name", "fieldName",
+            "java_type", "javaType",
+            "is_nullable", "isNullable",
+            "primary_key_position", "primaryKeyPosition",
+            "foreign_key_position", "foreignKeyPosition"
+    );
+
     public static Object getValueByKey(Object obj, String key) {
+        String fieldName = COMPARE_FIELD_NAME_ALIASES.getOrDefault(key, key);
         java.lang.reflect.Field[] declaredFields = obj.getClass().getDeclaredFields();
         for (java.lang.reflect.Field declaredField : declaredFields) {
-            if (declaredField.getName().equals(key)) {
+            if (declaredField.getName().equals(fieldName)) {
                 declaredField.setAccessible(true);
                 try {
                     return declaredField.get(obj);
@@ -329,6 +341,7 @@ public class MetadataUtil {
             historyModel.setVersionUserName(user.getUsername());
             historyModel.setVersionDescription(compare.getVersionDescription());
             historyModel.setHistories(null);
+            historyModel.setTableAttr(null);
 
             if (oldMeta.getVersion() != null) {
                 newVersion = oldMeta.getVersion() + 1;
@@ -352,6 +365,8 @@ public class MetadataUtil {
                 while (histories.size() > 5) {
                     histories.remove(0);
                 }
+                newMeta.setHistories(histories);
+                newMeta.setVersion(newVersion);
             }
         }
     }

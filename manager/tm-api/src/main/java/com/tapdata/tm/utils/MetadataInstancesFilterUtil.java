@@ -86,7 +86,7 @@ public class MetadataInstancesFilterUtil {
                                 if (null != metadataInstancesDto.getFields()) {
                                     boolean hasPrimaryKey = metadataInstancesDto.getFields().stream().anyMatch(field -> Boolean.TRUE.equals(field.getPrimaryKey()));
                                     if (hasPrimaryKey) return true;
-                                    if (null == metadataInstancesDto.getIndices()) return true;
+                                    if (null == metadataInstancesDto.getIndices()) return false;
                                     for (TableIndex index : metadataInstancesDto.getIndices()) {
                                         if (Boolean.TRUE.equals(index.isUnique())) return true;
                                     }
@@ -98,7 +98,7 @@ public class MetadataInstancesFilterUtil {
                                 if (null != metadataInstancesDto.getFields()) {
                                     boolean hasPrimaryKey = metadataInstancesDto.getFields().stream().anyMatch(field -> Boolean.TRUE.equals(field.getPrimaryKey()));
                                     if (!hasPrimaryKey) return true;
-                                    if (null == metadataInstancesDto.getIndices()) return true;
+                                    if (null == metadataInstancesDto.getIndices()) return false;
                                     for (TableIndex index : metadataInstancesDto.getIndices()) {
                                         if (Boolean.TRUE.equals(index.isUnique())) return true;
                                     }

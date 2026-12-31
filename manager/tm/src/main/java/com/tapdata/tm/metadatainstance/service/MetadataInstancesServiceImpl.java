@@ -84,6 +84,7 @@ import org.bson.types.ObjectId;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.BulkOperationException;
 import org.springframework.data.mongodb.MongoExpression;
 import org.springframework.data.mongodb.core.BulkOperations;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -1299,8 +1300,13 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
                 try {
                     BulkWriteResult execute = bulkOperations.execute();
                     modifyCount += execute.getModifiedCount();
-                    insertCount += execute.getInsertedCount();
+                    insertCount += execute.getUpserts().size() + execute.getInsertedCount();
                 } catch (DuplicateKeyException e) {
+                    log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
+                } catch (BulkOperationException e) {
+                    if (!isOnlyDuplicateKeyErrors(e)) {
+                        throw e;
+                    }
                     log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
                 }
             }
@@ -1309,12 +1315,22 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
         try {
             BulkWriteResult execute = bulkOperations.execute();
             modifyCount += execute.getModifiedCount();
-            insertCount += execute.getInsertedCount();
+            insertCount += execute.getUpserts().size() + execute.getInsertedCount();
         } catch (DuplicateKeyException e) {
+            log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
+        } catch (BulkOperationException e) {
+            if (!isOnlyDuplicateKeyErrors(e)) {
+                throw e;
+            }
             log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
         }
 
         return ImmutablePair.of(modifyCount, insertCount);
+    }
+
+    private boolean isOnlyDuplicateKeyErrors(BulkOperationException e) {
+        return CollectionUtils.isNotEmpty(e.getErrors())
+                && e.getErrors().stream().allMatch(err -> err.getCode() == 11000);
     }
 
     public List<String> tables(String connectId, String sourceType) {
@@ -1371,39 +1387,24 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 				.and(META_TYPE).in(MetaType.collection.name(), MetaType.table.name(), MetaType.view.name(), MetaType.mongo_view.name());
 
 			if (null != regex) {
-				regex = "^" + regex + "$";
+				regex = "^(?:" + regex + ")$";
 				criteria.and(ORIGINAL_NAME).regex(regex);
 			}
 
             setPartitionFilterIfNeed(criteria, syncPartitionTableEnable);
             Aggregation aggregation = Aggregation.newAggregation(
                     Aggregation.match(criteria),
-                    Aggregation.unwind(FIELDS),
-                    Aggregation.unwind("indices", true),
                     Aggregation.project()
-                            .and(AggregationExpression.from(MongoExpression.create("{ \"$toString\": \"$_id\" }"))).as("_id")
+                            .and(AggregationExpression.from(MongoExpression.create("{ \"$toString\": \"$_id\" }"))).as(TABLE_ID)
                             .and(ORIGINAL_NAME).as(TABLE_NAME)
                             .and(COMMENT).as(TABLE_COMMENT)
                             .and(META_TYPE).as(META_TYPE)
-                            .and(ConditionalOperators
-                                    .when(ComparisonOperators.Eq.valueOf("fields.primaryKey").equalToValue(true))
-                                    .then(1)
-                                    .otherwise(0)
-                            ).as("primaryKey")
-                            .and(ConditionalOperators
-                                    .when(ComparisonOperators.Eq.valueOf("indices.unique").equalToValue(true))
-                                    .then(1)
-                                    .otherwise(0)
-                            ).as("uniqueIndex"),
-                    Aggregation.group("_id")
-                            .first(TABLE_NAME).as(TABLE_NAME)
-                            .first(TABLE_COMMENT).as(TABLE_COMMENT)
-                            .first(META_TYPE).as(META_TYPE)
-                            .sum("primaryKey").as("primaryKeyCounts")
-                            .sum("uniqueIndex").as("uniqueIndexCounts"),
-                    Aggregation.project()
-                            .and("_id").as(TABLE_ID)
-                            .andInclude(TABLE_NAME, TABLE_COMMENT, "primaryKeyCounts", "uniqueIndexCounts", META_TYPE)
+                            .and(AggregationExpression.from(MongoExpression.create(
+                                    "{ \"$size\": { \"$filter\": { \"input\": { \"$cond\": [ { \"$isArray\": \"$fields\" }, \"$fields\", [] ] }, \"as\": \"f\", \"cond\": { \"$eq\": [\"$$f.primaryKey\", true] } } } }"
+                            ))).as("primaryKeyCounts")
+                            .and(AggregationExpression.from(MongoExpression.create(
+                                    "{ \"$size\": { \"$filter\": { \"input\": { \"$cond\": [ { \"$isArray\": \"$indices\" }, \"$indices\", [] ] }, \"as\": \"idx\", \"cond\": { \"$eq\": [\"$$idx.unique\", true] } } } }"
+                            ))).as("uniqueIndexCounts")
                             .andExclude("_id"),
                     Aggregation.sort(Sort.by(TABLE_ID))
             );
@@ -1436,24 +1437,29 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 
     public TableSupportInspectVo tableSupportInspect(String connectId, String tableName) {
         TableSupportInspectVo tableSupportInspectVo = new TableSupportInspectVo();
+        tableSupportInspectVo.setTableName(tableName);
         Criteria criteria = Criteria.where(SOURCE_ID).is(connectId)
-                .and(IS_DELETED).is(false)
+                .and(IS_DELETED).ne(true)
                 .and(ORIGINAL_NAME).is(tableName)
                 .and(META_TYPE).in(MetaType.collection.name(), MetaType.table.name(), MetaType.view.name(), MetaType.mongo_view.name());
         Query query = new Query(criteria);
         query.fields().include(FIELDS);
         MetadataInstancesDto metadataInstancesDtos = findOne(query);
+        if (metadataInstancesDtos == null) {
+            tableSupportInspectVo.setSupportInspect(false);
+            return tableSupportInspectVo;
+        }
         List<Field> fieldList = metadataInstancesDtos.getFields() == null ? new ArrayList<>() : metadataInstancesDtos.getFields();
-        Optional primaryKeyPosition = fieldList.stream().filter(field -> field.getPrimaryKeyPosition() > 0).findAny();
-        tableSupportInspectVo.setTableName(tableName);
-        tableSupportInspectVo.setSupportInspect(primaryKeyPosition.isPresent());
+        boolean hasPrimaryKeyPosition = fieldList.stream()
+                .anyMatch(field -> field != null && field.getPrimaryKeyPosition() != null && field.getPrimaryKeyPosition() > 0);
+        tableSupportInspectVo.setSupportInspect(hasPrimaryKeyPosition);
         return tableSupportInspectVo;
     }
 
     public List<TableSupportInspectVo> tablesSupportInspect(TablesSupportInspectParam tablesSupportInspectParam) {
         List<TableSupportInspectVo> tableSupportInspectVoList = new ArrayList<>();
         Criteria criteria = Criteria.where(SOURCE_ID).is(tablesSupportInspectParam.getConnectionId())
-                .and(IS_DELETED).is(false)
+                .and(IS_DELETED).ne(true)
                 .and(ORIGINAL_NAME).in(tablesSupportInspectParam.getTableNames())
                 .and(META_TYPE).in(MetaType.collection.name(), MetaType.table.name(), MetaType.view.name(), MetaType.mongo_view.name());
         Query query = new Query(criteria);
@@ -1463,10 +1469,11 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
         for (MetadataInstancesDto metadataInstancesDto : metadataInstancesDtos) {
             TableSupportInspectVo tableSupportInspectVo = new TableSupportInspectVo();
             List<Field> fieldList = metadataInstancesDto.getFields() == null ? new ArrayList<>() : metadataInstancesDto.getFields();
-            Optional primaryKeyPosition = fieldList.stream().filter(field -> field.getPrimaryKeyPosition() > 0).findAny();
+            boolean hasPrimaryKeyPosition = fieldList.stream()
+                    .anyMatch(field -> field != null && field.getPrimaryKeyPosition() != null && field.getPrimaryKeyPosition() > 0);
 
             tableSupportInspectVo.setTableName(metadataInstancesDto.getOriginalName());
-            tableSupportInspectVo.setSupportInspect(primaryKeyPosition.isPresent());
+            tableSupportInspectVo.setSupportInspect(hasPrimaryKeyPosition);
             tableSupportInspectVoList.add(tableSupportInspectVo);
         }
         return tableSupportInspectVoList;
@@ -2190,27 +2197,27 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
     }
 
     public MetaTableCheckVo checkTableNames(String connectionId, List<String> names, UserDetail user) {
-        List<String> metaTypes = Lists.newArrayList(MetaType.table.name(), MetaType.view.name(), MetaType.mongo_view.name());
+        if (CollectionUtils.isEmpty(names)) {
+            return null;
+        }
+        List<String> metaTypes = Lists.newArrayList(MetaType.collection.name(), MetaType.table.name(), MetaType.view.name(), MetaType.mongo_view.name());
         Criteria criteria = Criteria.where(SOURCE_ID).is(connectionId)
-                .and(IS_DELETED).is(false)
+                .and(IS_DELETED).ne(true)
                 .and(META_TYPE).in(metaTypes)
                 .and(ORIGINAL_NAME).in(names);
         Query query = new Query(criteria);
 
         List<MetadataInstancesDto> metaData = findAllDto(query, user);
-        if (CollectionUtils.isEmpty(metaData)) {
-            return null;
-        }
-
-        List<String> collect = metaData.stream().map(MetadataInstancesDto::getName).collect(Collectors.toList());
-        if (CollectionUtils.isEmpty(collect)) {
-            return null;
-        }
+        Set<String> existingNames = CollectionUtils.isEmpty(metaData) ? Collections.emptySet() :
+                metaData.stream()
+                        .map(d -> StringUtils.isNotBlank(d.getOriginalName()) ? d.getOriginalName() : d.getName())
+                        .filter(StringUtils::isNotBlank)
+                        .collect(Collectors.toSet());
 
         List<String> exitsTables = Lists.newArrayList();
         List<String> errorTables = Lists.newArrayList();
         names.forEach(t -> {
-            if (collect.contains(t)) {
+            if (existingNames.contains(t)) {
                 exitsTables.add(t);
             } else {
                 errorTables.add(t);

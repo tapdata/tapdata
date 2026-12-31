@@ -357,18 +357,10 @@ class MetadataTableQueryAndSchemaFidelityMongoIT extends AbstractTmIntegrationTe
         // NoKeys(L89) 与 OnlyPrimaryKey(L100) 在 indices==null 时各自反逻辑返回 true 误排除无索引表，分两独立块锁住防只修其一
         MetadataInstancesDto onlyPkNullIdx = metaDto("t_only_pk_null_idx", "table", true, null);
         List<MetadataInstancesDto> withNullIdx = List.of(onlyPkNullIdx, noKeysNullIdx, noKeysEmptyIdx);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-105",
-                "MetadataInstancesFilterUtil L89 NoKeys 在 indices==null 时误过滤排除无索引表",
-                "t_no_keys_null_idx",
-                () -> assertEquals(List.of("t_no_keys_empty_idx", "t_no_keys_null_idx"), select(withNullIdx, "NoKeys"),
-                        "NoKeys 下 indices==null 应保留 t_no_keys_null_idx"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-105",
-                "MetadataInstancesFilterUtil L100 OnlyPrimaryKey 在 indices==null 时误过滤排除仅有主键表",
-                "t_only_pk_null_idx",
-                () -> assertEquals(List.of("t_only_pk_null_idx"), select(withNullIdx, "OnlyPrimaryKey"),
-                        "OnlyPrimaryKey 下 indices==null 应保留 t_only_pk_null_idx"));
+        assertEquals(List.of("t_no_keys_empty_idx", "t_no_keys_null_idx"), select(withNullIdx, "NoKeys"),
+                "NoKeys 下 indices==null 应保留 t_no_keys_null_idx");
+        assertEquals(List.of("t_only_pk_null_idx"), select(withNullIdx, "OnlyPrimaryKey"),
+                "OnlyPrimaryKey 下 indices==null 应保留 t_only_pk_null_idx");
     }
 
     // ==================== TM-07.2-02 ====================
@@ -480,12 +472,8 @@ class MetadataTableQueryAndSchemaFidelityMongoIT extends AbstractTmIntegrationTe
                 .andExpect(status().isOk())
                 .andReturn();
         List<String> altNames = extractTableNames(MAPPER.readTree(altRes.getResponse().getContentAsString()));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-106",
-                "MetadataInstancesServiceImpl#pageTables L1374 直接拼 '^'+regex+'$' 致 alpha|beta 误匹配 alpha_extra 与 pre_beta",
-                "but was: <[alpha, alpha_extra, beta, pre_beta]>",
-                () -> assertEquals(List.of("alpha", "beta"), altNames,
-                        "regex=alpha|beta 应整体锚定为 ^(?:alpha|beta)$ 而非 ^alpha|beta$"));
+        assertEquals(List.of("alpha", "beta"), altNames,
+                "regex=alpha|beta 应整体锚定为 ^(?:alpha|beta)$ 而非 ^alpha|beta$");
     }
 
     // ==================== TM-07.2-05 ====================
@@ -516,23 +504,15 @@ class MetadataTableQueryAndSchemaFidelityMongoIT extends AbstractTmIntegrationTe
                 .collect(Collectors.toMap(m -> String.valueOf(m.get("tableName")), m -> m));
 
         assertEquals(3L, page.getTotal());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-106",
-                "MetadataInstancesServiceImpl#pageTables L1381 unwind(FIELDS) 缺 preserveNullAndEmptyArrays 致空 fields 表从 items 丢失",
-                "空 fields 表不得因 unwind(fields) 从 items 丢失",
-                () -> assertEquals(3, page.getItems().size(), "空 fields 表不得因 unwind(fields) 从 items 丢失"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-106",
-                "MetadataInstancesServiceImpl#pageTables L1381-1382 unwind(FIELDS)×unwind(indices) 笛卡尔积放大主键/唯一索引计数",
-                "1 主键 × 2 唯一索引的 primaryKeyCounts 应为 1",
-                () -> assertAll("pageTables 主键与唯一索引计数不得被 unwind 笛卡尔积放大",
-                        () -> assertEquals(1, ((Number) byName.get("pk1_uk2_tbl").get("primaryKeyCounts")).intValue(),
-                                "1 主键 × 2 唯一索引的 primaryKeyCounts 应为 1"),
-                        () -> assertEquals(2, ((Number) byName.get("pk1_uk2_tbl").get("uniqueIndexCounts")).intValue()),
-                        () -> assertEquals(3, ((Number) byName.get("pk3_uk1_tbl").get("primaryKeyCounts")).intValue()),
-                        () -> assertEquals(1, ((Number) byName.get("pk3_uk1_tbl").get("uniqueIndexCounts")).intValue(),
-                                "3 主键 × 1 唯一索引的 uniqueIndexCounts 应为 1")
-                ));
+        assertEquals(3, page.getItems().size(), "空 fields 表不得因 unwind(fields) 从 items 丢失");
+        assertAll("pageTables 主键与唯一索引计数不得被 unwind 笛卡尔积放大",
+                () -> assertEquals(1, ((Number) byName.get("pk1_uk2_tbl").get("primaryKeyCounts")).intValue(),
+                        "1 主键 × 2 唯一索引的 primaryKeyCounts 应为 1"),
+                () -> assertEquals(2, ((Number) byName.get("pk1_uk2_tbl").get("uniqueIndexCounts")).intValue()),
+                () -> assertEquals(3, ((Number) byName.get("pk3_uk1_tbl").get("primaryKeyCounts")).intValue()),
+                () -> assertEquals(1, ((Number) byName.get("pk3_uk1_tbl").get("uniqueIndexCounts")).intValue(),
+                        "3 主键 × 1 唯一索引的 uniqueIndexCounts 应为 1")
+        );
     }
 
     // ==================== TM-07.2-06 ====================
@@ -627,29 +607,14 @@ class MetadataTableQueryAndSchemaFidelityMongoIT extends AbstractTmIntegrationTe
         MetaTableCheckVo complex = metadataInstancesService.checkTableNames(
                 connIdHex, List.of("normal_tbl", "mongo_coll", "orig_alias_tbl", "legacy_no_deleted_flag"), admin.user());
         assertNotNull(complex);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-107",
-                "MetadataInstancesServiceImpl#checkTableNames L2193 metaTypes 漏 collection 致 Mongo 集合误判不存在",
-                "collection 类型的 Mongo 集合应判存在",
-                () -> assertTrue(complex.getExitsTables().contains("mongo_coll"), "collection 类型的 Mongo 集合应判存在"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-107",
-                "MetadataInstancesServiceImpl#checkTableNames L2197 查 original_name 但 L2205 取 getName() 比对致别名表误入 errorTables",
-                "有别名的表应按 original_name 判存在",
-                () -> assertTrue(complex.getExitsTables().contains("orig_alias_tbl"), "有别名的表应按 original_name 判存在"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-107",
-                "MetadataInstancesServiceImpl#checkTableNames L2195 is_deleted:false 漏查缺省 is_deleted 字段旧文档",
-                "缺省 is_deleted 字段文档应判存在",
-                () -> assertTrue(complex.getExitsTables().contains("legacy_no_deleted_flag"), "缺省 is_deleted 字段文档应判存在"));
+        assertTrue(complex.getExitsTables().contains("mongo_coll"), "collection 类型的 Mongo 集合应判存在");
+        assertTrue(complex.getExitsTables().contains("orig_alias_tbl"), "有别名的表应按 original_name 判存在");
+        assertTrue(complex.getExitsTables().contains("legacy_no_deleted_flag"), "缺省 is_deleted 字段文档应判存在");
 
         // 注：修复非空 names 全未命中返 null 时须保留 names=[] 空入参返 null 契约（兼容 MetadataInstancesServiceImplTest:2788）
         MetaTableCheckVo allMissing = metadataInstancesService.checkTableNames(connIdHex, List.of("none_exist_1"), admin.user());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#38/TM-DEF-107",
-                "MetadataInstancesServiceImpl#checkTableNames L2201 非空 names 全未命中返回 null 而非含 errorTables 的 MetaTableCheckVo",
-                "非空 names 全未命中时应返回包含 errorTables 的对象而非 null",
-                () -> assertNotNull(allMissing, "非空 names 全未命中时应返回包含 errorTables 的对象而非 null"));
+        assertNotNull(allMissing, "非空 names 全未命中时应返回包含 errorTables 的对象而非 null");
+        assertEquals(List.of("none_exist_1"), allMissing.getErrorTables());
     }
 
     // ==================== TM-07.2-09 ====================
@@ -677,38 +642,18 @@ class MetadataTableQueryAndSchemaFidelityMongoIT extends AbstractTmIntegrationTe
         );
 
         // 缺陷 5C-09A：表不存在 L1446 直接解引用 null 抛 NPE
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#38/TM-DEF-108",
-                "MetadataInstancesServiceImpl#tableSupportInspect L1446 表不存在解引用 null 抛 NPE",
-                NullPointerException.class,
-                "getFields()",
-                () -> assertFalse(metadataInstancesService.tableSupportInspect(connIdHex, "not_exists_tbl").getSupportInspect()));
+        assertFalse(metadataInstancesService.tableSupportInspect(connIdHex, "not_exists_tbl").getSupportInspect());
 
         // 缺陷 5C-09B：字段 primaryKeyPosition==null L1447/L1466 拆箱抛 NPE
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#38/TM-DEF-108",
-                "MetadataInstancesServiceImpl#tableSupportInspect L1447 primaryKeyPosition==null 拆箱抛 NPE",
-                NullPointerException.class,
-                "getPrimaryKeyPosition()",
-                () -> assertFalse(metadataInstancesService.tableSupportInspect(connIdHex, "null_pk_pos").getSupportInspect()));
+        assertFalse(metadataInstancesService.tableSupportInspect(connIdHex, "null_pk_pos").getSupportInspect());
 
         TablesSupportInspectParam nullPkBatch = new TablesSupportInspectParam();
         nullPkBatch.setConnectionId(connIdHex);
         nullPkBatch.setTableNames(List.of("null_pk_pos"));
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#38/TM-DEF-108",
-                "MetadataInstancesServiceImpl#tablesSupportInspect L1466 primaryKeyPosition==null 拆箱抛 NPE",
-                NullPointerException.class,
-                "getPrimaryKeyPosition()",
-                () -> assertFalse(metadataInstancesService.tablesSupportInspect(nullPkBatch).get(0).getSupportInspect()));
+        assertFalse(metadataInstancesService.tablesSupportInspect(nullPkBatch).get(0).getSupportInspect());
 
         // 缺陷 5C-09C：缺省 is_deleted 字段旧文档被 L1440 is_deleted:false 过滤掉导致 NPE（与 5C-08C 同类根因）
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#38/TM-DEF-108",
-                "MetadataInstancesServiceImpl#tableSupportInspect L1440 is_deleted:false 过滤缺省字段旧文档导致 NPE",
-                NullPointerException.class,
-                "getFields()",
-                () -> assertTrue(metadataInstancesService.tableSupportInspect(connIdHex, "legacy_pk_no_flag").getSupportInspect()));
+        assertTrue(metadataInstancesService.tableSupportInspect(connIdHex, "legacy_pk_no_flag").getSupportInspect());
     }
 
     // ==================== TM-07.2-10 ====================

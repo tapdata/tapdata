@@ -325,13 +325,9 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
                 () -> assertEquals(3, counts.getLeft(), "3 条既有记录应计入 modifyCount")
         );
 
-        // bulkUpsetByWhere L1302/L1312 对 upsert 误调 getInsertedCount()（恒返 0）而非 getUpserts().size()（应返 1002）
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-101",
-                "MetadataInstancesServiceImpl#bulkUpsetByWhere L1302/L1312 对 upsert 误取 getInsertedCount() 恒返 0，未统计 getUpserts().size()",
-                "expected: <1002> but was: <0>",
-                () -> assertEquals(1002, counts.getRight(),
-                        "1002 条新建记录经 upsert 写入应计入 insertCount (getUpserts().size())"));
+        // bulkUpsetByWhere 累加 getUpserts().size()（应返 1002）
+        assertEquals(1002, counts.getRight(),
+                "1002 条新建记录经 upsert 写入应计入 insertCount (getUpserts().size())");
     }
 
     // ==================== TM-07.1-02 ====================
@@ -361,12 +357,7 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         nonConflicting.setSource(sourceOf(connDto));
         trackedQualifiedNames.add(nonConflicting.getQualifiedName());
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#37/TM-DEF-101",
-                "bulkUpsetByWhere 仅 catch DuplicateKeyException，真 Mongo 批量唯一冲突抛 BulkOperationException 导致降级失效",
-                BulkOperationException.class,
-                "E11000 duplicate key error",
-                () -> metadataInstancesService.bulkUpsetByWhere(List.of(conflicting, nonConflicting), admin.user()));
+        assertDoesNotThrow(() -> metadataInstancesService.bulkUpsetByWhere(List.of(conflicting, nonConflicting), admin.user()));
         assertNotNull(metadataInstancesService.findByQualifiedNameNotDelete(nonConflicting.getQualifiedName(), admin.user()),
                 "UNORDERED 批次中其余非冲突记录必须正常落库");
 
@@ -632,16 +623,12 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
 
         MetadataUtil.CompareResult compare = MetadataUtil.compare(newMeta, oldMeta);
         assertNotNull(compare);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-103",
-                "MetadataUtil#compareProperties L129-138 等值属性误落入 else 标为 add 并写入 Add.property",
-                "等值属性不得误标 add",
-                () -> assertAll("完全相同的模型属性比对必须全部为 eq 且 versionDescription 为空",
-                        () -> assertTrue(compare.getProperties().stream()
-                                        .allMatch(p -> MetadataUtil.EQUALS.equals(p.getResult())),
-                                "等值属性不得误标 add: " + compare.getProperties()),
-                        () -> assertEquals("", compare.getVersionDescription(), "无实质变更时 versionDescription 应为空")
-                ));
+        assertAll("完全相同的模型属性比对必须全部为 eq 且 versionDescription 为空",
+                () -> assertTrue(compare.getProperties().stream()
+                                .allMatch(p -> MetadataUtil.EQUALS.equals(p.getResult())),
+                        "等值属性不得误标 add: " + compare.getProperties()),
+                () -> assertEquals("", compare.getVersionDescription(), "无实质变更时 versionDescription 应为空")
+        );
 
         // 构造真实变更测试 addHistory(input=false) 当 newMeta.histories == null 时漏调用 setHistories 与 setVersion
         MetadataInstancesDto changedMeta = copyMeta(oldMeta);
@@ -649,14 +636,10 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         changedMeta.setHistories(null);
         changedMeta.setVersion(null);
         metadataUtil.addHistory(new ObjectId(), changedMeta, oldMeta, admin.user(), false);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-103",
-                "MetadataUtil#addHistory(input=false) L349-355 新建列表未调 setHistories 且未调 setVersion",
-                "histories==null 时新建列表必须调用 setHistories",
-                () -> assertAll("addHistory(input=false) 必须把历史快照与新版本号回写至 newMeta",
-                        () -> assertNotNull(changedMeta.getHistories(), "histories==null 时新建列表必须调用 setHistories"),
-                        () -> assertEquals(2, changedMeta.getVersion(), "变更后必须调用 setVersion(newVersion)")
-                ));
+        assertAll("addHistory(input=false) 必须把历史快照与新版本号回写至 newMeta",
+                () -> assertNotNull(changedMeta.getHistories(), "histories==null 时新建列表必须调用 setHistories"),
+                () -> assertEquals(2, changedMeta.getVersion(), "变更后必须调用 setVersion(newVersion)")
+        );
     }
 
     // ==================== TM-07.1-09 ====================
@@ -683,21 +666,13 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         assertEquals(1, fieldDiffs.size());
         Map<String, Object> diff = fieldDiffs.get(0);
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-104",
-                "MetadataUtil#compareFields L52-64 6 个蛇形键与 Field 驼峰字段名失配致反射恒返 null",
-                "alias_name 变更未检出",
-                () -> assertAll("蛇形键映射属性变更必须全部检出 mod",
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("alias_name_result"), "alias_name 变更未检出"),
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("java_type_result"), "java_type 变更未检出"),
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("is_nullable_result"), "is_nullable 变更未检出"),
-                        () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出")
-                ));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#37/TM-DEF-104",
-                "MetadataUtil#compareFields L200 仅判定 baseValue != null 致属性置空变更漏判 mod",
-                "columnSize 置空变更未检出",
-                () -> assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出"));
+        assertAll("蛇形键映射属性变更必须全部检出 mod",
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("alias_name_result"), "alias_name 变更未检出"),
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("java_type_result"), "java_type 变更未检出"),
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("is_nullable_result"), "is_nullable 变更未检出"),
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出")
+        );
+        assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出");
     }
 
     // ==================== TM-07.1-10 ====================
