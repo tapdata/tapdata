@@ -1,6 +1,7 @@
 package io.tapdata.flow.engine.V2.task.preview;
 
 import com.tapdata.constant.BeanUtil;
+import com.tapdata.constant.ConnectionUtil;
 import com.tapdata.constant.JSONUtil;
 import com.tapdata.entity.task.config.TaskGlobalVariable;
 import com.tapdata.tm.commons.dag.DAG;
@@ -77,18 +78,23 @@ public class TaskPreviewService {
 		TaskPreviewInstance taskPreviewInstance = wrapTaskPreviewInstance(taskDto);
 		String taskPreviewInstanceId = taskPreviewInstanceId(taskDto);
 		taskPreviewInstanceMap.put(taskPreviewInstanceId, taskPreviewInstance);
-		initGlobalVariable(taskDto);
 		try {
-			initNodeConnectionInfoMap(taskDto);
-		} catch (Exception e) {
-			logger.error("Init connector node failed, task: {}({})", taskDto.getName(), taskDto.getId().toString(), e);
-			taskPreviewInstance.getTaskPreviewResultVO().failed(e);
-			return taskPreviewInstance.getTaskPreviewResultVO();
+			initGlobalVariable(taskDto);
+			try {
+				initNodeConnectionInfoMap(taskDto);
+			} catch (Exception e) {
+				logger.error("Init connector node failed, task: {}({})", taskDto.getName(), taskDto.getId().toString(), e);
+				taskPreviewInstance.getTaskPreviewResultVO().failed(e);
+				return taskPreviewInstance.getTaskPreviewResultVO();
+			}
+			previewPrivate(taskDto, stopWatch);
+			stopWatch.start("after");
+		} finally {
+			taskPreviewInstanceMap.remove(taskPreviewInstanceId, taskPreviewInstance);
+			taskPreviewInstance.closeFileConnectors();
+			clearAfterPreview(taskDto);
 		}
-		previewPrivate(taskDto, stopWatch);
-		stopWatch.start("after");
-		TaskPreviewResultVO taskPreviewResultVO = taskPreviewInstanceMap.remove(taskPreviewInstanceId).getTaskPreviewResultVO();
-		clearAfterPreview(taskDto);
+		TaskPreviewResultVO taskPreviewResultVO = taskPreviewInstance.getTaskPreviewResultVO();
 		stopWatch.stop();
 		wrapStats(taskPreviewResultVO, stopWatch);
 		return taskPreviewResultVO;
@@ -351,18 +357,33 @@ public class TaskPreviewService {
 		List<Node> sourceNodes = dag.getSourceNodes();
 		TaskPreviewInstance taskPreviewInstance = taskPreviewInstanceMap.get(taskPreviewInstanceId(taskDto));
 		Map<String, PreviewConnectionInfo> nodeConnectionInfoMap = taskPreviewInstance.getNodeConnectionInfoMap();
+		Map<String, TapTableMap<String, TapTable>> tableMapMap = transformSchemaWhenPreview(taskDto);
+		taskPreviewInstance.setTapTableMapHashMap(tableMapMap);
 		for (Node sourceNode : sourceNodes) {
 			if (!(sourceNode instanceof DataParentNode)) {
 				continue;
 			}
 			taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().put(sourceNode.getId(), new TaskPreviewReadStatsVO());
 			String connectionId = ((DataParentNode<?>) sourceNode).getConnectionId();
-			if (nodeConnectionInfoMap.containsKey(connectionId)) {
+			PreviewConnectionInfo previewConnectionInfo = nodeConnectionInfoMap.computeIfAbsent(connectionId, id -> new PreviewConnectionInfo());
+			// File sources may select different files on the same connection, even in one DAG.
+			if (sourceNode instanceof TableNode table && FilePreviewConnector.isCandidate(taskDto, table)) {
+				if (previewConnectionInfo.getConnections() == null) {
+					previewConnectionInfo.setConnections(ConnectionUtil.getConnection(connectionId, null));
+				}
+				if (FilePreviewConnector.isFile(previewConnectionInfo.getConnections())) {
+					long start = System.currentTimeMillis();
+					if (previewConnectionInfo.getDatabaseType() == null) {
+						previewConnectionInfo.setDatabaseType(ConnectionUtil.getDatabaseType(previewConnectionInfo.getConnections().getPdkHash()));
+					}
+					taskPreviewInstance.openFileConnector(table, previewConnectionInfo, tableMapMap.get(table.getId()));
+					taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(table.getId()).setInitTaken(System.currentTimeMillis() - start);
+					continue;
+				}
+			}
+			if (previewConnectionInfo.getAssociateId() != null) {
 				continue;
 			}
-			PreviewConnectionInfo previewConnectionInfo = new PreviewConnectionInfo();
-			Map<String, TapTableMap<String, TapTable>> tableMapMap = transformSchemaWhenPreview(taskDto);
-			taskPreviewInstance.setTapTableMapHashMap(tableMapMap);
 
 			ConnectorNodeService.getInstance().globalConnectorNode(connectionId, tableMapMap.get(sourceNode.getId()), new EmptyLog(), (result, err) -> {
 				if (null != err) {
@@ -372,7 +393,6 @@ public class TaskPreviewService {
 				previewConnectionInfo.setAssociateId(result.getAssociateId());
 				taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(sourceNode.getId()).setInitTaken(result.getConnectorNodeInitTaken());
 			});
-			nodeConnectionInfoMap.put(connectionId, previewConnectionInfo);
 		}
 	}
 }

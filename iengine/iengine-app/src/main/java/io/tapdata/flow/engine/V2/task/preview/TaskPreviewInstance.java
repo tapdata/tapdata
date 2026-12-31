@@ -1,5 +1,6 @@
 package io.tapdata.flow.engine.V2.task.preview;
 
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.flow.engine.V2.task.TaskClient;
@@ -20,7 +21,30 @@ public class TaskPreviewInstance {
 	private TaskClient<?> taskClient;
 	private PreviewReadOperationQueue previewReadOperationQueue;
 	private Map<String, PreviewConnectionInfo> nodeConnectionInfoMap = new HashMap<>();
+	private final Map<String, FilePreviewConnector> fileConnectors = new HashMap<>();
 	private Map<String, TapTableMap<String, TapTable>> tapTableMapHashMap;
+
+	void openFileConnector(TableNode table, PreviewConnectionInfo info, TapTableMap<String, TapTable> tables) {
+		fileConnectors.computeIfAbsent(table.getId(), nodeId -> FilePreviewConnector.open(taskDto, table, info, tables));
+	}
+
+	public String getSourceAssociateId(TableNode table) {
+		FilePreviewConnector connector = fileConnectors.get(table.getId());
+		if (connector != null) {
+			return connector.getAssociateId();
+		}
+		PreviewConnectionInfo info = nodeConnectionInfoMap.get(table.getConnectionId());
+		if (info == null || info.getAssociateId() == null ||
+				(FilePreviewConnector.isCandidate(taskDto, table) && FilePreviewConnector.isFile(info.getConnections()))) {
+			throw new IllegalStateException("Missing preview connector for source " + table.getId());
+		}
+		return info.getAssociateId();
+	}
+
+	void closeFileConnectors() {
+		fileConnectors.values().forEach(FilePreviewConnector::close);
+		fileConnectors.clear();
+	}
 
 	public TaskDto getTaskDto() {
 		return taskDto;
