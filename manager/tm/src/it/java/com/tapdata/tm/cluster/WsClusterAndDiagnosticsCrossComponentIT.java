@@ -65,9 +65,6 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
     private ClusterOperationService clusterOperationService;
 
     @Autowired
-    private ClusterStateService clusterStateService;
-
-    @Autowired
     private TaskRestartSchedule taskRestartSchedule;
 
     private final List<String> cleanupUuids = new ArrayList<>();
@@ -154,7 +151,7 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
         String pid2 = "eng-b-" + uuid1;
         seed.seedClusterState(uuid1, pid1, "running",
                 new Date(System.currentTimeMillis() + 60_000L), "running", "running", "running");
-        ObjectId w1 = seed.seedOnlineWorker(pid1, admin);
+        seed.seedOnlineWorker(pid1, admin);
         ObjectId w2 = seed.seedOnlineWorker(pid2, admin);
 
         ObjectId src = seed.seedConnection(seed.uniqueName("src"), "Mysql", "h1", Map.of(), admin);
@@ -175,7 +172,11 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
         awaitUntil(Duration.ofSeconds(5), () -> pid2.equals(seed.findTaskDoc(taskId).getString("agentId")),
                 "有备机时引擎主动停机应将任务切换至备机 pid2");
 
-        // 2. 停唯一引擎 -> 停留 scheduling，新引擎上线后触发重连派发
+        // 2. 停唯一引擎 -> 生产逻辑置为 scheduling（先模拟任务已在备机 pid2 启动运行）
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                new Document("_id", taskId),
+                new Document("$set", new Document("status", TaskDto.STATUS_RUNNING))
+        );
         String uuid2 = uniqueUuid("0315-b");
         seed.seedClusterState(uuid2, pid2, "running",
                 new Date(System.currentTimeMillis() + 60_000L), "running", "running", "running");
@@ -184,29 +185,24 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
         stop2.setComponent(ComponentStoppedRequest.COMPONENT_ENGINE);
         stop2.setProcessId(pid2);
         clusterComponentStopService.componentStopped(stop2, admin);
-        // 确认 w1 已停、将任务设为 wait_run/scheduling 无可用节点场景并触发重连
-        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
-                new Document("_id", w1),
-                new Document("$set", new Document("stopping", false).append("ping_time", System.currentTimeMillis()))
-        );
+        assertEquals(TaskDto.STATUS_SCHEDULING, seed.findTaskDoc(taskId).getString("status"),
+                "无可用备机时 componentStopped 应由生产逻辑将任务置为 scheduling");
+
+        // 仅回拨 pingTime 越过 15s 活跃保护窗（不动 status/agentId）；因 cloudTaskLimitNum 抛异常前未持久化清 agentId（DB 仍留 pid2），恢复 w2 心跳并重连 pid2 验证 onEngineOnlineAsync 自动重派发
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                 new Document("_id", taskId),
-                new Document("$set", new Document("status", TaskDto.STATUS_SCHEDULING)
-                        .append("agentId", "")
-                        .append("pingTime", System.currentTimeMillis() - 30_000L))
+                new Document("$set", new Document("pingTime", System.currentTimeMillis() - 30_000L))
         );
-        try (MinimalEngineClient reconnected = MinimalEngineClient.connect(localPort, pid1, extUserId)) {
-            awaitUntil(Duration.ofSeconds(5),
-                    () -> com.tapdata.tm.ws.endpoint.WebSocketManager.getSessionByUid(pid1) != null,
-                    "等待重连引擎会话注册");
-            int dispatched = taskRestartSchedule.reDispatchSchedulingTasksOf(pid1);
-            assertTrue(dispatched >= 1 || pid1.equals(seed.findTaskDoc(taskId).getString("agentId")),
-                    "引擎重连后应重新派发 scheduling 任务, dispatched=" + dispatched + " task=" + seed.findTaskDoc(taskId));
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                new Document("_id", w2),
+                new Document("$set", new Document("stopping", false).append("ping_time", System.currentTimeMillis()))
+        );
+        try (MinimalEngineClient reconnected = MinimalEngineClient.connect(localPort, pid2, extUserId)) {
             awaitUntil(Duration.ofSeconds(10), () -> {
                 Document doc = seed.findTaskDoc(taskId);
-                return doc != null && pid1.equals(doc.getString("agentId"));
-            }, "引擎重连上线后应重新派发停留在 scheduling 的任务");
-            assertNotNull(w2);
+                return doc != null && pid2.equals(doc.getString("agentId"))
+                        && !TaskDto.STATUS_SCHEDULING.equals(doc.getString("status"));
+            }, "引擎重连 WS 后应由 onEngineOnlineAsync 自动重派发停留在 scheduling 的任务");
         }
     }
 
@@ -256,15 +252,24 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
                     () -> assertTrue(futureResp.contains("Check sign failed"), "未来时间戳应被拒绝验签: " + futureResp)
             );
 
-            // updateWorkerPingTime 将 ping_time 硬编码为 1（L383）
+            // updateWorkerPingTime：顶层传 process_id 正向命中（ping_time=1 为停机哨兵设计）；标准 data.process_id 信封未命中
             cluster.sendSigned("updateWorkerPingTime", now, Map.of("process_id", pid));
             awaitUntil(Duration.ofSeconds(5), () -> com.tapdata.tm.ws.Stage8ATm05Support.asLong(seed.findWorkerDoc(workerId), "ping_time") == 1L,
-                    "updateWorkerPingTime 执行后应观察到 DB ping_time 被改为 1");
+                    "顶层 process_id 应触发 updateWorkerPingTime 将 ping_time 置为停机哨兵 1");
+
+            String pid2 = "pid-s8a-05312-env-" + System.nanoTime();
+            ObjectId workerId2 = seed.seedOnlineWorker(pid2, admin);
+            cluster.sendSigned("updateWorkerPingTime", now, Map.of("data", Map.of("process_id", pid2)));
+            // 同步等待一条后续未知类型回包，确保服务端已消费完上一条消息
+            int syncIdx = cluster.receivedMessages().size();
+            cluster.sendSigned("syncPingBarrier", now, Map.of());
+            assertNotNull(cluster.awaitMessageSince(syncIdx, m -> m.contains("Type is not supported"), Duration.ofSeconds(5)));
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#26/TBD-8A-14",
-                    "WebSocketClusterServer#updateWorkerPingTime(L383) 将 ping_time 硬编码为 1 而非当前时间戳",
-                    "but was: <false>",
-                    () -> assertTrue(com.tapdata.tm.ws.Stage8ATm05Support.asLong(seed.findWorkerDoc(workerId), "ping_time") > 1L, "ping_time 不应被硬编码为 1")
+                    "WebSocketClusterServer#updateWorkerPingTime(L380) 误从顶层 map 而非 map.data 读取 process_id 且缺 isNotBlank 守卫，标准 data.process_id 信封未更新 Worker ping_time",
+                    "expected: <1>",
+                    () -> assertEquals(1L, com.tapdata.tm.ws.Stage8ATm05Support.asLong(seed.findWorkerDoc(workerId2), "ping_time"),
+                            "标准 data.process_id 信封应更新 Worker ping_time 为 1")
             );
         }
     }
@@ -308,6 +313,26 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
             awaitUntil(Duration.ofSeconds(5), () -> "80".equals(seed.findWorkerDoc(workerId).getString("progres")),
                     "updateMsg 应联动更新 Worker 升级进度");
             assertEquals("downloading", seed.findWorkerDoc(workerId).getString("updateStatus"));
+
+            // uploadLog 调用 uploadLogService.handleUploadHeartBeat
+            com.tapdata.tm.uploadlog.service.UploadLogService origUpload =
+                    (com.tapdata.tm.uploadlog.service.UploadLogService) ReflectionTestUtils.getField(webSocketClusterServer, "uploadLogService");
+            com.tapdata.tm.uploadlog.service.UploadLogService spyUpload = org.mockito.Mockito.spy(origUpload);
+            org.mockito.Mockito.doNothing().when(spyUpload).handleUploadHeartBeat(org.mockito.ArgumentMatchers.anyMap());
+            ReflectionTestUtils.setField(webSocketClusterServer, "uploadLogService", spyUpload);
+            try {
+                cluster.sendSigned("uploadLog", now, Map.of("data", Map.of("taskId", "t-ul")));
+                awaitUntil(Duration.ofSeconds(5), () -> {
+                    try {
+                        org.mockito.Mockito.verify(spyUpload).handleUploadHeartBeat(org.mockito.ArgumentMatchers.anyMap());
+                        return true;
+                    } catch (Throwable t) {
+                        return false;
+                    }
+                }, "uploadLog 应调用 uploadLogService.handleUploadHeartBeat");
+            } finally {
+                ReflectionTestUtils.setField(webSocketClusterServer, "uploadLogService", origUpload);
+            }
         }
     }
 
@@ -353,6 +378,27 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
             assertEquals(AgentStatusEnum.UPDATING.getValue(), sentOp.getInteger("status"));
             assertTrue(sentOp.getLong("ttl") > now);
             assertNotNull(cluster.awaitMessage(m -> m.contains("\"type\":\"update\""), Duration.ofSeconds(5)));
+
+            // 突发 >16 条 statusInfo 不得将 componentStoppedAt 锚点抹成 null
+            Date anchor = new Date(System.currentTimeMillis() + 60_000L);
+            mongoTemplate.getCollection(TmTestData.COLL_CLUSTER_STATE).updateOne(
+                    new Document("systemInfo.uuid", uuid),
+                    new Document("$set", new Document("componentStoppedAt", anchor))
+            );
+            for (int i = 0; i < 20; i++) {
+                cluster.sendSigned("statusInfo", now + i, Map.of("data", Map.of(
+                        "reportInterval", 10.0,
+                        "systemInfo", new LinkedHashMap<>(Map.of("uuid", uuid, "process_id", pid))
+                )));
+            }
+            String sentinelUuid = uniqueUuid("05314-sent");
+            cluster.sendSigned("statusInfo", now + 100, Map.of("data", Map.of(
+                    "reportInterval", 10.0,
+                    "systemInfo", new LinkedHashMap<>(Map.of("uuid", sentinelUuid, "process_id", "p-" + sentinelUuid))
+            )));
+            awaitUntil(Duration.ofSeconds(5), () -> seed.findClusterStateByUuid(sentinelUuid) != null, "哨兵 statusInfo 应排空队列");
+            Document csAfterBurst = seed.findClusterStateByUuid(uuid);
+            assertNotNull(csAfterBurst.getDate("componentStoppedAt"), "突发 statusInfo 不应抹除 componentStoppedAt 锚点");
         }
     }
 
@@ -394,6 +440,5 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
         assertTrue(entries.containsKey("tm_jstack.txt"), entries.keySet().toString());
         assertTrue(entries.containsKey("tm_memory.txt"), entries.keySet().toString());
         assertTrue(entries.containsKey("engine_jstack.txt"), entries.keySet().toString());
-        assertNotNull(clusterStateService);
     }
 }

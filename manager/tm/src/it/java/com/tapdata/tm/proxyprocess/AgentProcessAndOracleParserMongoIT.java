@@ -375,12 +375,14 @@ class AgentProcessAndOracleParserMongoIT extends AbstractTmIntegrationTest {
         s1.setServiceIP("127.0.0.1");
         s1.setServicePort(8088);
         s1.setTimestamp(tNew);
-        RawServerInfo i1 = new RawServerInfo(10L, null, null, null, "sleep", null, "n1");
-        s1.setReportedData(i1);
+        s1.setReportedData(new RawServerInfo(10L, null, null, null, "sleep", null, "n1"));
         projectionService.handleReport(s1);
 
         AgentProcessEntity projected = agentProcessRepository.findByAgentIdAndAgentType(serviceId, AgentProcessType.ORACLE_LOG_PARSER.getValue()).orElseThrow();
         assertEquals(AgentProcessStatus.RUNNING, projected.getStatus());
+        Document rawDoc = mongoTemplate.getCollection(com.tapdata.tm.ws.Stage8ATm05Support.COLL_AGENT_PROCESS)
+                .find(new Document("agentId", serviceId).append("agentType", AgentProcessType.ORACLE_LOG_PARSER.getValue())).first();
+        assertEquals("oracleLogParserAgentProcess", rawDoc.getString("_class"));
 
         // 旧时间戳不覆写
         RawServerStateDto stale = new RawServerStateDto();
@@ -388,11 +390,51 @@ class AgentProcessAndOracleParserMongoIT extends AbstractTmIntegrationTest {
         stale.setServiceIP("127.0.0.1");
         stale.setServicePort(8088);
         stale.setTimestamp(tOld);
-        RawServerInfo iStale = new RawServerInfo(null, null, null, null, "notExists", null, null);
-        stale.setReportedData(iStale);
+        stale.setReportedData(new RawServerInfo(null, null, null, null, "notExists", null, null));
         projectionService.handleReport(stale);
         assertEquals(AgentProcessStatus.RUNNING,
                 agentProcessRepository.findByAgentIdAndAgentType(serviceId, AgentProcessType.ORACLE_LOG_PARSER.getValue()).orElseThrow().getStatus());
+
+        // notExists -> OFFLINE, error -> FAILED
+        RawServerStateDto offline = new RawServerStateDto();
+        offline.setServiceId(serviceId);
+        offline.setServiceIP("127.0.0.1");
+        offline.setServicePort(8088);
+        offline.setTimestamp(new Date(tNew.getTime() + 1000L));
+        offline.setReportedData(new RawServerInfo(null, null, null, null, "notExists", null, "n1"));
+        projectionService.handleReport(offline);
+        assertEquals(AgentProcessStatus.OFFLINE,
+                agentProcessRepository.findByAgentIdAndAgentType(serviceId, AgentProcessType.ORACLE_LOG_PARSER.getValue()).orElseThrow().getStatus());
+
+        RawServerStateDto err = new RawServerStateDto();
+        err.setServiceId(serviceId);
+        err.setServiceIP("127.0.0.1");
+        err.setServicePort(8088);
+        err.setTimestamp(new Date(tNew.getTime() + 2000L));
+        err.setReportedData(new RawServerInfo(null, null, null, null, "error", "boom", "n1"));
+        projectionService.handleReport(err);
+        assertEquals(AgentProcessStatus.FAILED,
+                agentProcessRepository.findByAgentIdAndAgentType(serviceId, AgentProcessType.ORACLE_LOG_PARSER.getValue()).orElseThrow().getStatus());
+
+        // 同 agentId 已被非 OracleLogParser 占用时防覆盖（若底层存在 agentId 唯一索引捕 DuplicateKeyException 跳过；否则互不覆盖）
+        String otherId = "olp-s8a-05609-occ-" + System.nanoTime();
+        cleanupServiceIds.add(otherId);
+        AgentProcessEntity existing = new AgentProcessEntity();
+        existing.setAgentId(otherId);
+        existing.setAgentType(AgentProcessType.DB2_FOR_Z_CDC_READER.getValue());
+        existing.setAgentName("reader-owner");
+        existing.setStatus(AgentProcessStatus.RUNNING);
+        agentProcessRepository.saveAgentProcess(existing);
+        RawServerStateDto conflict = new RawServerStateDto();
+        conflict.setServiceId(otherId);
+        conflict.setServiceIP("127.0.0.1");
+        conflict.setServicePort(8089);
+        conflict.setTimestamp(new Date());
+        conflict.setReportedData(new RawServerInfo(1L, null, null, null, "sleep", null, "olp"));
+        projectionService.handleReport(conflict);
+        AgentProcessEntity kept = agentProcessRepository.findByAgentIdAndAgentType(otherId, AgentProcessType.DB2_FOR_Z_CDC_READER.getValue()).orElseThrow();
+        assertEquals("reader-owner", kept.getAgentName());
+        assertEquals(AgentProcessStatus.RUNNING, kept.getStatus());
     }
 
     @Test
@@ -400,15 +442,32 @@ class AgentProcessAndOracleParserMongoIT extends AbstractTmIntegrationTest {
     void shouldEnforceOracleParserRbacAndSoftDeleteRawServerState() {
         seed.forceBuildProfile("DAAS");
         UserDetail noPerm = seed.seedRegularUser("ext-s8a-05610-n-" + System.nanoTime());
+        UserDetail viewer = seed.seedRegularUser("ext-s8a-05610-v-" + System.nanoTime());
         UserDetail admin = seed.seedAdminUser("ext-s8a-05610-a-" + System.nanoTime());
+        seed.seedUserPermissions(viewer, DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT);
         String noTok = seed.seedAccessToken(noPerm);
+        String viewTok = seed.seedAccessToken(viewer);
         String adminTok = seed.seedAccessToken(admin);
 
         com.tapdata.tm.ws.Stage8ATm05Support.withPermissionService(clusterStateController,
                 com.tapdata.tm.ws.Stage8ATm05Support.roleAwarePermissionService(mongoTemplate), () -> {
                     assertEquals("NotAuthorized", parseJson(httpGet("/api/clusterStates/oracle-log-parser/sn?serverId=x", browserHeaders(noTok)).body()).path("code").asText());
                     assertEquals("NotAuthorized", parseJson(httpRequest("DELETE", "/api/clusterStates/oracle-log-parser?serverId=x", null, browserHeaders(noTok)).body()).path("code").asText());
+                    // 仅持查看权限：写接口启停/改配置/升 SN 均拒收
+                    assertEquals("NotAuthorized", parseJson(httpPostJson("/api/clusterStates/oracle-log-parser?serverId=x&command=start", "", browserHeaders(viewTok)).body()).path("code").asText());
+                    assertEquals("NotAuthorized", parseJson(httpPostJson("/api/clusterStates/oracle-log-parser/update-config?serverId=x", "{}", browserHeaders(viewTok)).body()).path("code").asText());
+                    assertEquals("NotAuthorized", parseJson(httpPostMultipart("/api/clusterStates/oracle-log-parser/upgrade-sn?serverId=x",
+                            "file", "sn.txt", "abc".getBytes(), "text/plain", Map.of(), browserHeaders(viewTok)).body()).path("code").asText());
                 });
+
+        // 空 serverId 与缺 IP/Port 无效节点
+        assertEquals("oracle.log.parser.server.id.empty",
+                parseJson(httpGet("/api/clusterStates/oracle-log-parser/sn?serverId=", browserHeaders(adminTok)).body()).path("code").asText());
+        String noIpSid = "olp-s8a-05610-noip-" + System.nanoTime();
+        cleanupServiceIds.add(noIpSid);
+        seedRawServerState(seed, mongoTemplate, noIpSid, "OracleLogParser", null, null, "sleep", new Date(), false);
+        assertEquals("oracle.log.parser.unable.invalid.server",
+                parseJson(httpGet("/api/clusterStates/oracle-log-parser/sn?serverId=" + encodeQueryParam(noIpSid), browserHeaders(adminTok)).body()).path("code").asText());
 
         String serviceId = "olp-s8a-05610-" + System.nanoTime();
         cleanupServiceIds.add(serviceId);
@@ -421,6 +480,5 @@ class AgentProcessAndOracleParserMongoIT extends AbstractTmIntegrationTest {
         Document docAfter = mongoTemplate.getCollection(COLL_RAW_SERVER_STATE).find(new Document("_id", rawId)).first();
         assertNotNull(docAfter);
         assertEquals(true, docAfter.getBoolean("delete"));
-        assertNotNull(DataPermissionEnumsName.V2_CLUSTER_MANAGEMENT_OPERATION);
     }
 }

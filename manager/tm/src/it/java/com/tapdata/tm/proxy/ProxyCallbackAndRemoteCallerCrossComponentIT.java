@@ -58,6 +58,12 @@ import static org.mockito.Mockito.when;
 @DisplayName("TM-05.7 proxy 回调投递、远程 command/call/internal 转发与日志下载 L2 IT")
 class ProxyCallbackAndRemoteCallerCrossComponentIT extends AbstractTmIntegrationTest {
 
+    @org.springframework.beans.factory.annotation.Autowired
+    private ProxyController proxyController;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.tapdata.tm.proxy.service.impl.RemoteCaller remoteCaller;
+
     private static String makeToken(String service, String subscribeId, String supplierKey) throws Exception {
         SubscribeToken t = new SubscribeToken();
         t.setService(service);
@@ -129,6 +135,33 @@ class ProxyCallbackAndRemoteCallerCrossComponentIT extends AbstractTmIntegration
         });
         assertEquals(2, seen.size());
         assertNotNull(seen.get(0).getId());
+
+        // 云模式（dfs）+ 共享 WorkerExpire：校验注入 userId_<uid> 与 orSubscribeIdSets
+        UserDetail shareOwner = seed.seedAdminUser("ext-s8a-05709-sh-" + System.nanoTime());
+        Stage8ATm05Support.seedWorkerExpire(seed, mongoTemplate, admin.getUserId(), shareOwner.getUsername(),
+                shareOwner.getUserId(), new java.util.Date(System.currentTimeMillis() + 3_600_000L));
+        @SuppressWarnings("unchecked")
+        List<String> origProducts = (List<String>) org.springframework.test.util.ReflectionTestUtils.getField(proxyController, "productList");
+        org.springframework.test.util.ReflectionTestUtils.setField(proxyController, "productList", List.of("dfs"));
+        List<EngineMessage> cloudSeen = new ArrayList<>();
+        EngineMessageExecutionService cloudExec = mock(EngineMessageExecutionService.class);
+        doAnswer(inv -> {
+            cloudSeen.add(inv.getArgument(0));
+            BiConsumer<Object, Throwable> cb = inv.getArgument(1);
+            cb.accept(Map.of("ok", true), null);
+            return null;
+        }).when(cloudExec).call(any(EngineMessage.class), any());
+        try {
+            Stage8ATm05Support.withInstanceOverride(EngineMessageExecutionService.class, cloudExec, () -> {
+                JsonNode res = parseJson(httpPostJson("/api/proxy/command",
+                        toJson(Map.of("type", "test", "command", "ping")), browserHeaders(tok)).body());
+                assertEquals("ok", res.path("code").asText());
+            });
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(proxyController, "productList", origProducts);
+        }
+        assertTrue(cloudSeen.get(0).getSubscribeIds().contains("userId_" + admin.getUserId()));
+        assertTrue(cloudSeen.get(0).getOrSubscribeIds().toString().contains("userId_" + shareOwner.getUserId()));
     }
 
     @Test
@@ -161,6 +194,35 @@ class ProxyCallbackAndRemoteCallerCrossComponentIT extends AbstractTmIntegration
         assertEquals(2, caller.getArgs().length);
         DataMap ctx = (DataMap) caller.getArgs()[1];
         assertEquals(admin.getUserId(), ctx.get("userId"));
+
+        // 云模式（productComponent.isCloud=true）+ 共享 WorkerExpire：校验 subscribeIds 与 orSubscribeIdSets
+        UserDetail shareOwner = seed.seedAdminUser("ext-s8a-05710-sh-" + System.nanoTime());
+        Stage8ATm05Support.seedWorkerExpire(seed, mongoTemplate, admin.getUserId(), shareOwner.getUsername(),
+                shareOwner.getUserId(), new java.util.Date(System.currentTimeMillis() + 3_600_000L));
+        com.tapdata.tm.config.component.ProductComponent origPc =
+                (com.tapdata.tm.config.component.ProductComponent) org.springframework.test.util.ReflectionTestUtils.getField(remoteCaller, "productComponent");
+        com.tapdata.tm.config.component.ProductComponent spyPc = org.mockito.Mockito.spy(origPc);
+        when(spyPc.isCloud()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(remoteCaller, "productComponent", spyPc);
+        ArgumentCaptor<EngineMessage> cloudCap = ArgumentCaptor.forClass(EngineMessage.class);
+        EngineMessageExecutionService cloudExec = mock(EngineMessageExecutionService.class);
+        doAnswer(inv -> {
+            BiConsumer<Object, Throwable> cb = inv.getArgument(1);
+            cb.accept(Map.of("ok", true), null);
+            return null;
+        }).when(cloudExec).call(cloudCap.capture(), any());
+        try {
+            Stage8ATm05Support.withInstanceOverride(EngineMessageExecutionService.class, cloudExec, () -> {
+                JsonNode res = parseJson(httpPostJson("/api/proxy/call",
+                        toJson(Map.of("className", "DemoSvc", "method", "run", "args", List.of("a"))),
+                        browserHeaders(tok)).body());
+                assertEquals("ok", res.path("code").asText());
+            });
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(remoteCaller, "productComponent", origPc);
+        }
+        assertTrue(cloudCap.getValue().getSubscribeIds().contains("userId_" + admin.getUserId()));
+        assertTrue(cloudCap.getValue().getOrSubscribeIds().toString().contains("userId_" + shareOwner.getUserId()));
     }
 
     @Test
@@ -303,6 +365,28 @@ class ProxyCallbackAndRemoteCallerCrossComponentIT extends AbstractTmIntegration
         assertEquals("a b.log", calls.get(0).getArgs()[0]);
         assertTrue(calls.get(1).getSubscribeIds().contains("processId_e2"));
         assertFalse(calls.get(1).getSubscribeIds().contains("processId_processId_e2"));
+
+        // 云模式叠加租户订阅隔离（subscribeIds 含 userId_<uid>）
+        com.tapdata.tm.config.component.ProductComponent origPc =
+                (com.tapdata.tm.config.component.ProductComponent) org.springframework.test.util.ReflectionTestUtils.getField(remoteCaller, "productComponent");
+        com.tapdata.tm.config.component.ProductComponent spyPc = org.mockito.Mockito.spy(origPc);
+        when(spyPc.isCloud()).thenReturn(true);
+        org.springframework.test.util.ReflectionTestUtils.setField(remoteCaller, "productComponent", spyPc);
+        List<ServiceCaller> cloudCalls = new ArrayList<>();
+        EngineMessageExecutionService cloudExec = mock(EngineMessageExecutionService.class);
+        doAnswer(inv -> {
+            cloudCalls.add(inv.getArgument(0));
+            BiConsumer<Object, Throwable> cb = inv.getArgument(1);
+            cb.accept(Map.of("downloaded", true), null);
+            return null;
+        }).when(cloudExec).call(any(EngineMessage.class), any());
+        try {
+            Stage8ATm05Support.withInstanceOverride(EngineMessageExecutionService.class, cloudExec, () ->
+                    assertEquals(200, httpGet("/api/proxy/download?filename=d.log&agentId=e3", browserHeaders(tok)).statusCode()));
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(remoteCaller, "productComponent", origPc);
+        }
+        assertTrue(cloudCalls.get(0).getSubscribeIds().contains("userId_" + admin.getUserId()));
     }
 
     @Test

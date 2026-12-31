@@ -4827,6 +4827,7 @@
         "manager/tm/src/main/java/com/tapdata/tm/cluster/**",
         "manager/tm/src/main/java/com/tapdata/tm/clusterOperation/**",
         "manager/tm/src/main/java/com/tapdata/tm/schedule/AgentUpdateSchedule.java",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/service/WorkerServiceImpl.java",
         "manager/tm/src/it/java/com/tapdata/tm/cluster/ClusterStateAndOpsMongoIT.java",
         "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
       ],
@@ -4958,6 +4959,7 @@
       "policy": "pr-on-change",
       "triggers": [
         "manager/tm/src/main/java/com/tapdata/tm/proxy/**",
+        "manager/tm/src/main/java/com/tapdata/tm/async/**",
         "manager/tm/src/it/java/com/tapdata/tm/proxy/ProxyCallbackAndRemoteCallerCrossComponentIT.java",
         "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
       ],

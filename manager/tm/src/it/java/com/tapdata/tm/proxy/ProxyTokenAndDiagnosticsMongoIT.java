@@ -209,23 +209,36 @@ class ProxyTokenAndDiagnosticsMongoIT extends AbstractTmIntegrationTest {
         valid.setExpireAt(System.currentTimeMillis() + 60_000L);
         assertEquals(200, httpGet("/api/proxy/callback/" + encodeSubscribeToken(valid), Map.of()).statusCode());
 
-        // 非 Collection/Map：MockMvc 直测 Controller 返回 400（真实 Tomcat /error 二次转发无登录态会变 401）
-        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
-                        .post("/api/proxy/callback/" + encodeSubscribeToken(valid))
-                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
-                        .content("\"plain\""))
-                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+        io.tapdata.modules.api.net.service.EventQueueService mockQueue =
+                org.mockito.Mockito.mock(io.tapdata.modules.api.net.service.EventQueueService.class);
+        com.tapdata.tm.ws.Stage8ATm05Support.withInstanceTypeOverride(
+                io.tapdata.modules.api.net.service.EventQueueService.class, "sync", mockQueue, () -> {
+                    // null 请求体直接调用 rawDataCallback 命中 L225 sendError(400, "content is illegal")
+                    org.springframework.mock.web.MockHttpServletResponse nullBodyResp = new org.springframework.mock.web.MockHttpServletResponse();
+                    proxyController.rawDataCallback(encodeSubscribeToken(valid), null,
+                            new org.springframework.mock.web.MockHttpServletRequest(), nullBodyResp);
+                    assertEquals(400, nullBodyResp.getStatus());
 
-        // 损坏 Token 返 401
-        assertEquals(401, httpPostJson("/api/proxy/callback/!!!bad!!!", "{\"a\":1}", Map.of()).statusCode());
+                    // 非 Collection/Map：MockMvc 直测 Controller 返回 400（真实 Tomcat /error 二次转发无登录态会变 401）
+                    mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                                    .post("/api/proxy/callback/" + encodeSubscribeToken(valid))
+                                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                                    .content("\"plain\""))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
 
-        // 过期 Token 返 401
-        SubscribeToken expired = new SubscribeToken();
-        expired.setService("engine");
-        expired.setSubscribeId("sub-exp");
-        expired.setSupplierKey("");
-        expired.setExpireAt(System.currentTimeMillis() - 10_000L);
-        assertEquals(401, httpPostJson("/api/proxy/callback/" + encodeSubscribeToken(expired), "{\"a\":1}", Map.of()).statusCode());
+                    // 损坏 Token 返 401
+                    assertEquals(401, httpPostJson("/api/proxy/callback/!!!bad!!!", "{\"a\":1}", Map.of()).statusCode());
+
+                    // 过期 Token 返 401
+                    SubscribeToken expired = new SubscribeToken();
+                    expired.setService("engine");
+                    expired.setSubscribeId("sub-exp");
+                    expired.setSupplierKey("");
+                    expired.setExpireAt(System.currentTimeMillis() - 10_000L);
+                    assertEquals(401, httpPostJson("/api/proxy/callback/" + encodeSubscribeToken(expired), "{\"a\":1}", Map.of()).statusCode());
+
+                    org.mockito.Mockito.verify(mockQueue, org.mockito.Mockito.never()).offer(org.mockito.ArgumentMatchers.any());
+                });
 
         // 含 randomId 的刷新 Token 越权投递返 401
         SubscribeURLToken refreshTok = new SubscribeURLToken();
@@ -319,6 +332,29 @@ class ProxyTokenAndDiagnosticsMongoIT extends AbstractTmIntegrationTest {
 
         HttpResponse<String> missingHist = httpGet("/api/proxy/call/history?connectionId=", browserHeaders(tok));
         assertTrue(missingHist.body().contains("Missing connection id"), missingHist.body());
+
+        // 有值时按 dataSize 返回历史 MessageEntity
+        io.tapdata.modules.api.net.service.MessageEntityService origMsgSvc =
+                (io.tapdata.modules.api.net.service.MessageEntityService) ReflectionTestUtils.getField(proxyController, "messageEntityService");
+        io.tapdata.modules.api.net.service.MessageEntityService mockMsgSvc =
+                org.mockito.Mockito.mock(io.tapdata.modules.api.net.service.MessageEntityService.class);
+        io.tapdata.modules.api.proxy.data.FetchNewDataResult fetched = new io.tapdata.modules.api.proxy.data.FetchNewDataResult();
+        io.tapdata.modules.api.net.message.MessageEntity m1 = new io.tapdata.modules.api.net.message.MessageEntity()
+                .service("engine").subscribeId("conn-h1").content(Map.of("k", "v1"));
+        fetched.setMessages(List.of(m1));
+        org.mockito.Mockito.when(mockMsgSvc.getMessageEntityListDesc("engine", "conn-h1", null, 2)).thenReturn(fetched);
+        ReflectionTestUtils.setField(proxyController, "messageEntityService", mockMsgSvc);
+        try {
+            JsonNode hist = parseJson(httpGet("/api/proxy/call/history?connectionId=conn-h1&dataSize=2", browserHeaders(tok)).body());
+            assertEquals("ok", hist.path("code").asText(), hist.toString());
+            assertEquals(1, hist.path("data").size());
+            assertEquals("v1", hist.path("data").get(0).path("content").path("k").asText());
+        } finally {
+            ReflectionTestUtils.setField(proxyController, "messageEntityService", origMsgSvc);
+        }
+
+        // /api/proxy/host 未登录拦截
+        assertNotEquals(200, httpGet("/api/proxy/host", Map.of()).statusCode());
 
         JsonNode host = parseJson(httpGet("/api/proxy/host", browserHeaders(tok)).body());
         assertEquals("ok", host.path("code").asText());

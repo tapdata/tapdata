@@ -379,7 +379,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
                 new Document("_id", badId),
                 new Document("$unset", new Document("apiServer", ""))
         );
-        String badFilter = toJson(Map.of("where", Map.of("systemInfo.uuid", badUuid)));
+        // 删掉多余 badFilter 变量
         com.tapdata.tm.base.dto.Filter f = new com.tapdata.tm.base.dto.Filter();
         f.setWhere(com.tapdata.tm.base.dto.Where.where("systemInfo.uuid", badUuid));
         ItAssertions.expectKnownDefect(
@@ -389,11 +389,10 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
                 ex -> true,
                 () -> clusterStateService.getAll(f)
         );
-        assertNotNull(badFilter);
     }
 
     @Test
-    @DisplayName("TM-05.3-05 ClusterStateService#deleteCluster 无 process_id 阻断保护")
+    @DisplayName("TM-05.3-05 ClusterStateService#deleteCluster 无 process_id/解绑失败阻断与全同 process_id 级联软删")
     void shouldRejectDeleteClusterWhenProcessIdIsNull() {
         UserDetail admin = seed.seedAdminUser("ext-s8a-05305-" + System.nanoTime());
         String uuid = uniqueUuid("05305");
@@ -401,6 +400,45 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
                 new Date(System.currentTimeMillis() + 60_000L), "running", "running", "running");
         assertFalse(clusterStateService.deleteCluster(csId, admin));
         assertNotNull(seed.findClusterStateDoc(csId));
+
+        // 同一 process_id 多条 Worker（connector + 残留 connector + transformer）且绑定 License：unbindByProcessId=false 阻断删除
+        String blockUuid = uniqueUuid("05305-blk");
+        String blockPid = uniquePid("05305-blk");
+        ObjectId blockCsId = seed.seedClusterState(blockUuid, blockPid, "running",
+                new Date(System.currentTimeMillis() + 60_000L), "running", "running", "running");
+        ObjectId c1 = seed.seedOnlineWorker(blockPid, admin);
+        ObjectId c2 = seed.seedOnlineWorker(blockPid, admin);
+        ObjectId t1 = seed.seedOnlineWorker(blockPid, admin);
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                new Document("_id", c1), new Document("$set", new Document("licenseBind", true)));
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                new Document("_id", t1), new Document("$set", new Document("worker_type", "transformer")));
+
+        com.tapdata.tm.worker.service.WorkerService origWorkerSvc =
+                (com.tapdata.tm.worker.service.WorkerService) org.springframework.test.util.ReflectionTestUtils.getField(clusterStateService, "workerService");
+        com.tapdata.tm.worker.service.WorkerService delegateWorkerSvc = org.mockito.Mockito.mock(
+                com.tapdata.tm.worker.service.WorkerService.class,
+                org.mockito.AdditionalAnswers.delegatesTo(origWorkerSvc));
+        org.mockito.Mockito.doReturn(false).when(delegateWorkerSvc).unbindByProcessId(blockPid);
+        org.springframework.test.util.ReflectionTestUtils.setField(clusterStateService, "workerService", delegateWorkerSvc);
+        try {
+            assertFalse(clusterStateService.deleteCluster(blockCsId, admin));
+            assertNotNull(seed.findClusterStateDoc(blockCsId));
+            assertNotEquals(true, seed.findWorkerDoc(c1).getBoolean("isDeleted"));
+            assertNotEquals(true, seed.findWorkerDoc(c2).getBoolean("isDeleted"));
+            assertNotEquals(true, seed.findWorkerDoc(t1).getBoolean("isDeleted"));
+        } finally {
+            org.springframework.test.util.ReflectionTestUtils.setField(clusterStateService, "workerService", origWorkerSvc);
+        }
+
+        // 正常解绑后，该 process_id 下全部 3 条 Worker 均被置 isDeleted=true, ping_time=0L 且 ClusterState 被删
+        assertTrue(clusterStateService.deleteCluster(blockCsId, admin));
+        assertNull(seed.findClusterStateDoc(blockCsId));
+        for (ObjectId wid : List.of(c1, c2, t1)) {
+            Document w = seed.findWorkerDoc(wid);
+            assertEquals(true, w.getBoolean("isDeleted"), "Worker 应被级联软删: " + wid);
+            assertEquals(0L, Stage8ATm05Support.asLong(w, "ping_time"));
+        }
     }
 
     @Test
@@ -635,14 +673,15 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
         Document opAfter = mongoTemplate.getCollection(COLL_CLUSTER_OPERATION).find(new Document("_id", opId)).first();
         assertEquals(AgentStatusEnum.UPDATED_TIME_OUT.getValue(), opAfter.getInteger("status"));
         assertEquals("执行超时", opAfter.getString("msg"));
+        assertEquals("downloading", seed.findWorkerDoc(workerId).getString("updateStatus"),
+                "DAAS 模式下 AgentUpdateSchedule 应跳过 cleanWorkers");
 
-        // 直接调用 cleanOperation/cleanWorkers 验证非 DAAS 下超时翻 fail
+        // 非 DAAS 模式下超时翻 fail
         seed.forceBuildProfile("CLOUD");
         seed.clearScheduleLock("AgentUpdateSchedule");
         agentUpdateSchedule.execute();
         Document workerAfter = seed.findWorkerDoc(workerId);
         assertEquals("fail", workerAfter.getString("updateStatus"));
         assertEquals("time out", workerAfter.getString("updateMsg"));
-        assertNotNull(clusterOperationService.findAll(new Query()));
     }
 }

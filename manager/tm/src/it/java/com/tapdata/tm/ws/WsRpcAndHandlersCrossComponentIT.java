@@ -226,10 +226,10 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             client.sendText("v1:" + voidReqId + ":s8aRpcBean/doVoid:{}");
             awaitUntil(Duration.ofSeconds(5), () -> rpcBean.voidCalls.get() == 1, "void @AllowRemoteCall 应被执行");
             assertTrue(client.receivedMessages().stream().noneMatch(m -> m.contains(voidReqId)), "void 方法不应回包");
-            // 另验证 "v1:reqslash:/:{}" 会触发 MessageInfoV1.parse(L52) ArrayIndexOutOfBoundsException 断连
+            // 另验证 "v1:reqslash:/:{}" 会触发 MessageInfoV1.parse(L50-L52) ArrayIndexOutOfBoundsException（WebSocketServer.java:156 未 try/catch 致断连）
             ItAssertions.expectKnownDefectException(
                     "tapdata/tapdata-baseit#25/TBD-8A-21",
-                    "MessageInfoV1#parse(L52) 对 type=\"/\" 执行 split(\"/\") 得到空数组直接取 arr[0] 触发 ArrayIndexOutOfBoundsException，导致 WebSocket 连接异常关闭",
+                    "MessageInfoV1#parse(L50-L52) 对 type=\"/\" 执行 split(\"/\") 得到空数组直接取 arr[0] 触发 ArrayIndexOutOfBoundsException，且 WebSocketServer.java:156 未 try/catch 导致 WebSocket 连接异常关闭",
                     ArrayIndexOutOfBoundsException.class,
                     "Index 0",
                     () -> MessageInfoV1.parse("v1:reqslash:/:{}")
@@ -432,6 +432,20 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             ))));
             String badResp = client.awaitMessage(m -> m.contains("Expect ping dto data type"), Duration.ofSeconds(5));
             assertTrue(badResp.contains("FAIL"), badResp);
+
+            // WORKER_PING 已软删 Worker -> DELETED（isDeleted=true 时 health 返回原 worker 并回标 isDeleted=true）
+            String delAgent = uniqueAgent("0204-del");
+            ObjectId delWid = seed.seedOnlineWorker(delAgent, admin);
+            mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                    new Document("_id", delWid),
+                    new Document("$set", new Document("isDeleted", true).append("deleted", false).append("singletonLock", "lock-del"))
+            );
+            client.sendText(toJson(Map.of("type", "ping", "data", Map.of(
+                    "pingType", "WORKER_PING",
+                    "data", Map.of("process_id", delAgent, "worker_type", "connector", "singletonLock", "lock-del", "version", "3.0.0")
+            ))));
+            String delResp = client.awaitMessage(m -> m.contains(delAgent) && m.contains("DELETED"), Duration.ofSeconds(5));
+            assertTrue(delResp.contains("DELETED"), delResp);
         }
     }
 
@@ -594,6 +608,36 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             handler.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), stopped));
             assertEquals(TaskDto.STATUS_STOP, seed.findTaskDoc(taskId).getString("status"));
 
+            // restarted -> running（先置 wait_run 满足状态机）
+            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                    new Document("_id", taskId),
+                    new Document("$set", new Document("status", TaskDto.STATUS_WAIT_RUN))
+            );
+            MessageInfo restarted = new MessageInfo();
+            restarted.setType("pipe");
+            restarted.setData(new LinkedHashMap<>(Map.of(
+                    "type", "dataSync", "status", "SUCCESS",
+                    "result", Map.of("opType", DataSyncMq.OP_TYPE_RESTARTED, "taskId", taskId.toHexString())
+            )));
+            handler.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), restarted));
+            assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(taskId).getString("status"));
+
+            // 已注释的 reseted / deleted 忽略不改状态
+            for (String ignoredOp : List.of(DataSyncMq.OP_TYPE_RESETED, DataSyncMq.OP_TYPE_DELETED)) {
+                MessageInfo ignored = new MessageInfo();
+                ignored.setType("pipe");
+                ignored.setData(new LinkedHashMap<>(Map.of("type", "dataSync", "status", "OTHER", "opType", ignoredOp, "taskId", taskId.toHexString())));
+                handler.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), ignored));
+                assertEquals(TaskDto.STATUS_RUNNING, seed.findTaskDoc(taskId).getString("status"));
+            }
+
+            // complete -> complete
+            MessageInfo completed = new MessageInfo();
+            completed.setType("pipe");
+            completed.setData(new LinkedHashMap<>(Map.of("type", "dataSync", "status", "OTHER", "opType", DataSyncMq.OP_TYPE_COMPLETE, "taskId", taskId.toHexString())));
+            handler.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), completed));
+            assertEquals(TaskDto.STATUS_COMPLETE, seed.findTaskDoc(taskId).getString("status"));
+
             // status == null -> NPE 缺陷
             MessageInfo nullStatus = new MessageInfo();
             nullStatus.setType("pipe");
@@ -713,7 +757,44 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
         String sender = uniqueAgent("0209-sender");
         TestConnectionHandler handler = (TestConnectionHandler) WebSocketManager.getHandler(MessageType.TEST_CONNECTION.getType());
 
-        // 1. availableAgents 为空时 216 行未 return，220 行 get(0) 抛越界被吞后改回 "Worker not found, receiver is blank"
+        // 0. AUTOMATIC_PLATFORM_ALLOCATION / accessNodeTypeEmpty=true 走 scheduleTaskToEngine 正向路由
+        String autoTag = "s8a-auto-" + System.nanoTime();
+        String autoEngine = uniqueAgent("0209-auto");
+        ObjectId autoWid = seed.seedOnlineWorker(autoEngine, admin);
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                new Document("_id", autoWid), new Document("$set", new Document("agentTags", List.of(autoTag))));
+        MessageInfo autoMsg = new MessageInfo();
+        autoMsg.setType("testConnection");
+        autoMsg.setData(new LinkedHashMap<>(Map.of(
+                "database_type", "Mysql",
+                "accessNodeTypeEmpty", true,
+                "platformInfo", Map.of("zone", autoTag)
+        )));
+        handler.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), autoMsg));
+        assertFalse(seed.findMessageQueueDocs(autoEngine).isEmpty(), "accessNodeTypeEmpty=true 应经 scheduleTaskToEngine 路由至 autoEngine");
+        cleanupMessageQueueBySenderOrReceiver(mongoTemplate, autoEngine);
+
+        // 0b. 引擎组展开 + priorityProcessId 优选命中目标引擎
+        String prio1 = uniqueAgent("0209-p1");
+        String prio2 = uniqueAgent("0209-p2");
+        seed.seedOnlineWorker(prio1, admin);
+        seed.seedOnlineWorker(prio2, admin);
+        ObjectId groupId = Stage8ATm05Support.seedAgentGroup(seed, mongoTemplate, "grp-s8a-0209-" + System.nanoTime(),
+                List.of(prio1, prio2), false, admin.getUserId(), admin.getCustomerId());
+        MessageInfo grpMsg = new MessageInfo();
+        grpMsg.setType("testConnection");
+        grpMsg.setData(new LinkedHashMap<>(Map.of(
+                "database_type", "Mysql",
+                "accessNodeType", "MANUALLY_SPECIFIED_BY_THE_USER_AGENT_GROUP",
+                "accessNodeProcessId", groupId.toHexString(),
+                "priorityProcessId", prio2
+        )));
+        handler.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), grpMsg));
+        assertFalse(seed.findMessageQueueDocs(prio2).isEmpty(), "priorityProcessId 应优先路由至 prio2");
+        assertTrue(seed.findMessageQueueDocs(prio1).isEmpty());
+        cleanupMessageQueueBySenderOrReceiver(mongoTemplate, prio2);
+
+        // 1. availableAgents 为空时 216 行未 return，220 行 get(0) 抛越界被吞后改回 "Worker not found, receiver is blank"（复用 Stage 6 #34/TM-DEF-79）
         String offlineAgent = uniqueAgent("0209-offline");
         MessageInfo offlineMsg = new MessageInfo();
         offlineMsg.setType("testConnection");
@@ -725,7 +806,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
         handler.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), offlineMsg));
         String offlineJson = toJson(seed.findMessageQueueDocs(sender));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#25/TBD-8A-04",
+                "tapdata/tapdata-baseit#34/TM-DEF-79",
                 "TestConnectionHandler#handleMessage(L216-L220) availableAgents 为空时未 return，L220 .get(0) 越界被 catch 吞掉导致错误文案被覆盖为 Worker not found, receiver is blank",
                 "Worker not found, receiver is blank",
                 () -> assertTrue(offlineJson.contains("Worker " + offlineAgent + " not available"),
@@ -733,7 +814,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
         );
         cleanupMessageQueueBySenderOrReceiver(mongoTemplate, sender);
 
-        // 2. platformInfo 含 Boolean 键时 L115 platformInfos.get(0) 抛 NPE
+        // 2. platformInfo 含 Boolean 键时 L115 platformInfos.get(0) 抛 NPE（复用 Stage 6 #34/TM-DEF-80）
         MessageInfo boolPlatform = new MessageInfo();
         boolPlatform.setType("testConnection");
         boolPlatform.setData(new LinkedHashMap<>(Map.of(
@@ -741,7 +822,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
                 "platformInfo", Map.of("internet", Boolean.TRUE)
         )));
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#25/TBD-8A-03",
+                "tapdata/tapdata-baseit#34/TM-DEF-80",
                 "TestConnectionHandler#handleMessage(L115) 误写 platformInfos.get(0) 而非 platformInfos.get(o)，导致 Boolean 键触发 NullPointerException",
                 NullPointerException.class,
                 "null",
@@ -856,37 +937,108 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
         String agentId = uniqueAgent("0212");
         seed.seedOnlineWorker(agentId, admin);
 
+        String sender = uniqueAgent("0212-sender");
         LoadJarHandler loadJar = (LoadJarHandler) WebSocketManager.getHandler(MessageType.LOADJAR.getType());
         TransformerHandler transformer = (TransformerHandler) WebSocketManager.getHandler(MessageType.TRANSFORMER.getType());
         DownLoadConnectorHandler dl = (DownLoadConnectorHandler) WebSocketManager.getHandler(MessageType.DOWNLOAD_CONNECTOR.getType());
+        TestConnectionHandler springTestConn = (TestConnectionHandler) WebSocketManager.getHandler(MessageType.TEST_CONNECTION.getType());
         assertNotNull(loadJar);
         assertNotNull(transformer);
         assertNotNull(dl);
+        assertNotNull(springTestConn);
 
         MessageInfo ljMsg = new MessageInfo();
         ljMsg.setType("loadJar");
         ljMsg.setData(new LinkedHashMap<>(Map.of("jarName", "demo.jar")));
-        loadJar.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), ljMsg));
+        loadJar.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), ljMsg));
         assertEquals("pipe", ljMsg.getType());
         assertEquals("loadJar", ljMsg.getData().get("type"));
 
         MessageInfo tfMsg = new MessageInfo();
         tfMsg.setType("transformer");
         tfMsg.setData(new LinkedHashMap<>(Map.of("op", "check")));
-        transformer.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), tfMsg));
+        transformer.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), tfMsg));
         assertEquals("pipe", tfMsg.getType());
         assertEquals("transformer", tfMsg.getData().get("type"));
 
-        // DownLoadConnectorHandler 直接 new TestConnectionHandler(...)，验证未注入 webSocketAudit
-        MessageInfo dlMsg = new MessageInfo();
-        dlMsg.setType("downloadConnector");
-        dlMsg.setData(new LinkedHashMap<>(Map.of("database_type", "Mysql", "accessNodeType", "AUTOMATIC_PLATFORM_ALLOCATION")));
-        dl.handleMessage(new WebSocketContext("s1", agentId, admin.getUserId(), dlMsg));
-        assertEquals("pipe", dlMsg.getType());
-        assertEquals("downloadConnector", dlMsg.getData().get("type"));
-        // 源码 DownLoadConnectorHandler 直接 new TestConnectionHandler(...)，不通过 Spring 容器，webSocketAudit 必为 null
-        assertNull(ReflectionTestUtils.getField(
-                new TestConnectionHandler(null, null, null, null, null, null), "webSocketAudit"));
+        // 对比容器 TestConnectionHandler（webSocketAudit!=null 且触发审计）vs DownLoadConnectorHandler 内部 new（0 次审计）
+        com.tapdata.tm.audit.WebSocketAudit origAudit =
+                (com.tapdata.tm.audit.WebSocketAudit) ReflectionTestUtils.getField(springTestConn, "webSocketAudit");
+        com.tapdata.tm.audit.WebSocketAudit spyAudit = mock(com.tapdata.tm.audit.WebSocketAudit.class);
+        ReflectionTestUtils.setField(springTestConn, "webSocketAudit", spyAudit);
+        try {
+            MessageInfo dlMsg = new MessageInfo();
+            dlMsg.setType("downloadConnector");
+            dlMsg.setData(new LinkedHashMap<>(Map.of("database_type", "Mysql", "accessNodeType", "AUTOMATIC_PLATFORM_ALLOCATION")));
+            dl.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), dlMsg));
+            assertEquals("pipe", dlMsg.getType());
+            assertEquals("downloadConnector", dlMsg.getData().get("type"));
+            org.mockito.Mockito.verifyNoInteractions(spyAudit);
+
+            MessageInfo tcMsg = new MessageInfo();
+            tcMsg.setType("testConnection");
+            tcMsg.setData(new LinkedHashMap<>(Map.of("database_type", "Mysql", "accessNodeType", "AUTOMATIC_PLATFORM_ALLOCATION")));
+            springTestConn.handleMessage(new WebSocketContext("s1", sender, admin.getUserId(), tcMsg));
+            verify(spyAudit).testRequested(any(), any(), any());
+        } finally {
+            ReflectionTestUtils.setField(springTestConn, "webSocketAudit", origAudit);
+        }
+
+        List<Document> forwarded = seed.findMessageQueueDocs(agentId);
+        List<String> forwardedTypes = forwarded.stream()
+                .map(d -> d.get("data", Document.class).getString("type")).toList();
+        assertTrue(forwardedTypes.contains("loadJar"), forwardedTypes.toString());
+        assertTrue(forwardedTypes.contains("transformer"), forwardedTypes.toString());
+        assertTrue(forwardedTypes.contains("downloadConnector"), forwardedTypes.toString());
+
+        // 无在线 Worker 时 loadJar/transformer 回发 sender 含 status=error 与 msg="Worker not found,receiver is blank"
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateMany(
+                new Document("worker_type", "connector"),
+                new Document("$set", new Document("stopping", true))
+        );
+        try {
+            String noWorkerSender = uniqueAgent("0212-noworker");
+            MessageInfo ljNoW = new MessageInfo();
+            ljNoW.setType("loadJar");
+            ljNoW.setData(new LinkedHashMap<>(Map.of("jarName", "missing.jar")));
+            com.tapdata.tm.worker.service.WorkerService origWs =
+                    (com.tapdata.tm.worker.service.WorkerService) ReflectionTestUtils.getField(loadJar, "workerService");
+            com.tapdata.tm.worker.service.WorkerService delegateWs = mock(
+                    com.tapdata.tm.worker.service.WorkerService.class,
+                    org.mockito.AdditionalAnswers.delegatesTo(origWs));
+            org.mockito.Mockito.doReturn(new com.tapdata.tm.worker.vo.CalculationEngineVo())
+                    .when(delegateWs).scheduleTaskToEngine(any(com.tapdata.tm.commons.base.dto.SchedulableDto.class), any(), any(), any());
+            ReflectionTestUtils.setField(loadJar, "workerService", delegateWs);
+            try {
+                loadJar.handleMessage(new WebSocketContext("s1", noWorkerSender, admin.getUserId(), ljNoW));
+            } finally {
+                ReflectionTestUtils.setField(loadJar, "workerService", origWs);
+            }
+            String errMq = toJson(seed.findMessageQueueDocs(noWorkerSender));
+            assertTrue(errMq.contains("\"status\":\"error\""), errMq);
+            assertTrue(errMq.contains("Worker not found,receiver is blank"), errMq);
+
+            com.tapdata.tm.worker.service.WorkerService origTfWs =
+                    (com.tapdata.tm.worker.service.WorkerService) ReflectionTestUtils.getField(transformer, "workerService");
+            ReflectionTestUtils.setField(transformer, "workerService", delegateWs);
+            MessageInfo tfNoW = new MessageInfo();
+            tfNoW.setType("transformer");
+            tfNoW.setData(new LinkedHashMap<>(Map.of("op", "check")));
+            String tfSender = uniqueAgent("0212-tf-noworker");
+            try {
+                transformer.handleMessage(new WebSocketContext("s1", tfSender, admin.getUserId(), tfNoW));
+            } finally {
+                ReflectionTestUtils.setField(transformer, "workerService", origTfWs);
+            }
+            String tfErrMq = toJson(seed.findMessageQueueDocs(tfSender));
+            assertTrue(tfErrMq.contains("\"status\":\"error\""), tfErrMq);
+            assertTrue(tfErrMq.contains("Worker not found,receiver is blank"), tfErrMq);
+        } finally {
+            mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateMany(
+                    new Document("process_id", agentId),
+                    new Document("$set", new Document("stopping", false))
+            );
+        }
     }
 
     @Test
@@ -989,6 +1141,18 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
                     ex -> true,
                     () -> watchHandler.handleMessage(new WebSocketContext(sid, agentId, userA.getUserId(), nullFields))
             );
+
+            // 4. 传入非空 filter.fields 成功登记 watchCacheMap（且默认追加 fullDocument._id）
+            MessageInfo okWatch = new MessageInfo();
+            okWatch.setType("watch");
+            okWatch.setCollection("DataFlows");
+            okWatch.setFilter(Map.of(
+                    "where", Map.of("fullDocument._id", Map.of("$in", List.of(dfId))),
+                    "fields", Map.of("fullDocument.status", true)
+            ));
+            watchHandler.handleMessage(new WebSocketContext(sid, agentId, userA.getUserId(), okWatch));
+            assertTrue(WatchHandler.watchCacheMap.containsKey("DataFlows"));
+            assertNotNull(WatchHandler.watchCacheMap.get("DataFlows").getContainer());
         }
     }
 
@@ -1010,6 +1174,20 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             trackSession(agentId);
             String sid = WebSocketManager.getSessionByUid(agentId).getId();
 
+            // 空 taskId / 空 opType 错误回包
+            MessageInfo noTask = new MessageInfo();
+            noTask.setType("editFlush");
+            noTask.setData(Map.of("opType", "subscribe"));
+            handler.handleMessage(new WebSocketContext(sid, agentId, admin.getUserId(), noTask));
+            assertNotNull(client.awaitMessage(m -> m.contains("task id is blank"), Duration.ofSeconds(5)));
+
+            MessageInfo noOp = new MessageInfo();
+            noOp.setType("editFlush");
+            noOp.setTaskId(task1.toHexString());
+            noOp.setData(Map.of());
+            handler.handleMessage(new WebSocketContext(sid, agentId, admin.getUserId(), noOp));
+            assertNotNull(client.awaitMessage(m -> m.contains("operation type is blank"), Duration.ofSeconds(5)));
+
             MessageInfo m1 = new MessageInfo();
             m1.setType("editFlush");
             m1.setTaskId(task1.toHexString());
@@ -1017,7 +1195,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             handler.handleMessage(new WebSocketContext(sid, agentId, admin.getUserId(), m1));
             assertNotNull(client.awaitMessage(m -> m.contains("updateVersion") && m.contains(task1.toHexString()), Duration.ofSeconds(5)));
 
-            // 同 sessionId 再订阅 task2
+            // 同 sessionId 再订阅 task2：EditFlushHandler.java:89 仅查新任务列表导致旧 task1 仍残留 sid（TBD-8A-24）
             MessageInfo m2 = new MessageInfo();
             m2.setType("editFlush");
             m2.setTaskId(task2.toHexString());
@@ -1025,6 +1203,13 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             handler.handleMessage(new WebSocketContext(sid, agentId, admin.getUserId(), m2));
             assertNotNull(client.awaitMessage(m -> m.contains("updateVersion") && m.contains(task2.toHexString()), Duration.ofSeconds(5)));
             assertTrue(EditFlushHandler.editFlushMap.containsKey(task2.toHexString()));
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#25/TBD-8A-24",
+                    "EditFlushHandler(L89) 与 TransformerStatusPushHandler(L100) 切换任务订阅时仅在新任务列表判重，导致旧任务列表中仍残留当前 sessionId",
+                    "but was: <true>",
+                    () -> assertFalse(EditFlushHandler.editFlushMap.getOrDefault(task1.toHexString(), Collections.emptyList())
+                            .stream().anyMatch(c -> sid.equals(c.getSessionId())), "切换任务后 task1 不应再残留 sid")
+            );
 
             EditFlushHandler.removeSession(sid);
             assertTrue(EditFlushHandler.editFlushMap.getOrDefault(task2.toHexString(), Collections.emptyList()).isEmpty());
@@ -1075,6 +1260,11 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             assertFalse(LogsHandler.logsMap.get(taskA.toHexString()).get(0).getEnabled());
 
             // NotificationHandler 空 userId 报错，合法 userId 登记 notificationMap
+            MessageInfo notifEmpty = new MessageInfo();
+            notifEmpty.setType("notification");
+            notifHandler.handleMessage(new WebSocketContext(sid, agentId, "", notifEmpty));
+            assertNotNull(client.awaitMessage(m -> m.contains("UserId is blank"), Duration.ofSeconds(5)));
+
             MessageInfo notif = new MessageInfo();
             notif.setType("notification");
             notifHandler.handleMessage(new WebSocketContext(sid, agentId, userA.getUserId(), notif));
@@ -1109,6 +1299,20 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             tfMsg.setData(Map.of("dataFlowId", taskId.toHexString(), "stageId", "s1"));
             tfHandler.handleMessage(new WebSocketContext(sid, agentId, user.getUserId(), tfMsg));
             assertTrue(TransformerStatusPushHandler.transformMap.containsKey(taskId.toHexString()));
+
+            // 同 sessionId 切换订阅至 task2，验证 TransformerStatusPushHandler.java:100 仅在新列表判重导致 task1 残留 sid（TBD-8A-24）
+            ObjectId task2 = seed.seedSyncTask(seed.uniqueName("tfp2"), TaskDto.STATUS_WAIT_RUN, src, "t1", tgt, "t2", user);
+            MessageInfo tfMsg2 = new MessageInfo();
+            tfMsg2.setType("metadataTransformerProgress");
+            tfMsg2.setData(Map.of("dataFlowId", task2.toHexString(), "stageId", "s2"));
+            tfHandler.handleMessage(new WebSocketContext(sid, agentId, user.getUserId(), tfMsg2));
+            ItAssertions.expectKnownDefectAssertion(
+                    "tapdata/tapdata-baseit#25/TBD-8A-24",
+                    "EditFlushHandler(L89) 与 TransformerStatusPushHandler(L100) 切换任务订阅时仅在新任务列表判重，导致旧任务列表中仍残留当前 sessionId",
+                    "but was: <true>",
+                    () -> assertFalse(TransformerStatusPushHandler.transformMap.getOrDefault(taskId.toHexString(), Collections.emptyList())
+                            .stream().anyMatch(c -> sid.equals(c.getSessionId())), "切换任务后 task1 不应再残留 sid")
+            );
 
             MessageInfo logMsg = new MessageInfo();
             logMsg.setType("logs");

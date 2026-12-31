@@ -47,6 +47,7 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
 
     private final List<String> cleanupAgentIds = new ArrayList<>();
     private final List<String> cleanupServiceIds = new ArrayList<>();
+    private final List<ObjectId> cleanupUserOids = new ArrayList<>();
 
     @AfterEach
     void cleanupAll() {
@@ -59,9 +60,15 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             cleanupAgentProcessByAgentId(mongoTemplate, sid);
         }
         cleanupServiceIds.clear();
+        for (ObjectId uid : cleanupUserOids) {
+            mongoTemplate.getCollection(com.tapdata.tm.it.harness.TmTestData.COLL_ACCESS_TOKEN)
+                    .deleteMany(new Document("userId", uid));
+        }
+        cleanupUserOids.clear();
     }
 
-    private String registerRunningReader(String tok, String agentId, int port) {
+    private String registerRunningReader(UserDetail owner, String tok, String agentId, int port) {
+        cleanupUserOids.add(new ObjectId(owner.getUserId()));
         cleanupAgentIds.add(agentId);
         long t1 = System.currentTimeMillis();
         JsonNode reg = parseJson(httpPostJson("/api/agent-process/register", toJson(Map.of(
@@ -92,7 +99,7 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
         try (InProcessHttpMockServer mock = InProcessHttpMockServer.startHttp()) {
             mock.whenPost("/reader/echo", InProcessHttpMockServer.ResponseSpec.withHeaders(
                     200, "{\"echo\":\"ok\"}", Map.of("X-Mock-Agent", "yes")));
-            String pid = registerRunningReader(tok, "ap-s8a-05611-" + System.nanoTime(), mock.port());
+            String pid = registerRunningReader(admin, tok, "ap-s8a-05611-" + System.nanoTime(), mock.port());
 
             JsonNode resp = parseJson(httpPostJson("/api/agent-process/command", toJson(Map.of(
                     "proxyProcessId", pid,
@@ -107,6 +114,17 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             assertEquals("ok", resp.path("code").asText(), resp.toString());
             assertEquals(200, resp.path("data").path("statusCode").asInt());
             assertEquals("{\"echo\":\"ok\"}", resp.path("data").path("body").asText());
+            JsonNode headersNode = resp.path("data").path("headers");
+            String mockHeaderVal = null;
+            var it = headersNode.fields();
+            while (it.hasNext()) {
+                var e = it.next();
+                if ("X-Mock-Agent".equalsIgnoreCase(e.getKey()) && e.getValue().isArray() && !e.getValue().isEmpty()) {
+                    mockHeaderVal = e.getValue().get(0).asText();
+                    break;
+                }
+            }
+            assertEquals("yes", mockHeaderVal, headersNode.toString());
 
             var recorded = mock.awaitRequest(r -> "/reader/echo".equals(r.path()), Duration.ofSeconds(5));
             assertTrue(recorded.firstHeader("Authorization").startsWith("Bearer "));
@@ -125,7 +143,7 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             mock.whenGet("/reader/err",
                     InProcessHttpMockServer.ResponseSpec.json(401, "{\"err\":\"expired\"}"),
                     InProcessHttpMockServer.ResponseSpec.json(500, "{\"err\":\"boom\"}"));
-            String pid = registerRunningReader(tok, "ap-s8a-05612-" + System.nanoTime(), mock.port());
+            String pid = registerRunningReader(admin, tok, "ap-s8a-05612-" + System.nanoTime(), mock.port());
 
             JsonNode r401 = parseJson(httpPostJson("/api/agent-process/command", toJson(Map.of(
                     "proxyProcessId", pid, "type", "http", "value", Map.of("method", "GET", "path", "/reader/err")
@@ -175,6 +193,14 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             assertEquals("oracle.log.parser.unable.invalid.command", bad.path("code").asText());
             assertEquals(beforeInvalid, mock.requests().size());
         }
+
+        // 远端不可达 -> command.failed
+        String downSid = "olp-s8a-05613-down-" + System.nanoTime();
+        cleanupServiceIds.add(downSid);
+        seedRawServerState(seed, mongoTemplate, downSid, "OracleLogParser", "127.0.0.1", 1, "sleep", new Date(), false);
+        assertEquals("oracle.log.parser.command.failed",
+                parseJson(httpPostJson("/api/clusterStates/oracle-log-parser?serverId=" + downSid + "&command=start",
+                        "", browserHeaders(tok)).body()).path("code").asText());
     }
 
     @Test
@@ -203,6 +229,12 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             assertEquals("oracle.log.parser.update.config.cannot.be.empty", empty.path("code").asText());
             assertEquals(1, mock.requestsForPath("/api/oracle-log-parser/config").size());
         }
+        String downSid = "olp-s8a-05614-down-" + System.nanoTime();
+        cleanupServiceIds.add(downSid);
+        seedRawServerState(seed, mongoTemplate, downSid, "OracleLogParser", "127.0.0.1", 1, "sleep", new Date(), false);
+        assertEquals("oracle.log.parser.update.config.failed",
+                parseJson(httpPostJson("/api/clusterStates/oracle-log-parser/update-config?serverId=" + downSid,
+                        toJson(Map.of("oracleUrl", "jdbc:oracle:thin:@//127.0.0.1:1521/ORCL")), browserHeaders(tok)).body()).path("code").asText());
     }
 
     @Test
@@ -230,6 +262,14 @@ class AgentProcessAndOracleParserCrossComponentIT extends AbstractTmIntegrationT
             assertEquals("ok", sn.path("code").asText(), sn.toString());
             assertEquals("valid", sn.path("data").path("message").asText());
         }
+        String downSid = "olp-s8a-05615-down-" + System.nanoTime();
+        cleanupServiceIds.add(downSid);
+        seedRawServerState(seed, mongoTemplate, downSid, "OracleLogParser", "127.0.0.1", 1, "sleep", new Date(), false);
+        assertEquals("oracle.log.parser.update.sn.failed",
+                parseJson(httpPostMultipart("/api/clusterStates/oracle-log-parser/upgrade-sn?serverId=" + downSid,
+                        "file", "license.txt", "AUTH-CODE-XYZ".getBytes(), "text/plain", Map.of(), browserHeaders(tok)).body()).path("code").asText());
+        assertEquals("oracle.log.parser.find.sn.failed",
+                parseJson(httpGet("/api/clusterStates/oracle-log-parser/sn?serverId=" + downSid, browserHeaders(tok)).body()).path("code").asText());
     }
 
     @Test

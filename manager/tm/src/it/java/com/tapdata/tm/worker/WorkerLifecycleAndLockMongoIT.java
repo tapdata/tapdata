@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 
+import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
@@ -122,9 +123,16 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         String okPid = uniquePid("0307-ok");
         String marginPid = uniquePid("0307-margin");
         String deadPid = uniquePid("0307-dead");
-        seed.seedOfflineWorker(okPid, admin, now - 5_000L);
-        seed.seedOfflineWorker(marginPid, admin, now - 27_000L);
-        seed.seedOfflineWorker(deadPid, admin, now - 35_000L);
+        String marginTag = "s8a-0307-" + System.nanoTime();
+        ObjectId okWid = seed.seedOfflineWorker(okPid, admin, now - 5_000L);
+        ObjectId marginWid = seed.seedOfflineWorker(marginPid, admin, now - 27_000L);
+        ObjectId deadWid = seed.seedOfflineWorker(deadPid, admin, now - 35_000L);
+        for (ObjectId wid : List.of(okWid, marginWid, deadWid)) {
+            mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                    new Document("_id", wid),
+                    new Document("$set", new Document("agentTags", List.of(marginTag)))
+            );
+        }
 
         List<String> availableIds = workerService.findAvailableAgentBySystem(List.of(okPid, marginPid, deadPid))
                 .stream().map(w -> w.getProcessId()).toList();
@@ -132,13 +140,13 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         assertTrue(availableIds.contains(marginPid), "27s 前心跳仍在 eviction(30s) 内");
         assertFalse(availableIds.contains(deadPid), "35s 前心跳已被驱逐");
 
-        // 调度 selection 阈值 = 30-5 = 25s，仅能选到 okPid
+        // 调度 selection 阈值 = 30-5 = 25s，CLOUD + 专属 agentTags 精准断言只选中 okPid
+        seed.forceBuildProfile("CLOUD");
         SchedulableDto dto = new SchedulableDto();
         dto.setUserId(admin.getUserId());
+        dto.setAgentTags(List.of(marginTag));
         CalculationEngineVo picked = workerService.calculationEngine(dto, admin, "sync");
-        assertNotNull(picked.getProcessId());
-        assertNotEquals(marginPid, picked.getProcessId(), "marginPid 在安全边际外不应被调度选中");
-        assertNotEquals(deadPid, picked.getProcessId());
+        assertEquals(okPid, picked.getProcessId(), "仅 okPid 位于 selection(25s) 阈值内");
     }
 
     @Test
@@ -270,6 +278,20 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         intruder.setVersion("3.0.0");
         intruder.setSingletonLock("lock-intruder");
         assertNull(workerService.health(intruder, admin));
+
+        // 已软删 Worker 在 health 响应中回标 isDeleted=true
+        String delPid = uniquePid("05402-del");
+        ObjectId delWid = seed.seedOnlineWorker(delPid, admin);
+        mongoTemplate.getCollection(TmTestData.COLL_WORKERS).updateOne(
+                new Document("_id", delWid),
+                new Document("$set", new Document("isDeleted", true).append("deleted", false).append("singletonLock", "del-lock"))
+        );
+        WorkerDto delReq = new WorkerDto();
+        delReq.setProcessId(delPid);
+        delReq.setWorkerType("connector");
+        delReq.setVersion("3.0.0");
+        delReq.setSingletonLock("del-lock");
+        assertEquals(true, workerService.health(delReq, admin).getIsDeleted());
     }
 
     @Test
@@ -457,6 +479,16 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         );
 
         String tok = seed.seedAccessToken(owner);
+        // 跨租户 requireTaskView 越权拦截
+        UserDetail stranger = seed.seedRegularUser("ext-s8a-05408-other-" + System.nanoTime());
+        String strangerTok = seed.seedAccessToken(stranger);
+        seed.forceBuildProfile("CLOUD");
+        HttpResponse<String> unauthTask = httpGet("/api/Workers/available/taskUsedAgent?taskId=" + taskId.toHexString(),
+                browserHeaders(strangerTok));
+        assertTrue(unauthTask.statusCode() != 200 || !unauthTask.body().contains("\"code\":\"ok\""),
+                "跨租户访问 taskUsedAgent 应被 requireTaskView 拦截: " + unauthTask.body());
+        seed.forceBuildProfile("DAAS");
+
         assertEquals("online", parseJson(httpGet("/api/Workers/available/taskUsedAgent?taskId=" + taskId.toHexString(),
                 browserHeaders(tok)).body()).path("data").path("status").asText());
 
