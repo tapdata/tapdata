@@ -19,6 +19,57 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverProtocolIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverPostgresIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.EngineNonTaskRunnerHarnessIT",
       "layer": "engine-l1",
       "policy": "pr-required",

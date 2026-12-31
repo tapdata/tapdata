@@ -98,17 +98,25 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
      * 与 1 个配置双后端地址 {@code backend_url=tmA,tmB} 的真实引擎进程，专测 {@code ENG-20.4} 多 TM 切主对账。
      */
     public static MultiEngineClusterHarness startWithDualMockTm(String engineInstanceNo) throws Exception {
+        return startWithDualMockTm(engineInstanceNo, null);
+    }
+
+    /**
+     * 启动共享业务存储的双 {@link MockTM} 高可用集群，可选挂接共享真实 MongoDB 外存。
+     */
+    public static MultiEngineClusterHarness startWithDualMockTm(String engineInstanceNo, String sharedMongoExternalUri) throws Exception {
         String inst = (engineInstanceNo == null || engineInstanceNo.isBlank()) ? "engine-it-ha" : engineInstanceNo;
         MockTM.SharedStore sharedStore = new MockTM.SharedStore();
-        MockTM tmA = createStartedMockTm(sharedStore, null, null, inst);
+        MockTM tmA = createStartedMockTm(sharedStore, null, sharedMongoExternalUri, inst);
         MockTM tmB = new MockTM(0, sharedStore);
         tmB.setAccessCode(EngineRuntime.DEFAULT_ACCESS_CODE);
         tmB.setConnectorJarDir(resolveDefaultConnectorDir());
+        tmB.registerSyntheticJar(FakePdkHub.JAR_FILE_NAME, FakePdkHub.fakePdkJarBytes());
         tmB.start();
 
         TestTempDir tmp = TestTempDir.create("dual-mocktm-engine");
         MultiEngineClusterHarness harness = new MultiEngineClusterHarness(
-                tmA, tmB, null, EngineRuntime.DEFAULT_ACCESS_CODE, null, tmp);
+                tmA, tmB, null, EngineRuntime.DEFAULT_ACCESS_CODE, sharedMongoExternalUri, tmp);
         try {
             harness.addEngine(inst, false);
             return harness;
@@ -254,7 +262,8 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
         doc.put("agentId", targetInstanceNo);
         doc.put("status", TaskDto.STATUS_WAIT_RUN);
         doc.put("pingTime", System.currentTimeMillis());
-        primaryTm.upsert("Task", doc);
+        MockTM storeTm = secondaryTm != null ? secondaryTm : primaryTm;
+        storeTm.upsert("Task", doc);
         return taskId;
     }
 
@@ -265,6 +274,74 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
 
     public void reassignTaskTo(String taskId, String newAgentId) {
         primaryTm.atomicReassignTask(taskId, newAgentId, null);
+    }
+
+    /** 查询共享 MockTM 中指定任务当前状态。 */
+    public String taskStatus(String taskId) {
+        MockTM storeTm = secondaryTm != null ? secondaryTm : primaryTm;
+        if (storeTm == null) {
+            return null;
+        }
+        Map<String, Object> doc = storeTm.findById("Task", taskId);
+        return doc != null && doc.get("status") != null ? String.valueOf(doc.get("status")) : null;
+    }
+
+    /** 将共享 MockTM 中指定任务置为 {@code stopping}，供引擎经 WS 或对账停止任务。 */
+    public void requestStopTask(String taskId) {
+        MockTM storeTm = secondaryTm != null ? secondaryTm : primaryTm;
+        if (storeTm == null) {
+            throw new IllegalStateException("MockTM 不可用");
+        }
+        Map<String, Object> doc = storeTm.findById("Task", taskId);
+        if (doc == null) {
+            throw new IllegalStateException("Task not found in MockTM: " + taskId);
+        }
+        doc.put("status", TaskDto.STATUS_STOPPING);
+        storeTm.upsert("Task", doc);
+    }
+
+    /** 等待任务到达任一期望状态，遇 {@code error} 且不在期望集合内时秒级快败。 */
+    public void awaitTaskStatus(String taskId, Duration timeout, String... expectedStatuses) {
+        java.util.Set<String> expected = new java.util.HashSet<>(java.util.Arrays.asList(expectedStatuses));
+        ItAwait.awaitUntil(timeout, Duration.ofMillis(300), () -> {
+            String st = taskStatus(taskId);
+            if (expected.contains(st)) {
+                return true;
+            }
+            if (TaskDto.STATUS_ERROR.equals(st) && !expected.contains(TaskDto.STATUS_ERROR)) {
+                throw new AssertionError("任务 " + taskId + " 意外进入 error 状态，期望=" + expected);
+            }
+            return false;
+        }, "等待任务 " + taskId + " 到达状态 " + expected + " 超时，当前=" + taskStatus(taskId));
+    }
+
+    /** 等待任务在共享 MockTM 中上报到达指定 syncStage（如 {@code CDC}）。 */
+    public void awaitSyncStage(String taskId, String expectedStage, Duration timeout) {
+        MockTM storeTm = secondaryTm != null ? secondaryTm : primaryTm;
+        ItAwait.awaitUntil(timeout, Duration.ofMillis(300), () -> {
+            String st = taskStatus(taskId);
+            if (TaskDto.STATUS_ERROR.equals(st)) {
+                throw new AssertionError("等待任务 " + taskId + " 进入 " + expectedStage + " 时任务已进入 error 状态");
+            }
+            List<Map<String, Object>> history = storeTm.getSyncProgressHistory(taskId);
+            for (Map<String, Object> snap : history) {
+                if (expectedStage.equalsIgnoreCase(String.valueOf(snap.get("syncStage")))) {
+                    return true;
+                }
+            }
+            Map<String, Object> doc = storeTm.findById("Task", taskId);
+            if (doc != null && doc.get("attrs") instanceof Map<?, ?> attrs) {
+                Object sp = attrs.get("syncProgress");
+                if (sp instanceof Map<?, ?> spMap) {
+                    for (Object v : spMap.values()) {
+                        if (v instanceof Map<?, ?> entry && expectedStage.equalsIgnoreCase(String.valueOf(entry.get("syncStage")))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }, "等待任务 " + taskId + " 进入 syncStage=" + expectedStage + " 超时");
     }
 
     private static void assertDistinctIsolatedHazelcast(EngineNodeHandle a, EngineNodeHandle b) {
