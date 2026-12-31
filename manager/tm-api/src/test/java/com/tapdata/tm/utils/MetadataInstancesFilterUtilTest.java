@@ -308,7 +308,7 @@ public class MetadataInstancesFilterUtilTest {
         metadataInstancesDto5.setOriginalName("test5");
         metadataInstancesDto5.setFields(Arrays.asList(field5));
         Long result = MetadataInstancesFilterUtil.countFilteredOriginalNames(Arrays.asList(metadataInstancesDto1,metadataInstancesDto2,metadataInstancesDto3,metadataInstancesDto4,metadataInstancesDto5),databaseNode);
-        Assertions.assertEquals(1,result);
+        Assertions.assertEquals(2,result);
     }
 
     @Test

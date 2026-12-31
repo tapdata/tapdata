@@ -385,13 +385,24 @@ public class SchemaUtils {
                 try {
                     Class<? extends TapType> targetClassByJson = getClassByJson(targetField.getTapType());
                     targetTapType = getJsonParser().fromJson(targetField.getTapType(), targetClassByJson);
+                } catch (Exception e) {
+                    try {
+                        targetTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(targetField.getTapType(), new TypeReference<TapType>() {
+                        });
+                    } catch (Exception ignore) {
+                        targetTapType = null;
+                    }
+                }
+                try {
                     Class<? extends TapType> sourceClassByJson = getClassByJson(sourceField.getTapType());
                     sourceTapType = getJsonParser().fromJson(sourceField.getTapType(), sourceClassByJson);
                 } catch (Exception e) {
-                    targetTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(sourceField.getTapType(), new TypeReference<TapType>() {
-                    });
-                    sourceTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(targetField.getTapType(), new TypeReference<TapType>() {
-                    });
+                    try {
+                        sourceTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(sourceField.getTapType(), new TypeReference<TapType>() {
+                        });
+                    } catch (Exception ignore) {
+                        sourceTapType = null;
+                    }
                 }
                 if(null != targetTapType && Boolean.TRUE.equals(targetTapType.getCannotWrite())){
                     differenceFieldList.add(DifferenceField.buildCannotWriteField(sourceField.getFieldName(),sourceField,targetField));
@@ -399,7 +410,7 @@ public class SchemaUtils {
                     differenceFieldList.add(DifferenceField.buildDifferentField(sourceField.getFieldName(), sourceField, targetField));
                 } else if (!sourceField.getDataType().equalsIgnoreCase(targetField.getDataType())) {
                     differenceFieldList.add(DifferenceField.buildPrecisionField(sourceField.getFieldName(), sourceField, targetField));
-                }else if (null != sourceField.getPrimaryKey() && null != targetField.getPrimaryKey() && !sourceField.getPrimaryKey().equals(targetField.getPrimaryKey())){
+                }else if (Boolean.TRUE.equals(sourceField.getPrimaryKey()) != Boolean.TRUE.equals(targetField.getPrimaryKey())){
                     differenceFieldList.add(DifferenceField.buildPrimaryKeyInconsistencyField(sourceField.getFieldName(), sourceField, targetField));
                 }
 

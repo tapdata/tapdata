@@ -437,12 +437,8 @@ class MetadataTargetCompareAndMigrateMongoIT extends AbstractTmIntegrationTest {
         );
 
         // 真实生产缺陷：L402 要求双方 primaryKey 均非 null，单侧 primaryKey==null 对 true 静默漏报
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#39/TM-DEF-109",
-                "SchemaUtils#compareSchema L402 要求双方 primaryKey 均非 null，单侧 primaryKey==null 对 true 静默漏报",
-                "单侧 primaryKey==null 对 true 静默漏报",
-                () -> assertTrue(nullSideTypes.contains(DifferenceTypeEnum.PrimaryKeyInconsistency),
-                        "单侧 primaryKey==null 对 true 静默漏报，实际=" + nullSideTypes));
+        assertTrue(nullSideTypes.contains(DifferenceTypeEnum.PrimaryKeyInconsistency),
+                "单侧 primaryKey==null 对 true 静默漏报，实际=" + nullSideTypes);
     }
 
     // ==================== TM-07.3-02 ====================
@@ -463,12 +459,13 @@ class MetadataTargetCompareAndMigrateMongoIT extends AbstractTmIntegrationTest {
         tgt.setFields(List.of(tgtField));
 
         List<DifferenceField> diffs = SchemaUtils.compareSchema(src, tgt, false);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#39/TM-DEF-109",
-                "SchemaUtils#compareSchema L388-395 catch 源/目标写反且覆写已解析的 targetTapType 致 CannotWrite 静默丢失",
-                "目标字段为 cannotWrite=true，不得因 catch 写反覆写而漏报 CannotWrite",
-                () -> assertTrue(diffs.stream().anyMatch(d -> d.getType() == DifferenceTypeEnum.CannotWrite),
-                        "目标字段为 cannotWrite=true，不得因 catch 写反覆写而漏报 CannotWrite，实际=" + diffs));
+        assertTrue(diffs.stream().anyMatch(d -> d.getType() == DifferenceTypeEnum.CannotWrite),
+                "目标字段为 cannotWrite=true，不得因 catch 写反覆写而漏报 CannotWrite，实际=" + diffs);
+
+        srcField.setTapType("{bad-json");
+        List<DifferenceField> malformedDiffs = SchemaUtils.compareSchema(src, tgt, false);
+        assertTrue(malformedDiffs.stream().anyMatch(d -> d.getType() == DifferenceTypeEnum.CannotWrite),
+                "非空畸形 JSON 时仍应报出 CannotWrite，实际=" + malformedDiffs);
     }
 
     // ==================== TM-07.3-03 ====================

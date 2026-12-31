@@ -112,7 +112,7 @@ public class MetadataUtil {
 
         Map<String, Object> customProperties = metadata.getCustomProperties();
         if (customProperties != null) {
-            properties.putAll(customProperties);
+            customProperties.forEach((k, v) -> properties.put(k == null ? null : k.replace('\uff0e', '.'), v));
         }
         return properties;
     };
@@ -122,26 +122,33 @@ public class MetadataUtil {
     public static List<ComparePropertiesResult>  compareProperties (Map<String, Object> baseProperties, Map<String, Object> compareProperties, List<String> descriptions) {
         List<ComparePropertiesResult> compareResults = new ArrayList<>();
         for(Map.Entry<String, Object> entry : baseProperties.entrySet()) {
+            Object baseValue = entry.getValue();
             Object compareValue = compareProperties.get(entry.getKey());
 
             String result = EQUALS;
 
-            if (compareValue != null && !compareValue.equals(entry.getValue())) {
-                result = MODIFY;
-
-                if (!descriptions.contains(MODIFY_PROPERTY)) {
-                    descriptions.add(MODIFY_PROPERTY);
-                }
-            } else {
+            if (java.util.Objects.equals(baseValue, compareValue)) {
+                result = EQUALS;
+            } else if (compareValue == null) {
                 result = ADD;
                 if (!descriptions.contains(ADD_PROPERTY)) {
                     descriptions.add(ADD_PROPERTY);
+                }
+            } else if (baseValue == null) {
+                result = DELETE;
+                if (!descriptions.contains(REMOVE_PROPERTY)) {
+                    descriptions.add(REMOVE_PROPERTY);
+                }
+            } else {
+                result = MODIFY;
+                if (!descriptions.contains(MODIFY_PROPERTY)) {
+                    descriptions.add(MODIFY_PROPERTY);
                 }
             }
 
             ComparePropertiesResult compareResult = new ComparePropertiesResult();
             compareResult.setKey(entry.getKey());
-            compareResult.setBaseValue(entry.getValue());
+            compareResult.setBaseValue(DELETE.equals(result) ? "" : baseValue);
             compareResult.setCompareValue(compareValue);
             compareResult.setResult(result);
             boolean isCustom = !"name".equals(entry.getKey()) && !"comment".equals(entry.getKey());
@@ -150,7 +157,7 @@ public class MetadataUtil {
         }
 
         for(Map.Entry<String, Object> entry : compareProperties.entrySet()) {
-            if (baseProperties.get(entry.getKey()) == null) {
+            if (!baseProperties.containsKey(entry.getKey()) && entry.getValue() != null) {
                 ComparePropertiesResult compareResult = new ComparePropertiesResult();
                 compareResult.setKey(entry.getKey());
                 compareResult.setBaseValue("");
@@ -197,7 +204,7 @@ public class MetadataUtil {
                     Object compareValue = getValueByKey(compareField, fieldKey);
                     String fieldResult = EQUALS;
 
-                    if (baseValue != null && !baseValue.equals(compareValue)) {
+                    if (!java.util.Objects.equals(baseValue, compareValue)) {
                         fieldResult = MODIFY;
                         fieldCompare.put("result", MODIFY);
 
@@ -270,10 +277,23 @@ public class MetadataUtil {
     }
 
 
+    private static final Map<String, String> COMPARE_FIELD_NAME_ALIASES = Map.of(
+            "alias_name", "aliasName",
+            "field_name", "fieldName",
+            "java_type", "javaType",
+            "is_nullable", "isNullable",
+            "primary_key_position", "primaryKeyPosition",
+            "foreign_key_position", "foreignKeyPosition"
+    );
+
     public static Object getValueByKey(Object obj, String key) {
+        if (obj == null || key == null) {
+            return null;
+        }
+        String fieldName = COMPARE_FIELD_NAME_ALIASES.getOrDefault(key, key);
         java.lang.reflect.Field[] declaredFields = obj.getClass().getDeclaredFields();
         for (java.lang.reflect.Field declaredField : declaredFields) {
-            if (declaredField.getName().equals(key)) {
+            if (declaredField.getName().equals(fieldName)) {
                 declaredField.setAccessible(true);
                 try {
                     return declaredField.get(obj);
@@ -329,6 +349,10 @@ public class MetadataUtil {
             historyModel.setVersionUserName(user.getUsername());
             historyModel.setVersionDescription(compare.getVersionDescription());
             historyModel.setHistories(null);
+            historyModel.setFindPossibleDataTypes(null);
+            historyModel.setSchema(null);
+            historyModel.setTableAttr(escapeDotKeys(historyModel.getTableAttr()));
+            historyModel.setCustomProperties(escapeDotKeys(historyModel.getCustomProperties()));
 
             if (oldMeta.getVersion() != null) {
                 newVersion = oldMeta.getVersion() + 1;
@@ -352,8 +376,24 @@ public class MetadataUtil {
                 while (histories.size() > 5) {
                     histories.remove(0);
                 }
+                newMeta.setHistories(histories);
+                newMeta.setVersion(newVersion);
             }
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> escapeDotKeys(Map<String, Object> source) {
+        if (source == null || source.isEmpty()) {
+            return source;
+        }
+        Map<String, Object> escaped = new LinkedHashMap<>(source.size());
+        source.forEach((k, v) -> {
+            String safeKey = k == null ? null : k.replace('.', '\uff0e');
+            Object safeVal = v instanceof Map<?, ?> nested ? escapeDotKeys((Map<String, Object>) nested) : v;
+            escaped.put(safeKey, safeVal);
+        });
+        return escaped;
     }
 
 
