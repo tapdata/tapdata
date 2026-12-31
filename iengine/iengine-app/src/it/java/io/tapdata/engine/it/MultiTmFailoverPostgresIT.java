@@ -53,7 +53,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *       与 {@code reconcileAssignedTasksAsync}），验证 PG 逻辑复制槽不丢失且 WAL CDC 变更零丢失同步；</li>
  *   <li>{@code ENG-20.4-013}：PostgreSQL 受限速保护任务 {@code epoch=1} 恢复阶段 TM-A 推进后丢响应、切 TM-B 重放，
  *       验证 epoch 仅推进一次、目标表零重复写入与单 writer，并联动 Strict XFAIL 锁定生产缺陷
- *       {@code tapdata/tapdata-baseit#234/ENG-20.4-DEF-01}。</li>
+ *       {@code TAP-14082}。</li>
  * </ol>
  */
 class MultiTmFailoverPostgresIT {
@@ -133,7 +133,7 @@ class MultiTmFailoverPostgresIT {
     }
 
     @Test
-    @DisplayName("ENG-20.4-013: PostgreSQL 受保护任务 epoch=1 推进丢响应切主重放，验证零重复写入单 writer 并锁 ENG-20.4-DEF-01")
+    @DisplayName("ENG-20.4-013: PostgreSQL 受保护任务 epoch=1 推进丢响应切主重放，验证零重复写入单 writer 并锁 TAP-14082")
     void shouldPreventDuplicateWritesOnPostgresEpochFailoverReplay() throws Exception {
         requirePostgresAndMongoDbForge();
         PgEnv env = provisionPgEnv("eng204_013");
@@ -220,9 +220,9 @@ class MultiTmFailoverPostgresIT {
                 assertEquals(2L, afterPolicy.getLong("currentRunEpoch"), "epoch 必须严格仅推进一次至 2");
                 assertTrue(env.tgt.count(env.table) <= 1L, "目标 PostgreSQL 表绝不能出现重复写入或双 writer 并发写入");
 
-                // 联动锁定生产缺陷 ENG-20.4-DEF-01
+                // 联动锁定生产缺陷 TAP-14082
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#234/ENG-20.4-DEF-01",
+                        "TAP-14082",
                         "TaskThrottleExecutionGuardService:625-667 缺少同会话幂等记录导致 PG 任务切主重放旧 epoch 被非重试拒绝",
                         "PG 受保护任务同会话重放应幂等放行",
                         () -> {

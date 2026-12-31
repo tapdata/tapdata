@@ -66,10 +66,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>{@code ENG-20.4-008}：WS 切主 TM-B（强断言 {@code wsChannels} 与 {@code reconcileAssignedTasksAsync}），
  *       对账消费 {@code stopping} 与 {@code wait_run}；</li>
  *   <li>{@code ENG-20.4-009}：TM-A 推进 {@code currentRunEpoch} 后丢响应、切 TM-B 原样重放旧 epoch 幂等恢复
- *       （以 Strict XFAIL 锁定生产缺陷 {@code tapdata/tapdata-baseit#234/ENG-20.4-DEF-01}）；</li>
+ *       （以 Strict XFAIL 锁定生产缺陷 {@code TAP-14082}）；</li>
  *   <li>{@code ENG-20.4-010}：过期 {@code processSessionId} 携旧 epoch 重放被非重试拒绝且不围栏活体 writer；</li>
  *   <li>{@code ENG-20.4-011}：云模式 {@code TmAvailableRestTemplate} 遇 {@code IOException} 切主时校验连接池驱逐与
- *       {@code TmStatusService} 恢复回调补报（以 Strict XFAIL 锁定生产缺陷 {@code tapdata/tapdata-baseit#234/ENG-20.4-DEF-02}）。</li>
+ *       {@code TmStatusService} 恢复回调补报（以 Strict XFAIL 锁定生产缺陷 {@code TAP-14083}）。</li>
  * </ol>
  */
 class MultiTmFailoverMongoIT {
@@ -265,7 +265,7 @@ class MultiTmFailoverMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-20.4-009: TM-A 推进 epoch 至 2 后丢响应、切 TM-B 重放旧 expectedRunEpoch=1 幂等恢复（Strict XFAIL 锁 ENG-20.4-DEF-01）")
+    @DisplayName("ENG-20.4-009: TM-A 推进 epoch 至 2 后丢响应、切 TM-B 重放旧 expectedRunEpoch=1 幂等恢复（Strict XFAIL 锁 TAP-14082）")
     void shouldRecoverIdempotentlyWhenEpochAdvanceDropsResponse() throws Exception {
         requireMongoDbForge();
         DbForgeLeasePool.LeaseEndpoint mongoEp = DbForgeProvisioner.acquireSlot("eng204_epoch_mongo", DbType.MONGODB);
@@ -358,9 +358,9 @@ class MultiTmFailoverMongoIT {
                 assertEquals(2L, afterPolicy.getLong("currentRunEpoch"),
                         "epoch 必须仅推进一次至 2，严禁重复推进至 3");
 
-                // 2. 锁定生产缺陷 ENG-20.4-DEF-01：TaskThrottleExecutionGuardService:625-667 缺同会话幂等记录
+                // 2. 锁定生产缺陷 TAP-14082：TaskThrottleExecutionGuardService:625-667 缺同会话幂等记录
                 ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#234/ENG-20.4-DEF-01",
+                        "TAP-14082",
                         "TaskThrottleExecutionGuardService:625-667 缺少同会话幂等记录导致 TM-B 重放旧 expectedRunEpoch 被非重试拒绝",
                         "同会话幂等恢复应放行",
                         () -> {
@@ -465,7 +465,7 @@ class MultiTmFailoverMongoIT {
     }
 
     @Test
-    @DisplayName("ENG-20.4-011: 云模式 TmAvailableRestTemplate 遇底层 IOException 切主 TM-B 补报限速状态并锁连接池驱逐缺陷（ENG-20.4-DEF-02）")
+    @DisplayName("ENG-20.4-011: 云模式 TmAvailableRestTemplate 遇底层 IOException 切主 TM-B 补报限速状态并锁连接池驱逐缺陷（TAP-14083）")
     void shouldEvictIdleSocketsAndFlushThrottleStateInCloudMode() throws Exception {
         requireMongoDbForge();
         MockTM.SharedStore sharedStore = new MockTM.SharedStore();
@@ -524,9 +524,9 @@ class MultiTmFailoverMongoIT {
                     () -> !tmBThrottle.capabilitiesRequests().isEmpty() && !tmBThrottle.stopEvidences().isEmpty(),
                     "恢复回调应向 TM-B 补报限速能力与待发停止证据");
 
-            // 2. 锁定生产缺陷 ENG-20.4-DEF-02：TmAvailableRestTemplate:55-73 吞掉 IOException 转为合成 503 导致跳过 evictIdleConnections
+            // 2. 锁定生产缺陷 TAP-14083：TmAvailableRestTemplate:55-73 吞掉 IOException 转为合成 503 导致跳过 evictIdleConnections
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#234/ENG-20.4-DEF-02",
+                    "TAP-14083",
                     "TmAvailableRestTemplate:40-74 吞掉 IOException 转为合成 HTTP 200 {\"code\":\"503\"} 导致云模式跳过 evictIdleConnections",
                     "云模式触发底层 IOException 后应驱逐空闲连接池",
                     () -> assertTrue(evictIdleCalls.get() > 0,
