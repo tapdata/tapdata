@@ -1043,6 +1043,9 @@ public class PkdSourceService {
                     continue;
                 }
 				MultipartFile doc = docMap.getOrDefault(path, null);
+				if (doc == null) {
+					throw new BizException("SystemError", "PDK doc file missing: " + path);
+				}
 
                 ObjectId docId = fileService.storeFile(
                     OEMReplaceUtil.replace(doc.getInputStream(), oemConfig),

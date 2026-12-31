@@ -406,11 +406,7 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
         ObjectId noDbMetaConn = createMysql("NoDbMeta_" + shortTag(), "Pwd#6402b", null);
         JsonNode missingDbResp = parseJson(httpPostJson("/api/Connections/load/part/tables/" + noDbMetaConn.toHexString(),
                 firstTablesJson, agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#34/TM-DEF-78",
-                "DataSourceServiceImpl#getDatabaseModelId(L3051) 未判空 databaseModel 即调用 databaseModel.getId().toHexString()，导致 loadPartTables/loadPartTablesByName 在上层空字符串检查前直接抛出 NullPointerException",
-                "SystemError",
-                () -> assertEquals("ok", missingDbResp.path("code").asText(), "缺 database 模型不应 NPE: " + missingDbResp));
+        assertEquals("ok", missingDbResp.path("code").asText(), "缺 database 模型不应 NPE: " + missingDbResp);
     }
 
     // ==================== TM-06.4-03 ====================
@@ -721,11 +717,7 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
                     Duration.ofSeconds(10));
             String failMsg = parseJson(reply).path("data").path("result").path("response_body")
                     .path("validate_details").get(0).path("fail_message").asText();
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#34/TM-DEF-79",
-                    "TestConnectionHandler#handleMessage(L216-220) 在 availableAgents 为空写完 'Worker <id> not available, receiver is blank' 后缺少 return，紧接执行 availableAgents.get(0) 抛 IndexOutOfBoundsException 被 L226 吞掉，随后 L232 将错误文案覆写为笼统的 'Worker not found, receiver is blank'",
-                    "Worker not found, receiver is blank",
-                    () -> assertEquals("Worker " + offlineId + " not available, receiver is blank", failMsg));
+            assertEquals("Worker " + offlineId + " not available, receiver is blank", failMsg);
         }
     }
 
@@ -766,14 +758,8 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             reqBool.put("platformInfo", Map.of("region", "us-west", "isThrough", true));
             browserWs.sendText(toJson(Map.of("type", "testConnection", "data", reqBool)));
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#34/TM-DEF-80",
-                    "TestConnectionHandler#handleMessage(L115) 误将 platformInfos.get(o) 写成整数键 platformInfos.get(0)，当 platformInfo 包含布尔属性（如 isThrough=true）时拆箱抛 NullPointerException 被 WebSocketServer 吞掉，引擎收不到任何消息",
-                    "未收到预期 WS 消息",
-                    () -> {
-                        String boolMsg = engine.awaitMessage(m -> m.contains(marker), Duration.ofSeconds(3));
-                        assertTrue(boolMsg.contains("internet"), "应包含 internet 标签: " + boolMsg);
-                    });
+            String boolMsg = engine.awaitMessage(m -> m.contains(marker), Duration.ofSeconds(3));
+            assertTrue(boolMsg.contains("internet"), "应包含 internet 标签: " + boolMsg);
         }
     }
 

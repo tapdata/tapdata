@@ -795,21 +795,13 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
         String tzBody = toJson(Map.of("$set", Map.of("options", Map.of("timeZone", "+08:00"))));
         JsonNode tzResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, tzBody,
                 agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-73",
-                "DataSourceServiceImpl#updateConnectionOptions(L2895) 直接将 java.util.TimeZone(sun.util.calendar.ZoneInfo) 写入 Mongo Update，JDK 17 下 Spring Data Mongo 抛出 Cannot create PersistentEntity for 'sun.util.calendar.ZoneInfo'",
-                "ZoneInfo",
-                () -> assertEquals("ok", tzResp.path("code").asText(), "同步 timeZone 应成功落库: " + tzResp));
+        assertEquals("ok", tzResp.path("code").asText(), "同步 timeZone 应成功落库: " + tzResp);
 
         // 3. 传入无 $set 键的 $unset 请求体 -> DataSourceController.java:709-711 set.get("options") NPE 缺陷
         String unsetOnlyBody = toJson(Map.of("$unset", Map.of("errorMsg", "")));
         JsonNode unsetResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, unsetOnlyBody,
                 agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-74",
-                "DataSourceController#updateConnectionOptions(L709-711) 对含 $unset 但无 $set 的请求体直接执行 set.get(\"options\") 未判空，抛出 NullPointerException",
-                "SystemError",
-                () -> assertEquals("ok", unsetResp.path("code").asText(), "无 $set 键时不应抛 NPE: " + unsetResp));
+        assertEquals("ok", unsetResp.path("code").asText(), "无 $set 键时不应抛 NPE: " + unsetResp);
     }
 
     // ==================== TM-06.2-10 ====================

@@ -112,7 +112,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 				if (list.contains(o.toString()) && platformInfos.get(o) != null){
 					tags.add(platformInfos.get(o).toString());
 				}
-				if (platformInfos.get(o) instanceof Boolean && (Boolean)platformInfos.get(0)){
+				if (platformInfos.get(o) instanceof Boolean && (Boolean)platformInfos.get(o)){
 					tags.add("internet");
 				}
 			}
@@ -216,6 +216,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 							if (CollectionUtils.isEmpty(availableAgents)) {
 								data.put("status", "error");
 								data.put("msg", "Worker " + processId + " not available, receiver is blank");
+								return;
 							}
 							receiver.set(availableAgents.get(0).getProcessId());
 						}, () -> {
@@ -231,7 +232,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 		if(StringUtils.isBlank(agentId)){
 			log.warn("Receiver is blank, sessionId: {}", context.getSessionId());
 			data.put("status", "error");
-			data.put("msg", "Worker not found, receiver is blank");
+			data.putIfAbsent("msg", "Worker not found, receiver is blank");
 		}
 
 		if (Objects.nonNull(data.get("msg"))){

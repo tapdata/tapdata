@@ -320,7 +320,7 @@ class DataSourceServiceImplTest {
             assertTrue(changes.getValue().values().stream().allMatch(connection -> "agent-b".equals(connection.getAccessNodeProcessId())));
             ArgumentCaptor<Query> query = ArgumentCaptor.forClass(Query.class);
             verify(dataSourceService).findAllDto(query.capture(), eq(userDetail));
-            assertEquals(Set.of("_id", "name", "user_id", "accessNodeType", "accessNodeProcessId", "priorityProcessId"), query.getValue().getFieldsObject().keySet());
+            assertEquals(Set.of("_id", "name", "user_id", "accessNodeType", "accessNodeProcessId", "accessNodeProcessIdList", "priorityProcessId"), query.getValue().getFieldsObject().keySet());
         }
 
         private BatchUpdateAgentSettingsRequest request(

@@ -494,9 +494,11 @@ public class DataSourceController extends BaseController {
         Where parsedWhere = parseWhere(whereJson);
         Where finalWhere = parsedWhere != null ? parsedWhere : new Where();
 
-        Map<String, Object> createTypeMap = new HashMap<>();
-        createTypeMap.put("$ne", CreateTypeEnum.System);
-        finalWhere.put("createType", createTypeMap);
+        if (!finalWhere.containsKey("createType")) {
+            Map<String, Object> createTypeMap = new HashMap<>();
+            createTypeMap.put("$ne", CreateTypeEnum.System);
+            finalWhere.put("createType", createTypeMap);
+        }
 
         UserDetail userDetail = getLoginUser();
         long count = DataPermissionMenuEnums.Connections.checkAndSetFilter(
@@ -714,12 +716,14 @@ public class DataSourceController extends BaseController {
         if (reqBody.indexOf("\"$set\"") > 0 || reqBody.indexOf("\"$setOnInsert\"") > 0 || reqBody.indexOf("\"$unset\"") > 0) {
             Document updateDto = InstanceFactory.instance(JsonParser.class).fromJson(reqBody, Document.class);
             JSONObject set = (JSONObject) updateDto.get("$set");
-            ConnectionOptions options = null;
-            if (set.get("options") != null) {
-                options = JsonUtil.parseJsonUseJackson(JsonUtil.toJson(set.get("options")), new TypeReference<ConnectionOptions>() {
-                });
+            if (set != null) {
+                ConnectionOptions options = null;
+                if (set.get("options") != null) {
+                    options = JsonUtil.parseJsonUseJackson(JsonUtil.toJson(set.get("options")), new TypeReference<ConnectionOptions>() {
+                    });
+                }
+                dataSourceService.updateConnectionOptions(MongoUtils.toObjectId((String) where.get("_id")), options, getLoginUser());
             }
-            dataSourceService.updateConnectionOptions(MongoUtils.toObjectId((String) where.get("_id")), options, getLoginUser());
         }
         return success();
     }
@@ -736,7 +740,7 @@ public class DataSourceController extends BaseController {
                 .map(task -> {
                     Document append = new Document("id", task.getId().toHexString())
                             .append("name", task.getName());
-                    String syncType = task.getShareCache() ? TaskDto.SYNC_TYPE_MEM_CACHE : task.getSyncType();
+                    String syncType = Boolean.TRUE.equals(task.getShareCache()) ? TaskDto.SYNC_TYPE_MEM_CACHE : task.getSyncType();
                     append.append("syncType", syncType);
                     return append;
                 }).collect(Collectors.toList());

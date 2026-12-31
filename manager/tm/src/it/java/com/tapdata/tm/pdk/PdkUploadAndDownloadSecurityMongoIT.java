@@ -462,12 +462,11 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
                 new MockMultipartFile("file", "some_other.md", "text/markdown", "# other".getBytes(StandardCharsets.UTF_8))
         };
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#35/TM-DEF-99",
-                "PkdSourceService#uploadDocs(L1044) 未对缺失的 doc MultipartFile 判空直接抛 NullPointerException 而非明确业务异常",
-                NullPointerException.class,
-                "getInputStream",
+        com.tapdata.tm.base.exception.BizException missingDocEx = assertThrows(
+                com.tapdata.tm.base.exception.BizException.class,
                 () -> pkdSourceService.uploadPdk(files, List.of(brokenDocDto), true, admin.user(), true));
+        assertTrue(String.valueOf(missingDocEx.getMessage()).contains("not_uploaded_" + tag + ".md"),
+                "缺失 doc 应抛出包含文件名线索的 BizException: " + missingDocEx.getMessage());
 
         assertNull(fileService.findOne(Query.query(Criteria.where("filename").is(jarName))),
                 "uploadDocs 失败后已上传 Jar 必须从 GridFS 回滚");
