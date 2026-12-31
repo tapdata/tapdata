@@ -309,7 +309,8 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
                 return true;
             }
             if (TaskDto.STATUS_ERROR.equals(st) && !expected.contains(TaskDto.STATUS_ERROR)) {
-                throw new AssertionError("任务 " + taskId + " 意外进入 error 状态，期望=" + expected);
+                throw new AssertionError("任务 " + taskId + " 意外进入 error 状态，期望=" + expected
+                        + "\n--- 引擎日志末尾 ---\n" + allEngineLogTails(200));
             }
             return false;
         }, "等待任务 " + taskId + " 到达状态 " + expected + " 超时，当前=" + taskStatus(taskId));
@@ -318,30 +319,61 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
     /** 等待任务在共享 MockTM 中上报到达指定 syncStage（如 {@code CDC}）。 */
     public void awaitSyncStage(String taskId, String expectedStage, Duration timeout) {
         MockTM storeTm = secondaryTm != null ? secondaryTm : primaryTm;
+        String stageToken = "\"syncStage\":\"" + expectedStage + "\"";
         ItAwait.awaitUntil(timeout, Duration.ofMillis(300), () -> {
             String st = taskStatus(taskId);
             if (TaskDto.STATUS_ERROR.equals(st)) {
-                throw new AssertionError("等待任务 " + taskId + " 进入 " + expectedStage + " 时任务已进入 error 状态");
+                throw new AssertionError("等待任务 " + taskId + " 进入 " + expectedStage + " 时任务已进入 error 状态"
+                        + "\n--- 引擎日志末尾 ---\n" + allEngineLogTails(200));
             }
             List<Map<String, Object>> history = storeTm.getSyncProgressHistory(taskId);
             for (Map<String, Object> snap : history) {
-                if (expectedStage.equalsIgnoreCase(String.valueOf(snap.get("syncStage")))) {
+                if (matchesSyncStage(snap, expectedStage, stageToken)) {
                     return true;
                 }
             }
             Map<String, Object> doc = storeTm.findById("Task", taskId);
-            if (doc != null && doc.get("attrs") instanceof Map<?, ?> attrs) {
-                Object sp = attrs.get("syncProgress");
-                if (sp instanceof Map<?, ?> spMap) {
-                    for (Object v : spMap.values()) {
-                        if (v instanceof Map<?, ?> entry && expectedStage.equalsIgnoreCase(String.valueOf(entry.get("syncStage")))) {
-                            return true;
-                        }
-                    }
+            if (doc != null) {
+                if (matchesSyncStage(doc.get("syncProgress"), expectedStage, stageToken)) {
+                    return true;
+                }
+                if (doc.get("attrs") instanceof Map<?, ?> attrs
+                        && matchesSyncStage(attrs.get("syncProgress"), expectedStage, stageToken)) {
+                    return true;
                 }
             }
             return false;
         }, "等待任务 " + taskId + " 进入 syncStage=" + expectedStage + " 超时");
+    }
+
+    private static boolean matchesSyncStage(Object node, String expectedStage, String stageToken) {
+        if (node == null) {
+            return false;
+        }
+        if (node instanceof String s) {
+            return s.contains(stageToken)
+                    || s.toUpperCase(java.util.Locale.ROOT).contains(stageToken.toUpperCase(java.util.Locale.ROOT));
+        }
+        if (node instanceof Map<?, ?> map) {
+            Object direct = map.get("syncStage");
+            if (direct != null && expectedStage.equalsIgnoreCase(String.valueOf(direct))) {
+                return true;
+            }
+            for (Object v : map.values()) {
+                if (matchesSyncStage(v, expectedStage, stageToken)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String allEngineLogTails(int maxLines) {
+        StringBuilder sb = new StringBuilder();
+        for (EngineNodeHandle e : engines) {
+            sb.append("[").append(e.instanceNo()).append("]\n").append(e.logTail(maxLines)).append("\n");
+        }
+        return sb.toString();
     }
 
     private static void assertDistinctIsolatedHazelcast(EngineNodeHandle a, EngineNodeHandle b) {
@@ -376,8 +408,11 @@ public final class MultiEngineClusterHarness implements AutoCloseable {
 
     private static void seedSharedMockTmData(MockTM tm, String sharedMongoUri, String... instanceNos) {
         List<Map<String, Object>> settings = new ArrayList<>();
-        settings.add(Map.of("_id", "s1", "category", "System", "key", "buildProfile", "value", "DAAS"));
-        settings.add(Map.of("_id", "s2", "category", "Job", "key", "jobHeartTimeout", "value", "60000"));
+        settings.add(Map.of("_id", "s1", "category", "System", "key", "buildProfile", "value", "DAAS", "default_value", "DAAS"));
+        settings.add(Map.of("_id", "s2", "category", "Job", "key", "jobHeartTimeout", "value", "60000", "default_value", "60000"));
+        settings.add(Map.of("_id", "s3", "category", "System", "key", "threshold", "value", "1", "default_value", "1"));
+        settings.add(Map.of("_id", "s4", "category", "System", "key", "file.defaultCharset", "value", "UTF-8", "default_value", "UTF-8"));
+        settings.add(Map.of("_id", "s5", "category", "System", "key", "logLevel", "value", "INFO", "default_value", "INFO"));
         tm.put("Settings", settings);
 
         Map<String, Object> user = new LinkedHashMap<>();

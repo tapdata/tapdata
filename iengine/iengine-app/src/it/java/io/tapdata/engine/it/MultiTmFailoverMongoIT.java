@@ -574,13 +574,17 @@ class MultiTmFailoverMongoIT {
             MultiEngineClusterHarness cluster, String instanceNo, MongoEnv env, String taskName) {
         TaskDto task = TaskDtoBuilder.buildMigrateTask(
                 new ObjectId().toHexString(), taskName, env.srcSpec.id, env.tgtSpec.id, List.of(env.collection));
-        List<Field> fields = TaskFixture.defaultTableFields("mongodb");
+        Field idField = TaskFixture.field("_id", "INT32", "{\"type\":8}", true, 1);
+        idField.setPrimaryKeyPosition(1);
+        Field nameField = TaskFixture.field("name", "STRING", "{\"type\":10}", false, 2);
+        List<Field> fields = List.of(idField, nameField);
         MockTM storeTm = cluster.secondaryTm() != null ? cluster.secondaryTm() : cluster.primaryTm();
         TaskFixture.prepareCustom(
                 storeTm,
                 task,
                 List.of(env.srcSpec, env.tgtSpec),
-                Map.of(TaskDtoBuilder.SOURCE_NODE_ID, List.of(TaskFixture.TableModelSpec.table(env.collection, fields)))
+                Map.of(TaskDtoBuilder.SOURCE_NODE_ID,
+                        List.of(new TaskFixture.TableModelSpec(env.collection, "collection", fields, List.of())))
         );
         return cluster.submitTaskTo(task, instanceNo);
     }
