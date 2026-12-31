@@ -1298,39 +1298,53 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
             bulkOperations.upsert(query, update);
             if (num % 1000 == 0) {
                 try {
-                    BulkWriteResult execute = bulkOperations.execute();
-                    modifyCount += execute.getModifiedCount();
-                    insertCount += execute.getUpserts().size() + execute.getInsertedCount();
+                    Pair<Integer, Integer> delta = extractCounts(bulkOperations.execute());
+                    modifyCount += delta.getLeft();
+                    insertCount += delta.getRight();
                 } catch (DuplicateKeyException e) {
                     log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
                 } catch (BulkOperationException e) {
                     if (!isOnlyDuplicateKeyErrors(e)) {
                         throw e;
                     }
+                    Pair<Integer, Integer> delta = extractCounts(e.getResult());
+                    modifyCount += delta.getLeft();
+                    insertCount += delta.getRight();
                     log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
                 }
             }
         }
 
         try {
-            BulkWriteResult execute = bulkOperations.execute();
-            modifyCount += execute.getModifiedCount();
-            insertCount += execute.getUpserts().size() + execute.getInsertedCount();
+            Pair<Integer, Integer> delta = extractCounts(bulkOperations.execute());
+            modifyCount += delta.getLeft();
+            insertCount += delta.getRight();
         } catch (DuplicateKeyException e) {
             log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
         } catch (BulkOperationException e) {
             if (!isOnlyDuplicateKeyErrors(e)) {
                 throw e;
             }
+            Pair<Integer, Integer> delta = extractCounts(e.getResult());
+            modifyCount += delta.getLeft();
+            insertCount += delta.getRight();
             log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
         }
 
         return ImmutablePair.of(modifyCount, insertCount);
     }
 
+    private Pair<Integer, Integer> extractCounts(BulkWriteResult result) {
+        if (result == null || !result.wasAcknowledged()) {
+            return ImmutablePair.of(0, 0);
+        }
+        int upserts = result.getUpserts() == null ? 0 : result.getUpserts().size();
+        return ImmutablePair.of(result.getModifiedCount(), upserts + result.getInsertedCount());
+    }
+
     private boolean isOnlyDuplicateKeyErrors(BulkOperationException e) {
         return CollectionUtils.isNotEmpty(e.getErrors())
-                && e.getErrors().stream().allMatch(err -> err.getCode() == 11000);
+                && e.getErrors().stream().allMatch(err -> err != null && err.getCode() == 11000);
     }
 
     public List<String> tables(String connectId, String sourceType) {
@@ -1458,6 +1472,9 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 
     public List<TableSupportInspectVo> tablesSupportInspect(TablesSupportInspectParam tablesSupportInspectParam) {
         List<TableSupportInspectVo> tableSupportInspectVoList = new ArrayList<>();
+        if (tablesSupportInspectParam == null || CollectionUtils.isEmpty(tablesSupportInspectParam.getTableNames())) {
+            return tableSupportInspectVoList;
+        }
         Criteria criteria = Criteria.where(SOURCE_ID).is(tablesSupportInspectParam.getConnectionId())
                 .and(IS_DELETED).ne(true)
                 .and(ORIGINAL_NAME).in(tablesSupportInspectParam.getTableNames())
@@ -2206,6 +2223,7 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
                 .and(META_TYPE).in(metaTypes)
                 .and(ORIGINAL_NAME).in(names);
         Query query = new Query(criteria);
+        query.fields().include(ORIGINAL_NAME, "name");
 
         List<MetadataInstancesDto> metaData = findAllDto(query, user);
         Set<String> existingNames = CollectionUtils.isEmpty(metaData) ? Collections.emptySet() :

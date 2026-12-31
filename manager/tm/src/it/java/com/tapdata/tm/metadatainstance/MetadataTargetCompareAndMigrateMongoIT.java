@@ -461,6 +461,11 @@ class MetadataTargetCompareAndMigrateMongoIT extends AbstractTmIntegrationTest {
         List<DifferenceField> diffs = SchemaUtils.compareSchema(src, tgt, false);
         assertTrue(diffs.stream().anyMatch(d -> d.getType() == DifferenceTypeEnum.CannotWrite),
                 "目标字段为 cannotWrite=true，不得因 catch 写反覆写而漏报 CannotWrite，实际=" + diffs);
+
+        srcField.setTapType("{bad-json");
+        List<DifferenceField> malformedDiffs = SchemaUtils.compareSchema(src, tgt, false);
+        assertTrue(malformedDiffs.stream().anyMatch(d -> d.getType() == DifferenceTypeEnum.CannotWrite),
+                "非空畸形 JSON 时仍应报出 CannotWrite，实际=" + malformedDiffs);
     }
 
     // ==================== TM-07.3-03 ====================

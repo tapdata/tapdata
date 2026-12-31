@@ -357,7 +357,9 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         nonConflicting.setSource(sourceOf(connDto));
         trackedQualifiedNames.add(nonConflicting.getQualifiedName());
 
-        assertDoesNotThrow(() -> metadataInstancesService.bulkUpsetByWhere(List.of(conflicting, nonConflicting), admin.user()));
+        var partialCounts = metadataInstancesService.bulkUpsetByWhere(List.of(conflicting, nonConflicting), admin.user());
+        assertEquals(0, partialCounts.getLeft(), "部分冲突批次不应误报 modifyCount");
+        assertEquals(1, partialCounts.getRight(), "部分冲突批次中成功写入的 1 条非冲突记录必须计入 insertCount");
         assertNotNull(metadataInstancesService.findByQualifiedNameNotDelete(nonConflicting.getQualifiedName(), admin.user()),
                 "UNORDERED 批次中其余非冲突记录必须正常落库");
 
@@ -638,8 +640,35 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         metadataUtil.addHistory(new ObjectId(), changedMeta, oldMeta, admin.user(), false);
         assertAll("addHistory(input=false) 必须把历史快照与新版本号回写至 newMeta",
                 () -> assertNotNull(changedMeta.getHistories(), "histories==null 时新建列表必须调用 setHistories"),
+                () -> assertEquals(1, changedMeta.getHistories().size(), "应写入 1 条历史快照"),
                 () -> assertEquals(2, changedMeta.getVersion(), "变更后必须调用 setVersion(newVersion)")
         );
+
+        // 双方 comment==null（默认无注释表）不得误产 del；comment 从非空置空不得双产 mod+del
+        MetadataInstancesDto nullCommentA = newTableDto("null_cmt_" + runTag, 1000L, field("id", "bigint", 1, true));
+        MetadataInstancesDto nullCommentB = copyMeta(nullCommentA);
+        MetadataUtil.CompareResult nullCmp = MetadataUtil.compare(nullCommentB, nullCommentA);
+        assertTrue(nullCmp.getProperties().stream().allMatch(p -> MetadataUtil.EQUALS.equals(p.getResult())),
+                "双侧 comment==null 应全部为 eq: " + nullCmp.getProperties());
+        assertEquals("", nullCmp.getVersionDescription());
+
+        MetadataInstancesDto removedComment = copyMeta(oldMeta);
+        removedComment.setComment(null);
+        MetadataUtil.CompareResult delCmp = MetadataUtil.compare(removedComment, oldMeta);
+        List<MetadataUtil.ComparePropertiesResult> commentResults = delCmp.getProperties().stream()
+                .filter(p -> "comment".equals(p.getKey())).toList();
+        assertEquals(1, commentResults.size(), "comment 置空只能产生 1 条结果: " + commentResults);
+        assertEquals(MetadataUtil.DELETE, commentResults.get(0).getResult());
+
+        // customProperties 含点号键时 addHistory 也应安全转义不丢比对
+        MetadataInstancesDto dottedOld = copyMeta(oldMeta);
+        dottedOld.setCustomProperties(Map.of("ext.owner", "team-a"));
+        MetadataInstancesDto dottedNew = copyMeta(dottedOld);
+        dottedNew.setCustomProperties(Map.of("ext.owner", "team-b"));
+        dottedNew.setHistories(null);
+        metadataUtil.addHistory(new ObjectId(), dottedNew, dottedOld, admin.user(), false);
+        assertNotNull(dottedNew.getHistories());
+        assertEquals("team-a", MetadataUtil.buildProperties(dottedNew.getHistories().get(0)).get("ext.owner"));
     }
 
     // ==================== TM-07.1-09 ====================
@@ -659,6 +688,8 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         newMeta.getFields().get(0).setJavaType("Integer");
         newMeta.getFields().get(0).setIsNullable(false);
         newMeta.getFields().get(0).setPrimaryKeyPosition(1);
+        newMeta.getFields().get(0).setFieldName("col_1_renamed");
+        newMeta.getFields().get(0).setForeignKeyPosition(2);
         newMeta.getFields().get(0).setColumnSize(null); // 置空属性验证 baseValue==null 漏判 mod
 
         List<String> descriptions = new ArrayList<>();
@@ -668,9 +699,11 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
 
         assertAll("蛇形键映射属性变更必须全部检出 mod",
                 () -> assertEquals(MetadataUtil.MODIFY, diff.get("alias_name_result"), "alias_name 变更未检出"),
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("field_name_result"), "field_name 变更未检出"),
                 () -> assertEquals(MetadataUtil.MODIFY, diff.get("java_type_result"), "java_type 变更未检出"),
                 () -> assertEquals(MetadataUtil.MODIFY, diff.get("is_nullable_result"), "is_nullable 变更未检出"),
-                () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出")
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("primary_key_position_result"), "primary_key_position 变更未检出"),
+                () -> assertEquals(MetadataUtil.MODIFY, diff.get("foreign_key_position_result"), "foreign_key_position 变更未检出")
         );
         assertEquals(MetadataUtil.MODIFY, diff.get("columnSize_result"), "columnSize 置空变更未检出");
     }

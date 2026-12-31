@@ -386,15 +386,23 @@ public class SchemaUtils {
                     Class<? extends TapType> targetClassByJson = getClassByJson(targetField.getTapType());
                     targetTapType = getJsonParser().fromJson(targetField.getTapType(), targetClassByJson);
                 } catch (Exception e) {
-                    targetTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(targetField.getTapType(), new TypeReference<TapType>() {
-                    });
+                    try {
+                        targetTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(targetField.getTapType(), new TypeReference<TapType>() {
+                        });
+                    } catch (Exception ignore) {
+                        targetTapType = null;
+                    }
                 }
                 try {
                     Class<? extends TapType> sourceClassByJson = getClassByJson(sourceField.getTapType());
                     sourceTapType = getJsonParser().fromJson(sourceField.getTapType(), sourceClassByJson);
                 } catch (Exception e) {
-                    sourceTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(sourceField.getTapType(), new TypeReference<TapType>() {
-                    });
+                    try {
+                        sourceTapType = com.tapdata.manager.common.utils.JsonUtil.parseJsonUseJackson(sourceField.getTapType(), new TypeReference<TapType>() {
+                        });
+                    } catch (Exception ignore) {
+                        sourceTapType = null;
+                    }
                 }
                 if(null != targetTapType && Boolean.TRUE.equals(targetTapType.getCannotWrite())){
                     differenceFieldList.add(DifferenceField.buildCannotWriteField(sourceField.getFieldName(),sourceField,targetField));
