@@ -447,6 +447,9 @@ public class MetadataUtil {
 
             if (oldModel != null && CollectionUtils.isNotEmpty(oldModel.getFields())) {
                 for (Field field : oldModel.getFields()) {
+                    if (field == null) {
+                        continue;
+                    }
                     if (field.getIsAutoAllowed() == null) {
                         field.setIsAutoAllowed(true);
                     }

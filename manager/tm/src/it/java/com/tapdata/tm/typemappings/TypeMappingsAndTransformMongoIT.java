@@ -305,6 +305,16 @@ class TypeMappingsAndTransformMongoIT extends AbstractTmIntegrationTest {
                 "clearTypeMappingCache 驱逐缓存后应返回最新 2 条映射");
         assertTrue(afterSupportEvict,
                 "DataTypeSupportService#clearCache 驱逐缓存后应返回最新 true 结果");
+
+        // 验证 null 与字符串 "null" 在 Spring 缓存代理下不共享缓存键（双向顺序）
+        String isoSrc = "IsoSrc_" + runTag;
+        String isoTgt = "IsoTgt_" + runTag;
+        insertDataTypeSupportDoc(isoSrc, isoTgt, DataTypeOperator.regex.name(), "null", false);
+        assertTrue(dataTypeSupportService.supportDataType(isoSrc, isoTgt, null));
+        assertFalse(dataTypeSupportService.supportDataType(isoSrc, isoTgt, "null"));
+        dataTypeSupportService.clearCache();
+        assertFalse(dataTypeSupportService.supportDataType(isoSrc, isoTgt, "null"));
+        assertTrue(dataTypeSupportService.supportDataType(isoSrc, isoTgt, null));
     }
 
     // ==================== TM-07.4-11 ====================

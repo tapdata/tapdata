@@ -75,13 +75,14 @@ public class TypeMappingsService extends BaseService<TypeMappingsDto, TypeMappin
                 .and("direction").in(TypeMappingDirection.ALL.name(), TypeMappingDirection.TO_DATATYPE.name())));
 
         Map<String, List<DatabaseTypeResDto.Rule>> map = new HashMap<>();
-        Set<String> set = new HashSet<>();
+        Set<List<Object>> set = new HashSet<>();
         for (TypeMappingsDto typeMappingsDto : typeMappingsDtos) {
-            String dedupKey = typeMappingsDto.getDbType()
-                    + "\0" + typeMappingsDto.getMinPrecision()
-                    + "\0" + typeMappingsDto.getMaxPrecision()
-                    + "\0" + typeMappingsDto.getMinScale()
-                    + "\0" + typeMappingsDto.getMaxScale();
+            List<Object> dedupKey = Arrays.asList(
+                    typeMappingsDto.getDbType(),
+                    typeMappingsDto.getMinPrecision(),
+                    typeMappingsDto.getMaxPrecision(),
+                    typeMappingsDto.getMinScale(),
+                    typeMappingsDto.getMaxScale());
             if (!set.add(dedupKey)) {
                 continue;
             }

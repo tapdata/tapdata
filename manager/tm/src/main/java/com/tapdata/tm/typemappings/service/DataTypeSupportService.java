@@ -44,8 +44,7 @@ public class DataTypeSupportService extends BaseService<DataTypeSupportDto, Data
 
     }
 
-    @Cacheable(cacheManager = "memoryCache", cacheNames = "DataTypeSupport",
-            key = "'DataTypeSupport-' + #sourceDbType + '-' + #targetDbType + '-' + #dataType")
+    @Cacheable(cacheManager = "memoryCache", cacheNames = "DataTypeSupport")
     public boolean supportDataType(String sourceDbType, String targetDbType, String dataType) {
 
         Criteria criteria = Criteria.where("sourceDbType").is(sourceDbType).and("targetDbType").is(targetDbType);

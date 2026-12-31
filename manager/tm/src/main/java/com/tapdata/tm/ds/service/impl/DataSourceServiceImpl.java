@@ -2434,7 +2434,12 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private void setDescription(List<MetadataInstancesDto> newModelList ,List<MetadataInstancesDto> oldModelList ){
-		Map<String, MetadataInstancesDto> newMap = newModelList.stream().collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, v -> v, (k1, k2) -> k1));
+		if (CollectionUtils.isEmpty(newModelList) || CollectionUtils.isEmpty(oldModelList)) {
+			return;
+		}
+		Map<String, MetadataInstancesDto> newMap = newModelList.stream()
+				.filter(Objects::nonNull)
+				.collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, v -> v, (k1, k2) -> k1));
 		for (MetadataInstancesDto metadataInstancesDto : oldModelList) {
 			if (metadataInstancesDto == null || CollectionUtils.isEmpty(metadataInstancesDto.getFields())) {
 				continue;

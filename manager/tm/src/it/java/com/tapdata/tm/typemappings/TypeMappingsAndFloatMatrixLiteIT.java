@@ -594,8 +594,19 @@ class TypeMappingsAndFloatMatrixLiteIT {
             req.setFields(new ArrayList<>(List.of(noTempField)));
 
             MetadataInstancesDto out = service.multiTransform(req, user);
-            assertNotNull(out.getFields().get(0).getDataType(),
-                    "dataTypeTemp 为 null 时 multiTransform 不应把已有 dataType 清空为 null");
+            assertEquals("varchar(64)", out.getFields().get(0).getDataType(),
+                    "dataTypeTemp 为 null 时 multiTransform 应保留原 dataType 并完成 ×2 规则转换");
+            assertEquals(mult2.getId(), out.getFields().get(0).getChangeRuleId());
+
+            Field blankTempField = new Field();
+            blankTempField.setFieldName("subtitle");
+            blankTempField.setDataType("varchar(32)");
+            blankTempField.setDataTypeTemp("   ");
+            blankTempField.setTapType(jsonParser.toJson(new TapString(96L, false)));
+            req.setFields(new ArrayList<>(List.of(blankTempField)));
+            MetadataInstancesDto blankOut = service.multiTransform(req, user);
+            assertEquals("varchar(64)", blankOut.getFields().get(0).getDataType(),
+                    "dataTypeTemp 为空白时 multiTransform 不应覆盖原 dataType");
         }
     }
 

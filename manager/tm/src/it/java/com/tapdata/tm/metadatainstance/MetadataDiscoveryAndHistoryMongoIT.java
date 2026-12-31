@@ -606,6 +606,15 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         TapTable incoming = tapTable(nullFieldsTbl, 2000L, pkTapField("id", "bigint", 1));
         assertDoesNotThrow(() -> dataSourceService.loadSchema(admin.user(), List.of(incoming), connDto, MYSQL_EXPR, dbModelId, true, false),
                 "旧模型 fields 为 null 时 loadSchema 不应抛 NPE");
+        List<Document> docs = mongoTemplate.getCollection(TmTestData.COLL_METADATA_INSTANCES)
+                .find(new Document("qualified_name", nullFieldsQn).append("is_deleted", new Document("$ne", true)))
+                .into(new ArrayList<>());
+        assertEquals(1, docs.size(), "不得重复创建旧模型文档");
+        assertEquals(legacyId, docs.get(0).getObjectId("_id"), "应原地更新既有 legacyId 文档");
+        List<Document> updatedFields = docs.get(0).getList("fields", Document.class);
+        assertNotNull(updatedFields);
+        assertTrue(updatedFields.stream().anyMatch(f -> "id".equals(f.getString("field_name")) && "bigint".equals(f.getString("data_type"))),
+                "旧模型 fields 应更新写入 id/bigint: " + updatedFields);
     }
 
     // ==================== TM-07.1-08 ====================
