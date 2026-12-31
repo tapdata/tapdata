@@ -117,13 +117,26 @@ public class ConnectorNodeService {
 	}
 
 	public void globalConnectorNode(String connectionId, TapTableMap<String, TapTable> tapTableMap, Log log, BiConsumer<GlobalConnectorResult, RuntimeException> finishCallback) {
+		globalConnectorNode(connectionId, null, null, tapTableMap, log, finishCallback);
+	}
+
+	/** Reuse the caller's metadata snapshot, including a null database type, without another lookup. */
+	public void globalConnectorNode(Connections connection, DatabaseTypeEnum.DatabaseType databaseType,
+									TapTableMap<String, TapTable> tapTableMap, Log log,
+									BiConsumer<GlobalConnectorResult, RuntimeException> finishCallback) {
+		globalConnectorNode(connection.getId(), connection, databaseType, tapTableMap, log, finishCallback);
+	}
+
+	private void globalConnectorNode(String connectionId, Connections resolvedConnection, DatabaseTypeEnum.DatabaseType resolvedType,
+									 TapTableMap<String, TapTable> tapTableMap, Log log,
+									 BiConsumer<GlobalConnectorResult, RuntimeException> finishCallback) {
 		GlobalConnectorResult globalConnectorResult = new GlobalConnectorResult();
 		AtomicReference<RuntimeException> exceptionAtomicReference = new AtomicReference<>();
 		try {
-			Connections connection = ConnectionUtil.getConnection(connectionId, null);
+			Connections connection = resolvedConnection != null ? resolvedConnection : ConnectionUtil.getConnection(connectionId, null);
 			globalConnectorResult.setConnections(connection);
 			Map<String, Object> connectionConfig = connection.getConfig();
-			DatabaseTypeEnum.DatabaseType databaseType = ConnectionUtil.getDatabaseType(connection.getPdkHash());
+			DatabaseTypeEnum.DatabaseType databaseType = resolvedConnection != null ? resolvedType : ConnectionUtil.getDatabaseType(connection.getPdkHash());
 			PdkTableMap pdkTableMap = new PdkTableMap(tapTableMap);
 			PdkStateMap pdkStateMap = new PdkStateMemoryHashMap();
 			PdkStateMap globalStateMap = new PdkStateMemoryHashMap();
