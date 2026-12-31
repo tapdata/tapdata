@@ -1,13 +1,15 @@
 # 开源仓全量 L1/L2 集成测试 CI（TM + Engine，全员 GitHub 官方 ubuntu-latest 免费 Runner）
 #
-# 架构：1 Prepare + 4 并行离线分片 + 1 Summary（共 6 Runner，峰值 4 并发，公仓 100% 免费）
+# 架构：1 Prepare + 4 并行离线分片 + 1 并行企业装配联动 + 1 Summary（全部 GitHub 官方 ubuntu-latest Runner）
 #   1. prepare（1 台）：强检分类完整性 → 解析 86/86 全量分片清单（不做 triggers 跳过）→
 #      一次性编译并暖齐全部 Maven 依赖与 Failsafe/JaCoCo 插件 → 下载 postgres/mongodb 两个连接器 Fat JAR →
 #      动静分离持久化（静态三方 ~/.m2 进 Cache；本次 com/io.tapdata 快照 + 连接器打单 tar 进 1 天 Artifact）；
 #   2. tm-it（2 台并行，各 40 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker mongo:6(rs0)；
 #   3. engine-it-lite（1 台，4 类）：恢复缓存 + 离线 mvn -B -o，纯 Fake-PDK 零外库；
 #   4. engine-it-realdb（1 台，2 类）：恢复缓存 + 离线 mvn -B -o + 本机 Docker postgres:15(logical) & mongo:6(rs0)；
-#   5. it-gate-summary（1 台）：汇集全部 4 份报告，对 manager/tm (80) 与 iengine/iengine-app (6) 做 86/86 终极对账。
+#   5. enterprise-compat（1 台，并行）：仅对同仓非 fork PR / push / dispatch 生效，当改动触及 manager/iengine/pom.xml/build 时，
+#      以精确 OSS commit SHA 触发 tapdata-enterprise/enterprise-it.yml 并按 workflow_run_id 轮询终态；
+#   6. it-gate-summary（1 台）：汇集全部 4 份报告对账 86/86，并强制校验 enterprise-compat 结论。
 name: Engine Integration Tests
 
 on:
@@ -16,6 +18,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      enterprise_ref:
+        description: '覆盖联动的 tapdata-enterprise 分支（留空按当前分支匹配）'
+        required: false
+        type: string
+        default: ''
       connectors_bom_version:
         description: '从 Nexus 拉取连接器使用的 connectors-bom 版本（留空自动取最新 release）'
         required: false
@@ -677,9 +684,165 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  enterprise-compat:
+    name: Enterprise Assembly Compatibility Gate
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Detect enterprise-affecting changes
+        id: scope
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PUSH_BEFORE: ${{ github.event.before || '' }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # BEGIN enterprise compat scope check
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=workflow_dispatch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED_FILES=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            : "${PR_NUMBER:?PR_NUMBER is required for pull_request}"
+            CHANGED_FILES="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename')"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -z "$PUSH_BEFORE" || "$PUSH_BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+              echo "reason=initial_push" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            CHANGED_FILES="$(gh api "repos/${REPOSITORY}/compare/${PUSH_BEFORE}...${PUSH_AFTER}" --jq '.files[].filename')"
+          else
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=${EVENT_NAME}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          MATCHED="$(printf '%s\n' "$CHANGED_FILES" | grep -E '^(manager/|iengine/|pom\.xml$|build/)' || true)"
+          if [[ -n "$MATCHED" ]]; then
+            MATCH_COUNT="$(printf '%s\n' "$MATCHED" | wc -l | tr -d ' ')"
+            echo "Enterprise-affecting files matched (${MATCH_COUNT}):"
+            printf '%s\n' "$MATCHED" | head -n 20
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            echo "reason=matched_${MATCH_COUNT}_files" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changes under manager/, iengine/, pom.xml, or build/; skipping enterprise assembly dispatch."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "reason=no_enterprise_affecting_changes" >> "$GITHUB_OUTPUT"
+          fi
+          # END enterprise compat scope check
+
+      - name: Dispatch enterprise-it.yml & await exact run conclusion
+        if: ${{ steps.scope.outputs.should_run == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.TAPDATA_ENT_CICD_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ENT_REF: ${{ inputs.enterprise_ref || '' }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          CURRENT_REF_NAME: ${{ github.ref_name }}
+          OSS_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ENT_REPO: tapdata/tapdata-enterprise
+          ENT_WORKFLOW: enterprise-it.yml
+          POLL_INTERVAL_SECONDS: '20'
+          MAX_WAIT_SECONDS: '2400'
+        run: |
+          set -euo pipefail
+          # BEGIN enterprise compat dispatch
+          : "${GH_TOKEN:?TAPDATA_ENT_CICD_TOKEN secret is required for cross-repo enterprise compatibility gate}"
+          [[ "$OSS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid OSS_SHA=${OSS_SHA}"; exit 1; }
+
+          ENTERPRISE_REF="${INPUT_ENT_REF:-${PR_BASE_REF:-$CURRENT_REF_NAME}}"
+          : "${ENTERPRISE_REF:?Unable to determine target enterprise ref}"
+
+          WF_RC=0
+          WF_CONTENT="$(gh api "repos/${ENT_REPO}/contents/.github/workflows/${ENT_WORKFLOW}?ref=${ENTERPRISE_REF}" --jq '.content' 2>/dev/null)" || WF_RC=$?
+          if [[ "$WF_RC" -ne 0 || -z "$WF_CONTENT" ]]; then
+            if [[ "$ENTERPRISE_REF" == release-v* && "$EVENT_NAME" != "workflow_dispatch" ]]; then
+              echo "::notice::${ENT_REPO}@${ENTERPRISE_REF} 尚未引入 ${ENT_WORKFLOW}，跳过历史维护分支跨仓联动"
+              exit 0
+            fi
+            echo "::error::无法在 ${ENT_REPO}@${ENTERPRISE_REF} 读取 .github/workflows/${ENT_WORKFLOW}（请确认分支存在且 TAPDATA_ENT_CICD_TOKEN 权限充足）"
+            exit 1
+          fi
+
+          DISPATCH_JSON="$(jq -n \
+            --arg ref "$ENTERPRISE_REF" \
+            --arg oss_sha "$OSS_SHA" \
+            '{ref: $ref, return_run_details: true, inputs: {oss_sha: $oss_sha}}' \
+            | gh api \
+                --method POST \
+                -H 'X-GitHub-Api-Version: 2026-03-10' \
+                "repos/${ENT_REPO}/actions/workflows/${ENT_WORKFLOW}/dispatches" \
+                --input -)"
+
+          RUN_ID="$(printf '%s' "$DISPATCH_JSON" | jq -r '.workflow_run_id // empty')"
+          RUN_HTML_URL="$(printf '%s' "$DISPATCH_JSON" | jq -r '.html_url // empty')"
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Dispatch response did not include numeric workflow_run_id: ${DISPATCH_JSON}"
+            exit 1
+          fi
+          echo "Dispatched ${ENT_REPO}/${ENT_WORKFLOW}@${ENTERPRISE_REF} for oss_sha=${OSS_SHA}: run_id=${RUN_ID} url=${RUN_HTML_URL}"
+
+          DEADLINE=$((SECONDS + MAX_WAIT_SECONDS))
+          CONSECUTIVE_ERRORS=0
+          STATUS=""
+          CONCLUSION=""
+          while true; do
+            POLL_OUT=""
+            if POLL_OUT="$(gh api "repos/${ENT_REPO}/actions/runs/${RUN_ID}" --jq '[.status, (.conclusion // ""), (.html_url // "")] | @tsv')"; then
+              CONSECUTIVE_ERRORS=0
+              IFS=$'\t' read -r STATUS CONCLUSION LATEST_URL <<< "$POLL_OUT"
+              [[ -n "$LATEST_URL" ]] && RUN_HTML_URL="$LATEST_URL"
+              echo "Enterprise run ${RUN_ID}: status=${STATUS} conclusion=${CONCLUSION:-pending}"
+              if [[ "$STATUS" == "completed" ]]; then
+                break
+              fi
+            else
+              CONSECUTIVE_ERRORS=$((CONSECUTIVE_ERRORS + 1))
+              echo "::warning::Failed to poll run ${RUN_ID} (attempt ${CONSECUTIVE_ERRORS}/3)"
+              if [[ "$CONSECUTIVE_ERRORS" -ge 3 ]]; then
+                echo "::error::Exceeded consecutive poll errors for enterprise run ${RUN_ID}"
+                exit 1
+              fi
+            fi
+
+            if [[ "$SECONDS" -ge "$DEADLINE" ]]; then
+              echo "::error::Timed out waiting for enterprise run ${RUN_ID} (${RUN_HTML_URL}) after ${MAX_WAIT_SECONDS}s"
+              exit 1
+            fi
+            sleep "$POLL_INTERVAL_SECONDS"
+          done
+
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Enterprise Assembly Compatibility Gate"
+              echo "- Target: \`${ENT_REPO}@${ENTERPRISE_REF}\` (\`${ENT_WORKFLOW}\`)"
+              echo "- OSS SHA: \`${OSS_SHA}\`"
+              echo "- Run: [#${RUN_ID}](${RUN_HTML_URL}) — status=\`${STATUS}\`, conclusion=\`${CONCLUSION}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ "$STATUS" != "completed" || "$CONCLUSION" != "success" ]]; then
+            echo "::error::Enterprise assembly compatibility gate failed: run=${RUN_ID} status=${STATUS} conclusion=${CONCLUSION} url=${RUN_HTML_URL}"
+            exit 1
+          fi
+          # END enterprise compat dispatch
+
   it-gate-summary:
     name: IT Gate Summary (86/86 Full Reconciliation)
-    needs: [prepare, tm-it, engine-it-lite, engine-it-realdb]
+    needs: [prepare, tm-it, engine-it-lite, engine-it-realdb, enterprise-compat]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -702,6 +865,8 @@ jobs:
           TM_RESULT: ${{ needs.tm-it.result }}
           ENGINE_LITE_RESULT: ${{ needs.engine-it-lite.result }}
           ENGINE_REALDB_RESULT: ${{ needs.engine-it-realdb.result }}
+          ENTERPRISE_COMPAT_RESULT: ${{ needs.enterprise-compat.result }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           set -euo pipefail
           if [[ "$PREPARE_RESULT" != "success" ]]; then
@@ -754,3 +919,12 @@ jobs:
               exit 1
             fi
           done
+          if [[ "$IS_FORK_PR" == "true" ]]; then
+            if [[ "$ENTERPRISE_COMPAT_RESULT" != "skipped" && "$ENTERPRISE_COMPAT_RESULT" != "success" ]]; then
+              echo "::error::Enterprise compatibility gate unexpected result on fork PR: ${ENTERPRISE_COMPAT_RESULT}"
+              exit 1
+            fi
+          elif [[ "$ENTERPRISE_COMPAT_RESULT" != "success" ]]; then
+            echo "::error::Enterprise compatibility gate failed or was skipped on trusted run: enterprise-compat=${ENTERPRISE_COMPAT_RESULT}"
+            exit 1
+          fi
