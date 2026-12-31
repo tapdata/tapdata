@@ -351,7 +351,8 @@ public class HazelcastPreviewSourcePdkDataNode extends HazelcastSourcePdkDataNod
 	@Override
 	public void doClose() throws TapCodeException {
 		long currentTimeMillis = System.currentTimeMillis();
-//		super.doClose();
+		// Jet closes processors on suspension even while the preview request is still waiting in join().
+		taskPreviewInstance.closeFileConnector(tableNode.getId());
 		long taken = System.currentTimeMillis() - currentTimeMillis;
 		taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(tableNode.getId()).setCloseTaken(taken);
 	}

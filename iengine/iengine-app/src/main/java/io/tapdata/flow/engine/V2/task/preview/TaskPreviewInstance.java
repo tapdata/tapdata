@@ -37,7 +37,7 @@ public class TaskPreviewInstance {
 		return fileConnectors != null && fileConnectors.containsKey(nodeId);
 	}
 
-	public String requireFileAssociateId(String nodeId) {
+	public synchronized String requireFileAssociateId(String nodeId) {
 		FilePreviewConnector connector = fileConnectors == null ? null : fileConnectors.get(nodeId);
 		if (connector == null) {
 			throw new IllegalStateException("Missing preview connector for source " + nodeId);
@@ -49,13 +49,22 @@ public class TaskPreviewInstance {
 		return fileConnectors != null;
 	}
 
+	public void closeFileConnector(String nodeId) {
+		if (!hasDedicatedFileSource(nodeId)) {
+			return;
+		}
+		FilePreviewConnector connector;
+		synchronized (this) {
+			// Claim the connector once, keeping the key to prevent fallback to a shared node.
+			connector = fileConnectors.replace(nodeId, null);
+		}
+		if (connector != null) {
+			connector.close();
+		}
+	}
+
 	void closeFileConnectors() {
-		fileConnectors.replaceAll((id, connector) -> {
-			if (connector != null) {
-				connector.close();
-			}
-			return null;
-		});
+		fileConnectors.keySet().forEach(this::closeFileConnector);
 	}
 
 	public TaskDto getTaskDto() {

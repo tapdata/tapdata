@@ -10,6 +10,7 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.common.utils.StopWatch;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.flow.engine.V2.task.preview.entity.PreviewConnectionInfo;
+import io.tapdata.flow.engine.V2.task.preview.node.HazelcastPreviewSourcePdkDataNode;
 import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.node.pdk.ConnectorNodeService;
 import io.tapdata.observable.logging.ObsLoggerFactory;
@@ -24,6 +25,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -264,6 +266,7 @@ class FilePreviewConnectorTest {
 			events.clear();
 			var result = preview(sources, instance -> {
 				assertFalse(instance.hasFileConnectors());
+				closeSource(instance, configured);
 				assertEquals(2, instance.getNodeConnectionInfoMap().size());
 				for (Connections value : List.of(connection, other)) {
 					var info = instance.getNodeConnectionInfoMap().get(value.getId());
@@ -300,6 +303,7 @@ class FilePreviewConnectorTest {
 		var result = preview(List.of(file, db), instance -> {
 			assertTrue(instance.hasDedicatedFileSource(file.getId()));
 			assertFalse(instance.hasDedicatedFileSource(db.getId()));
+			closeSource(instance, db);
 			assertNotNull(registry.getConnectorNode(instance.requireFileAssociateId(file.getId())));
 			assertEquals(sharedId, instance.getNodeConnectionInfoMap().get(database.getId()).getAssociateId());
 		});
@@ -310,6 +314,35 @@ class FilePreviewConnectorTest {
 		integration.verify(() -> PDKIntegration.releaseAssociateId(sharedId), never());
 		registry.removeConnectorNode(sharedId);
 		assertReleased();
+	}
+
+	@Test
+	void sourceCloseReleasesOnlyItsOwnFileWhilePreviewStillWaits() throws Throwable {
+		TableNode a = source("a", Map.of("recursive", false));
+		TableNode b = source("b", Map.of("recursive", true));
+		failStop = true;
+		preview(List.of(a, b), instance -> {
+			String first = instance.requireFileAssociateId(a.getId());
+			String second = instance.requireFileAssociateId(b.getId());
+			instance.getTaskPreviewResultVO().failed(new IllegalStateException("read failed"));
+			closeSource(instance, a);
+			assertSame(instance, TaskPreviewService.taskPreviewInstance(task));
+			assertNull(registry.getConnectorNode(first));
+			integration.verify(() -> PDKIntegration.releaseAssociateId(first));
+			assertTrue(instance.hasDedicatedFileSource(a.getId()));
+			assertThrows(IllegalStateException.class, () -> instance.requireFileAssociateId(a.getId()));
+			closeSource(instance, a);
+			assertSame(created.get(second), registry.getConnectorNode(second));
+			assertEquals(500, instance.getTaskPreviewResultVO().getCode());
+		});
+		assertReleased();
+	}
+
+	private void closeSource(TaskPreviewInstance instance, TableNode table) {
+		var node = mock(HazelcastPreviewSourcePdkDataNode.class, CALLS_REAL_METHODS);
+		ReflectionTestUtils.setField(node, "taskPreviewInstance", instance);
+		ReflectionTestUtils.setField(node, "tableNode", table);
+		node.doClose();
 	}
 
 	@Test
