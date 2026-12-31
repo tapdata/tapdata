@@ -470,25 +470,11 @@ class TargetExistDataAndSchemaPostgresIT {
             assertNotNull(clearPermEv);
             h.stopIfRunning(taskClearPermErr);
 
-            // 15002 缺陷实证：仅精确匹配首帧 getUpdateConditionFields 的 NullPointerException；修复后用 assertArrayEquals 验证参数并触发 XPASS
             Throwable cause = invEx.getCause();
-            boolean isExactNpe = cause instanceof NullPointerException npe
-                    && npe.getStackTrace().length > 0
-                    && "getUpdateConditionFields".equals(npe.getStackTrace()[0].getMethodName());
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#143/ENG-DEF-124",
-                    "HazelcastTargetPdkDataNode#createTable 在判空 tapTable==null 之前调用 getUpdateConditionFields(node, tapTable)，导致 DatabaseNode 下直接抛 NPE 而无法抛出 15002",
-                    "NPE_AT_getUpdateConditionFields",
-                    () -> {
-                        if (isExactNpe) {
-                            throw new AssertionError("NPE_AT_getUpdateConditionFields", cause);
-                        }
-                        if (!(cause instanceof TapCodeException nullTblEx)) {
-                            throw new RuntimeException("15002 出现非预期异常（非目标缺陷首帧）: " + cause, cause);
-                        }
-                        assertEquals(TaskTargetProcessorExCode_15.INIT_TARGET_TABLE_TAP_TABLE_NULL, nullTblEx.getCode());
-                        assertArrayEquals(new String[]{"non_existent_table_xyz"}, nullTblEx.getDynamicDescriptionParameters());
-                    });
+            TapCodeException nullTblEx = org.junit.jupiter.api.Assertions.assertInstanceOf(TapCodeException.class, cause,
+                    "缺失 tapTable 时应抛 TapCodeException(15002)，实际: " + cause);
+            assertEquals(TaskTargetProcessorExCode_15.INIT_TARGET_TABLE_TAP_TABLE_NULL, nullTblEx.getCode());
+            assertArrayEquals(new String[]{"non_existent_table_xyz"}, nullTblEx.getDynamicDescriptionParameters());
         }
     }
 

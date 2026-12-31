@@ -267,15 +267,15 @@ public class HazelcastTargetPdkDataNode extends HazelcastTargetPdkBaseNode {
 
 	protected boolean createTable(TapTableMap<String, TapTable> tapTableMap, TableInitFuncAspect funcAspect, Node<?> node, ExistsDataProcessEnum existsDataProcessEnum, String tableId,boolean init) {
 		TapTable tapTable = tapTableMap.get(tableId);
-		List<String> updateConditionFields = getUpdateConditionFields(node, tapTable);
 		if (null == tapTable) {
 			TapCodeException e = new TapCodeException(TaskTargetProcessorExCode_15.INIT_TARGET_TABLE_TAP_TABLE_NULL, "Table name: " + tableId).dynamicDescriptionParameters(tableId);
 			if (null != funcAspect) funcAspect.setThrowable(e);
 			throw e;
 		}
-		if (StringUtils.isNotBlank(tableId) && StringUtils.equalsAny(tableId, ExactlyOnceUtil.EXACTLY_ONCE_CACHE_TABLE_NAME)) {
+		if (isExactlyOnceCacheTableName(tableId, exactlyOnceTable, node)) {
 			return false;
 		}
+		List<String> updateConditionFields = getUpdateConditionFields(node, tapTable);
 		dropTable(existsDataProcessEnum, tapTable, init);
 		AtomicBoolean succeed = new AtomicBoolean(false);
 		List<TapIndex> indexList = tapTable.getIndexList();

@@ -201,30 +201,18 @@ class TargetWritePolicyPostgresIT {
                     : awaitUniqueConflictErrorEvent(taskUpd, tUpd);
 
             assertAll(
-                    () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#142/ENG-DEF-117",
-                            "同构唯一键正对照 updateOrInsert 均通过，而 appendWrite 调用 ignorePksAndIndices 清空索引元数据，导致 PG ignore_on_exists 退化为裸 INSERT 并撞 code 唯一约束报 10008",
-                            "10008_APPEND_IGNORE_CODE_DUP",
-                            () -> {
-                                if (ignConflictEv != null) {
-                                    throw new AssertionError("10008_APPEND_IGNORE_CODE_DUP: status=" + ignStatus + ", ev=" + ignConflictEv);
-                                }
-                                assertEquals(TaskDto.STATUS_COMPLETE, ignStatus);
-                                assertEquals(2L, pairIgn.targetJdbc().count(tIgn));
-                                assertEquals("new_src", pairIgn.targetJdbc().queryRowByPk(tIgn, "code", "NEW").get("name"));
-                            }),
-                    () -> ItAssertions.expectKnownDefectAssertion(
-                            "tapdata/tapdata-baseit#142/ENG-DEF-117",
-                            "同构唯一键正对照 updateOrInsert 均通过，而 appendWrite 调用 ignorePksAndIndices 清空索引元数据，导致 PG update_on_exists 退化为裸 INSERT 并撞 code 唯一约束报 10008",
-                            "10008_APPEND_UPDATE_CODE_DUP",
-                            () -> {
-                                if (updConflictEv != null) {
-                                    throw new AssertionError("10008_APPEND_UPDATE_CODE_DUP: status=" + updStatus + ", ev=" + updConflictEv);
-                                }
-                                assertEquals(TaskDto.STATUS_COMPLETE, updStatus);
-                                assertEquals(1L, pairUpd.targetJdbc().count(tUpd));
-                                assertEquals("updated_src", pairUpd.targetJdbc().queryRowByPk(tUpd, "code", "DUP").get("name"));
-                            })
+                    () -> {
+                        assertNull(ignConflictEv, () -> "10008_APPEND_IGNORE_CODE_DUP: status=" + ignStatus + ", ev=" + ignConflictEv);
+                        assertEquals(TaskDto.STATUS_COMPLETE, ignStatus);
+                        assertEquals(2L, pairIgn.targetJdbc().count(tIgn));
+                        assertEquals("new_src", pairIgn.targetJdbc().queryRowByPk(tIgn, "code", "NEW").get("name"));
+                    },
+                    () -> {
+                        assertNull(updConflictEv, () -> "10008_APPEND_UPDATE_CODE_DUP: status=" + updStatus + ", ev=" + updConflictEv);
+                        assertEquals(TaskDto.STATUS_COMPLETE, updStatus);
+                        assertEquals(1L, pairUpd.targetJdbc().count(tUpd));
+                        assertEquals("updated_src", pairUpd.targetJdbc().queryRowByPk(tUpd, "code", "DUP").get("name"));
+                    }
             );
         }
     }

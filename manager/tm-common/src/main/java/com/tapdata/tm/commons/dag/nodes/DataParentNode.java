@@ -374,8 +374,15 @@ public abstract class DataParentNode<S> extends Node<S> {
         }
     }
 
+    public boolean shouldPreserveKeysOnAppendWrite() {
+        return dmlPolicy != null
+                && (DmlPolicyEnum.ignore_on_exists.equals(dmlPolicy.getInsertPolicy())
+                || DmlPolicyEnum.update_on_exists.equals(dmlPolicy.getInsertPolicy()));
+    }
+
     protected void handleAppendWrite(Schema outputSchema) {
-        if (getWriteStrategy().equals(MergeTableProperties.MergeType.appendWrite.name())) {
+        if (getWriteStrategy().equals(MergeTableProperties.MergeType.appendWrite.name())
+                && !shouldPreserveKeysOnAppendWrite()) {
             removeAllPrimaryKeys(outputSchema);
             removeAllUniqueIndex(outputSchema);
         }

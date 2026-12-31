@@ -231,26 +231,12 @@ class TargetBatchWriteAndCleanMongoIT {
             assertNull(strEvent.getAfter().get("plain_str"));
             assertEquals("stay", strEvent.getAfter().get("other"));
 
-            // Strict XFAIL：解包 InvocationTargetException，仅精准匹配顶层 NullPointerException 且首帧为 replaceIllegalDateTime2Null
             TapInsertRecordEvent nullDtEvent = TapInsertRecordEvent.create().table(coll)
                     .after(Stage6CWriteSupport.row("_id", 2, "dt_null_inner", new TapDateTimeValue(null)));
             nullDtEvent.setContainsIllegalDate(true);
-            ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#144/ENG-DEF-123",
-                    "HazelcastTargetPdkBaseNode#replaceIllegalDateTime2Null 未判空 DateTime 对象，内部 DateTime 为 null 时抛 NullPointerException",
-                    NullPointerException.class,
-                    npe -> npe.getStackTrace().length > 0
-                            && HazelcastTargetPdkBaseNode.class.getName().equals(npe.getStackTrace()[0].getClassName())
-                            && "replaceIllegalDateTime2Null".equals(npe.getStackTrace()[0].getMethodName()),
-                    () -> {
-                        try {
-                            invokeReplaceIllegalDate(node, nullDtEvent);
-                        } catch (InvocationTargetException ite) {
-                            throw ite.getCause();
-                        }
-                        assertTrue(nullDtEvent.getAfter().containsKey("dt_null_inner"));
-                        assertNull(nullDtEvent.getAfter().get("dt_null_inner"));
-                    });
+            invokeReplaceIllegalDate(node, nullDtEvent);
+            assertTrue(nullDtEvent.getAfter().containsKey("dt_null_inner"));
+            assertNull(nullDtEvent.getAfter().get("dt_null_inner"));
             h.stopCleanly(taskId);
         }
     }

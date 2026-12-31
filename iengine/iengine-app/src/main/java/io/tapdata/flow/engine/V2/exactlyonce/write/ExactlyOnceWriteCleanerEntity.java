@@ -52,7 +52,7 @@ public class ExactlyOnceWriteCleanerEntity implements Serializable {
 	}
 
 	public ExactlyOnceWriteCleanerEntity timeWindowDay(Integer timeWindowDay) {
-		this.timeWindowDay = timeWindowDay;
+		this.timeWindowDay = null != timeWindowDay && timeWindowDay > 0 ? timeWindowDay : DEFAULT_TIME_WINDOW_DAY;
 		return this;
 	}
 

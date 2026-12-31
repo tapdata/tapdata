@@ -108,7 +108,11 @@ public class ExactlyOnceWriteCleaner {
 								logger.warn("Cannot clean exactly once cache, connector's write records or query by advance filter function is null: {}", cleanerEntity);
 								continue;
 							}
-							TapTable tapTable = ExactlyOnceUtil.generateExactlyOnceTable(connectorNode);
+							String nodeIdSuffix = cleanerEntity.getNodeId() == null ? null : cleanerEntity.getNodeId().replace("-", "");
+							String shardedTableName = nodeIdSuffix == null ? null : ExactlyOnceUtil.EXACTLY_ONCE_CACHE_TABLE_NAME + "_" + nodeIdSuffix;
+							TapTable tapTable = shardedTableName != null && shardedTableName.equals(cleanerEntity.getTableName())
+									? ExactlyOnceUtil.generateExactlyOnceTableForNode(connectorNode, nodeIdSuffix)
+									: ExactlyOnceUtil.generateExactlyOnceTable(connectorNode);
 							tapTableMap.put(tapTable.getId(), tapTable);
 
 							TapAdvanceFilter tapAdvanceFilter = TapAdvanceFilter.create()
