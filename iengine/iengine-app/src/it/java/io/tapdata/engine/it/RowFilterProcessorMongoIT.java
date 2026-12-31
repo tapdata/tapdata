@@ -167,18 +167,18 @@ class RowFilterProcessorMongoIT {
             String baselineOffset = extractLatestStreamOffsetSignature(h.tm().getSyncProgressHistory(taskId));
 
             // 连续写入 5 条被过滤的 CDC 事件，断言目标文档数不变；
-            // 同时锁定 ENG-DEF-RF-02：HazelcastProcessorNode.java:L132-L141 未构造 TapdataHeartbeatEvent 导致下游忽略 HeartbeatEvent、resumeToken 不推进
+            // 同时锁定 TAP-14067：HazelcastProcessorNode.java:L132-L141 未构造 TapdataHeartbeatEvent 导致下游忽略 HeartbeatEvent、resumeToken 不推进
             for (int i = 100; i < 105; i++) {
                 pair.sourceMongo().collection(col).insertOne(new Document("_id", i).append("status", "DROP"));
             }
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#182/ENG-DEF-RF-02",
+                    "TAP-14067",
                     "HazelcastProcessorNode.java:L132-L141 将 COMMIT_OFFSET 仅 setTapEvent(HeartbeatEvent) 未构造 TapdataHeartbeatEvent，导致 MongoDB 连续过滤 CDC 后 resumeToken 不推进",
-                    "ENG-DEF-RF-02",
+                    "TAP-14067",
                     () -> ItAwait.awaitUntil(Duration.ofSeconds(6), Duration.ofMillis(300), () -> {
                         String current = extractLatestStreamOffsetSignature(h.tm().getSyncProgressHistory(taskId));
                         return current != null && !Objects.equals(baselineOffset, current);
-                    }, "ENG-DEF-RF-02: 连续过滤 CDC 事件后 MongoDB syncProgress.streamOffset (resumeToken) 应推进，baseline=" + baselineOffset));
+                    }, "TAP-14067: 连续过滤 CDC 事件后 MongoDB syncProgress.streamOffset (resumeToken) 应推进，baseline=" + baselineOffset));
             assertEquals(2L, pair.targetMongo().count(col), "被过滤文档绝不能写入目标集合");
 
             // 优雅停机 -> 停机窗口写入 1 条被过滤与 1 条通过文档 -> 原地续跑验证不回放旧事件且新通过文档到达
@@ -327,14 +327,14 @@ class RowFilterProcessorMongoIT {
                 "中间哨兵 _id=5 应在目标集合落库");
 
         if (enablePreimage) {
-            // 开启 preimage 时 RowFilterProcessor 将 _id=2 转为 op="i"，但 ENG-DEF-RF-01 忽略 op 变更仍发 TapUpdateRecordEvent，
+            // 开启 preimage 时 RowFilterProcessor 将 _id=2 转为 op="i"，但 TAP-14066 忽略 op 变更仍发 TapUpdateRecordEvent，
             // 在默认 ignore_on_nonexists 更新策略下目标端忽略该更新，导致 _id=2 未被插入。
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#182/ENG-DEF-RF-01",
+                    "TAP-14066",
                     "HazelcastProcessorNode.java:L142-L151 忽略 processedMessage.getOp()=\"i\"，开启 preimage 下 _id=2 跨边界进入过滤条件未转为 TapInsertRecordEvent",
-                    "ENG-DEF-RF-01",
+                    "TAP-14066",
                     () -> assertNotNull(pair.targetMongo().findFirstByField(col, "_id", 2),
-                            "ENG-DEF-RF-01: preimage=true 下 _id=2 跨边界进入过滤条件应转为 INSERT 落入目标集合"));
+                            "TAP-14066: preimage=true 下 _id=2 跨边界进入过滤条件应转为 INSERT 落入目标集合"));
         } else {
             // 无 preimage 时 MongoDB Change Stream 不携带 before，RowFilterProcessor 仅见 after 满足条件而维持 op="u"，
             // 默认 ignore_on_nonexists 策略下目标端忽略不存在文档的更新，但链路保持健康（_id=5 已正常落库）。
@@ -347,7 +347,7 @@ class RowFilterProcessorMongoIT {
                 Filters.eq("_id", 1), Updates.combine(Updates.set("amount", 10), Updates.set("label", "leave_filter")));
         pair.sourceMongo().collection(col).insertOne(new Document("_id", 4).append("amount", 500).append("label", "sentinel"));
 
-        // 等待“修复路径：末尾哨兵 _id=4 落库”或“缺陷路径：ENG-DEF-RF-01 导致 MongodbWriter NPE 进入 functionRetryStatus”
+        // 等待“修复路径：末尾哨兵 _id=4 落库”或“缺陷路径：TAP-14066 导致 MongodbWriter NPE 进入 functionRetryStatus”
         ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(200), () -> {
             if (pair.targetMongo().findFirstByField(col, "_id", 4) != null) {
                 return true;
@@ -357,20 +357,20 @@ class RowFilterProcessorMongoIT {
             Object status = taskDoc == null ? null : taskDoc.get("status");
             return (retryStatus != null && !String.valueOf(retryStatus).isBlank())
                     || "error".equals(status);
-        }, "等待末尾哨兵 _id=4 落库或 ENG-DEF-RF-01 触发目标写入异常重试");
+        }, "等待末尾哨兵 _id=4 落库或 TAP-14066 触发目标写入异常重试");
 
-        // 锁定生产缺陷 ENG-DEF-RF-01：HazelcastProcessorNode.java:L142-L151 忽略 processedMessage.getOp()="d"，
+        // 锁定生产缺陷 TAP-14066：HazelcastProcessorNode.java:L142-L151 忽略 processedMessage.getOp()="d"，
         // 仍向下游发出 TapUpdateRecordEvent(after=null)，导致真实 MongoDB 目标端 DbKit.getAfterForUpdateMongo 抛 NPE
         // 并阻塞后续事件（_id=4 未落库且 _id=1 未被物理删除）。
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-01",
+                "TAP-14066",
                 "HazelcastProcessorNode.java:L142-L151 忽略 processedMessage.getOp()，MongoDB Change Stream (preimage=" + enablePreimage + ") 更新跨边界转删失效且触发目标写入 after=null NPE",
-                "ENG-DEF-RF-01",
+                "TAP-14066",
                 () -> {
                     assertNotNull(pair.targetMongo().findFirstByField(col, "_id", 4),
-                            "ENG-DEF-RF-01: preimage=" + enablePreimage + " 下末尾哨兵 _id=4 应无阻塞落入目标集合");
+                            "TAP-14066: preimage=" + enablePreimage + " 下末尾哨兵 _id=4 应无阻塞落入目标集合");
                     assertNull(pair.targetMongo().findFirstByField(col, "_id", 1),
-                            "ENG-DEF-RF-01: preimage=" + enablePreimage + " 下 _id=1 更新后不满足过滤条件，目标集合应删除 _id=1");
+                            "TAP-14066: preimage=" + enablePreimage + " 下 _id=1 更新后不满足过滤条件，目标集合应删除 _id=1");
                 });
 
         h.runtime().requestStopTask(taskId);

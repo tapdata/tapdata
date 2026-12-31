@@ -242,24 +242,24 @@ class RowFilterProcessorFakePdkIT {
             // 忽略 processedMessage.getOp() ("d"/"i")，导致 id=1 下游收到 after=null 的 TapUpdateRecordEvent 而未被删除，
             // 且 id=2 下游收到 TapUpdateRecordEvent 而非 TapInsertRecordEvent。
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#182/ENG-DEF-RF-01",
+                    "TAP-14066",
                     "HazelcastProcessorNode.java:L142-L151 忽略 processedMessage.getOp() 导致更新跨边界转 TapDeleteRecordEvent/TapInsertRecordEvent 失效",
-                    "ENG-DEF-RF-01",
+                    "TAP-14066",
                     () -> {
                         assertNull(pair.target().targetRow(table, 1),
-                                "ENG-DEF-RF-01: id=1 更新后不再满足过滤条件，应被转为 TapDeleteRecordEvent 删除目标存量行");
+                                "TAP-14066: id=1 更新后不再满足过滤条件，应被转为 TapDeleteRecordEvent 删除目标存量行");
                         boolean sawDeleteForId1 = pair.target().writtenRecords().stream()
                                 .filter(TapDeleteRecordEvent.class::isInstance)
                                 .map(TapDeleteRecordEvent.class::cast)
                                 .anyMatch(e -> e.getBefore() != null && "1".equals(String.valueOf(e.getBefore().get("id"))));
                         assertTrue(sawDeleteForId1,
-                                "ENG-DEF-RF-01: 下游目标应收到针对 id=1 的 TapDeleteRecordEvent");
+                                "TAP-14066: 下游目标应收到针对 id=1 的 TapDeleteRecordEvent");
                         boolean sawInsertForId2 = pair.target().writtenRecords().stream()
                                 .filter(TapInsertRecordEvent.class::isInstance)
                                 .map(TapInsertRecordEvent.class::cast)
                                 .anyMatch(e -> e.getAfter() != null && "2".equals(String.valueOf(e.getAfter().get("id"))));
                         assertTrue(sawInsertForId2,
-                                "ENG-DEF-RF-01: 下游目标应收到针对 id=2 的 TapInsertRecordEvent");
+                                "TAP-14066: 下游目标应收到针对 id=2 的 TapInsertRecordEvent");
                     });
 
             h.stopCleanly(taskId);
@@ -307,12 +307,12 @@ class RowFilterProcessorFakePdkIT {
 
             long expectedAfterFiltered = baselineSeq + 3L;
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#182/ENG-DEF-RF-02",
+                    "TAP-14067",
                     "HazelcastProcessorNode.java:L132-L141 将 COMMIT_OFFSET 仅 setTapEvent(HeartbeatEvent) 未构造 TapdataHeartbeatEvent，下游 HazelcastTargetPdkBaseNode:L1415/L1549 忽略并跳过推进 streamOffset",
-                    "ENG-DEF-RF-02",
+                    "TAP-14067",
                     () -> ItAwait.awaitUntil(Duration.ofSeconds(5), Duration.ofMillis(200),
                             () -> extractMaxStreamSeq(h.tm().getSyncProgressHistory(taskId)) >= expectedAfterFiltered,
-                            "ENG-DEF-RF-02: 连续 3 条被过滤 CDC 事件经 COMMIT_OFFSET 后 streamOffset.seq 应推进至 >= " + expectedAfterFiltered
+                            "TAP-14067: 连续 3 条被过滤 CDC 事件经 COMMIT_OFFSET 后 streamOffset.seq 应推进至 >= " + expectedAfterFiltered
                                     + "，当前=" + extractMaxStreamSeq(h.tm().getSyncProgressHistory(taskId))));
             assertEquals(2L, pair.target().targetRowCount(table), "被过滤事件不应写入目标表");
 
@@ -354,11 +354,11 @@ class RowFilterProcessorFakePdkIT {
         org.springframework.test.util.ReflectionTestUtils.invokeMethod(procNode, "tryProcess", nullRefTapdataEvent, captureConsumer);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-02",
+                "TAP-14067",
                 "HazelcastProcessorNode.java:L137-L139 在 tapRecordEvent.getReferenceTime()==null 时直接 continue 跳过 COMMIT_OFFSET 转 HeartbeatEvent",
-                "ENG-DEF-RF-02",
+                "TAP-14067",
                 () -> assertNotNull(emittedNullRef.get(),
-                        "ENG-DEF-RF-02: referenceTime==null 但携带 streamOffset 的过滤事件仍应发出位点推进事件，实际被 L137-L139 跳过"));
+                        "TAP-14067: referenceTime==null 但携带 streamOffset 的过滤事件仍应发出位点推进事件，实际被 L137-L139 跳过"));
 
         // Part B: 锁定 RowFilterProcessor.java:L57 非法 action 打印 null 缺陷
         RowFilterProcessor invalidActionProcessor = new RowFilterProcessor();
@@ -370,11 +370,11 @@ class RowFilterProcessorFakePdkIT {
         RuntimeException actionEx = assertThrows(RuntimeException.class,
                 () -> invalidActionProcessor.initialize(minimalCtx, badActionStage));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-03",
+                "TAP-14068",
                 "RowFilterProcessor.java:L57 非法 action 报错格式化了 null 变量 action 而非 stage.getAction()",
-                "ENG-DEF-RF-03",
+                "TAP-14068",
                 () -> assertTrue(actionEx.getMessage() != null && actionEx.getMessage().contains("invalid_mode"),
-                        "ENG-DEF-RF-03: 报错信息应包含非法 action 值 'invalid_mode'，实际=" + actionEx.getMessage()));
+                        "TAP-14068: 报错信息应包含非法 action 值 'invalid_mode'，实际=" + actionEx.getMessage()));
 
         // Part C: 锁定 RowFilterProcessor.java:L135-L142 捕获 JS 运行期异常调用 jobError 后仍返回原消息缺陷
         RowFilterProcessor jsErrorProcessor = new RowFilterProcessor();
@@ -406,11 +406,11 @@ class RowFilterProcessorFakePdkIT {
                 "上报错误码应为 RowFilterProcessorExCode_24.JAVA_SCRIPT_ERROR");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-04",
+                "TAP-14069",
                 "RowFilterProcessor.java:L135-L142 捕获 JS 异常调用 jobError 后仍返回未过滤的原始 message",
-                "ENG-DEF-RF-04",
+                "TAP-14069",
                 () -> assertNull(returned,
-                        "ENG-DEF-RF-04: JS 表达式求值失败时不应将原始未过滤消息放行给下游，实际返回=" + returned));
+                        "TAP-14069: JS 表达式求值失败时不应将原始未过滤消息放行给下游，实际返回=" + returned));
     }
 
     private static void registerRichTable(EngineFeatureHarness.FakePdkPair pair, String tableName) {

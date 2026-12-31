@@ -68,12 +68,12 @@ class RowFilterStrategyImplTest {
                 "空表达式应输出 ERROR 级别 ROW_FILTER_EXP_EMPTY 日志");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-05",
+                "TAP-14070",
                 "RowFilterStrategyImpl.java:L57 误用 anyMatch 代替 noneMatch，导致空表达式写入 ERROR 后仍错误追加 ROW_FILTER_PASS",
-                "ENG-DEF-RF-05",
+                "TAP-14070",
                 () -> assertFalse(
                         exprLogs.stream().anyMatch(l -> Level.INFO == l.getGrade() && "ROW_FILTER_PASS".equals(l.getLog())),
-                        "ENG-DEF-RF-05: 存在 ROW_FILTER_EXP_EMPTY ERROR 时不应追加 ROW_FILTER_PASS 日志，实际日志=" + exprLogs));
+                        "TAP-14070: 存在 ROW_FILTER_EXP_EMPTY ERROR 时不应追加 ROW_FILTER_PASS 日志，实际日志=" + exprLogs));
 
         RowFilterProcessorNode emptyNameNode = new RowFilterProcessorNode();
         emptyNameNode.setId("rf-empty-name");
@@ -86,12 +86,12 @@ class RowFilterStrategyImplTest {
                 "空名称应输出 ERROR 级别 ROW_FILTER_NAME_EMPTY 日志");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#182/ENG-DEF-RF-05",
+                "TAP-14070",
                 "RowFilterStrategyImpl.java:L57 误用 anyMatch 代替 noneMatch，导致空名称写入 ERROR 后仍错误追加 ROW_FILTER_PASS",
-                "ENG-DEF-RF-05",
+                "TAP-14070",
                 () -> assertFalse(
                         nameLogs.stream().anyMatch(l -> Level.INFO == l.getGrade() && "ROW_FILTER_PASS".equals(l.getLog())),
-                        "ENG-DEF-RF-05: 存在 ROW_FILTER_NAME_EMPTY ERROR 时不应追加 ROW_FILTER_PASS 日志，实际日志=" + nameLogs));
+                        "TAP-14070: 存在 ROW_FILTER_NAME_EMPTY ERROR 时不应追加 ROW_FILTER_PASS 日志，实际日志=" + nameLogs));
     }
 
     private List<TaskDagCheckLog> invokeGetLogs(RowFilterProcessorNode node) {
