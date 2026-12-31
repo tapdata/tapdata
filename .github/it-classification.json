@@ -5079,6 +5079,90 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.TaskBatchExportImportMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/batchup/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/service/impl/DataSourceServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/ds/utils/DataSourceServiceUtil.java",
+        "manager/tm/src/main/java/com/tapdata/tm/customNode/**",
+        "manager/tm/src/main/java/com/tapdata/tm/metadatainstance/service/MetadataInstancesServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/group/handler/ResourceHandler.java",
+        "manager/tm/src/it/java/com/tapdata/tm/group/Stage9ATm04Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/task/TaskBatchExportImportMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.group.GroupInfoPackageLifecycleMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/group/**",
+        "manager/tm/src/main/java/com/tapdata/tm/servingindex/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/group/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/module/dto/ServingIndex*",
+        "manager/tm/src/it/java/com/tapdata/tm/group/Stage9ATm04Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/group/GroupInfoPackageLifecycleMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.group.GroupInfoGitOpsCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "release-only",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/group/service/git/**",
+        "manager/tm/src/main/java/com/tapdata/tm/group/service/transfer/GitGroupTransferStrategy.java",
+        "manager/tm/src/main/java/com/tapdata/tm/group/service/GroupInfoService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/group/controller/GroupInfoController.java",
+        "manager/tm/src/it/java/com/tapdata/tm/group/Stage9ATm04Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/group/GroupInfoGitOpsCrossComponentIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.RelMigImportMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/batchin/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/task/dto/ImportModeEnum.java",
+        "manager/tm/src/it/java/com/tapdata/tm/group/Stage9ATm04Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/task/RelMigImportMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
