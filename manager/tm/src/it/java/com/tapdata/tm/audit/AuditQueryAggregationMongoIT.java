@@ -308,7 +308,7 @@ class AuditQueryAggregationMongoIT {
 				Page<AuditOperationVo> restrictedFailed = queryService.list(failedQuery, restrictedUserId);
 
 				ItAssertions.expectKnownDefectAssertion(
-						"tapdata/tapdata-baseit#82/TM-DEF-1601",
+						"TAP-14100",
 						"AuditQueryService.list 前置 $match 同时过滤 user_id 与 outcome 导致受限用户按 outcome=SUCCESS 漏报异步操作",
 						"expected: 1L",
 						() -> assertThat(restrictedSuccess.getTotal())
@@ -316,7 +316,7 @@ class AuditQueryAggregationMongoIT {
 								.isEqualTo(1L));
 
 				ItAssertions.expectKnownDefectAssertion(
-						"tapdata/tapdata-baseit#82/TM-DEF-1601",
+						"TAP-14100",
 						"AuditQueryService.list 前置 $match 同时过滤 user_id 与 outcome 导致受限用户按 outcome=FAILED 漏报异步操作",
 						"expected: 1L",
 						() -> assertThat(restrictedFailed.getTotal())
@@ -362,7 +362,7 @@ class AuditQueryAggregationMongoIT {
 				assertThat(exported).extracting(AuditEventVo::getPhase).contains("REQUEST");
 
 				ItAssertions.expectKnownDefectAssertion(
-						"tapdata/tapdata-baseit#82/TM-DEF-1602",
+						"TAP-14101",
 						"AuditQueryService.export 对受限用户直接按 user_id=scopeUserId 过滤导致遗漏归属自身的 SYSTEM FINAL 事件",
 						"FINAL",
 						() -> assertThat(exported)
