@@ -4969,6 +4969,116 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.externalStorage.ExternalStorageCrudAndMaskMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm/src/main/java/com/tapdata/tm/init/patches/daas/V4_17_1_ExternalStorage_SSL.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/externalStorage/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/AES256Util.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/Stage8BTm09Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/ExternalStorageCrudAndMaskMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.externalStorage.ExternalStorageTestConnectionL2IT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm/src/main/java/com/tapdata/tm/ws/handler/TestExternalStorageHandler.java",
+        "manager/tm/src/main/java/com/tapdata/tm/messagequeue/**",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/externalStorage/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/externalStorage/**",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/Stage8BTm09Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/ExternalStorageTestConnectionL2IT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.shareCdcTableMapping.ShareCdcTableMappingAndMetricsMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/shareCdcTableMapping/**",
+        "manager/tm/src/main/java/com/tapdata/tm/shareCdcTableMetrics/**",
+        "manager/tm/src/main/java/com/tapdata/tm/init/patches/daas/v3_3_5_Share_Cdc_Table_Mapping_Init.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/shareCdcTableMapping/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/shareCdcTableMetrics/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/shareCdcTableMapping/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/shareCdcTableMetrics/**",
+        "manager/tm-oss/src/main/java/com/tapdata/tm/task/service/LogCollectorServiceImpl.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/Stage8BTm09Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/shareCdcTableMapping/ShareCdcTableMappingAndMetricsMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.disruptor.DisruptorBackpressureAndCascadeMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/disruptor/**",
+        "manager/tm/src/main/java/com/tapdata/tm/shareCdcTableMetrics/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/impl/TaskRecordServiceImpl.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/Stage8BTm09Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/disruptor/DisruptorBackpressureAndCascadeMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.ShareCacheLifecycleMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/CacheTaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/param/SaveShareCacheParam.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/vo/ShareCache*",
+        "manager/tm-api/src/main/java/com/tapdata/tm/task/repository/TaskRepository.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/nodes/CacheNode.java",
+        "manager/tm/src/it/java/com/tapdata/tm/externalStorage/Stage8BTm09Support.java",
+        "manager/tm/src/it/java/com/tapdata/tm/task/ShareCacheLifecycleMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
