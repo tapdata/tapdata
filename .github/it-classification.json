@@ -113,7 +113,7 @@
       "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.processor.CompositeChainMongoIT",
       "layer": "engine-l1",
-      "policy": "pr-required",
+      "policy": "pr-on-change",
       "triggers": [
         "iengine/**"
       ],
