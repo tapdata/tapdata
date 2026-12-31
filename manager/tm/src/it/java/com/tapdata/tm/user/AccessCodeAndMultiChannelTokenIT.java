@@ -334,7 +334,7 @@ class AccessCodeAndMultiChannelTokenIT extends AbstractTmIntegrationTest {
         trackTokenIfPresent(deletedJson);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-07",
+                "TAP-14090",
                 "AccessTokenServiceImpl#generateToken 仅按 accesscode 查询 User，未过滤 account_status!=1 与 isDeleted=true",
                 "expected: <AccessCode.No.User> but was: <ok>",
                 () -> {

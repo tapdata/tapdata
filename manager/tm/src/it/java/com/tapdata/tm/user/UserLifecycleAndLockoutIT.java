@@ -177,7 +177,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         assertEquals(6, userDoc.getInteger("loginTimes"), "缺陷现场：窗外首次输错后 loginTimes 被计算为 5 % 6 + 1 = 6");
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-01",
+                "TAP-14084",
                 "UserController#doLogin 冷却窗口过期后首次误输未归零计数，按 loginTimes % 6 + 1 置为 6 导致立即二次锁定",
                 "expected: <ok> but was: <Too.Many.Login.Failures>",
                 () -> assertEquals("ok", retryJson.path("code").asText(), "窗外仅误输 1 次后输入正确密码不应被二次锁定")
@@ -243,7 +243,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         // 既有会话访问受保护接口：期望返回 401 且库中令牌已撤销，实际缺陷导致仍返回 200
         HttpResponse<String> existingSessionResp = httpGet("/api/users/self", bearerHeaders(victimToken));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-02",
+                "TAP-14085",
                 "UserServiceImpl#updateUserSetting 冻结用户未撤销 AccessToken，且 LoginUserResolver 未校验 account_status",
                 "expected: <401> but was: <200>",
                 () -> assertEquals(401, existingSessionResp.statusCode(), "冻结用户后既有会话应立即失效返回 401")
@@ -280,7 +280,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         // 既有会话访问受保护接口：期望返回 401，当前缺陷仍放行返回 200
         HttpResponse<String> existingSessionResp = httpGet("/api/users/self", bearerHeaders(victimToken));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-03",
+                "TAP-14086",
                 "UserServiceImpl#delete 逻辑删除用户未撤销既有 AccessToken，且 LoginUserResolver 未拦截 isDeleted=true",
                 "expected: <401> but was: <200>",
                 () -> assertEquals(401, existingSessionResp.statusCode(), "逻辑删除用户后既有会话应立即失效返回 401")
@@ -464,7 +464,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         );
         String nullCodeError = parseJson(nullCodeResp.body()).path("code").asText();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-04",
+                "TAP-14087",
                 "UserServiceImpl#reset 未对 validateCode 判空，传入 null 时直接抛 NullPointerException 返回 SystemError",
                 "expected: <ValidateCode.Not.Incorrect> but was: <SystemError>",
                 () -> assertEquals("ValidateCode.Not.Incorrect", nullCodeError, "缺少 validateCode 应返回精确业务错误码而非 SystemError(NPE)")
@@ -488,7 +488,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         );
         String deletedResetCode = parseJson(resetDeletedResp.body()).path("code").asText();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-05",
+                "TAP-14088",
                 "UserServiceImpl#reset 查询 User 未过滤 isDeleted=true，导致已逻辑删除账号仍可重置密码",
                 "expected: <User.Not.Exist> but was: <ok>",
                 () -> assertEquals("User.Not.Exist", deletedResetCode, "已逻辑删除账号重置密码应被拒绝返回 User.Not.Exist")
@@ -551,7 +551,7 @@ class UserLifecycleAndLockoutIT extends AbstractTmIntegrationTest {
         );
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#58/TM-DEF-06",
+                "TAP-14089",
                 "UserServiceImpl#save 非 create 来源将 register_user_default 角色错绑到调用者 userDetail.getUserId() 而非新建用户",
                 "expected: <0> but was: <1>",
                 () -> {
