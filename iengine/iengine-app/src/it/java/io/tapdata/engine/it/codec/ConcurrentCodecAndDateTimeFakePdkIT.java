@@ -157,7 +157,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-18.2-002: 并发 toTapValue 停机 complete() 漏判 pendingEvents 与在途批次导致尾部事件丢失（Strict XFAIL ENG-DEF-01）")
+    @DisplayName("ENG-18.2-002: 并发 toTapValue 停机 complete() 漏判 pendingEvents 与在途批次导致尾部事件丢失（Strict XFAIL TAP-14073）")
     void shouldDrainPendingEventsOnConcurrentToTapValueComplete() throws Exception {
         // 构造真实 HazelcastSourcePdkBaseNode（仅用于配置运行字段，不 mock complete() 本体）
         HazelcastSourcePdkBaseNode sourceNode = Mockito.mock(HazelcastSourcePdkBaseNode.class, Mockito.CALLS_REAL_METHODS);
@@ -224,7 +224,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
             sourceNode.complete();
 
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#224/ENG-DEF-01",
+                    "TAP-14073",
                     "HazelcastSourcePdkBaseNode.complete() (L1030-L1033) 仅判 pendingEvent 与 eventQueue.isEmpty()，"
                             + "漏判并发模式 pendingEvents 与 toTapValueConcurrentProcessor 在途批次，导致 running 提前置 false 丢失尾部事件",
                     "在途尾部事件未排空前",
@@ -241,7 +241,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-18.2-003: StandardJs+AddDateField+DateProcessor 编解码保真(TAP-12251) 及锁定 DateProcessor 非线程安全 HashMap 缺陷（Strict XFAIL ENG-DEF-02）")
+    @DisplayName("ENG-18.2-003: StandardJs+AddDateField+DateProcessor 编解码保真(TAP-12251) 及锁定 DateProcessor 非线程安全 HashMap 缺陷（Strict XFAIL TAP-14074）")
     void shouldEncodeJsDateTimeAndLockDateProcessorConcurrentHashMapDefect() throws Exception {
         // Part A: 端到端 Fake-PDK 链路串联 StandardJs(DateTime/TapNumber) -> AddDateField -> DateProcessor(+8h)
         try (EngineFeatureHarness h = EngineFeatureHarness.openWithoutDbForge();
@@ -404,7 +404,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
         int finalMapSize = ((Map<?, ?>) rawTableFieldMap).size();
         boolean isConcurrentMap = rawTableFieldMap instanceof java.util.concurrent.ConcurrentMap;
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#224/ENG-DEF-02",
+                "TAP-14074",
                 "HazelcastDateProcessorNode (L54-L108) 声明 supportConcurrentProcess()=true，"
                         + "但 tableFieldMap 初始化为非线程安全 HashMap 并在多线程中调用 computeIfAbsent",
                 "tableFieldMap 应为线程安全并发容器且并发写入零丢失/零异常",
@@ -419,7 +419,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
     }
 
     @Test
-    @DisplayName("ENG-18.2-004: TapCodecUtil DateTime 多精度截断与非法日期 V2 标记编码及锁定 Target replaceIllegalDateTime2Null 空指针（Strict XFAIL ENG-DEF-03）")
+    @DisplayName("ENG-18.2-004: TapCodecUtil DateTime 多精度截断与非法日期 V2 标记编码及锁定 Target replaceIllegalDateTime2Null 空指针（Strict XFAIL TAP-14075）")
     void shouldHandleDateTimeScaleIllegalDateAndLockNullDateTimeNpe() {
         // 1. TapCodecUtil.convertForPhysicalTarget 多精度截断 (scale 0 / 3 / 6 / 9)
         LocalDateTime highPrecision = LocalDateTime.of(2026, 7, 1, 10, 20, 30, 123456789);
@@ -467,7 +467,7 @@ class ConcurrentCodecAndDateTimeFakePdkIT {
         nullWrappedEvent.setContainsIllegalDate(true);
 
         ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#224/ENG-DEF-03",
+                "TAP-14075",
                 "HazelcastTargetPdkBaseNode.replaceIllegalDateTime2Null() (L2065-L2070) 未对 tapDateValue 判空即调用 isContainsIllegal()，触发 NPE",
                 NullPointerException.class,
                 "isContainsIllegal",
