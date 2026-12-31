@@ -80,7 +80,7 @@ class DisabledNodeAndUnroutedEnumFakePdkIT {
             String[] startedTaskId = new String[1];
 
             ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#183/ENG-DEF-01",
+                    "TAP-14071",
                     "禁用加工节点创建 HazelcastBlank 后 HazelcastBaseNode.init 跳过 doInit 导致 delayHandler 为 null，首条事件入队抛 NPE",
                     Throwable.class,
                     observed -> matchesDelayHandlerNpe(observed, logs, h, startedTaskId[0]),
@@ -170,7 +170,7 @@ class DisabledNodeAndUnroutedEnumFakePdkIT {
 
             String[] pyTaskId = new String[1];
             ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#183/ENG-DEF-02",
+                    "TAP-14072",
                     "PyProcessNode 无参构造误传中文名 Python节点，导致反序列化/推演失配或 createNode 未判空 switch(nodeTypeEnum) 抛 NPE",
                     Throwable.class,
                     observed -> matchesCreateProcessorNpe(observed, logs, h, pyTaskId[0])
@@ -209,7 +209,7 @@ class DisabledNodeAndUnroutedEnumFakePdkIT {
 
             String[] migPyTaskId = new String[1];
             ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#183/ENG-DEF-02",
+                    "TAP-14072",
                     "MigratePyProcessNode(migrate_python_processor) 与 NodeTypeEnum(migrate_python_process) 拼写失配，createNode 未判空 switch 抛 NPE",
                     Throwable.class,
                     observed -> matchesCreateProcessorNpe(observed, logs, h, migPyTaskId[0]),
