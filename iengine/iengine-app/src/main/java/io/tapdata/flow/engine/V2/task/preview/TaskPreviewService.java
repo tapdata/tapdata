@@ -16,6 +16,7 @@ import com.tapdata.tm.commons.dag.process.MergeTableNode;
 import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.common.utils.StopWatch;
+import io.tapdata.entity.GlobalConnectorResult;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.flow.engine.V2.task.TaskClient;
 import io.tapdata.flow.engine.V2.task.impl.HazelcastTaskService;
@@ -37,6 +38,7 @@ import org.bson.types.ObjectId;
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.BiConsumer;
 
 /**
  * @author samuel
@@ -78,8 +80,9 @@ public class TaskPreviewService {
 		TaskPreviewInstance taskPreviewInstance = wrapTaskPreviewInstance(taskDto);
 		String taskPreviewInstanceId = taskPreviewInstanceId(taskDto);
 		taskPreviewInstanceMap.put(taskPreviewInstanceId, taskPreviewInstance);
+		initGlobalVariable(taskDto);
+		TaskPreviewResultVO taskPreviewResultVO;
 		try {
-			initGlobalVariable(taskDto);
 			try {
 				initNodeConnectionInfoMap(taskDto);
 			} catch (Exception e) {
@@ -89,12 +92,16 @@ public class TaskPreviewService {
 			}
 			previewPrivate(taskDto, stopWatch);
 			stopWatch.start("after");
-		} finally {
-			taskPreviewInstanceMap.remove(taskPreviewInstanceId, taskPreviewInstance);
-			taskPreviewInstance.closeFileConnectors();
+			taskPreviewResultVO = taskPreviewInstanceMap.remove(taskPreviewInstanceId).getTaskPreviewResultVO();
 			clearAfterPreview(taskDto);
+		} finally {
+			if (taskPreviewInstance.hasFileConnectors()) {
+				taskPreviewInstance.closeFileConnectors();
+				if (taskPreviewInstanceMap.remove(taskPreviewInstanceId, taskPreviewInstance)) {
+					clearAfterPreview(taskDto);
+				}
+			}
 		}
-		TaskPreviewResultVO taskPreviewResultVO = taskPreviewInstance.getTaskPreviewResultVO();
 		stopWatch.stop();
 		wrapStats(taskPreviewResultVO, stopWatch);
 		return taskPreviewResultVO;
@@ -357,42 +364,77 @@ public class TaskPreviewService {
 		List<Node> sourceNodes = dag.getSourceNodes();
 		TaskPreviewInstance taskPreviewInstance = taskPreviewInstanceMap.get(taskPreviewInstanceId(taskDto));
 		Map<String, PreviewConnectionInfo> nodeConnectionInfoMap = taskPreviewInstance.getNodeConnectionInfoMap();
-		Map<String, TapTableMap<String, TapTable>> tableMapMap = transformSchemaWhenPreview(taskDto);
-		taskPreviewInstance.setTapTableMapHashMap(tableMapMap);
+		// A configured source can follow an unconfigured source on the same connection.
+		Set<String> candidates = new HashSet<>();
+		for (Node source : sourceNodes) {
+			if (source instanceof TableNode table && FilePreviewConnector.isCandidate(taskDto, table)) {
+				candidates.add(table.getConnectionId());
+			}
+		}
 		for (Node sourceNode : sourceNodes) {
 			if (!(sourceNode instanceof DataParentNode)) {
 				continue;
 			}
 			taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().put(sourceNode.getId(), new TaskPreviewReadStatsVO());
 			String connectionId = ((DataParentNode<?>) sourceNode).getConnectionId();
-			PreviewConnectionInfo previewConnectionInfo = nodeConnectionInfoMap.computeIfAbsent(connectionId, id -> new PreviewConnectionInfo());
-			// File sources may select different files on the same connection, even in one DAG.
-			if (sourceNode instanceof TableNode table && FilePreviewConnector.isCandidate(taskDto, table)) {
-				if (previewConnectionInfo.getConnections() == null) {
-					previewConnectionInfo.setConnections(ConnectionUtil.getConnection(connectionId, null));
+			PreviewConnectionInfo info = nodeConnectionInfoMap.get(connectionId);
+			boolean first = info == null;
+			if (first) {
+				info = new PreviewConnectionInfo();
+				taskPreviewInstance.setTapTableMapHashMap(transformSchemaWhenPreview(taskDto));
+				if (candidates.contains(connectionId)) {
+					loadPreviewMetadata(connectionId, info);
 				}
-				if (FilePreviewConnector.isFile(previewConnectionInfo.getConnections())) {
-					long start = System.currentTimeMillis();
-					if (previewConnectionInfo.getDatabaseType() == null) {
-						previewConnectionInfo.setDatabaseType(ConnectionUtil.getDatabaseType(previewConnectionInfo.getConnections().getPdkHash()));
-					}
-					taskPreviewInstance.openFileConnector(table, previewConnectionInfo, tableMapMap.get(table.getId()));
-					taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(table.getId()).setInitTaken(System.currentTimeMillis() - start);
-					continue;
-				}
-			}
-			if (previewConnectionInfo.getAssociateId() != null) {
+			} else if (!candidates.contains(connectionId)) {
 				continue;
 			}
 
-			ConnectorNodeService.getInstance().globalConnectorNode(connectionId, tableMapMap.get(sourceNode.getId()), new EmptyLog(), (result, err) -> {
-				if (null != err) {
-					throw err;
+			TapTableMap<String, TapTable> tables = taskPreviewInstance.getTapTableMapHashMap().get(sourceNode.getId());
+			TaskPreviewReadStatsVO stats = taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(sourceNode.getId());
+			boolean file = info.getConnections() != null && FilePreviewConnector.isFile(info.getConnections());
+			if (file && sourceNode instanceof TableNode table && FilePreviewConnector.isCandidate(taskDto, table)) {
+				long start = System.currentTimeMillis();
+				taskPreviewInstance.openFileConnector(table, info, tables);
+				stats.setInitTaken(System.currentTimeMillis() - start);
+			} else if (info.getAssociateId() == null) {
+				initSharedConnector(connectionId, info, tables, stats);
+				if (!file) {
+					// Shared previews historically expose only the connection and associate ID.
+					info.setDatabaseType(null);
+					candidates.remove(connectionId);
 				}
-				previewConnectionInfo.setConnections(result.getConnections());
-				previewConnectionInfo.setAssociateId(result.getAssociateId());
-				taskPreviewInstance.getTaskPreviewResultVO().getStats().getReadStats().get(sourceNode.getId()).setInitTaken(result.getConnectorNodeInitTaken());
-			});
+			}
+			if (first) {
+				nodeConnectionInfoMap.put(connectionId, info);
+			}
+		}
+	}
+
+	private void loadPreviewMetadata(String connectionId, PreviewConnectionInfo info) {
+		try {
+			info.setConnections(ConnectionUtil.getConnection(connectionId, null));
+			info.setDatabaseType(ConnectionUtil.getDatabaseType(info.getConnections().getPdkHash()));
+		} catch (Exception e) {
+			// Match the exception delivered by the connection-ID overload.
+			throw new RuntimeException(e);
+		}
+	}
+
+	private void initSharedConnector(String connectionId, PreviewConnectionInfo info,
+									 TapTableMap<String, TapTable> tables, TaskPreviewReadStatsVO stats) {
+		BiConsumer<GlobalConnectorResult, RuntimeException> finish = (result, err) -> {
+			if (null != err) {
+				throw err;
+			}
+			info.setConnections(result.getConnections());
+			info.setAssociateId(result.getAssociateId());
+			stats.setInitTaken(result.getConnectorNodeInitTaken());
+		};
+		ConnectorNodeService service = ConnectorNodeService.getInstance();
+		if (info.getConnections() == null) {
+			service.globalConnectorNode(connectionId, tables, new EmptyLog(), finish);
+		} else {
+			service.globalConnectorNode(info.getConnections(), info.getDatabaseType(), tables, new EmptyLog(), finish);
 		}
 	}
 }

@@ -2,17 +2,20 @@ package io.tapdata.flow.engine.V2.task.preview;
 
 import com.tapdata.constant.ConnectionUtil;
 import com.tapdata.entity.Connections;
+import com.tapdata.entity.DatabaseTypeEnum;
 import com.tapdata.tm.commons.dag.DAG;
 import com.tapdata.tm.commons.dag.Node;
 import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import io.tapdata.common.utils.StopWatch;
+import io.tapdata.entity.schema.TapTable;
 import io.tapdata.flow.engine.V2.task.preview.entity.PreviewConnectionInfo;
 import io.tapdata.flow.engine.V2.util.PdkUtil;
 import io.tapdata.node.pdk.ConnectorNodeService;
 import io.tapdata.observable.logging.ObsLoggerFactory;
 import io.tapdata.pdk.core.api.ConnectorNode;
 import io.tapdata.pdk.core.api.PDKIntegration;
+import io.tapdata.schema.TapTableMap;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -22,6 +25,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,6 +44,8 @@ class FilePreviewConnectorTest {
 	private MockedStatic<ConnectionUtil> connections;
 	private MockedStatic<PdkUtil> pdk;
 	private MockedStatic<PDKIntegration> integration;
+	private final List<String> events = new ArrayList<>();
+	private final DatabaseTypeEnum.DatabaseType type = new DatabaseTypeEnum.DatabaseType();
 	private String globalId;
 	private int failInitAt;
 	private boolean failStop;
@@ -54,13 +60,16 @@ class FilePreviewConnectorTest {
 		connection.setConfig(Map.of("filePathString", "connection.csv"));
 		globalId = ConnectorNodeService.globalAssociateId(connection);
 		connections = mockStatic(ConnectionUtil.class);
-		connections.when(() -> ConnectionUtil.getConnection(connection.getId(), null)).thenReturn(connection);
+		connection.setPdkHash("first");
+		stubMetadata(connection);
 		integration = mockStatic(PDKIntegration.class);
 		pdk = mockStatic(PdkUtil.class, invocation -> {
 			if (!"createNode".equals(invocation.getMethod().getName())) {
 				return Mockito.RETURNS_DEFAULTS.answer(invocation);
 			}
 			String id = invocation.getArgument(3);
+			assertSame(type, invocation.getArgument(1));
+			assertSame(id.startsWith("FILE_PREVIEW_") ? task : null, invocation.getArgument(13));
 			ConnectorNode node = mock(ConnectorNode.class);
 			when(node.getAssociateId()).thenReturn(id);
 			created.put(id, node);
@@ -72,6 +81,17 @@ class FilePreviewConnectorTest {
 				doThrow(new RuntimeException("stop failed")).when(node).connectorStop();
 			}
 			return node;
+		});
+	}
+
+	private void stubMetadata(Connections value) {
+		connections.when(() -> ConnectionUtil.getConnection(value.getId(), null)).thenAnswer(call -> {
+			events.add("connection:" + value.getPdkHash());
+			return value;
+		});
+		connections.when(() -> ConnectionUtil.getDatabaseType(value.getPdkHash())).thenAnswer(call -> {
+			events.add("type:" + value.getPdkHash());
+			return type;
 		});
 	}
 
@@ -104,6 +124,12 @@ class FilePreviewConnectorTest {
 			}
 
 			@Override
+			protected Map<String, TapTableMap<String, TapTable>> transformSchemaWhenPreview(TaskDto dto) {
+				events.add("schema");
+				return super.transformSchemaWhenPreview(dto);
+			}
+
+			@Override
 			protected void previewPrivate(TaskDto dto, StopWatch watch) {
 				read.accept(taskPreviewInstance(dto));
 			}
@@ -128,19 +154,21 @@ class FilePreviewConnectorTest {
 		TableNode missing = source("missing", null);
 		List<Node> sources = globalFirst ? List.of(empty, a, b, missing) : List.of(a, b, empty, missing);
 		var result = preview(sources, instance -> {
-			assertEquals(globalId, instance.getSourceAssociateId(empty));
-			assertEquals(globalId, instance.getSourceAssociateId(missing));
+			assertFalse(instance.hasDedicatedFileSource(empty.getId()));
+			assertFalse(instance.hasDedicatedFileSource(missing.getId()));
+			assertEquals(globalId, instance.getNodeConnectionInfoMap().get(connection.getId()).getAssociateId());
 			assertTrue(configs.get(globalId).isEmpty());
 			for (TableNode table : List.of(a, b)) {
-				String id = instance.getSourceAssociateId(table);
+				String id = instance.requireFileAssociateId(table.getId());
 				assertNotEquals(globalId, id);
 				assertSame(created.get(id), registry.getConnectorNode(id));
 				assertEquals(table.getNodeConfig(), configs.get(id));
 				assertNotSame(table.getNodeConfig(), configs.get(id));
 			}
-			assertNotEquals(instance.getSourceAssociateId(a), instance.getSourceAssociateId(b));
+			assertNotEquals(instance.requireFileAssociateId(a.getId()), instance.requireFileAssociateId(b.getId()));
 		});
 		assertEquals(200, result.getCode(), result.getErrorStack());
+		assertEquals(List.of("schema", "connection:first", "type:first"), events);
 		assertEquals(3, created.size());
 		assertSame(created.get(globalId), registry.getConnectorNode(globalId));
 		verify(created.get(globalId), never()).connectorStop();
@@ -155,8 +183,12 @@ class FilePreviewConnectorTest {
 		TableNode a = source("a", Map.of("recursive", false));
 		TableNode b = source("b", Map.of("recursive", true));
 		Consumer<TaskPreviewInstance> read = instance -> {
-			assertEquals(globalId, instance.getSourceAssociateId(a));
-			assertEquals(globalId, instance.getSourceAssociateId(b));
+			assertFalse(instance.hasFileConnectors());
+			PreviewConnectionInfo shared = instance.getNodeConnectionInfoMap().get(connection.getId());
+			assertEquals(globalId, shared.getAssociateId());
+			assertNull(shared.getDatabaseType());
+			assertFalse(instance.hasDedicatedFileSource(a.getId()));
+			assertFalse(instance.hasDedicatedFileSource(b.getId()));
 		};
 		connection.setDefinitionTags(null);
 		assertEquals(200, preview(List.of(a, b), read).getCode());
@@ -174,6 +206,9 @@ class FilePreviewConnectorTest {
 		task.setTestUsingPreview(true);
 		assertEquals(200, preview(List.of(a, b), read).getCode());
 		assertEquals(List.of(globalId), List.copyOf(created.keySet()));
+		connections.verify(() -> ConnectionUtil.getConnection(connection.getId(), null), times(6));
+		connections.verify(() -> ConnectionUtil.getDatabaseType("first"), times(6));
+		connections.verifyNoMoreInteractions();
 	}
 
 	@Test
@@ -188,7 +223,7 @@ class FilePreviewConnectorTest {
 		for (Map<String, Object> config : options) {
 			TableNode table = source("same-source", config);
 			var result = preview(List.of(table), instance -> {
-				String id = instance.getSourceAssociateId(table);
+				String id = instance.requireFileAssociateId(table.getId());
 				assertEquals(config, configs.get(id));
 				assertNotNull(registry.getConnectorNode(id));
 				assertNull(instance.getNodeConnectionInfoMap().get(connection.getId()).getAssociateId());
@@ -201,15 +236,80 @@ class FilePreviewConnectorTest {
 
 	@Test
 	void missingFileInstanceMustNotSilentlyReadTheGlobalConnector() {
-		task.setPreview(true);
-		TaskPreviewInstance instance = new TaskPreviewInstance();
-		instance.setTaskDto(task);
-		PreviewConnectionInfo info = new PreviewConnectionInfo();
-		info.setConnections(connection);
-		info.setAssociateId(globalId);
-		instance.getNodeConnectionInfoMap().put(connection.getId(), info);
 		TableNode table = source("missing", Map.of("recursive", false));
-		assertThrows(IllegalStateException.class, () -> instance.getSourceAssociateId(table));
+		TableNode empty = source("shared", null);
+		var result = preview(List.of(empty, table), instance -> {
+			assertEquals(globalId, instance.getNodeConnectionInfoMap().get(connection.getId()).getAssociateId());
+			instance.closeFileConnectors();
+			assertTrue(instance.hasDedicatedFileSource(table.getId()));
+			assertThrows(IllegalStateException.class, () -> instance.requireFileAssociateId(table.getId()));
+		});
+		assertEquals(200, result.getCode(), result.getErrorStack());
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {false, true})
+	void nonFileColdAndWarmPreserveSchemaOrderAndSingleLookup(boolean configuredFirst) throws Throwable {
+		connection.setDefinitionTags(List.of("Database"));
+		Connections other = new Connections();
+		other.setId(new ObjectId().toHexString());
+		other.setPdkHash("second");
+		stubMetadata(other);
+		TableNode configured = source("configured", Map.of("query", "custom"));
+		TableNode plain = source("plain", Map.of());
+		TableNode second = source("second", null);
+		second.setConnectionId(other.getId());
+		var sources = configuredFirst ? List.<Node>of(configured, second, plain) : List.<Node>of(plain, second, configured);
+		for (int i = 0; i < 2; i++) {
+			events.clear();
+			var result = preview(sources, instance -> {
+				assertFalse(instance.hasFileConnectors());
+				assertEquals(2, instance.getNodeConnectionInfoMap().size());
+				for (Connections value : List.of(connection, other)) {
+					var info = instance.getNodeConnectionInfoMap().get(value.getId());
+					assertSame(value, info.getConnections());
+					assertNull(info.getDatabaseType());
+					assertEquals(ConnectorNodeService.globalAssociateId(value), info.getAssociateId());
+					assertTrue(configs.get(info.getAssociateId()).isEmpty());
+				}
+			});
+			assertEquals(200, result.getCode(), result.getErrorStack());
+			assertEquals(3, result.getStats().getReadStats().size());
+			assertEquals(List.of("schema", "connection:first", "type:first", "schema", "connection:second", "type:second"), events);
+		}
+		for (ConnectorNode node : created.values()) {
+			verify(node).connectorLightInit();
+			verify(node, never()).connectorStop();
+		}
+		assertEquals(2, created.size());
+		integration.verifyNoInteractions();
+	}
+
+	@Test
+	void mixedDagReleasesOnlyTheFileConnector() throws Throwable {
+		Connections database = new Connections();
+		database.setId(new ObjectId().toHexString());
+		database.setPdkHash("db");
+		database.setPdkType("pdk");
+		database.setDefinitionTags(List.of("Database"));
+		stubMetadata(database);
+		String sharedId = ConnectorNodeService.globalAssociateId(database);
+		TableNode file = source("file", Map.of("recursive", false));
+		TableNode db = source("db", Map.of("hashSplit", false));
+		db.setConnectionId(database.getId());
+		var result = preview(List.of(file, db), instance -> {
+			assertTrue(instance.hasDedicatedFileSource(file.getId()));
+			assertFalse(instance.hasDedicatedFileSource(db.getId()));
+			assertNotNull(registry.getConnectorNode(instance.requireFileAssociateId(file.getId())));
+			assertEquals(sharedId, instance.getNodeConnectionInfoMap().get(database.getId()).getAssociateId());
+		});
+		assertEquals(200, result.getCode(), result.getErrorStack());
+		assertEquals(List.of("schema", "connection:first", "type:first", "schema", "connection:db", "type:db"), events);
+		assertSame(created.get(sharedId), registry.getConnectorNode(sharedId));
+		verify(created.remove(sharedId), never()).connectorStop();
+		integration.verify(() -> PDKIntegration.releaseAssociateId(sharedId), never());
+		registry.removeConnectorNode(sharedId);
+		assertReleased();
 	}
 
 	@Test

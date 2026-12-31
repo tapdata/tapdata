@@ -52,7 +52,7 @@ final class FilePreviewConnector implements AutoCloseable {
 					connection.getConfig() == null ? new HashMap<>() : new HashMap<>(connection.getConfig()),
 					new HashMap<>(table.getNodeConfig()), new HashMap<>(), new PdkTableMap(tables),
 					new PdkStateMemoryHashMap(), new PdkStateMemoryHashMap(), ConnectorCapabilities.create(),
-					null, new EmptyLog(), null);
+					null, new EmptyLog(), task);
 			PdkUtil.populateConnectionInfo(connector.node.getConnectorContext(), connection);
 			connector.node.connectorLightInit();
 			ConnectorNodeService.getInstance().putConnectorNode(connector.node);

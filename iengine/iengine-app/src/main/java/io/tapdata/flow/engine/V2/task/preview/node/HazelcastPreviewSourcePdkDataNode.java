@@ -26,6 +26,7 @@ import io.tapdata.exception.TapCodeException;
 import io.tapdata.flow.engine.V2.node.hazelcast.data.pdk.HazelcastSourcePdkDataNode;
 import io.tapdata.flow.engine.V2.task.preview.*;
 import io.tapdata.flow.engine.V2.task.preview.entity.MergeReadData;
+import io.tapdata.flow.engine.V2.task.preview.entity.PreviewConnectionInfo;
 import io.tapdata.flow.engine.V2.task.preview.operation.PreviewFinishReadOperation;
 import io.tapdata.flow.engine.V2.task.preview.operation.PreviewMergeReadOperation;
 import io.tapdata.flow.engine.V2.task.preview.operation.PreviewOperation;
@@ -357,7 +358,12 @@ public class HazelcastPreviewSourcePdkDataNode extends HazelcastSourcePdkDataNod
 
 	@Override
 	protected void createPdkConnectorNode(DataProcessorContext dataProcessorContext, HazelcastInstance hazelcastInstance) {
-		this.associateId = taskPreviewInstance.getSourceAssociateId(tableNode);
+		if (taskPreviewInstance.hasDedicatedFileSource(tableNode.getId())) {
+			this.associateId = taskPreviewInstance.requireFileAssociateId(tableNode.getId());
+		} else {
+			PreviewConnectionInfo previewConnectionInfo = taskPreviewInstance.getNodeConnectionInfoMap().get(tableNode.getConnectionId());
+			this.associateId = previewConnectionInfo.getAssociateId();
+		}
 		processorBaseContext.setPdkAssociateId(this.associateId);
 	}
 
