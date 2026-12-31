@@ -1335,6 +1335,63 @@
       "requires_mongo": false,
       "requires_dbforge": false,
       "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.user.UserLifecycleAndLockoutIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/accessToken/**",
+        "manager/tm/src/main/java/com/tapdata/tm/config/security/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/security/**",
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.user.AccessCodeAndMultiChannelTokenIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/accessToken/**",
+        "manager/tm/src/main/java/com/tapdata/tm/config/security/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/security/**",
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.user.SingleSessionAndIdleTimeoutIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/accessToken/**",
+        "manager/tm/src/main/java/com/tapdata/tm/config/security/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/base/security/**",
+        "manager/tm/src/it/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
