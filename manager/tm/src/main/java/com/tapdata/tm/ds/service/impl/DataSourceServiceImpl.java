@@ -3447,8 +3447,23 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     @Override
     public void batchLoadConnection(HttpServletResponse response, List<String> connectionIds, UserDetail user) {
-        List<DataSourceConnectionDto> connections = findAllByIds(connectionIds);
-        if (CollectionUtils.isEmpty(connections)) {
+        if (CollectionUtils.isEmpty(connectionIds)) {
+            throw new BizException("Datasource.NotFound");
+        }
+        Set<ObjectId> uniqueObjectIds = new LinkedHashSet<>();
+        for (String connectionId : connectionIds) {
+            ObjectId objectId = MongoUtils.toObjectId(connectionId);
+            if (objectId == null) {
+                throw new BizException("Datasource.NotFound");
+            }
+            uniqueObjectIds.add(objectId);
+        }
+        List<DataSourceConnectionDto> connections = findAllDto(Query.query(Criteria.where("_id").in(uniqueObjectIds)), user);
+        Set<ObjectId> foundIds = connections.stream()
+                .map(DataSourceConnectionDto::getId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (CollectionUtils.isEmpty(connections) || !foundIds.containsAll(uniqueObjectIds)) {
             throw new BizException("Datasource.NotFound");
         }
         batchUpChecker.checkDataSourceConnection(connections, user,true);
@@ -3456,7 +3471,7 @@ public class DataSourceServiceImpl extends DataSourceService{
             byte[] bytes = ExcelUtil.exportConnectionsToExcel(connections,user);
             AtomicReference<String> fileName = new AtomicReference<>("");
             String yyyymmdd = DateUtil.today().replace("-", "");
-            FunctionUtils.isTureOrFalse(connectionIds.size() > 1).trueOrFalseHandle(
+            FunctionUtils.isTureOrFalse(uniqueObjectIds.size() > 1).trueOrFalseHandle(
                     () -> fileName.set("connection_batch" + "-" + yyyymmdd),
                     () -> fileName.set(connections.get(0).getName() + "-" + yyyymmdd)
             );

@@ -711,6 +711,7 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             offlineReq.put("database_type", mysqlType);
             offlineReq.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
             offlineReq.put("accessNodeProcessId", offlineId);
+            offlineReq.put("msg", "");
             browserWs.sendText(toJson(Map.of("type", "testConnection", "data", offlineReq)));
 
             String reply = browserWs.awaitMessage(m -> m.contains("testConnectionResult") && m.contains("receiver is blank"),
@@ -747,7 +748,23 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             tagsNode.forEach(n -> tags.add(n.asText()));
             assertTrue(tags.containsAll(List.of("cn-east", "az-1", "local")), "agentTags 必须包含 region/zone/agentType: " + tags);
 
-            // 2. 传入含布尔值的 platformInfo(isThrough=true) -> L115 误写 platformInfos.get(0) 拆箱 NPE 致消息丢失
+            // 2. bidirectional=true 且 isThrough=false 不得添加 internet 标签
+            String nonThroughMarker = "bidir-only-" + shortTag();
+            Map<String, Object> reqBidirOnly = new LinkedHashMap<>();
+            reqBidirOnly.put("id", connId.toHexString());
+            reqBidirOnly.put("name", nonThroughMarker);
+            reqBidirOnly.put("database_type", mysqlType);
+            reqBidirOnly.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
+            reqBidirOnly.put("accessNodeProcessId", engId);
+            reqBidirOnly.put("platformInfo", Map.of("region", "eu-west", "bidirectional", true, "isThrough", false));
+            browserWs.sendText(toJson(Map.of("type", "testConnection", "data", reqBidirOnly)));
+
+            String bidirMsg = engine.awaitMessage(m -> m.contains(nonThroughMarker), Duration.ofSeconds(3));
+            List<String> bidirTags = new java.util.ArrayList<>();
+            parseJson(bidirMsg).path("data").path("agentTags").forEach(n -> bidirTags.add(n.asText()));
+            assertEquals(List.of("eu-west"), bidirTags, "bidirectional=true 且 isThrough=false 不应附加 internet: " + bidirTags);
+
+            // 3. bidirectional=true 且 isThrough=true 只能添加一个 internet 标签
             String marker = "bool-bug-" + shortTag();
             Map<String, Object> reqBool = new LinkedHashMap<>();
             reqBool.put("id", connId.toHexString());
@@ -755,11 +772,14 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             reqBool.put("database_type", mysqlType);
             reqBool.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
             reqBool.put("accessNodeProcessId", engId);
-            reqBool.put("platformInfo", Map.of("region", "us-west", "isThrough", true));
+            reqBool.put("platformInfo", Map.of("region", "us-west", "bidirectional", true, "isThrough", true));
             browserWs.sendText(toJson(Map.of("type", "testConnection", "data", reqBool)));
 
             String boolMsg = engine.awaitMessage(m -> m.contains(marker), Duration.ofSeconds(3));
-            assertTrue(boolMsg.contains("internet"), "应包含 internet 标签: " + boolMsg);
+            List<String> boolTags = new java.util.ArrayList<>();
+            parseJson(boolMsg).path("data").path("agentTags").forEach(n -> boolTags.add(n.asText()));
+            assertEquals(2, boolTags.size(), "agentTags 应仅含 region 和 1 个 internet: " + boolTags);
+            assertTrue(boolTags.containsAll(List.of("us-west", "internet")), "应包含 us-west 与 internet: " + boolTags);
         }
     }
 

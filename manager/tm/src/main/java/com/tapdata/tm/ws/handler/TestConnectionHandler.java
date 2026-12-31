@@ -112,9 +112,9 @@ public class TestConnectionHandler implements WebSocketHandler {
 				if (list.contains(o.toString()) && platformInfos.get(o) != null){
 					tags.add(platformInfos.get(o).toString());
 				}
-				if (platformInfos.get(o) instanceof Boolean && (Boolean)platformInfos.get(o)){
-					tags.add("internet");
-				}
+			}
+			if (Boolean.TRUE.equals(platformInfos.get("isThrough"))) {
+				tags.add("internet");
 			}
 			data.put("agentTags", tags);
 		}
@@ -194,6 +194,7 @@ public class TestConnectionHandler implements WebSocketHandler {
 		}
 
 		AtomicReference<String> receiver = new AtomicReference<>("");
+		AtomicReference<String> errorMsg = new AtomicReference<>();
 		try {
 			boolean accessNodeTypeEmpty = (Boolean) data.getOrDefault("accessNodeTypeEmpty", false);
 			Object accessNodeType = data.get("accessNodeType");
@@ -214,14 +215,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 							List<Worker> availableAgents = workerService.findAvailableAgentByAccessNode(userDetail, agentGroupService.getProcessNodeListByGroupId(Lists.newArrayList(processId), String.valueOf(accessNodeType), userDetail));
 							availableAgents = checkPriorityEngine(availableAgents,(String) data.get("priorityProcessId"));
 							if (CollectionUtils.isEmpty(availableAgents)) {
-								data.put("status", "error");
-								data.put("msg", "Worker " + processId + " not available, receiver is blank");
+								errorMsg.set("Worker " + processId + " not available, receiver is blank");
 								return;
 							}
 							receiver.set(availableAgents.get(0).getProcessId());
 						}, () -> {
-							data.put("status", "error");
-							data.put("msg", "Worker set error, receiver is blank");
+							errorMsg.set("Worker set error, receiver is blank");
 						});
 					});
 		} catch (Exception e) {
@@ -231,12 +230,12 @@ public class TestConnectionHandler implements WebSocketHandler {
 		String agentId = receiver.get();
 		if(StringUtils.isBlank(agentId)){
 			log.warn("Receiver is blank, sessionId: {}", context.getSessionId());
-			data.put("status", "error");
-			data.putIfAbsent("msg", "Worker not found, receiver is blank");
+			errorMsg.compareAndSet(null, "Worker not found, receiver is blank");
 		}
 
-		if (Objects.nonNull(data.get("msg"))){
-			Map<String, Object> msg = testConnectErrorData(connectionId == null ? null : connectionId.toHexString(), data.get("msg").toString());
+		if (errorMsg.get() != null){
+			data.put("status", "error");
+			Map<String, Object> msg = testConnectErrorData(connectionId == null ? null : connectionId.toHexString(), errorMsg.get());
 			context.getMessageInfo().setData(msg);
 
 			sendMessage(context.getSender(), context);

@@ -951,12 +951,34 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         String multiCd = multiExport.headers().firstValue("Content-Disposition").orElse("");
         assertTrue(multiCd.contains("connection_batch-" + today + ".xlsx"), "多条导出文件名应为 connection_batch-YYYYMMDD.xlsx: " + multiCd);
 
-        // 2. 传入全不存在 ID 列表 -> 暴露 connections.get(0) IndexOutOfBoundsException 被包为 Connection.Export.Error
+        // 2. 不存在、部分缺失、跨租户与混合权限 ID 列表均返回 Datasource.NotFound
         HttpResponse<byte[]> missingExport = httpGetBytes("/api/Connections/batch/load?connectionId=" + new ObjectId().toHexString(),
                 browserHeaders(browserTokenA));
         JsonNode missingJson = parseJson(new String(missingExport.body(), StandardCharsets.UTF_8));
         assertEquals("Datasource.NotFound", missingJson.path("code").asText(),
                 "不存在连接 ID 导出应返回 Datasource.NotFound: " + missingJson);
+
+        HttpResponse<byte[]> partialMissingExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + c1.toHexString() + "&connectionId=" + new ObjectId().toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode partialMissingJson = parseJson(new String(partialMissingExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", partialMissingJson.path("code").asText(),
+                "部分连接 ID 不存在时不得静默导出子集: " + partialMissingJson);
+
+        ObjectId otherTenantExpConn = seed.seedConnection("OtherExpB_" + shortTag(), mysqlType, mysqlPdkHash, Map.of("host", "10.0.0.2"), adminB.user());
+        HttpResponse<byte[]> crossTenantExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + otherTenantExpConn.toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode crossTenantJson = parseJson(new String(crossTenantExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", crossTenantJson.path("code").asText(),
+                "跨租户连接 ID 导出必须被拒绝: " + crossTenantJson);
+
+        HttpResponse<byte[]> mixedTenantExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + c1.toHexString() + "&connectionId=" + otherTenantExpConn.toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode mixedTenantJson = parseJson(new String(mixedTenantExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", mixedTenantJson.path("code").asText(),
+                "混合租户连接 ID 导出必须被拒绝: " + mixedTenantJson);
 
         // 3. batch/import 后缀校验实为 endsWith("xlsx")：无前导点 foo_xlsx 绕过格式校验，而大写 .XLSX 被误拒
         JsonNode noDotResp = parseJson(httpPostMultipart("/api/Connections/batch/import", "file", "foo_xlsx",

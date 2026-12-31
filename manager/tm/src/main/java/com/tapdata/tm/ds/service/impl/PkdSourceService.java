@@ -1025,7 +1025,7 @@ public class PkdSourceService {
     private void uploadDocs(Map<String, MultipartFile> docMap, LinkedHashMap<String, Object> messages,
                             Map<String, Object> fileInfo, Map<String, Object> oemConfig,
                             List<ObjectId> uploadedFileIds) throws IOException {
-        if (docMap == null || docMap.isEmpty() || null == messages) return;
+        if (null == messages) return;
 
         Map<String, ObjectId> deduplicatioMap = new HashMap<>();
         for (Object v : messages.values()) {
@@ -1042,7 +1042,7 @@ public class PkdSourceService {
                     langEntry.setValue(deduplicatioMap.get(path));
                     continue;
                 }
-				MultipartFile doc = docMap.getOrDefault(path, null);
+				MultipartFile doc = docMap == null ? null : docMap.getOrDefault(path, null);
 				if (doc == null) {
 					throw new BizException("SystemError", "PDK doc file missing: " + path);
 				}

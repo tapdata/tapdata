@@ -494,11 +494,9 @@ public class DataSourceController extends BaseController {
         Where parsedWhere = parseWhere(whereJson);
         Where finalWhere = parsedWhere != null ? parsedWhere : new Where();
 
-        if (!finalWhere.containsKey("createType")) {
-            Map<String, Object> createTypeMap = new HashMap<>();
-            createTypeMap.put("$ne", CreateTypeEnum.System);
-            finalWhere.put("createType", createTypeMap);
-        }
+        Map<String, Object> createTypeMap = new HashMap<>();
+        createTypeMap.put("$ne", CreateTypeEnum.System);
+        finalWhere.put("createType", createTypeMap);
 
         UserDetail userDetail = getLoginUser();
         long count = DataPermissionMenuEnums.Connections.checkAndSetFilter(
@@ -715,13 +713,19 @@ public class DataSourceController extends BaseController {
         Where where = parseWhere(whereJson);
         if (reqBody.indexOf("\"$set\"") > 0 || reqBody.indexOf("\"$setOnInsert\"") > 0 || reqBody.indexOf("\"$unset\"") > 0) {
             Document updateDto = InstanceFactory.instance(JsonParser.class).fromJson(reqBody, Document.class);
-            JSONObject set = (JSONObject) updateDto.get("$set");
-            if (set != null) {
-                ConnectionOptions options = null;
-                if (set.get("options") != null) {
-                    options = JsonUtil.parseJsonUseJackson(JsonUtil.toJson(set.get("options")), new TypeReference<ConnectionOptions>() {
-                    });
+            if (updateDto.get("$set") instanceof Map<?, ?> set && set.get("options") != null) {
+                Object rawOptions = set.get("options");
+                if (rawOptions instanceof Map<?, ?> optionsMap && optionsMap.get("timeZone") instanceof String tzStr) {
+                    Map<Object, Object> normalized = new java.util.LinkedHashMap<>(optionsMap);
+                    try {
+                        normalized.put("timeZone", com.tapdata.tm.config.DefaultMongoConfig.parseStrictTimeZone(tzStr).getID());
+                    } catch (IllegalArgumentException e) {
+                        throw new BizException("IllegalArgument", e.getMessage());
+                    }
+                    rawOptions = normalized;
                 }
+                ConnectionOptions options = JsonUtil.parseJsonUseJackson(JsonUtil.toJson(rawOptions), new TypeReference<ConnectionOptions>() {
+                });
                 dataSourceService.updateConnectionOptions(MongoUtils.toObjectId((String) where.get("_id")), options, getLoginUser());
             }
         }
@@ -895,7 +899,13 @@ public class DataSourceController extends BaseController {
     @GetMapping("batch/load")
     @Audited(value = AuditAction.DATASOURCE_EXPORT, objectId = "#connectionId")
     public void batchLoadTasks(@RequestParam("connectionId") List<String> connectionId, HttpServletResponse response) {
-        dataSourceService.batchLoadConnection(response, connectionId, getLoginUser());
+        UserDetail loginUser = getLoginUser();
+        DataPermissionMenuEnums.Connections.checkAndSetFilter(
+                loginUser, DataPermissionActionEnums.View,
+                () -> {
+                    dataSourceService.batchLoadConnection(response, connectionId, loginUser);
+                    return null;
+                });
     }
 
     @Operation(summary = "数据源导入")

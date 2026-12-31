@@ -21,6 +21,8 @@ import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
 import org.springframework.data.mongodb.gridfs.GridFsTemplate;
 import org.springframework.data.mongodb.repository.config.EnableMongoRepositories;
 
+import java.time.DateTimeException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.TimeZone;
@@ -90,6 +92,18 @@ public class DefaultMongoConfig extends AbstractMongoClientConfiguration {
         return new ConnectionString(uri);
     }
 
+    public static TimeZone parseStrictTimeZone(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("TimeZone must not be blank");
+        }
+        String trimmed = raw.trim();
+        try {
+            return TimeZone.getTimeZone(ZoneId.of(trimmed));
+        } catch (DateTimeException e) {
+            throw new IllegalArgumentException("Invalid timeZone: " + raw, e);
+        }
+    }
+
     @WritingConverter
     private static class TimeZoneToStringConverter implements Converter<TimeZone, String> {
         @Override
@@ -102,7 +116,7 @@ public class DefaultMongoConfig extends AbstractMongoClientConfiguration {
     private static class StringToTimeZoneConverter implements Converter<String, TimeZone> {
         @Override
         public TimeZone convert(String source) {
-            return source == null ? null : TimeZone.getTimeZone(source);
+            return source == null ? null : parseStrictTimeZone(source);
         }
     }
 }
