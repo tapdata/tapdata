@@ -225,7 +225,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 	private final Map<String, Set<String>> activeExactlyOnceLookupTables = new HashMap<>();
 	private int exactlyOnceLookupsInFlight;
 	private final Object exactlyOnceMqLoadLock = new Object();
-	private TapTable exactlyOnceTable;
+	protected TapTable exactlyOnceTable;
 	private Long earliestTimestamp = Long.MAX_VALUE;
 	private final Map<String, Long> firstCDCTimestampMap = new ConcurrentHashMap<>();
 	private final Map<String, Long> lastCDCTimestampMap = new ConcurrentHashMap<>();
@@ -267,6 +267,20 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 	 * Discover sink physical schema separately from the task's logical model. The logical
 	 * TapTableMap remains unchanged, while value codecs can use existing target column types.
 	 */
+	protected static boolean isExactlyOnceCacheTableName(String tableName, TapTable currentExactlyOnceTable, Node<?> node) {
+		if (StringUtils.isBlank(tableName)) {
+			return false;
+		}
+		if (ExactlyOnceUtil.EXACTLY_ONCE_CACHE_TABLE_NAME.equals(tableName)) {
+			return true;
+		}
+		if (currentExactlyOnceTable != null && tableName.equals(currentExactlyOnceTable.getId())) {
+			return true;
+		}
+		return node != null && node.getId() != null
+				&& (ExactlyOnceUtil.EXACTLY_ONCE_CACHE_TABLE_NAME + "_" + node.getId().replace("-", "")).equals(tableName);
+	}
+
 	protected void discoverTargetPhysicalFields(Collection<String> targetTableNames) {
 		if (CollectionUtils.isEmpty(targetTableNames) || null == getConnectorNode()) {
 			return;
@@ -274,7 +288,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		try {
 			List<String> tableNames = targetTableNames.stream()
 					.filter(StringUtils::isNotBlank)
-					.filter(name -> !ExactlyOnceUtil.EXACTLY_ONCE_CACHE_TABLE_NAME.equals(name))
+					.filter(name -> !isExactlyOnceCacheTableName(name, exactlyOnceTable, getNode()))
 					.distinct()
 					.collect(Collectors.toList());
 			if (CollectionUtils.isEmpty(tableNames)) {
@@ -322,6 +336,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 			super.doInit(context);
 			initShareCdcCollectorIfNeed();
 			initOffsetCallbackEnable();
+			checkUnwindConfiguration();
 			createPdkAndInit(context);
 			everHandleTapTablePrimaryKeysMap = new ConcurrentHashMap<>();
 			initExactlyOnceWriteIfNeed();
@@ -336,7 +351,6 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 			findReplicationSourceConnection();
 		});
 		Thread.currentThread().setName(String.format("Target-Process-%s[%s]", getNode().getName(), getNode().getId()));
-		checkUnwindConfiguration();
 		initSyncPartitionTableEnable();
 	}
 
@@ -566,8 +580,8 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 				refreshTableTTL(connectorFunctions, exactlyOnceTable, Duration.ofDays(tableNode.getIncrementExactlyOnceEnableTimeWindowDay()));
 			} else {
 				ExactlyOnceWriteCleanerEntity exactlyOnceWriteCleanerEntity = new ExactlyOnceWriteCleanerEntity(
-						tableNode.getId(),
 						tableName,
+						tableNode.getId(),
 						tableNode.getIncrementExactlyOnceEnableTimeWindowDay(),
 						tableNode.getConnectionId()
 				);
@@ -1594,7 +1608,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 		if (checkExactlyOnceWriteEnableResult == null || !Boolean.TRUE.equals(checkExactlyOnceWriteEnableResult.getEnable())) {
 			return false;
 		}
-		hasExactlyOnceWriteCache.set(handleExactlyOnceWriteCacheIfNeed(tapdataEvent, exactlyOnceWriteCache));
+		if (handleExactlyOnceWriteCacheIfNeed(tapdataEvent, exactlyOnceWriteCache)) {
+			hasExactlyOnceWriteCache.set(true);
+		}
 		if (!SyncStage.CDC.equals(tapdataEvent.getSyncStage())) {
 			return false;
 		}
@@ -2064,7 +2080,7 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 
     protected void replaceIllegalDateTime2Null(DateTime tapDateValue, Map.Entry<String, Object> entry) {
         DateTime dateTime = tapDateValue;
-        if (dateTime.isContainsIllegal()) {
+        if (dateTime == null || dateTime.isContainsIllegal()) {
             entry.setValue(null);
         }
     }
@@ -2300,8 +2316,10 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
                     }
                 }
             } else if (writeStrategy.equals(com.tapdata.tm.commons.task.dto.MergeTableProperties.MergeType.appendWrite.name())) {
-                // 没有关联条件，清空主键信息
-                ignorePksAndIndices(tapTable, null);
+                if (!(getNode() instanceof DataParentNode<?> dataParentNode && dataParentNode.shouldPreserveKeysOnAppendWrite())) {
+                    // 没有关联条件，清空主键信息
+                    ignorePksAndIndices(tapTable, null);
+                }
             }
             return true;
         });

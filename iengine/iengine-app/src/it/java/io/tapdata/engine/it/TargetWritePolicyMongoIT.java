@@ -296,17 +296,8 @@ class TargetWritePolicyMongoIT {
             }
             assertEquals(false, uniqueItems, "Unwind 下游 createTargetIndex 必须强制 createUnique=false");
 
-            // Strict XFAIL：核查真实 writeRecord 线程最终看到的 dml_insert_policy 仍为 update_on_exists
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#142/ENG-DEF-121",
-                    "HazelcastTargetPdkBaseNode#doInit 先执行 createPdkAndInit(initDmlPolicy) 后执行 checkUnwindConfiguration，导致 writeRecord 线程上的 connectorCapabilities 仍残留 update_on_exists",
-                    "Unwind 下游 writeRecord 线程 dml_insert_policy 仍为 update_on_exists",
-                    () -> {
-                        if (!ConnectionOptions.DML_INSERT_POLICY_JUST_INSERT.equals(writeThreadCapability.get())) {
-                            throw new AssertionError("Unwind 下游 writeRecord 线程 dml_insert_policy 仍为 "
-                                    + writeThreadCapability.get() + "，预期 just_insert");
-                        }
-                    });
+            assertEquals(ConnectionOptions.DML_INSERT_POLICY_JUST_INSERT, writeThreadCapability.get(),
+                    () -> "Unwind 下游 writeRecord 线程 dml_insert_policy 仍为 " + writeThreadCapability.get() + "，预期 just_insert");
         }
     }
 

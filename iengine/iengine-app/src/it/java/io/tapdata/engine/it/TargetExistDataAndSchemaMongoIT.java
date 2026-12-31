@@ -269,18 +269,10 @@ class TargetExistDataAndSchemaMongoIT {
             boolean discoveredContainsSharded = mqEp.discoveredTableRequests().contains(shardedName);
             h.stopCleanly(mqTaskId);
 
-            // 专用建表（initExactlyOnceWriteIfNeed）仅应调用 1 次；若 >=2 说明 initTargetDB 一般建表也漏滤
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#143/ENG-DEF-122",
-                    "MQ_MODE 下 createTable(276) 与 discoverTargetPhysicalFields(277) 仅硬编码过滤 _TAP_EXACTLY_ONCE_CACHE，未过滤分表名 _TAP_EXACTLY_ONCE_CACHE_<nodeId>",
-                    "MQ_MODE exactly-once 分表名漏滤",
-                    () -> {
-                        if (createCallsForSharded > 1 || discoveredContainsSharded) {
-                            throw new AssertionError("MQ_MODE exactly-once 分表名漏滤: table=" + shardedName
-                                    + ", createCalls=" + createCallsForSharded
-                                    + ", discoveredContainsSharded=" + discoveredContainsSharded);
-                        }
-                    });
+            assertEquals(1, createCallsForSharded,
+                    () -> "MQ_MODE exactly-once 分表仅应专用建表 1 次: table=" + shardedName + ", createCalls=" + createCallsForSharded);
+            org.junit.jupiter.api.Assertions.assertFalse(discoveredContainsSharded,
+                    () -> "MQ_MODE discoverTargetPhysicalFields 必须排除分表: table=" + shardedName);
         }
     }
 
