@@ -465,7 +465,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
         long defaultCount = mongoTemplate.getCollection(TmTestData.COLL_EXTERNAL_STORAGE)
                 .countDocuments(new Document("defaultStorage", true));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#47/TBD-8B-01",
+                "tapdata/tapdata-baseit#47/TM-DEF-137",
                 "ExternalStorageController#defaultExternalStorage:L314-315 无存在性校验且非事务，传入不存在 id 时先清旧默认导致全局无默认",
                 "expected: <1> but was: <0>",
                 () -> assertEquals(1L, defaultCount, "全局应保留 1 条 defaultStorage=true 记录，实际=" + defaultCount));
@@ -635,7 +635,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
                     () -> assertEquals("******", view.path("sslPass").asText()));
         }
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#47/TBD-8B-03",
+                "tapdata/tapdata-baseit#47/TM-DEF-116",
                 "ExternalStorageServiceImpl#restoreMaskedMongoUri:L534（同源未重编码点 TestExternalStorageHandler.java:L183）将 ConnectionString#getPassword() 解码后的明文密码直接回填未做 URL 重编码，含 %40(@) 的密码经 upsertWithWhere 掩码还原后损坏 URI 并在脱敏响应中泄漏 @ss!w0rd 后缀",
                 "@ss!w0rd",
                 () -> assertEquals("mongodb://alice:******@127.0.0.1:27017/secure_db?appName=a*b",
@@ -745,7 +745,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
                 toJson(Map.of("connectionIds", List.of(connOn.toHexString()))),
                 adminId.bearerHeaders()), "全连接已开启 shareCdcEnable=true");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#47/TBD-8B-02",
+                "tapdata/tapdata-baseit#47/TM-DEF-138",
                 "ExternalStorageServiceImpl#checkConnectionSharedCDCEnable:L686-688 漏写 return，导致全连接已开启共享挖掘时误返 tip(空列表) 而非 succeed()",
                 MessageUtil.getMessage("connection.share.cdc.enable.tip"),
                 () -> assertEquals(MessageUtil.getMessage("connection.share.cdc.enable.succeed"), allOnResp.path("msg").asText()));

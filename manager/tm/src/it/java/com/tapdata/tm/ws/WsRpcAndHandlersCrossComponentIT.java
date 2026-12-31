@@ -211,7 +211,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             MessageInfoV1 injected = client.callV1("s8aRpcBean", "echoArgs", "{\"name\":\"alpha\",\"count\":7}", Duration.ofSeconds(5));
             assertTrue(injected.getBody().contains("|alpha|7|"), injected.getBody());
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-22",
+                    "tapdata/tapdata-baseit#25/TM-DEF-117",
                     "WebSocketServer#dispatchMessage(L280) 注入 UserDetail 参数时将内部 Mongo ObjectId (webSocketInfo.getUserId()) 传给 loadUserByExternalId，导致注入结果为 null",
                     "null|alpha|7",
                     () -> assertTrue(injected.getBody().contains(admin.getUserId() + "|alpha|7|"),
@@ -228,7 +228,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             assertTrue(client.receivedMessages().stream().noneMatch(m -> m.contains(voidReqId)), "void 方法不应回包");
             // 另验证 "v1:reqslash:/:{}" 会触发 MessageInfoV1.parse(L50-L52) ArrayIndexOutOfBoundsException（WebSocketServer.java:156 未 try/catch 致断连）
             ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#25/TBD-8A-21",
+                    "tapdata/tapdata-baseit#25/TM-DEF-126",
                     "MessageInfoV1#parse(L50-L52) 对 type=\"/\" 执行 split(\"/\") 得到空数组直接取 arr[0] 触发 ArrayIndexOutOfBoundsException，且 WebSocketServer.java:156 未 try/catch 导致 WebSocket 连接异常关闭",
                     ArrayIndexOutOfBoundsException.class,
                     "Index 0",
@@ -238,7 +238,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
 
             MessageInfoV1 nullResp = client.callV1("s8aRpcBean", "returnNull", "{}", Duration.ofSeconds(5));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-01",
+                    "tapdata/tapdata-baseit#25/TM-DEF-122",
                     "WebSocketServer#dispatchMessage(L297) 非 void @AllowRemoteCall 返回 null 时执行 returnValue.getClass() 触发 NPE 落入 UnknownException",
                     "UnknownException",
                     () -> assertTrue(nullResp.getBody().contains("\"code\":\"ok\""),
@@ -643,7 +643,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             nullStatus.setType("pipe");
             nullStatus.setData(new LinkedHashMap<>(Map.of("type", "dataSync", "opType", DataSyncMq.OP_TYPE_COMPLETE, "taskId", taskId.toHexString())));
             ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#25/TBD-8A-02",
+                    "tapdata/tapdata-baseit#25/TM-DEF-123",
                     "DataSyncHandler#handleMessage(L58) 直接调用 data.get(\"status\").equals(\"SUCCESS\")，缺 status 时抛 NullPointerException",
                     NullPointerException.class,
                     "Map.get(Object)\" is null",
@@ -1079,7 +1079,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
 
             long afterMq = mongoTemplate.getCollection(TmTestData.COLL_MESSAGE_QUEUE).countDocuments();
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-05",
+                    "tapdata/tapdata-baseit#25/TM-DEF-124",
                     "CreateTableDDLHandler(L27-L44) 与 DropTableHandler(L27-L44) 在合法用户下仅改写 type=pipe 后直接结束，未发送到 MessageQueueService",
                     "but was: <false>",
                     () -> assertTrue(afterMq > beforeMq, "DDL/Drop 请求应转发消息到 MessageQueue")
@@ -1135,7 +1135,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             nullFields.setCollection("DataFlows");
             nullFields.setFilter(Map.of("where", Map.of("fullDocument._id", Map.of("$in", List.of(dfId)))));
             ItAssertions.expectKnownDefect(
-                    "tapdata/tapdata-baseit#25/TBD-8A-06",
+                    "tapdata/tapdata-baseit#25/TM-DEF-125",
                     "WatchHandler#handleMessage(L100) 当 filter.fields 为 null 时直接调用 fields.keySet() 抛 NullPointerException",
                     NullPointerException.class,
                     ex -> true,
@@ -1195,7 +1195,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             handler.handleMessage(new WebSocketContext(sid, agentId, admin.getUserId(), m1));
             assertNotNull(client.awaitMessage(m -> m.contains("updateVersion") && m.contains(task1.toHexString()), Duration.ofSeconds(5)));
 
-            // 同 sessionId 再订阅 task2：EditFlushHandler.java:89 仅查新任务列表导致旧 task1 仍残留 sid（TBD-8A-24）
+            // 同 sessionId 再订阅 task2：EditFlushHandler.java:89 仅查新任务列表导致旧 task1 仍残留 sid（TM-DEF-127）
             MessageInfo m2 = new MessageInfo();
             m2.setType("editFlush");
             m2.setTaskId(task2.toHexString());
@@ -1204,7 +1204,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             assertNotNull(client.awaitMessage(m -> m.contains("updateVersion") && m.contains(task2.toHexString()), Duration.ofSeconds(5)));
             assertTrue(EditFlushHandler.editFlushMap.containsKey(task2.toHexString()));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-24",
+                    "tapdata/tapdata-baseit#25/TM-DEF-127",
                     "EditFlushHandler(L89) 与 TransformerStatusPushHandler(L100) 切换任务订阅时仅在新任务列表判重，导致旧任务列表中仍残留当前 sessionId",
                     "but was: <true>",
                     () -> assertFalse(EditFlushHandler.editFlushMap.getOrDefault(task1.toHexString(), Collections.emptyList())
@@ -1300,14 +1300,14 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
             tfHandler.handleMessage(new WebSocketContext(sid, agentId, user.getUserId(), tfMsg));
             assertTrue(TransformerStatusPushHandler.transformMap.containsKey(taskId.toHexString()));
 
-            // 同 sessionId 切换订阅至 task2，验证 TransformerStatusPushHandler.java:100 仅在新列表判重导致 task1 残留 sid（TBD-8A-24）
+            // 同 sessionId 切换订阅至 task2，验证 TransformerStatusPushHandler.java:100 仅在新列表判重导致 task1 残留 sid（TM-DEF-127）
             ObjectId task2 = seed.seedSyncTask(seed.uniqueName("tfp2"), TaskDto.STATUS_WAIT_RUN, src, "t1", tgt, "t2", user);
             MessageInfo tfMsg2 = new MessageInfo();
             tfMsg2.setType("metadataTransformerProgress");
             tfMsg2.setData(Map.of("dataFlowId", task2.toHexString(), "stageId", "s2"));
             tfHandler.handleMessage(new WebSocketContext(sid, agentId, user.getUserId(), tfMsg2));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-24",
+                    "tapdata/tapdata-baseit#25/TM-DEF-127",
                     "EditFlushHandler(L89) 与 TransformerStatusPushHandler(L100) 切换任务订阅时仅在新任务列表判重，导致旧任务列表中仍残留当前 sessionId",
                     "but was: <true>",
                     () -> assertFalse(TransformerStatusPushHandler.transformMap.getOrDefault(taskId.toHexString(), Collections.emptyList())
@@ -1339,7 +1339,7 @@ class WsRpcAndHandlersCrossComponentIT extends AbstractTmIntegrationTest {
 
             // DataFlowInsightHandler @WebSocketMessageHandler 被注释，运行时无法命中处理器
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#25/TBD-8A-07",
+                    "tapdata/tapdata-baseit#25/TM-DEF-140",
                     "DataFlowInsightHandler(L43) @WebSocketMessageHandler 注解被注释导致运行时未注册，且 UnsubscribeHandler(L45) 仍注释掉 DataFlowInsightHandler.removeSession",
                     "not <null>",
                     () -> assertNotNull(WebSocketManager.getHandler(MessageType.DATA_FLOW_INSIGHT.getType()),

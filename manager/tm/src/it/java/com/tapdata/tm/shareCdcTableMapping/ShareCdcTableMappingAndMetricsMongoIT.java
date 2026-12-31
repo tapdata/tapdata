@@ -476,7 +476,7 @@ class ShareCdcTableMappingAndMetricsMongoIT extends AbstractTmIntegrationTest {
         JsonNode page2 = assertHttpOk(httpGet("/api/ShareCdcTableMetrics/list_task?taskId=" + taskId + "&page=2&size=2",
                 adminId.bearerHeaders()), "page=2&size=2 分页偏移缺陷探测");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#49/TBD-8B-04",
+                "tapdata/tapdata-baseit#49/TM-DEF-139",
                 "ShareCdcTableMetricsServiceImpl#getPageInfo:L103 误用 Aggregation.skip(page - 1) 未乘 size，导致 page=2&size=2 跳过 1 条返回 2 条而非跳过 2 条返回 1 条",
                 "expected: <1> but was: <2>",
                 () -> assertEquals(1, page2.path("items").size(), "total=3 时 page=2&size=2 应仅返回 1 条记录"));

@@ -263,7 +263,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         WorkerDto res = workerService.health(dto, admin);
         assertNotNull(res);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-15",
+                "tapdata/tapdata-baseit#27/TM-DEF-133",
                 "WorkerServiceImpl#health(L865) 注释掉了 pingTime==1 保护分支，导致 pingTime=1 仍被覆写为 System.currentTimeMillis()",
                 "expected: <1>",
                 () -> assertEquals(1L, res.getPingTime(), "传入 pingTime=1 时应保留停止语义不被覆写")
@@ -393,7 +393,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         dto.setUserId(owner.getUserId());
         CalculationEngineVo vo = workerService.calculationEngine(dto, owner, "sync");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-16",
+                "tapdata/tapdata-baseit#27/TM-DEF-134",
                 "WorkerServiceImpl#calculationEngine(L570) 使用 runningNum > taskLimit 导致已达上限(runningNum==taskLimit)的节点仍允许超额调度 1 个任务",
                 limPid,
                 () -> assertNotEquals(limPid, vo.getProcessId(), "runningNum==taskLimit 时不应再调度至该 Worker")
@@ -421,7 +421,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         WorkerProcessInfoDto info = infoMap.get(pid);
         assertEquals(1, info.getDataFlows().size(), "dataFlows 经 filterVisibleWorkerTasks 仅含本人任务");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-17",
+                "tapdata/tapdata-baseit#27/TM-DEF-120",
                 "WorkerServiceImpl#getProcessInfo(L355) 仅在 isCloud 加任务归属过滤，非 Cloud 下普通用户 runningNum 计入全局任务而 dataFlows 仅计可见任务",
                 "but was: <2>",
                 () -> assertEquals(info.getDataFlows().size(), info.getRunningNum(),
@@ -455,7 +455,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         httpPostJson("/api/Workers/update?where=" + setWhere,
                 toJson(Map.of("$set", Map.of("isDeleted", true))), browserHeaders(tok));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-18",
+                "tapdata/tapdata-baseit#27/TM-DEF-135",
                 "WorkerController#updateByWhere(L420) 仅检查顶层 isDeleted，传入 {$set:{isDeleted:true}} 时反而补写当前 ping_time 而未置 0L",
                 "expected: <0> but was:",
                 () -> assertEquals(0L, seed.findWorkerDoc(setWorker).getLong("ping_time"),
@@ -508,7 +508,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         JsonNode nullProfileResp = parseJson(httpGet("/api/Workers/available/taskUsedAgent?taskId=" + taskId.toHexString(),
                 browserHeaders(tok)).body());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-19",
+                "tapdata/tapdata-baseit#27/TM-DEF-141",
                 "WorkerController#checkTaskUsedAgent(L578) 未判空直接执行 buildProfile.equals(\"CLOUD\")，buildProfile 为 null 时触发 NullPointerException",
                 "SystemError",
                 () -> assertEquals("ok", nullProfileResp.path("code").asText(),
@@ -609,7 +609,7 @@ class WorkerLifecycleAndLockMongoIT extends AbstractTmIntegrationTest {
         filter.setWhere(Where.where("_id", Map.of("$in", List.of(wk1, wk2))));
         List<WorkerDto> items = workerService.find(filter).getItems();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#27/TBD-8A-20",
+                "tapdata/tapdata-baseit#27/TM-DEF-136",
                 "WorkerServiceImpl#find(L293) 循环中使用 list.get(0) 而非 list.get(i)，当 df1 属于 wk2 而 wk1 排在前面时误跳过匹配",
                 "but was: <false>",
                 () -> assertTrue(items.stream().allMatch(it -> it.getJobs() != null && !it.getJobs().isEmpty()),

@@ -295,7 +295,7 @@ class DisruptorBackpressureAndCascadeMongoIT extends AbstractTmIntegrationTest {
         Document syncNoFlagAfter = mongoTemplate.getCollection(TmTestData.COLL_TASK)
                 .find(new Document("_id", syncNoFlagId)).first();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#49/TBD-8B-05",
+                "tapdata/tapdata-baseit#49/TM-DEF-121",
                 "UpdateRecordStatusEventHandler#logCollectorAlarm:L120-123 判空顺序颠倒且 restartFlag 缺失时 Boolean 拆箱抛 NPE，被 CompletableFuture.runAsync 静默吞掉导致 shareCdcStop 联标失效",
                 "shareCdcStop 应被置为 true",
                 () -> assertTrue(Boolean.TRUE.equals(syncNoFlagAfter.getBoolean("shareCdcStop")),

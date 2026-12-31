@@ -263,7 +263,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
             // findAccessNodeInfo 未调用 requireClusterView()
             HttpResponse<String> bypassResp = httpGet("/api/clusterStates/findAccessNodeInfo", browserHeaders(noneTok));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#26/TBD-8A-08",
+                    "tapdata/tapdata-baseit#26/TM-DEF-118",
                     "ClusterStateController#findAccessNodeInfo(L395-L398) 未调用 requireClusterView()，导致无集群查看权限用户仍可访问节点列表",
                     "but was: <ok>",
                     () -> assertEquals("NotAuthorized", parseJson(bypassResp.body()).path("code").asText(),
@@ -383,7 +383,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
         com.tapdata.tm.base.dto.Filter f = new com.tapdata.tm.base.dto.Filter();
         f.setWhere(com.tapdata.tm.base.dto.Where.where("systemInfo.uuid", badUuid));
         ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#26/TBD-8A-09",
+                "tapdata/tapdata-baseit#26/TM-DEF-119",
                 "ClusterStateService#getAll(L562) 直接调用 items.stream().map(ClusterStateDto::getApiServer).map(Component::getServerId)，缺 apiServer 时抛 NullPointerException",
                 NullPointerException.class,
                 ex -> true,
@@ -515,7 +515,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
         missParam.setDownloadUrl("http://127.0.0.1/agent.tar");
         clusterStateService.updateAgent(missParam, admin);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#26/TBD-8A-10",
+                "tapdata/tapdata-baseit#26/TM-DEF-128",
                 "ClusterStateService#updateAgent(L138) 未命中集群时误传 query(systemInfo.process_id) 而非 workQuery(process_id)，导致 Workers 记录未置 fail",
                 "but was: <null>",
                 () -> assertEquals("fail", seed.findWorkerDoc(orphanWorker).getString("updateStatus"),
@@ -582,7 +582,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
         req.setOperation("stop");
         long modified = clusterStateService.updateStatus(req, admin);
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#26/TBD-8A-11",
+                "tapdata/tapdata-baseit#26/TM-DEF-129",
                 "ClusterStateService#updateStatus(L182) 更新条件误用顶层 uuid 而非 systemInfo.uuid，仅含 systemInfo.uuid 的 ClusterState 无法更新 engine.status=stopping",
                 "but was: <0>",
                 () -> assertEquals(1L, modified, "updateStatus 应命中 systemInfo.uuid 并更新 1 条 ClusterState")
@@ -595,7 +595,7 @@ class ClusterStateAndOpsMongoIT extends AbstractTmIntegrationTest {
                 new Document("$set", new Document("uuid", uuid).append("getLogs", List.of(new Document("state", 1))))
         );
         ItAssertions.expectKnownDefect(
-                "tapdata/tapdata-baseit#26/TBD-8A-12",
+                "tapdata/tapdata-baseit#26/TM-DEF-130",
                 "ClusterStateService#logsFinished(L422) 执行 getLogs.$.state positional update 但 Query 缺数组匹配条件触发 Mongo 报错",
                 RuntimeException.class,
                 ex -> String.valueOf(ex.getMessage()).toLowerCase().contains("positional"),

@@ -246,7 +246,7 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
             cluster.sendSigned("futureUnknownType", now + 3_600_000L, Map.of());
             String futureResp = cluster.awaitMessageSince(idx4, m -> m.contains("Type is not supported") || m.contains("Check sign failed"), Duration.ofSeconds(5));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#26/TBD-8A-13",
+                    "tapdata/tapdata-baseit#26/TM-DEF-131",
                     "WebSocketClusterServer#checkSign(L294) 仅校验 time + 10min < now 单边条件，未来时间戳仍通过验签（且 timestamp=null 抛 NPE）",
                     "Type is not supported",
                     () -> assertTrue(futureResp.contains("Check sign failed"), "未来时间戳应被拒绝验签: " + futureResp)
@@ -265,7 +265,7 @@ class WsClusterAndDiagnosticsCrossComponentIT extends AbstractTmIntegrationTest 
             cluster.sendSigned("syncPingBarrier", now, Map.of());
             assertNotNull(cluster.awaitMessageSince(syncIdx, m -> m.contains("Type is not supported"), Duration.ofSeconds(5)));
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#26/TBD-8A-14",
+                    "tapdata/tapdata-baseit#26/TM-DEF-132",
                     "WebSocketClusterServer#updateWorkerPingTime(L380) 误从顶层 map 而非 map.data 读取 process_id 且缺 isNotBlank 守卫，标准 data.process_id 信封未更新 Worker ping_time",
                     "expected: <1>",
                     () -> assertEquals(1L, com.tapdata.tm.ws.Stage8ATm05Support.asLong(seed.findWorkerDoc(workerId2), "ping_time"),

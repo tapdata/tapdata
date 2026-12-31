@@ -254,7 +254,7 @@ class ProxyTokenAndDiagnosticsMongoIT extends AbstractTmIntegrationTest {
         String encodedRefresh = new String(Base64.getUrlEncoder().encode(CommonUtils.encryptWithRC4(baos.toByteArray(), ProxyService.KEY)), StandardCharsets.US_ASCII);
         int refreshCallbackStatus = httpPostJson("/api/proxy/callback/" + encodedRefresh, "{\"a\":1}", Map.of()).statusCode();
         io.tapdata.testsupport.util.ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#30/TBD-8A-23",
+                "tapdata/tapdata-baseit#30/TM-DEF-115",
                 "ProxyController#rawDataCallback(L235-L241) 使用 new SubscribeToken() 反序列化而非 SubscribeURLToken，SubscribeToken#from 不读取 randomId 导致 getRandomId() 恒为 null，刷新 Token 可越权投递回调返回 200",
                 "but was: <200>",
                 () -> assertEquals(401, refreshCallbackStatus, "含 randomId 的刷新 Token 投递 callback 应返回 401")
