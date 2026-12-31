@@ -40,6 +40,8 @@ public final class Stage9ATm04Support {
     public static final String COLL_CUSTOM_NODE_TEMPS = "CustomNodeTemps";
     public static final String COLL_METADATA_DEFINITION = "MetadataDefinition";
     public static final String COLL_MODULES = "Modules";
+    public static final String COLL_USER_LOGS = "UserLogs";
+    public static final String COLL_AUDIT_OPERATIONS = "AuditOperations";
 
     private Stage9ATm04Support() {
     }
@@ -253,10 +255,23 @@ public final class Stage9ATm04Support {
     public static ObjectId seedGroupDoc(TmTestData seed, String name, List<Document> resourceItems, Document gitInfo, UserDetail owner) {
         ObjectId id = new ObjectId();
         Date now = new Date();
+        List<Document> normalizedItems = new ArrayList<>();
+        if (resourceItems != null) {
+            for (Document item : resourceItems) {
+                Document copy = new Document(item);
+                if (!copy.containsKey("_id") && copy.get("id") instanceof String hexId && ObjectId.isValid(hexId)) {
+                    copy.remove("id");
+                    copy.put("_id", new ObjectId(hexId));
+                } else if (copy.get("_id") instanceof String hexId && ObjectId.isValid(hexId)) {
+                    copy.put("_id", new ObjectId(hexId));
+                }
+                normalizedItems.add(copy);
+            }
+        }
         Document doc = new Document("_id", id)
                 .append("name", name)
                 .append("description", "desc-" + name)
-                .append("resourceItemList", resourceItems != null ? resourceItems : List.of())
+                .append("resourceItemList", normalizedItems)
                 .append("is_deleted", false)
                 .append("user_id", owner.getUserId())
                 .append("customId", owner.getCustomerId())
@@ -305,17 +320,25 @@ public final class Stage9ATm04Support {
         return id;
     }
 
-    public static List<Document> snapshotCollection(MongoTemplate mongoTemplate, String collection) {
-        List<Document> docs = new ArrayList<>();
-        mongoTemplate.getCollection(collection).find().into(docs);
-        return docs;
-    }
-
-    public static void restoreCollection(MongoTemplate mongoTemplate, String collection, List<Document> snapshot) {
-        mongoTemplate.getCollection(collection).deleteMany(new Document());
-        if (!snapshot.isEmpty()) {
-            mongoTemplate.getCollection(collection).insertMany(snapshot);
+    public static void cleanupAuditByUsers(MongoTemplate mongoTemplate, List<String> userIds) {
+        if (userIds == null || userIds.isEmpty()) {
+            return;
         }
+        Document filter = new Document("$or", List.of(
+                new Document("user_id", new Document("$in", userIds)),
+                new Document("customId", new Document("$in", userIds))));
+        List<String> opIds = new ArrayList<>();
+        for (Document doc : mongoTemplate.getCollection(COLL_USER_LOGS).find(filter)) {
+            String opId = doc.getString("operationId");
+            if (opId != null && !opId.isBlank()) {
+                opIds.add(opId);
+            }
+        }
+        if (!opIds.isEmpty()) {
+            mongoTemplate.getCollection(COLL_AUDIT_OPERATIONS)
+                    .deleteMany(new Document("operationId", new Document("$in", opIds)));
+        }
+        mongoTemplate.getCollection(COLL_USER_LOGS).deleteMany(filter);
     }
 
     public static void deleteByUserId(MongoTemplate mongoTemplate, String collection, String userId) {

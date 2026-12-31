@@ -67,6 +67,7 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
             Stage9ATm04Support.deleteByUserId(mongoTemplate, TmTestData.COLL_TASK_RECORD, uid);
             Stage9ATm04Support.deleteByUserId(mongoTemplate, Stage9ATm04Support.COLL_METADATA_DEFINITION, uid);
         }
+        Stage9ATm04Support.cleanupAuditByUsers(mongoTemplate, touchedUserIds);
         touchedUserIds.clear();
     }
 
@@ -256,6 +257,10 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
                     () -> assertTrue(dto.getDag().getNodes().stream().anyMatch(n -> n instanceof FieldRenameProcessorNode)));
             TableNode sourceNode = (TableNode) dto.getDag().getSources().get(0);
             TableNode targetNode = (TableNode) dto.getDag().getTargets().get(0);
+            String expectedTable = tablePath.contains(".")
+                    ? tablePath.substring(tablePath.lastIndexOf('.') + 1)
+                    : tablePath;
+            assertEquals(expectedTable, sourceNode.getTableName());
             assertEquals(srcId, sourceNode.getConnectionId());
             assertEquals(sinkId, targetNode.getConnectionId());
             assertEquals("keepData", targetNode.getExistDataProcessMode());
@@ -310,11 +315,14 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
 
         List<TaskDto> tasks = parseRelmig("v13.relmig", Stage9ATm04Support.toJson(relmig), srcId, sinkId, admin);
         assertEquals(2, tasks.size());
+        java.util.Set<String> sourceTableNames = new java.util.HashSet<>();
         for (TaskDto dto : tasks) {
+            sourceTableNames.add(((TableNode) dto.getDag().getSources().get(0)).getTableName());
             String joinedNodeIds = dto.getDag().getNodes().stream().map(Node::getId).reduce("", (a, b) -> a + "," + b);
             assertFalse(joinedNodeIds.contains("rm-coll-"), "原 RM 集合 ID 应替换为 UUID");
             assertFalse(joinedNodeIds.contains("rm-map-"), "原 RM 映射 ID 应替换为 UUID");
         }
+        assertEquals(java.util.Set.of("orders", "users"), sourceTableNames);
     }
 
     @Test
@@ -337,6 +345,8 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
         assertEquals("orderId", child1.getJoinKeys().get(0).get("target"));
         MergeTableProperties grand1 = child1.getChildren().get(0);
         assertEquals("itemObj.detailObj", grand1.getTargetPath());
+        assertEquals("itemRefId", grand1.getJoinKeys().get(0).get("source"));
+        assertEquals("itemObj.itemId", grand1.getJoinKeys().get(0).get("target"));
 
         String json2 = Stage9ATm04Support.toJson(masterDetailRelmig("EMBEDDED_DOCUMENT", "itemObj", "", false, true));
         TaskDto t2 = parseRelmig("nested2.relmig", json2, "src", "sink", admin).get(0);
@@ -349,7 +359,7 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-04.4-04 主从 EMBEDDED_DOCUMENT_ARRAY 生成 updateIntoArray 与改名后主键 arrayKeys")
+    @DisplayName("TM-04.4-04 主从 EMBEDDED_DOCUMENT_ARRAY 生成 updateIntoArray 与改名后主键 arrayKeys（含 null target 安全忽略）")
     void shouldBuildEmbeddedDocumentArrayWithRenamedArrayKeys() {
         UserDetail admin = newAdmin("04404");
         String json = Stage9ATm04Support.toJson(masterDetailRelmig("EMBEDDED_DOCUMENT_ARRAY", "itemsArr", null, false, false));
@@ -362,6 +372,21 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
         assertEquals(List.of("itemId"), child.getArrayKeys());
         long incomingEdges = dto.getDag().getEdges().stream().map(Edge::getTarget).filter(merge.getId()::equals).count();
         assertEquals(2L, incomingEdges, "源主表与子表分支均应汇入 merge 节点");
+
+        // 直接验证 scanAllFieldKeys 对 target==null 主键的安全忽略（注：端到端 getNewNameMap:522 对 target.name==null 无空防护）
+        ParseParam param = new ParseParam().withUser(admin);
+        param.setRelMigInfo(Map.of("version", "1.2.0", "project", Map.of("content", Map.of()), "schema", Map.of()));
+        ParseBaseVersionRelMigImpl parser = new ParseBaseVersionRelMigImpl(param);
+        Map<String, Object> childNode = new LinkedHashMap<>();
+        Map<String, Object> nullTargetMap = new LinkedHashMap<>();
+        nullTargetMap.put("target", null);
+        parser.scanAllFieldKeys(
+                Map.of("item_id", Map.of("target", "itemId"), "null_pk", nullTargetMap),
+                childNode,
+                Map.of(
+                        "item_id", Map.of("source", Map.of("name", "item_id", "isPrimaryKey", true)),
+                        "null_pk", Map.of("source", Map.of("name", "null_pk", "isPrimaryKey", true))));
+        assertEquals(List.of("itemId"), childNode.get("arrayKeys"));
     }
 
     @Test
@@ -513,7 +538,7 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#23/TBD-9A-04",
                 "ImportModeEnum 缺少 dont_import，fromValue 静默回落为 IMPORT_AS_COPY 导致新建副本任务",
-                "expected:",
+                "expected: <" + beforeDontImport + "> but was: <" + (beforeDontImport + 1) + ">",
                 () -> assertEquals(beforeDontImport, afterDontImport));
     }
 
@@ -544,6 +569,14 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
             HttpResponse<String> resp = uploadRelmig(token, "corrupt.relmig", badBody, "import_as_copy", "s", "t", null);
             assertEquals("relMig.parse.failed", Stage9ATm04Support.extractCode(resp), "body=" + badBody);
         }
+
+        // 合法 JSON 但映射字段 target 缺 name -> ParseBaseVersionRelMigImpl#parse catch 包装为 relMig.parse.failed
+        String brokenMapping = Stage9ATm04Support.toJson(singleTableRelmig(
+                "1.2.0", "broken_map", "app.dbo.orders", Map.of(),
+                Map.of("id", Map.of("source", Map.of("name", "id", "isPrimaryKey", true), "target", Map.of("included", true)))));
+        HttpResponse<String> brokenMapResp = uploadRelmig(token, "broken-map.relmig", brokenMapping, "import_as_copy", "s", "t", null);
+        assertEquals("relMig.parse.failed", Stage9ATm04Support.extractCode(brokenMapResp));
+        assertTrue(userTasks(admin).isEmpty());
 
         // ParseRelMigFile#parseMap 对非 Map 字段容忍返回空 Map，合法 JSON 但 project 结构破损返回 ok 且零写入
         HttpResponse<String> brokenProjectResp = uploadRelmig(

@@ -105,6 +105,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         }
         Stage9ATm04Support.deleteByIdList(mongoTemplate, Stage9ATm04Support.COLL_GROUP_INFO, extraGroupIds);
         Stage9ATm04Support.deleteByIdList(mongoTemplate, Stage9ATm04Support.COLL_GROUP_INFO_RECORD, extraRecordIds);
+        Stage9ATm04Support.cleanupAuditByUsers(mongoTemplate, touchedUserIds);
         touchedUserIds.clear();
         extraGroupIds.clear();
         extraRecordIds.clear();
@@ -179,7 +180,10 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
                 }));
     }
 
-    private AutoCloseable denyProjectExportPermission() {
+    private AutoCloseable denyProjectExportPermissionIfOss() {
+        if (isEnterpriseRuntime()) {
+            return () -> {};
+        }
         IDataPermissionHelper original = (IDataPermissionHelper) ReflectionTestUtils.getField(
                 DataPermissionHelper.class, "iDataPermissionHelper");
         IDataPermissionHelper delegate = new IDataPermissionHelper() {
@@ -245,6 +249,10 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         return () -> new DataPermissionHelper(original);
     }
 
+    private GitService unwrappedSpyGitService() {
+        return spy((GitService) org.springframework.test.util.AopTestUtils.getUltimateTargetObject(gitHubService));
+    }
+
     @Test
     @DisplayName("TM-04.3-01 Git URL 校验规范化、导出权限拦截与并发导出锁/僵尸超时自愈")
     void shouldValidateGitUrlEnforceExportPermissionAndHealStaleExportLock() throws Exception {
@@ -269,11 +277,14 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         extraGroupIds.add(new ObjectId(groupId));
         assertEquals("https://git.example.com/acme/demo.git", savedNode.path("gitInfo").path("repoUrl").asText());
 
-        // 无权限调用 /batch/load/git 被拒
-        try (AutoCloseable ignored = denyProjectExportPermission()) {
+        // 无权限普通用户调用 /batch/load/git 被拒（Enterprise 走真实 RBAC，OSS 仅挂载模拟动作检查）
+        UserDetail noPermUser = seed.seedRegularUser("ext-git-noperm-" + Stage9ATm04Support.shortTag());
+        touchedUserIds.add(noPermUser.getUserId());
+        String noPermToken = seed.seedAccessToken(noPermUser);
+        try (AutoCloseable ignored = denyProjectExportPermissionIfOss()) {
             HttpResponse<String> denied = httpPostJson("/api/groupInfo/batch/load/git",
                     Stage9ATm04Support.toJson(Map.of("groupIds", List.of(groupId), "groupTransferType", "GIT")),
-                    bearerHeaders(token));
+                    bearerHeaders(noPermToken));
             assertEquals("insufficient.permissions", Stage9ATm04Support.extractCode(denied));
         }
 
@@ -307,25 +318,57 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
 
     @Test
     @DisplayName("TM-04.3-02 Git 导出强制脱敏不可绕过、剥离 gitInfo.token 防泄漏与 lastestTagName 校验")
-    void shouldForceMaskSecretsStripGitTokenAndValidateLastestTagName() {
+    void shouldForceMaskSecretsStripGitTokenAndValidateLastestTagName() throws Exception {
         UserDetail admin = newAdmin("04302");
+        String token = seed.seedAccessToken(admin);
         String secretToken = "ghp_TopSecretGitToken998877";
-        ObjectId connId = seed.seedConnection(seed.uniqueName("git-conn"), "Mysql", "h-git",
-                Map.of("host", "10.0.0.9", "password", "GitConnPwd#02"), admin);
+        String connPwd = "GitConnPwd#02";
+        String hash = "mysql-git-" + Stage9ATm04Support.shortTag();
+        Stage9ATm04Support.seedPdkDefinition(seed, "mysql", hash, "Mysql", "1.0.0", "GA", List.of("All"), Stage9ATm04Support.mysqlPasswordProperties());
+        ObjectId connId = seed.seedConnection(seed.uniqueName("git-conn"), "Mysql", hash,
+                Map.of("host", "10.0.0.9", "password", connPwd), admin);
         ObjectId taskId = seed.seedMigrateTask(seed.uniqueName("git-task"), "edit", connId, connId, List.of("t1"), admin);
         ObjectId grpId = Stage9ATm04Support.seedGroupDoc(seed, seed.uniqueName("grp-mask"),
                 List.of(new Document("id", taskId.toHexString()).append("type", "MIGRATE_TASK")),
                 new Document("repoUrl", "https://git.example.com/acme/repo.git").append("branch", "main").append("token", secretToken),
                 admin);
 
-        ExportGroupRequest req = new ExportGroupRequest();
-        req.setGroupIds(List.of(grpId.toHexString()));
-        req.setGroupTransferType(GroupTransferType.GIT);
-        req.setRemoveSensitiveData(false);
-        assertTrue(Boolean.TRUE.equals(Stage9ATm04Support.invokeDeclared(
-                groupInfoService, "resolveMaskSecrets", new Class<?>[]{ExportGroupRequest.class}, req)));
-        assertTrue(Boolean.TRUE.equals(Stage9ATm04Support.invokeDeclared(
-                groupInfoService, "isMaskForciblyOverridden", new Class<?>[]{ExportGroupRequest.class}, req)));
+        // 经真实 /api/groupInfo/batch/load/git 传 removeSensitiveData=false，验证强制脱敏与 MASK_FORCED_MESSAGE 落库
+        AtomicReference<GroupExportRequest> capturedReq = new AtomicReference<>();
+        com.tapdata.tm.group.service.transfer.GroupTransferStrategy capturingStrategy =
+                new com.tapdata.tm.group.service.transfer.GroupTransferStrategy() {
+                    @Override public GroupTransferType getType() { return GroupTransferType.GIT; }
+                    @Override public void exportGroups(GroupExportRequest request) { capturedReq.set(request); }
+                    @Override public Map<String, List<TaskUpAndLoadDto>> parseImportPayloads(Object resource) { return Map.of(); }
+                    @Override public ObjectId importGroups(com.tapdata.tm.group.service.transfer.GroupImportRequest request) { return null; }
+                };
+        var fakeRegistry = mock(com.tapdata.tm.group.service.transfer.GroupTransferStrategyRegistry.class);
+        when(fakeRegistry.getStrategy(GroupTransferType.GIT)).thenReturn(capturingStrategy);
+        try (AutoCloseable ignored = Stage9ATm04Support.replaceField(groupInfoService, "transferStrategyRegistry", fakeRegistry)) {
+            Stage9ATm04Support.assertHttpOk(
+                    httpPostJson("/api/groupInfo/batch/load/git",
+                            Stage9ATm04Support.toJson(Map.of(
+                                    "groupIds", List.of(grpId.toHexString()),
+                                    "groupTransferType", "GIT",
+                                    "removeSensitiveData", false,
+                                    "gitBranchName", "force-mask-br")),
+                            bearerHeaders(token)),
+                    "GIT 强制脱敏导出");
+            awaitUntil(Duration.ofSeconds(10), () -> {
+                Document rec = mongoTemplate.getCollection(Stage9ATm04Support.COLL_GROUP_INFO_RECORD)
+                        .find(new Document("groupTransferType", "GIT").append("user_id", admin.getUserId())).first();
+                return rec != null && "completed".equals(rec.getString("status"));
+            }, "等待 GIT 强制脱敏导出完成");
+            assertNotNull(capturedReq.get());
+            StringBuilder allContents = new StringBuilder();
+            capturedReq.get().getContents().values().forEach(b -> allContents.append(new String(b, StandardCharsets.UTF_8)));
+            ItAssertions.assertNoSecretLeaked(allContents.toString(), connPwd, secretToken);
+            Document rec = mongoTemplate.getCollection(Stage9ATm04Support.COLL_GROUP_INFO_RECORD)
+                    .find(new Document("groupTransferType", "GIT").append("user_id", admin.getUserId())).first();
+            assertNotNull(rec);
+            assertTrue(String.valueOf(rec.getString("message")).contains("always masks them"),
+                    "强制脱敏覆盖入参时应写入 MASK_FORCED_MESSAGE，实际=" + rec.getString("message"));
+        }
 
         GroupInfoDto original = groupInfoService.findById(grpId, admin);
         @SuppressWarnings("unchecked")
@@ -354,7 +397,13 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
 
             assertTrue(repo.listBranches().contains("export-v1"));
             try (Git bare = Git.open(repo.bareRepoPath().toFile())) {
-                assertNotNull(bare.getRepository().findRef("refs/heads/export-v1"));
+                var ref = bare.getRepository().findRef("refs/heads/export-v1");
+                assertNotNull(ref);
+                try (org.eclipse.jgit.revwalk.RevWalk rw = new org.eclipse.jgit.revwalk.RevWalk(bare.getRepository())) {
+                    var rev = rw.parseCommit(ref.getObjectId());
+                    assertEquals("Tapdata Manager", rev.getAuthorIdent().getName());
+                    assertEquals("Tapdata Manager", rev.getCommitterIdent().getName());
+                }
             }
 
             // 二次克隆并对远端已存在同名分支按 TRACK 检出并追加推送
@@ -411,8 +460,10 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
             mock.handle("GET", "/api/v3/repos/acme/demo", r -> jsonResponse(200,
                     "{\"id\":1,\"name\":\"demo\",\"full_name\":\"acme/demo\",\"default_branch\":\"main\"}"));
             mock.handle("GET", "/api/v3/repos/acme/demo/pulls", r -> jsonResponse(200, "[]"));
+            AtomicReference<String> capturedPrBody = new AtomicReference<>();
             mock.handle("POST", "/api/v3/repos/acme/demo/pulls", r -> {
                 postCount.incrementAndGet();
+                capturedPrBody.set(r.body());
                 return jsonResponse(201, "{\"number\":10,\"html_url\":\"https://ghes.example/acme/demo/pull/10\",\"state\":\"open\"}");
             });
 
@@ -423,6 +474,9 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
                 assertEquals("https://ghes.example/api/v3", capturedEndpoint.get());
                 assertEquals("tok-pr-1", capturedToken.get());
                 assertEquals(1, postCount.get());
+                var prJson = Stage9ATm04Support.parseJson(capturedPrBody.get());
+                assertEquals("Export: export-branch", prJson.path("title").asText());
+                assertEquals("main", prJson.path("base").asText());
 
                 // 再次调用 Mock 返回既有 OPEN PR -> 幂等复用，不重复 POST
                 mock.handle("GET", "/api/v3/repos/acme/demo/pulls", r -> jsonResponse(200,
@@ -436,7 +490,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
 
     @Test
     @DisplayName("TM-04.3-06 GitHubService#listTags 按时间戳取最新 Tag、日期降级与非法 repoUrl 拦截")
-    void shouldSelectLatestTagHandleMissingDateAndRejectInvalidRepoUrl() {
+    void shouldSelectLatestTagHandleMissingDateAndRejectInvalidRepoUrl() throws Exception {
         try (InProcessHttpMockServer mock = InProcessHttpMockServer.startHttp()) {
             AtomicReference<String> endpoint = new AtomicReference<>();
             AtomicReference<String> token = new AtomicReference<>();
@@ -455,6 +509,18 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
             try (MockedConstruction<ImpatientHttpConnector> ignored = redirectGitHubToMock(mock, endpoint, token)) {
                 GroupGitInfoDto info = gitInfo("https://ghes.example/acme/demo.git", "main", "tok-tag");
                 assertEquals("v2.0", gitHubService.lastestTagName(info));
+
+                UserDetail admin = newAdmin("04306");
+                ObjectId grpId = Stage9ATm04Support.seedGroupDoc(seed, seed.uniqueName("tag-grp"), List.of(),
+                        new Document("repoUrl", "https://ghes.example/acme/demo.git").append("branch", "main").append("token", "tok-tag"),
+                        admin);
+                String mockMvcBody = mockMvc.perform(asUser(
+                                org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/groupInfo/lastestGitTag/" + grpId.toHexString()),
+                                admin))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andReturn().getResponse().getContentAsString();
+                assertEquals("ok", Stage9ATm04Support.parseJson(mockMvcBody).path("code").asText());
+                assertEquals("v2.0", Stage9ATm04Support.parseJson(mockMvcBody).path("data").asText());
 
                 // 空 Tag 列表返回空串 ""
                 mock.handle("GET", "/api/v3/repos/acme/demo/tags", r -> jsonResponse(200, "[]"));
@@ -479,7 +545,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
             LocalGitRepoFixture.runGit(seedWorktree, "commit", "-m", "add stale file");
             LocalGitRepoFixture.runGit(seedWorktree, "push", "origin", "main");
 
-            GitService spyGit = spy(gitHubService);
+            GitService spyGit = unwrappedSpyGitService();
             doReturn(List.of()).when(spyGit).listTags(any());
             doReturn("https://ghes.example/acme/demo/pull/42").when(spyGit).createPullRequest(any(), anyString(), any(), any());
             GitGroupTransferStrategy strategy = new GitGroupTransferStrategy(new GitServiceRouter(List.of(spyGit)));
@@ -507,6 +573,11 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
             }
             assertTrue(rec.getGitOperationSteps().stream().allMatch(s -> s.getStatus() == GitOperationStep.StepStatus.SUCCESS));
             assertTrue(rec.getGitOperationSteps().stream().anyMatch(s -> "Create Pull Request".equals(s.getStepName())));
+            String tempDirMsg = rec.getGitOperationSteps().stream()
+                    .filter(s -> "Create Local Temp Directory".equals(s.getStepName()))
+                    .map(GitOperationStep::getMessage).findFirst().orElseThrow();
+            String clonedTempPath = tempDirMsg.substring(tempDirMsg.indexOf("Created directory: ") + "Created directory: ".length()).trim();
+            assertFalse(Files.exists(Path.of(clonedTempPath)), "finally 应彻底删除临时克隆目录: " + clonedTempPath);
         }
     }
 
@@ -516,7 +587,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         try (LocalGitRepoFixture repo = LocalGitRepoFixture.createWithInitialCommit("main")) {
             GitTag existingTag = new GitTag();
             existingTag.setTag("v9.9.9");
-            GitService dupTagService = spy(gitHubService);
+            GitService dupTagService = unwrappedSpyGitService();
             doReturn(List.of(existingTag)).when(dupTagService).listTags(any());
             GitGroupTransferStrategy dupStrategy = new GitGroupTransferStrategy(new GitServiceRouter(List.of(dupTagService)));
 
@@ -538,7 +609,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
             LocalGitRepoFixture.runGit(seedWorktree, "commit", "-m", "seed same");
             LocalGitRepoFixture.runGit(seedWorktree, "push", "origin", "main");
 
-            GitService cleanService = spy(gitHubService);
+            GitService cleanService = unwrappedSpyGitService();
             doReturn(List.of()).when(cleanService).listTags(any());
             GitGroupTransferStrategy cleanStrategy = new GitGroupTransferStrategy(new GitServiceRouter(List.of(cleanService)));
             GroupInfoRecordDto rec = new GroupInfoRecordDto();
@@ -553,23 +624,35 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-04.3-09 Git 鉴权失败（401/403）与 Clone 失败落库且全链路绝不泄露明文 Token")
-    void shouldFailCleanlyOnAuthErrorWithoutLeakingToken() {
+    @DisplayName("TM-04.3-09 Git 鉴权失败（401/403）、读超时与异步失败落库且全链路绝不泄露明文 Token")
+    void shouldFailCleanlyOnAuthErrorWithoutLeakingToken() throws Exception {
         String secretToken = "ghp_NeverLeakThisToken123456";
         try (InProcessHttpMockServer mock = InProcessHttpMockServer.startHttp()) {
             AtomicReference<String> endpoint = new AtomicReference<>();
             AtomicReference<String> token = new AtomicReference<>();
-            mock.handle("GET", "/api/v3/repos/acme/demo", r -> jsonResponse(401, "{\"message\":\"Bad credentials\"}"));
-            try (MockedConstruction<ImpatientHttpConnector> ignored = redirectGitHubToMock(mock, endpoint, token)) {
-                BizException listEx = assertThrows(BizException.class,
-                        () -> gitHubService.listTags(gitInfo("https://ghes.example/acme/demo.git", "main", secretToken)));
-                assertEquals("Git.ListTags.Failed", listEx.getErrorCode());
-                ItAssertions.assertNoSecretLeaked(String.valueOf(listEx.getMessage()), secretToken);
+            for (int status : List.of(401, 403)) {
+                mock.handle("GET", "/api/v3/repos/acme/demo", r -> jsonResponse(status, "{\"message\":\"Denied\"}"));
+                try (MockedConstruction<ImpatientHttpConnector> ignored = redirectGitHubToMock(mock, endpoint, token)) {
+                    BizException listEx = assertThrows(BizException.class,
+                            () -> gitHubService.listTags(gitInfo("https://ghes.example/acme/demo.git", "main", secretToken)));
+                    assertEquals("Git.ListTags.Failed", listEx.getErrorCode());
+                    ItAssertions.assertNoSecretLeaked(String.valueOf(listEx.getMessage()), secretToken);
 
-                BizException prEx = assertThrows(BizException.class,
-                        () -> gitHubService.createPullRequest(gitInfo("https://ghes.example/acme/demo.git", "main", secretToken), "b", "t", "d"));
-                assertEquals("Git.PullRequest.Failed", prEx.getErrorCode());
-                ItAssertions.assertNoSecretLeaked(String.valueOf(prEx.getMessage()), secretToken);
+                    BizException prEx = assertThrows(BizException.class,
+                            () -> gitHubService.createPullRequest(gitInfo("https://ghes.example/acme/demo.git", "main", secretToken), "b", "t", "d"));
+                    assertEquals("Git.PullRequest.Failed", prEx.getErrorCode());
+                    ItAssertions.assertNoSecretLeaked(String.valueOf(prEx.getMessage()), secretToken);
+                }
+            }
+
+            // 模拟读超时（直接对 MockServer 返回 SocketTimeoutException）
+            try (MockedConstruction<ImpatientHttpConnector> ignored = mockConstruction(ImpatientHttpConnector.class,
+                    (connector, ctx) -> when(connector.connect(any(java.net.URL.class)))
+                            .thenThrow(new java.net.SocketTimeoutException("Read timed out")))) {
+                BizException timeoutEx = assertThrows(BizException.class,
+                        () -> gitHubService.listTags(gitInfo("https://ghes.example/acme/demo.git", "main", secretToken)));
+                assertEquals("Git.ListTags.Failed", timeoutEx.getErrorCode());
+                ItAssertions.assertNoSecretLeaked(String.valueOf(timeoutEx.getMessage()), secretToken);
             }
         }
 
@@ -578,6 +661,45 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
                 () -> gitHubService.cloneRepo(badRepo, tempDir.resolve("bad-clone").toString()));
         assertEquals("Git.Clone.Failed", cloneEx.getErrorCode());
         ItAssertions.assertNoSecretLeaked(String.valueOf(cloneEx.getMessage()), secretToken);
+
+        // 经 /api/groupInfo/batch/load/git 触发一次失败导出，验证落库 failed 状态、失败步骤与不泄露 token
+        UserDetail admin = newAdmin("04309");
+        String httpToken = seed.seedAccessToken(admin);
+        ObjectId grpId = Stage9ATm04Support.seedGroupDoc(seed, seed.uniqueName("git-fail-grp"), List.of(),
+                new Document("repoUrl", "https://ghes.example/acme/demo.git").append("branch", "main").append("token", secretToken),
+                admin);
+        GitService failingGit = unwrappedSpyGitService();
+        doThrow(new BizException("Git.ListTags.Failed", "401 Unauthorized")).when(failingGit).listTags(any());
+        GitGroupTransferStrategy failingStrategy = new GitGroupTransferStrategy(new GitServiceRouter(List.of(failingGit)));
+        var fakeRegistry = mock(com.tapdata.tm.group.service.transfer.GroupTransferStrategyRegistry.class);
+        when(fakeRegistry.getStrategy(GroupTransferType.GIT)).thenReturn(failingStrategy);
+        try (AutoCloseable ignored = Stage9ATm04Support.replaceField(groupInfoService, "transferStrategyRegistry", fakeRegistry)) {
+            Stage9ATm04Support.assertHttpOk(
+                    httpPostJson("/api/groupInfo/batch/load/git",
+                            Stage9ATm04Support.toJson(Map.of(
+                                    "groupIds", List.of(grpId.toHexString()),
+                                    "groupTransferType", "GIT",
+                                    "gitTag", "v-fail",
+                                    "gitBranchName", "br-fail")),
+                            bearerHeaders(httpToken)),
+                    "触发失败 Git 导出");
+            awaitUntil(Duration.ofSeconds(15), () -> {
+                Document rec = mongoTemplate.getCollection(Stage9ATm04Support.COLL_GROUP_INFO_RECORD)
+                        .find(new Document("groupTransferType", "GIT").append("user_id", admin.getUserId())).first();
+                if (rec == null || !"failed".equals(rec.getString("status"))) {
+                    return false;
+                }
+                List<Document> steps = rec.getList("gitOperationSteps", Document.class);
+                return steps != null && !steps.isEmpty();
+            }, "等待 Git 失败导出记录落库");
+            Document failedRec = mongoTemplate.getCollection(Stage9ATm04Support.COLL_GROUP_INFO_RECORD)
+                    .find(new Document("groupTransferType", "GIT").append("user_id", admin.getUserId())).first();
+            assertNotNull(failedRec);
+            assertEquals("failed", failedRec.getString("status"));
+            assertTrue(failedRec.getList("gitOperationSteps", Document.class).stream()
+                    .anyMatch(s -> "FAILED".equals(s.getString("status"))));
+            ItAssertions.assertNoSecretLeaked(failedRec.toJson(), secretToken);
+        }
     }
 
     @Test
@@ -600,7 +722,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#22/TBD-9A-07",
                 "messages*.properties 缺失 Git.PullRequest.NotSupported 与 Git.ListTags.NotSupported 词条，导致 BizException 单参构造器将 errorCode 降级为 SystemError",
-                "Git.PullRequest.NotSupported",
+                "but was: <SystemError>",
                 () -> assertAll(
                         () -> assertEquals("Git.PullRequest.NotSupported", prUnsupported.getErrorCode()),
                         () -> assertEquals("Git.ListTags.NotSupported", listUnsupported.getErrorCode())));
@@ -613,7 +735,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
                     new Document("repoUrl", "https://ghes.example/acme/demo.git").append("branch", "main").append("token", "tok-async"),
                     admin);
 
-            GitService mockService = spy(gitHubService);
+            GitService mockService = unwrappedSpyGitService();
             doReturn(List.of()).when(mockService).listTags(any());
             doAnswer(inv -> {
                 GroupGitInfoDto g = inv.getArgument(0);

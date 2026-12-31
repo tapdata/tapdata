@@ -96,6 +96,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         Stage9ATm04Support.deleteByIdList(mongoTemplate, Stage9ATm04Support.COLL_CUSTOM_NODE_TEMPS, trackedExtraCustomNodes);
         Stage9ATm04Support.deleteByIdList(mongoTemplate, TmTestData.COLL_METADATA_INSTANCES, trackedExtraMetadata);
         Stage9ATm04Support.deleteByIdList(mongoTemplate, Stage9ATm04Support.COLL_METADATA_DEFINITION, trackedExtraTags);
+        Stage9ATm04Support.cleanupAuditByUsers(mongoTemplate, touchedUserIds);
         touchedUserIds.clear();
         trackedExtraTasks.clear();
         trackedExtraConnections.clear();
@@ -360,21 +361,19 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         TaskDto copied = findTaskDtoByName(taskName + "_import", admin);
         assertNotNull(copied, "应创建追加 _import 后缀的副本任务");
         assertNotEquals(originalId, copied.getId());
+        List<String> origNodeIds = taskService.findById(originalId, admin).getDag().getNodes().stream().map(Node::getId).toList();
+        for (Node<?> copiedNode : copied.getDag().getNodes()) {
+            assertFalse(origNodeIds.contains(copiedNode.getId()), "import_as_copy 同 _id 碰撞时节点 ID 应全部重映射");
+        }
 
         HttpResponse<String> corruptResp = importTaskMultipart(
                 token, "corrupt.json.gz", TestArchiveHelper.corruptGzipBytes(), Map.of("importMode", "import_as_copy"));
         assertEquals("Task.ImportFormatError", Stage9ATm04Support.extractCode(corruptResp));
 
-        TaskDto badTask = buildMinimalSyncDto(
-                new ObjectId(), seed.uniqueName("bad-first"), srcConn.toHexString(), tgtConn.toHexString(), "n1", "n2");
-        badTask.setDag(null);
         TaskDto secondTask = buildMinimalSyncDto(
                 new ObjectId(), seed.uniqueName("good-second"), srcConn.toHexString(), tgtConn.toHexString(), "n3", "n4");
         long beforeCount = countUserTasks(admin);
         assertThrows(RuntimeException.class, () -> {
-            TaskDto broken = buildMinimalSyncDto(
-                    new ObjectId(), seed.uniqueName("broken-first"), srcConn.toHexString(), tgtConn.toHexString(), "n1", "n2");
-            broken.setId(null);
             // 触发 CANCEL_IMPORT 重名异常在首条即 fail-fast，验证第二条不会落库
             TaskDto duplicate = buildMinimalSyncDto(
                     new ObjectId(), taskName, srcConn.toHexString(), tgtConn.toHexString(), "n1", "n2");
@@ -657,6 +656,21 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         Document srcNode = new Document("id", "src-cn").append("type", "table").append("name", "src").append("tableName", "t1").append("connectionId", srcConn.toHexString());
         Document customNode = new Document("id", "mid-cn").append("type", "custom_processor").append("name", "cn").append("customNodeId", customNodeId.toHexString());
         Document tgtNode = new Document("id", "tgt-cn").append("type", "table").append("name", "tgt").append("tableName", "t2").append("connectionId", tgtConn.toHexString());
+        ObjectId nodeMetaId = new ObjectId();
+        seed.seedRawBson(TmTestData.COLL_METADATA_INSTANCES, new Document("_id", nodeMetaId)
+                .append("original_name", "t1")
+                .append("name", "t1")
+                .append("meta_type", "table")
+                .append("nodeId", "src-cn")
+                .append("qualified_name", "T_" + srcConn.toHexString() + "_src-cn")
+                .append("source", new Document("_id", srcConn.toHexString())
+                        .append("database_password", "NodeMetaSecret#03")
+                        .append("database_uri", "mysql://u:NodeMetaUri#03@127.0.0.1:3306/db"))
+                .append("is_deleted", false)
+                .append("user_id", admin.getUserId())
+                .append("customId", admin.getCustomerId())
+                .append("createTime", new Date())
+                .append("last_updated", new Date()));
         ObjectId taskId = seed.seedTask(new Document()
                 .append("name", seed.uniqueName("custom-task"))
                 .append("syncType", "sync")
@@ -670,17 +684,21 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 .append("customId", admin.getCustomerId()));
 
         byte[] gzBytes = exportTaskGzip(token, taskId.toHexString());
-        List<TaskUpAndLoadDto> entries = Stage9ATm04Support.parseExportedTaskPackage(gunzipToString(gzBytes));
+        String exportedJson = gunzipToString(gzBytes);
+        ItAssertions.assertNoSecretLeaked(exportedJson, "NodeMetaSecret#03", "NodeMetaUri#03");
+        List<TaskUpAndLoadDto> entries = Stage9ATm04Support.parseExportedTaskPackage(exportedJson);
         assertTrue(entries.stream().anyMatch(e -> "CustomNodeTemps".equals(e.getCollectionName())));
         assertTrue(entries.stream().anyMatch(e -> "MetadataInstances".equals(e.getCollectionName())));
 
-        // 修改目标库 CustomNodeTemps 为 template-v2，验证非 replace 不覆盖，replace 覆盖为 template-v1
+        // 修改目标库 CustomNodeTemps 为 template-v2，验证非 replace 不覆盖，replace 覆盖为 template-v1（含跨用户按 _id 查重）
+        UserDetail otherUser = newAdmin("04103-other");
+        String otherToken = seed.seedAccessToken(otherUser);
         mongoTemplate.getCollection(Stage9ATm04Support.COLL_CUSTOM_NODE_TEMPS).updateOne(
                 new Document("_id", customNodeId), new Document("$set", new Document("template", "template-v2")));
 
         Stage9ATm04Support.assertHttpOk(
-                importTaskMultipart(token, "cn-copy.json.gz", gzBytes, Map.of("importMode", "import_as_copy")),
-                "import_as_copy 不应覆写自定义节点");
+                importTaskMultipart(otherToken, "cn-copy.json.gz", gzBytes, Map.of("importMode", "import_as_copy")),
+                "跨用户 import_as_copy 不应覆写已有自定义节点");
         assertEquals("template-v2",
                 seed.findDocById(Stage9ATm04Support.COLL_CUSTOM_NODE_TEMPS, customNodeId).getString("template"));
 
@@ -758,6 +776,13 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 () -> batchUpChecker.checkDataSourceConnection(List.of(fileConn), admin, true));
         assertEquals("Connection.No.Supported", noSupportEx.getErrorCode());
 
+        String hashSaas = pdkHash("04105-saas");
+        Stage9ATm04Support.seedPdkDefinition(seed, "hubspot-pdk", hashSaas, "HubSpot", "1.0.0", "GA", List.of("SaaS"), null);
+        DataSourceConnectionDto saasConn = buildConnDto(new ObjectId(), "hubspot", "HubSpot", hashSaas, "1.0.0", Map.of());
+        BizException saasEx = assertThrows(BizException.class,
+                () -> batchUpChecker.checkDataSourceConnection(List.of(saasConn), admin, true));
+        assertEquals("Connection.No.Supported", saasEx.getErrorCode());
+
         String hashMongo = pdkHash("04105-mongo");
         Stage9ATm04Support.seedPdkDefinition(seed, "mongodb", hashMongo, "MongoDB", "1.0.0", "GA", List.of("schema-free"), null);
         DataSourceConnectionDto mongoConn = buildConnDto(new ObjectId(), "mongo", "MongoDB", hashMongo, "1.0.0", Map.of());
@@ -783,6 +808,14 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         assertEquals("overwrote-migrate", updatedTask.getString("desc"));
         assertEquals("migrate", updatedTask.getString("syncType"),
                 "TaskServiceImpl#batchImport 仅按 name 查重覆盖了同名 migrate 任务配置，但 checkTask:783 保留原 syncType=migrate");
+
+        TaskDto reuseSameName = buildMinimalSyncDto(
+                new ObjectId(), taskName, srcConn.toHexString(), srcConn.toHexString(), "s", "t");
+        reuseSameName.setDesc("overwrote-via-reuse");
+        taskService.batchImport(
+                List.of(reuseSameName), admin, ImportModeEnum.REUSE_EXISTING,
+                Collections.emptyList(), Map.of(), new HashMap<>(), new HashMap<>(), Collections.emptyList());
+        assertEquals("overwrote-via-reuse", seed.findTaskDoc(existingTaskId).getString("desc"));
 
         String pgHash = pdkHash("04106-pg");
         Stage9ATm04Support.seedPdkDefinition(seed, "postgres", pgHash, "Postgres", "1.0.0", "GA", List.of("All"), null);
@@ -883,6 +916,43 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         Document attrsAfter = afterReset.get("attrs", Document.class);
         assertTrue(attrsAfter == null || (!attrsAfter.containsKey("edgeMilestones") && !attrsAfter.containsKey("syncProgress")));
 
+        // running 任务配置不一致且未保留状态时触发 pause 并清空 5 项运行态 attrs（含 HeartbeatWatchdog）
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                new Document("_id", taskDto.getId()),
+                new Document("$set", new Document("status", TaskDto.STATUS_RUNNING)));
+        TaskDto runningChanged = taskService.findById(taskDto.getId(), admin);
+        runningChanged.setReadBatchSize(999);
+        runningChanged.setAttrs(new HashMap<>(Map.of(
+                TaskServiceImpl.EDGE_MILESTONES, Map.of("k", "v"),
+                TaskServiceImpl.SYNC_PROGRESS, Map.of("p", "v"),
+                com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.CONFIG, Map.of("c", 1),
+                com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.HEALTH, Map.of("h", 1),
+                com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.RECOVERY, Map.of("r", 1))));
+        TaskServiceImpl spyTaskService = org.mockito.Mockito.spy(
+                (TaskServiceImpl) org.springframework.test.util.AopTestUtils.getUltimateTargetObject(taskService));
+        java.util.concurrent.atomic.AtomicBoolean pauseCalled = new java.util.concurrent.atomic.AtomicBoolean(false);
+        org.mockito.Mockito.doAnswer(inv -> {
+            pauseCalled.set(true);
+            mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                    new Document("_id", inv.getArgument(0)),
+                    new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
+            return null;
+        }).when(spyTaskService).pause(org.mockito.ArgumentMatchers.eq(taskDto.getId()), org.mockito.ArgumentMatchers.eq(admin), org.mockito.ArgumentMatchers.eq(false));
+        Boolean equalWhenRunning = (Boolean) Stage9ATm04Support.invokeDeclared(
+                spyTaskService,
+                "checkTaskConfig",
+                new Class<?>[]{TaskDto.class, UserDetail.class, ImportModeEnum.class, List.class, Map.class, boolean.class},
+                runningChanged, admin, ImportModeEnum.GROUP_IMPORT, null, new HashMap<>(), false);
+        assertFalse(equalWhenRunning);
+        assertTrue(pauseCalled.get(), "running 且配置不一致应触发 pause");
+        Map<String, Object> cleanedAttrs = runningChanged.getAttrs();
+        assertAll(
+                () -> assertFalse(cleanedAttrs.containsKey(TaskServiceImpl.EDGE_MILESTONES)),
+                () -> assertFalse(cleanedAttrs.containsKey(TaskServiceImpl.SYNC_PROGRESS)),
+                () -> assertFalse(cleanedAttrs.containsKey(com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.CONFIG)),
+                () -> assertFalse(cleanedAttrs.containsKey(com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.HEALTH)),
+                () -> assertFalse(cleanedAttrs.containsKey(com.tapdata.tm.commons.task.heartbeat.HeartbeatWatchdog.RECOVERY)));
+
         // 验证 checkTaskConfig 中 externalStorageMap 键错缺陷：先 setExternalStorageId(newId) 再 put(node.getExternalStorageId(), newId)
         Map<String, String> externalStorageMap = new HashMap<>();
         TaskDto extDto = buildMinimalSyncDto(
@@ -897,7 +967,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#20/TBD-9A-02",
                 "TaskServiceImpl#checkTaskConfig 先 setExternalStorageId(newId) 再 put(node.getExternalStorageId(), newId)，导致缓存键变成新 ID",
-                "expected:",
+                "but was: <null>",
                 () -> assertEquals(defaultExtId.toHexString(), externalStorageMap.get(missingExtId.toHexString())));
     }
 
@@ -918,6 +988,9 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 connName, hash,
                 Map.of("host", "10.0.0.10", "password", "KeepCfgPwd#09", "sslKey", "KeepSslKey#09", "sslPass", "KeepSslPass#09"),
                 admin);
+        mongoTemplate.getCollection(TmTestData.COLL_CONNECTIONS).updateOne(
+                new Document("_id", existingId),
+                new Document("$set", new Document("database_uri", "mongodb://u:KeepUriPwd#09@127.0.0.1:27017/app")));
 
         DataSourceConnectionDto maskedIncoming = buildConnDto(
                 existingId, connName, "Mysql", hash, "1.0.0",
@@ -933,8 +1006,21 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 () -> assertEquals("KeepCfgPwd#09", after.getConfig().get("password")),
                 () -> assertEquals("KeepSslKey#09", after.getConfig().get("sslKey")),
                 () -> assertEquals("KeepSslPass#09", after.getConfig().get("sslPass")),
-                () -> assertEquals("TopFieldPwd#88", after.getDatabase_password()),
+                () -> assertEquals(com.tapdata.tm.utils.AES256Util.Aes256Encode("KeepUriPwd#09"), after.getDatabase_password()),
+                () -> assertEquals("mongodb://u:KeepUriPwd#09@127.0.0.1:27017/app", after.getDatabase_uri()),
                 () -> assertEquals(defaultExtId.toHexString(), after.getShareCDCExternalStorageId()));
+
+        DataSourceConnectionDto groupMasked = buildConnDto(
+                existingId, connName, "Mysql", hash, "1.0.0",
+                Map.of("host", "10.0.0.30", "password", "", "sslKey", "", "sslPass", ""));
+        groupMasked.setDatabase_password("");
+        groupMasked.setDatabase_uri("");
+        dataSourceService.batchImport(List.of(groupMasked), admin, ImportModeEnum.GROUP_IMPORT);
+        DataSourceConnectionDto afterGroup = dataSourceService.findById(existingId, admin);
+        assertAll(
+                () -> assertEquals("10.0.0.30", afterGroup.getConfig().get("host")),
+                () -> assertEquals("KeepCfgPwd#09", afterGroup.getConfig().get("password")),
+                () -> assertEquals("mongodb://u:KeepUriPwd#09@127.0.0.1:27017/app", afterGroup.getDatabase_uri()));
     }
 
     @Test
@@ -1128,7 +1214,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#20/TBD-9A-03",
                 "MetadataInstancesServiceImpl#batchImport 使用 oldQualifiedName.replace(oldNodeId, newNodeId) 覆盖了已替换的 connectionId/oldTaskId",
-                "expected:",
+                "but was: <T_" + oldConnId + "_" + oldTaskId + "_" + newNodeId + ">",
                 () -> assertEquals(expectedQn, persisted.getString("qualified_name")));
     }
 }
