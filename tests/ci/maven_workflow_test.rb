@@ -201,7 +201,7 @@ class MavenWorkflowTest < Minitest::Test
     wf = workflow('engine-it.yml')
     assert_equal "${{ github.event_name == 'pull_request' }}", wf.fetch('concurrency').fetch('cancel-in-progress')
     jobs = wf.fetch('jobs')
-    assert_equal %w[prepare tm-it engine-it-lite engine-it-realdb it-gate-summary], jobs.keys
+    assert_equal %w[prepare tm-it engine-it-lite engine-it-realdb enterprise-compat it-gate-summary], jobs.keys
     jobs.each do |name, job|
       assert_equal 'ubuntu-latest', job.fetch('runs-on'), "job #{name} must run on GitHub-hosted ubuntu-latest"
     end
@@ -402,5 +402,195 @@ class MavenWorkflowTest < Minitest::Test
       end
     end
     assert_equal 3, count
+  end
+
+  def test_enterprise_compat_gate_enforces_trust_boundary_scope_and_exact_run_id_polling
+    wf = workflow('engine-it.yml')
+    jobs = wf.fetch('jobs')
+    compat = jobs.fetch('enterprise-compat')
+    assert_equal "${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}",
+                 compat.fetch('if')
+
+    summary = jobs.fetch('it-gate-summary')
+    assert_includes summary.fetch('needs'), 'enterprise-compat'
+    reconcile = summary.fetch('steps').find { |s| s['name'] == 'Reconcile 100% OSS TM & Engine IT coverage' }
+    assert_equal '${{ needs.enterprise-compat.result }}', reconcile.fetch('env').fetch('ENTERPRISE_COMPAT_RESULT')
+    assert_includes reconcile.fetch('run'), 'IS_FORK_PR'
+    assert_includes reconcile.fetch('run'), 'ENTERPRISE_COMPAT_RESULT'
+
+    scope_step = compat.fetch('steps').find { |s| s['name'] == 'Detect enterprise-affecting changes' }
+    dispatch_step = compat.fetch('steps').find { |s| s['name'] == 'Dispatch enterprise-it.yml & await exact run conclusion' }
+    assert_equal '${{ secrets.TAPDATA_ENT_CICD_TOKEN }}', dispatch_step.fetch('env').fetch('GH_TOKEN')
+    assert_includes dispatch_step.fetch('run'), 'X-GitHub-Api-Version: 2026-03-10'
+    assert_includes dispatch_step.fetch('run'), 'return_run_details: true'
+    assert_includes dispatch_step.fetch('run'), '.workflow_run_id'
+
+    scope_block = scope_step.fetch('run').split('# BEGIN enterprise compat scope check', 2).last
+                            .split('# END enterprise compat scope check', 2).first
+    dispatch_block = dispatch_step.fetch('run').split('# BEGIN enterprise compat dispatch', 2).last
+                                  .split('# END enterprise compat dispatch', 2).first
+
+    Dir.mktmpdir do |dir|
+      bin_dir = File.join(dir, 'bin')
+      FileUtils.mkdir_p(bin_dir)
+      fake_gh = File.join(bin_dir, 'gh')
+      File.write(fake_gh, <<~'SH')
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [[ "$*" == *"/pulls/42/files"* ]]; then
+          printf '%s\n' ${FAKE_PR_FILES:-}
+          exit 0
+        fi
+        if [[ "$*" == *"/contents/.github/workflows/enterprise-it.yml"* ]]; then
+          if [[ "${FAKE_ENT_WF_MISSING:-0}" == "1" ]]; then
+            exit 1
+          fi
+          echo "d29ya2Zsb3c="
+          exit 0
+        fi
+        if [[ "$*" == *"/dispatches"* ]]; then
+          payload="$(cat)"
+          printf '%s' "$payload" | jq -e '.return_run_details == true and (.inputs.oss_sha | length == 40)' >/dev/null
+          echo '{"workflow_run_id": 987654321, "html_url": "https://github.com/tapdata/tapdata-enterprise/actions/runs/987654321"}'
+          exit 0
+        fi
+        if [[ "$*" == *"/actions/runs/987654321"* ]]; then
+          count_file="${FAKE_POLL_COUNTER:?}"
+          n=0
+          [[ -f "$count_file" ]] && n="$(cat "$count_file")"
+          n=$((n + 1))
+          echo "$n" > "$count_file"
+          if [[ "$n" -eq 1 ]]; then
+            printf 'in_progress\t\thttps://github.com/tapdata/tapdata-enterprise/actions/runs/987654321\n'
+          else
+            printf 'completed\t%s\thttps://github.com/tapdata/tapdata-enterprise/actions/runs/987654321\n' "${FAKE_RUN_CONCLUSION:-success}"
+          fi
+          exit 0
+        fi
+        echo "unexpected gh invocation: $*" >&2
+        exit 1
+      SH
+      File.chmod(0o755, fake_gh)
+
+      path_env = "#{bin_dir}:#{ENV['PATH']}"
+
+      # 1) Non-matching PR (docs only) skips dispatch
+      out_file = File.join(dir, 'out_docs')
+      _out, err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GITHUB_OUTPUT' => out_file,
+          'EVENT_NAME' => 'pull_request',
+          'REPOSITORY' => 'tapdata/tapdata',
+          'PR_NUMBER' => '42',
+          'FAKE_PR_FILES' => 'README.md docs/guide.md',
+        },
+        'bash', '-c', "set -euo pipefail\n#{scope_block}"
+      )
+      assert status.success?, err
+      assert_includes File.read(out_file), 'should_run=false'
+
+      # 2) Matching PR (manager/tm-api) enables dispatch
+      out_file_match = File.join(dir, 'out_match')
+      _out, err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GITHUB_OUTPUT' => out_file_match,
+          'EVENT_NAME' => 'pull_request',
+          'REPOSITORY' => 'tapdata/tapdata',
+          'PR_NUMBER' => '42',
+          'FAKE_PR_FILES' => 'README.md manager/tm-api/src/main/java/Foo.java',
+        },
+        'bash', '-c', "set -euo pipefail\n#{scope_block}"
+      )
+      assert status.success?, err
+      assert_includes File.read(out_file_match), 'should_run=true'
+
+      # 3) Dispatch + exact run_id polling succeeds when enterprise run concludes success
+      counter_ok = File.join(dir, 'poll_ok')
+      summary_md = File.join(dir, 'summary.md')
+      _out, err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GH_TOKEN' => 'dummy-token',
+          'EVENT_NAME' => 'pull_request',
+          'INPUT_ENT_REF' => '',
+          'PR_BASE_REF' => 'develop',
+          'CURRENT_REF_NAME' => 'develop',
+          'OSS_SHA' => 'a' * 40,
+          'ENT_REPO' => 'tapdata/tapdata-enterprise',
+          'ENT_WORKFLOW' => 'enterprise-it.yml',
+          'POLL_INTERVAL_SECONDS' => '0',
+          'MAX_WAIT_SECONDS' => '30',
+          'FAKE_POLL_COUNTER' => counter_ok,
+          'FAKE_RUN_CONCLUSION' => 'success',
+          'GITHUB_STEP_SUMMARY' => summary_md,
+        },
+        'bash', '-c', "set -euo pipefail\n#{dispatch_block}"
+      )
+      assert status.success?, err
+      assert_includes File.read(summary_md), '#987654321'
+
+      # 4) Dispatch fails PR when enterprise run concludes failure
+      counter_fail = File.join(dir, 'poll_fail')
+      _out, _err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GH_TOKEN' => 'dummy-token',
+          'EVENT_NAME' => 'pull_request',
+          'INPUT_ENT_REF' => '',
+          'PR_BASE_REF' => 'develop',
+          'CURRENT_REF_NAME' => 'develop',
+          'OSS_SHA' => 'a' * 40,
+          'ENT_REPO' => 'tapdata/tapdata-enterprise',
+          'ENT_WORKFLOW' => 'enterprise-it.yml',
+          'POLL_INTERVAL_SECONDS' => '0',
+          'MAX_WAIT_SECONDS' => '30',
+          'FAKE_POLL_COUNTER' => counter_fail,
+          'FAKE_RUN_CONCLUSION' => 'failure',
+        },
+        'bash', '-c', "set -euo pipefail\n#{dispatch_block}"
+      )
+      refute status.success?, 'Enterprise failure conclusion must fail OSS PR gate'
+
+      # 5) Legacy release-v* branch without enterprise-it.yml skips gracefully, while develop fails
+      _out, err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GH_TOKEN' => 'dummy-token',
+          'EVENT_NAME' => 'pull_request',
+          'INPUT_ENT_REF' => '',
+          'PR_BASE_REF' => 'release-v4.24.0',
+          'CURRENT_REF_NAME' => 'release-v4.24.0',
+          'OSS_SHA' => 'a' * 40,
+          'ENT_REPO' => 'tapdata/tapdata-enterprise',
+          'ENT_WORKFLOW' => 'enterprise-it.yml',
+          'POLL_INTERVAL_SECONDS' => '0',
+          'MAX_WAIT_SECONDS' => '30',
+          'FAKE_ENT_WF_MISSING' => '1',
+        },
+        'bash', '-c', "set -euo pipefail\n#{dispatch_block}"
+      )
+      assert status.success?, err
+
+      _out, _err, status = Open3.capture3(
+        {
+          'PATH' => path_env,
+          'GH_TOKEN' => 'dummy-token',
+          'EVENT_NAME' => 'pull_request',
+          'INPUT_ENT_REF' => '',
+          'PR_BASE_REF' => 'develop',
+          'CURRENT_REF_NAME' => 'develop',
+          'OSS_SHA' => 'a' * 40,
+          'ENT_REPO' => 'tapdata/tapdata-enterprise',
+          'ENT_WORKFLOW' => 'enterprise-it.yml',
+          'POLL_INTERVAL_SECONDS' => '0',
+          'MAX_WAIT_SECONDS' => '30',
+          'FAKE_ENT_WF_MISSING' => '1',
+        },
+        'bash', '-c', "set -euo pipefail\n#{dispatch_block}"
+      )
+      refute status.success?, 'Missing enterprise-it.yml on develop must fail'
+    end
   end
 end
