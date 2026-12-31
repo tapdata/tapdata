@@ -1,20 +1,32 @@
 package io.tapdata.engine.it;
 
 import com.tapdata.validator.ConnectionValidateResult;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
+import com.tapdata.tm.commons.task.dto.TaskDto;
+import io.tapdata.common.utils.StopWatch;
 import io.tapdata.entity.schema.TapTable;
 import io.tapdata.flow.engine.V2.index.TwoDbRedlineViolationException;
+import io.tapdata.flow.engine.V2.task.preview.TaskPreviewService;
+import io.tapdata.node.pdk.ConnectorNodeService;
 import io.tapdata.pdk.apis.entity.TestItem;
 import io.tapdata.testsupport.annotation.EngineFakePdk;
+import org.bson.types.ObjectId;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -23,6 +35,79 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 @EngineFakePdk
 class EngineNonTaskRunnerHarnessIT {
+
+    @Test
+    @DisplayName("TAP-13836 文件源预览保留节点配置，并发请求结束后释放各自的 PDK 实例")
+    void filePreviewConnector() throws Throwable {
+        try (EngineFeatureHarness h = EngineFeatureHarness.openWithoutDbForge()) {
+            var pair = h.fakePdkToFakePdk("file_preview");
+            var runners = EngineNonTaskRunnerHarness.on(h);
+            pair.source().seedBatchRow(pair.table(), Map.of("id", 1, "name", "preview-sentinel"));
+            TapTable schema = runners.discoverSchema(pair.sourceSpec(), List.of(pair.table()), 10).get(0);
+            h.runtime().tm().updateField("Connections", pair.sourceSpec().id, "definitionTags", List.of("File"));
+            String taskId = new ObjectId().toHexString();
+            TaskDto task = filePreviewTask(taskId, pair, schema, "first.csv");
+            // TaskPreviewService is a remote service, not a Spring bean in this harness.
+            var result = new TaskPreviewService().previewTask(task, List.of(TaskDtoBuilder.SOURCE_NODE_ID),
+                    1, StopWatch.create("file-preview"));
+            assertEquals(200, result.getCode(), result.getErrorStack());
+            var read = result.getStats().getReadStats().get(TaskDtoBuilder.SOURCE_NODE_ID);
+            assertEquals(1, read.getRows());
+            assertNotEquals("MOCK", read.getMethod());
+            assertEquals("preview-sentinel", result.nodeResult(TaskDtoBuilder.SOURCE_NODE_ID).getData().get(0).get("name"));
+            assertNull(TaskPreviewService.taskPreviewInstance(task));
+
+            // Hold both connectors open at the same time, with identical task, source and connection IDs.
+            var barrier = new CyclicBarrier(2);
+            var pool = Executors.newFixedThreadPool(2);
+            try {
+                var a = pool.submit(() -> inspectPreview(filePreviewTask(taskId, pair, schema, "a.csv"), barrier));
+                var b = pool.submit(() -> inspectPreview(filePreviewTask(taskId, pair, schema, "b.csv"), barrier));
+                assertNotEquals(a.get(45, TimeUnit.SECONDS), b.get(45, TimeUnit.SECONDS));
+            } finally {
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    private static TaskDto filePreviewTask(String id, EngineFeatureHarness.FakePdkPair pair, TapTable schema, String path) {
+        TaskDto task = TaskDtoBuilder.buildTableSyncTask(id, "file-preview", pair.sourceSpec().id,
+                pair.table(), pair.targetSpec().id, pair.table(), TaskDto.TYPE_INITIAL_SYNC);
+        TableNode source = (TableNode) task.getDag().getSourceNodes().get(0);
+        source.setPreviewTapTable(schema);
+        source.setPreviewQualifiedName(pair.table());
+        source.setNodeConfig(Map.of("filePathString", path, "recursive", false));
+        return task;
+    }
+
+    private static String inspectPreview(TaskDto task, CyclicBarrier barrier) {
+        var registry = ConnectorNodeService.getInstance();
+        class InspectingPreview extends TaskPreviewService {
+            private String id;
+
+            @Override
+            protected void previewPrivate(TaskDto dto, StopWatch watch) {
+                TableNode source = (TableNode) dto.getDag().getSourceNodes().get(0);
+                id = taskPreviewInstance(dto).getSourceAssociateId(source);
+                try {
+                    barrier.await(20, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+                var node = registry.getConnectorNode(id);
+                assertNotNull(node);
+                assertEquals(source.getNodeConfig(), node.getConnectorContext().getNodeConfig());
+            }
+        }
+        var preview = new InspectingPreview();
+        var result = preview.previewTask(task, List.of(TaskDtoBuilder.SOURCE_NODE_ID), 1, StopWatch.create("file-preview"));
+        assertEquals(200, result.getCode(), result.getErrorStack());
+        assertNotNull(preview.id);
+        assertNull(registry.getConnectorNode(preview.id));
+        assertNull(TaskPreviewService.taskPreviewInstance(task));
+        return preview.id;
+    }
 
     @Test
     @DisplayName("非任务 Runner 零外库闭环：ConnectionValidator 3 态 + discoverSchema 过滤 + TwoDbRedline 两库红线")
