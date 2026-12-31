@@ -1683,6 +1683,7 @@ public class MetadataInstancesServiceImplTest {
 			when(metadataInstancesRepository.bulkOperations(BulkOperations.BulkMode.UNORDERED)).thenReturn(bulkOperations);
 			BulkWriteResult execute = mock(BulkWriteResult.class);
 			when(bulkOperations.execute()).thenReturn(execute);
+			when(execute.wasAcknowledged()).thenReturn(true);
 			when(execute.getModifiedCount()).thenReturn(1);
 			when(execute.getInsertedCount()).thenReturn(1);
 		}
@@ -1705,9 +1706,56 @@ public class MetadataInstancesServiceImplTest {
 				metadataInstancesDtos.add(metadataInstancesDto);
 			}
 			Pair<Integer, Integer> actual = metadataInstancesService.bulkUpsetByWhere(metadataInstancesDtos, userDetail);
-			verify(bulkOperations, new Times(2)).execute();
-			assertEquals(2, actual.getLeft());
-			assertEquals(2, actual.getRight());
+			verify(metadataInstancesRepository, new Times(1)).bulkOperations(BulkOperations.BulkMode.UNORDERED);
+			verify(bulkOperations, new Times(1000)).upsert(any(Query.class), org.mockito.ArgumentMatchers.nullable(Update.class));
+			verify(bulkOperations, new Times(1)).execute();
+			assertEquals(1, actual.getLeft());
+			assertEquals(1, actual.getRight());
+		}
+
+		@Test
+		@DisplayName("test bulkUpsetByWhere method creates fresh BulkOperations for 1001 and 2000 items")
+		void testMultipleBatches() {
+			BulkOperations batch1 = mock(BulkOperations.class);
+			BulkOperations batch2 = mock(BulkOperations.class);
+			BulkWriteResult res = mock(BulkWriteResult.class);
+			when(res.wasAcknowledged()).thenReturn(true);
+			when(res.getModifiedCount()).thenReturn(1);
+			when(res.getInsertedCount()).thenReturn(1);
+			when(batch1.execute()).thenReturn(res);
+			when(batch2.execute()).thenReturn(res);
+			when(metadataInstancesRepository.bulkOperations(BulkOperations.BulkMode.UNORDERED)).thenReturn(batch1, batch2);
+
+			for (int i = 1; i < 1001; i++) {
+				MetadataInstancesDto dto = new MetadataInstancesDto();
+				dto.setQualifiedName("test_qualifiedName_" + i);
+				metadataInstancesDtos.add(dto);
+			}
+			Pair<Integer, Integer> actual1001 = metadataInstancesService.bulkUpsetByWhere(metadataInstancesDtos, userDetail);
+			verify(batch1, new Times(1000)).upsert(any(Query.class), org.mockito.ArgumentMatchers.nullable(Update.class));
+			verify(batch2, new Times(1)).upsert(any(Query.class), org.mockito.ArgumentMatchers.nullable(Update.class));
+			verify(batch1, new Times(1)).execute();
+			verify(batch2, new Times(1)).execute();
+			assertEquals(2, actual1001.getLeft());
+			assertEquals(2, actual1001.getRight());
+
+			BulkOperations batch3 = mock(BulkOperations.class);
+			BulkOperations batch4 = mock(BulkOperations.class);
+			when(batch3.execute()).thenReturn(res);
+			when(batch4.execute()).thenReturn(res);
+			when(metadataInstancesRepository.bulkOperations(BulkOperations.BulkMode.UNORDERED)).thenReturn(batch3, batch4);
+			for (int i = 1001; i < 2000; i++) {
+				MetadataInstancesDto dto = new MetadataInstancesDto();
+				dto.setQualifiedName("test_qualifiedName_" + i);
+				metadataInstancesDtos.add(dto);
+			}
+			Pair<Integer, Integer> actual2000 = metadataInstancesService.bulkUpsetByWhere(metadataInstancesDtos, userDetail);
+			verify(batch3, new Times(1000)).upsert(any(Query.class), org.mockito.ArgumentMatchers.nullable(Update.class));
+			verify(batch4, new Times(1000)).upsert(any(Query.class), org.mockito.ArgumentMatchers.nullable(Update.class));
+			verify(batch3, new Times(1)).execute();
+			verify(batch4, new Times(1)).execute();
+			assertEquals(2, actual2000.getLeft());
+			assertEquals(2, actual2000.getRight());
 		}
 	}
 

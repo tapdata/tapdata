@@ -1277,12 +1277,15 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
     public Pair<Integer, Integer> bulkUpsetByWhere(List<MetadataInstancesDto> metadataInstancesDtos, UserDetail user) {
 
 
-        BulkOperations bulkOperations = repository.bulkOperations(BulkOperations.BulkMode.UNORDERED);
+        BulkOperations bulkOperations = null;
         int modifyCount = 0;
         int insertCount = 0;
-        int num = 0;
+        int batchCount = 0;
         for (MetadataInstancesDto dto : metadataInstancesDtos) {
-            num++;
+            if (bulkOperations == null) {
+                bulkOperations = repository.bulkOperations(BulkOperations.BulkMode.UNORDERED);
+            }
+            batchCount++;
 
             dto.deduplicateListtags();
 
@@ -1296,7 +1299,7 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 
             //这个操作有可能是插入操作，所以需要校验字段是否又id，如果没有就set id进去
             bulkOperations.upsert(query, update);
-            if (num % 1000 == 0) {
+            if (batchCount == 1000) {
                 try {
                     Pair<Integer, Integer> delta = extractCounts(bulkOperations.execute());
                     modifyCount += delta.getLeft();
@@ -1312,23 +1315,27 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
                     insertCount += delta.getRight();
                     log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
                 }
+                bulkOperations = null;
+                batchCount = 0;
             }
         }
 
-        try {
-            Pair<Integer, Integer> delta = extractCounts(bulkOperations.execute());
-            modifyCount += delta.getLeft();
-            insertCount += delta.getRight();
-        } catch (DuplicateKeyException e) {
-            log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
-        } catch (BulkOperationException e) {
-            if (!isOnlyDuplicateKeyErrors(e)) {
-                throw e;
+        if (bulkOperations != null && batchCount > 0) {
+            try {
+                Pair<Integer, Integer> delta = extractCounts(bulkOperations.execute());
+                modifyCount += delta.getLeft();
+                insertCount += delta.getRight();
+            } catch (DuplicateKeyException e) {
+                log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
+            } catch (BulkOperationException e) {
+                if (!isOnlyDuplicateKeyErrors(e)) {
+                    throw e;
+                }
+                Pair<Integer, Integer> delta = extractCounts(e.getResult());
+                modifyCount += delta.getLeft();
+                insertCount += delta.getRight();
+                log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
             }
-            Pair<Integer, Integer> delta = extractCounts(e.getResult());
-            modifyCount += delta.getLeft();
-            insertCount += delta.getRight();
-            log.warn("Duplicate key error during bulk upsert MetadataInstances, some records already exist: {}", e.getMessage());
         }
 
         return ImmutablePair.of(modifyCount, insertCount);
@@ -2790,7 +2797,9 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 
 
         for (Field field : fields) {
-            field.setDataType(field.getDataTypeTemp());
+            if (StringUtils.isNotBlank(field.getDataTypeTemp())) {
+                field.setDataType(field.getDataTypeTemp());
+            }
             fieldChangeRuleGroup.process(multiPleTransformReq.getNodeId(), multiPleTransformReq.getQualifiedName(), field, map);
         }
 

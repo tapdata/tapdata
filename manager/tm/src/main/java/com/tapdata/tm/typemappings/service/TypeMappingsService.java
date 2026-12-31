@@ -75,20 +75,17 @@ public class TypeMappingsService extends BaseService<TypeMappingsDto, TypeMappin
                 .and("direction").in(TypeMappingDirection.ALL.name(), TypeMappingDirection.TO_DATATYPE.name())));
 
         Map<String, List<DatabaseTypeResDto.Rule>> map = new HashMap<>();
-        Set<String> set = new HashSet<>();
+        Set<List<Object>> set = new HashSet<>();
         for (TypeMappingsDto typeMappingsDto : typeMappingsDtos) {
-            if (set.contains("" + typeMappingsDto.getDbType()
-                    + typeMappingsDto.getMinPrecision()
-                    + typeMappingsDto.getMaxPrecision()
-                    + typeMappingsDto.getMinScale()
-                    + typeMappingsDto.getMaxScale())) {
+            List<Object> dedupKey = Arrays.asList(
+                    typeMappingsDto.getDbType(),
+                    typeMappingsDto.getMinPrecision(),
+                    typeMappingsDto.getMaxPrecision(),
+                    typeMappingsDto.getMinScale(),
+                    typeMappingsDto.getMaxScale());
+            if (!set.add(dedupKey)) {
                 continue;
             }
-            set.add("" + typeMappingsDto.getDbType()
-                    + typeMappingsDto.getMinPrecision()
-                    + typeMappingsDto.getMaxPrecision()
-                    + typeMappingsDto.getMinScale()
-                    + typeMappingsDto.getMaxScale());
             if (!map.containsKey(typeMappingsDto.getDbType())) {
                 map.put(typeMappingsDto.getDbType(), new ArrayList<>());
             }
@@ -157,7 +154,7 @@ public class TypeMappingsService extends BaseService<TypeMappingsDto, TypeMappin
     /**
      * 清理换成
      */
-    @CacheEvict(cacheManager = "memoryCache", cacheNames = "TypeMapping")
+    @CacheEvict(cacheManager = "memoryCache", cacheNames = "TypeMapping", allEntries = true)
     public void clearTypeMappingCache(){}
 
     @Deprecated

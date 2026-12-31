@@ -2434,23 +2434,35 @@ public class DataSourceServiceImpl extends DataSourceService{
     }
 
     private void setDescription(List<MetadataInstancesDto> newModelList ,List<MetadataInstancesDto> oldModelList ){
-		Map<String, MetadataInstancesDto> newMap = newModelList.stream().collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, v -> v, (k1, k2) -> k1));
+		if (CollectionUtils.isEmpty(newModelList) || CollectionUtils.isEmpty(oldModelList)) {
+			return;
+		}
+		Map<String, MetadataInstancesDto> newMap = newModelList.stream()
+				.filter(Objects::nonNull)
+				.collect(Collectors.toMap(MetadataInstancesDto::getQualifiedName, v -> v, (k1, k2) -> k1));
 		for (MetadataInstancesDto metadataInstancesDto : oldModelList) {
+			if (metadataInstancesDto == null || CollectionUtils.isEmpty(metadataInstancesDto.getFields())) {
+				continue;
+			}
 			Map<String, String> map = new HashMap<>();
 			for (Field field : metadataInstancesDto.getFields()) {
-				map.put(field.getFieldName(),field.getDescription());
+				if (field != null) {
+					map.put(field.getFieldName(), field.getDescription());
+				}
 			}
 
 			MetadataInstancesDto newModel = newMap.get(metadataInstancesDto.getQualifiedName());
-			if (newModel != null) {
+			if (newModel != null && CollectionUtils.isNotEmpty(newModel.getFields())) {
 				newModel.getFields().forEach(field -> {
-					if(map.containsKey(field.getFieldName())) {
+					if (field != null && map.containsKey(field.getFieldName())) {
 						field.setDescription(map.get(field.getFieldName()));
 					}
 				});
 			}
 		}
-	}private Document setToDocumentByJsonParser(Document update) {
+	}
+
+    private Document setToDocumentByJsonParser(Document update) {
         Document set;
         String setJson = JsonUtil.toJsonUseJackson(update.get("$set"));
         set = InstanceFactory.instance(JsonParser.class).fromJson(setJson, Document.class);

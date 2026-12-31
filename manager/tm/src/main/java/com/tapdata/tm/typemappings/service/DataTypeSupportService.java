@@ -44,8 +44,7 @@ public class DataTypeSupportService extends BaseService<DataTypeSupportDto, Data
 
     }
 
-    @Cacheable(cacheManager = "memoryCache", cacheNames = "DataTypeSupport",
-            key = "'DataTypeSupport-' + #sourceDbType + '-' + #targetDbType + '-' + #dataType")
+    @Cacheable(cacheManager = "memoryCache", cacheNames = "DataTypeSupport")
     public boolean supportDataType(String sourceDbType, String targetDbType, String dataType) {
 
         Criteria criteria = Criteria.where("sourceDbType").is(sourceDbType).and("targetDbType").is(targetDbType);
@@ -66,7 +65,7 @@ public class DataTypeSupportService extends BaseService<DataTypeSupportDto, Data
         return true;
     }
 
-    @CacheEvict(cacheManager = "memoryCache", cacheNames = "DataTypeSupport")
+    @CacheEvict(cacheManager = "memoryCache", cacheNames = "DataTypeSupport", allEntries = true)
     public void clearCache(){}
 
     private Collection<String> getExpressionAsList(Object expression) {
@@ -126,7 +125,7 @@ public class DataTypeSupportService extends BaseService<DataTypeSupportDto, Data
         return (expression, dataType) -> {
 
             String strExpression = getExpressionAsString(expression);
-            if (strExpression != null) {
+            if (dataType != null && strExpression != null) {
                 Pattern pattern = Pattern.compile(strExpression, Pattern.CASE_INSENSITIVE);
                 return pattern.matcher(dataType).matches();
             }

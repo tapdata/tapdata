@@ -301,18 +301,20 @@ class TypeMappingsAndTransformMongoIT extends AbstractTmIntegrationTest {
         dataTypeSupportService.clearCache();
         boolean afterSupportEvict = dataTypeSupportService.supportDataType(srcCacheDb, tgtCacheDb, "GEOMETRY");
 
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#40/TM-DEF-112",
-                "TypeMappingsService#clearTypeMappingCache L160 @CacheEvict 缺 allEntries=true 致复合 key 缓存不驱逐",
-                "expected: <2> but was: <1>",
-                () -> assertEquals(2, afterEvictMap.size(),
-                        "clearTypeMappingCache 缺少 allEntries=true 导致仍返回陈旧 1 条缓存"));
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#40/TM-DEF-112",
-                "DataTypeSupportService#clearCache L69 @CacheEvict 缺 allEntries=true 致复合 key 缓存不驱逐",
-                "expected: <true> but was: <false>",
-                () -> assertTrue(afterSupportEvict,
-                        "DataTypeSupportService#clearCache 缺少 allEntries=true 导致仍返回陈旧 false 缓存"));
+        assertEquals(2, afterEvictMap.size(),
+                "clearTypeMappingCache 驱逐缓存后应返回最新 2 条映射");
+        assertTrue(afterSupportEvict,
+                "DataTypeSupportService#clearCache 驱逐缓存后应返回最新 true 结果");
+
+        // 验证 null 与字符串 "null" 在 Spring 缓存代理下不共享缓存键（双向顺序）
+        String isoSrc = "IsoSrc_" + runTag;
+        String isoTgt = "IsoTgt_" + runTag;
+        insertDataTypeSupportDoc(isoSrc, isoTgt, DataTypeOperator.regex.name(), "null", false);
+        assertTrue(dataTypeSupportService.supportDataType(isoSrc, isoTgt, null));
+        assertFalse(dataTypeSupportService.supportDataType(isoSrc, isoTgt, "null"));
+        dataTypeSupportService.clearCache();
+        assertFalse(dataTypeSupportService.supportDataType(isoSrc, isoTgt, "null"));
+        assertTrue(dataTypeSupportService.supportDataType(isoSrc, isoTgt, null));
     }
 
     // ==================== TM-07.4-11 ====================
