@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.MultiTenantAuthFixture;
 import com.tapdata.tm.it.harness.TmTestData;
+import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.utils.AES256Util;
 import com.tapdata.tm.ws.dto.MessageInfo;
 import com.tapdata.tm.ws.dto.WebSocketContext;
@@ -59,6 +60,7 @@ class ExternalStorageTestConnectionL2IT extends AbstractTmIntegrationTest {
         storageSnapshot = snapshotCollection(mongoTemplate, TmTestData.COLL_EXTERNAL_STORAGE);
         dbTypesSnapshot = snapshotCollection(mongoTemplate, TmTestData.COLL_DATABASE_TYPES);
         adminId = auth.admin("tm091l2-" + shortTag());
+        seed.seedUserPermissions(adminId.user(), DataPermissionEnumsName.V2_EXTERNAL_STORAGE_MENU);
         agentProcessId = "agent-es-" + shortTag();
         clientSenderId = "client-es-" + shortTag();
         seedMongoDatabaseType(seed, "mongo-pdk-hash-" + shortTag());

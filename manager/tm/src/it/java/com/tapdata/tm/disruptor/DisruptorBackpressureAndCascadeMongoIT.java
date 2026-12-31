@@ -14,6 +14,7 @@ import com.tapdata.tm.it.harness.TmTestData;
 import com.tapdata.tm.task.bean.SyncTaskStatusDto;
 import com.tapdata.tm.task.entity.TaskRecord;
 import io.tapdata.testsupport.ItAwait;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -29,6 +30,8 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
 
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.COLL_SHARE_CDC_METRICS;
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.shortTag;
@@ -73,28 +76,47 @@ class DisruptorBackpressureAndCascadeMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-09.3-07 DisruptorService 超 RingBuffer(64) 容量突发异步背压消费零丢失")
+    @DisplayName("TM-09.3-07 DisruptorService 超 RingBuffer(64) 容量突发交错异步背压消费零丢失")
     void tm09_3_07_shouldConsumeAllBurstEventsBeyondRingBufferWithoutLoss() {
-        int total = 220;
+        int pairs = 115;
         String batchTaskId = "burst-" + shortTag();
         createdTaskIds.add(batchTaskId);
-
         long baseTs = System.currentTimeMillis();
-        for (int i = 0; i < total; i++) {
+
+        for (int i = 0; i < pairs; i++) {
             TaskRecord record = new TaskRecord();
-            record.setId(new ObjectId());
+            ObjectId recordId = new ObjectId();
+            record.setId(recordId);
             record.setTaskId(batchTaskId);
             record.setCreateAt(new Date(baseTs + i));
             disruptorService.sendMessage(DisruptorTopicEnum.CREATE_RECORD, record);
+
+            SyncTaskStatusDto statusDto = new SyncTaskStatusDto();
+            statusDto.setTaskId(batchTaskId);
+            statusDto.setTaskName(batchTaskId);
+            statusDto.setTaskRecordId(recordId.toHexString());
+            statusDto.setTaskStatus(TaskDto.STATUS_RUNNING);
+            statusDto.setAgentId("agent-burst");
+            statusDto.setUserDetail(adminId.user());
+            disruptorService.sendMessage(DisruptorTopicEnum.TASK_STATUS, statusDto);
         }
 
-        ItAwait.awaitUntil(Duration.ofSeconds(20), Duration.ofMillis(100),
-                () -> mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
-                        .countDocuments(new Document("taskId", batchTaskId)) == total,
-                "Disruptor 突发 220 条 CREATE_RECORD 事件应全部落库 TaskRecord 零丢失");
+        ItAwait.awaitUntil(Duration.ofSeconds(30), Duration.ofMillis(100), () -> {
+            long createdCount = mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                    .countDocuments(new Document("taskId", batchTaskId));
+            long runningCount = mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                    .countDocuments(new Document("taskId", batchTaskId)
+                            .append("statusStack.status", TaskDto.STATUS_RUNNING));
+            return createdCount == pairs && runningCount == pairs;
+        }, "Disruptor 交错突发 230 条 CREATE_RECORD+TASK_STATUS 事件应全部落库且 statusStack 含 running");
 
-        assertEquals(total, mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
-                .countDocuments(new Document("taskId", batchTaskId)));
+        ForkJoinPool.commonPool().awaitQuiescence(5, TimeUnit.SECONDS);
+        assertAll("115 条记录全部落库且按序写入 running 状态",
+                () -> assertEquals(pairs, mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                        .countDocuments(new Document("taskId", batchTaskId))),
+                () -> assertEquals(pairs, mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                        .countDocuments(new Document("taskId", batchTaskId)
+                                .append("statusStack.status", TaskDto.STATUS_RUNNING))));
     }
 
     @Test
@@ -222,11 +244,62 @@ class DisruptorBackpressureAndCascadeMongoIT extends AbstractTmIntegrationTest {
             List<Document> stack = rec.getList("statusStack", Document.class);
             return stack != null && stack.size() >= 5;
         }, "等待 restartFlag=true 时的 STOP 状态事件被消费");
-        Document syncAfterRestartStop = mongoTemplate.getCollection(TmTestData.COLL_TASK)
-                .find(new Document("_id", syncTaskId)).first();
-        assertAll("restartFlag=true 停机不应打标",
-                () -> assertFalse(Boolean.TRUE.equals(syncAfterRestartStop.getBoolean("shareCdcStop"))),
-                () -> assertEquals("", syncAfterRestartStop.getString("shareCdcStopMessage")));
+        ForkJoinPool.commonPool().awaitQuiescence(5, TimeUnit.SECONDS);
+        ItAssertions.assertRemainsTrue(Duration.ofMillis(200), Duration.ofMillis(50), () -> {
+            Document sync = mongoTemplate.getCollection(TmTestData.COLL_TASK).find(new Document("_id", syncTaskId)).first();
+            return !Boolean.TRUE.equals(sync.getBoolean("shareCdcStop"))
+                    && "".equals(sync.getString("shareCdcStopMessage"));
+        }, "restartFlag=true 停机期间 shareCdcStop 应持续保持 false 且文案为空");
+
+        ObjectId logNoFlagId = new ObjectId();
+        ObjectId syncNoFlagId = new ObjectId();
+        seededTaskObjectIds.addAll(List.of(logNoFlagId, syncNoFlagId));
+        String connNoFlag = new ObjectId().toHexString();
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).insertOne(new Document("_id", logNoFlagId)
+                .append("name", seed.uniqueName("lc-no-flag"))
+                .append("syncType", TaskDto.SYNC_TYPE_LOG_COLLECTOR)
+                .append("status", TaskDto.STATUS_RUNNING)
+                .append("is_deleted", false)
+                .append("user_id", adminId.user().getUserId())
+                .append("customId", adminId.user().getCustomerId())
+                .append("dag", new Document("nodes", List.of(new Document("id", "lc-no-flag-node")
+                        .append("type", "logCollector")
+                        .append("logCollectorConnConfigs", new Document(connNoFlag, new Document("tableNames", List.of("orders"))))))
+                        .append("edges", List.of())));
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).insertOne(new Document("_id", syncNoFlagId)
+                .append("name", seed.uniqueName("sync-no-flag"))
+                .append("syncType", TaskDto.SYNC_TYPE_SYNC)
+                .append("status", TaskDto.STATUS_RUNNING)
+                .append("shareCdcEnable", true)
+                .append("shareCdcTaskId", Map.of(connNoFlag, logNoFlagId.toHexString()))
+                .append("is_deleted", false)
+                .append("user_id", adminId.user().getUserId())
+                .append("customId", adminId.user().getCustomerId()));
+        createdTaskIds.add(logNoFlagId.toHexString());
+        TaskRecord noFlagRecord = new TaskRecord();
+        noFlagRecord.setId(new ObjectId());
+        noFlagRecord.setTaskId(logNoFlagId.toHexString());
+        disruptorService.sendMessage(DisruptorTopicEnum.CREATE_RECORD, noFlagRecord);
+        ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50),
+                () -> mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                        .countDocuments(new Document("_id", noFlagRecord.getId())) == 1L,
+                "等待缺失 restartFlag 任务的 TaskRecord 落库");
+        sendStatusEvent(logNoFlagId, noFlagRecord.getId().toHexString(), TaskDto.STATUS_STOP);
+        ItAwait.awaitUntil(Duration.ofSeconds(10), Duration.ofMillis(50), () -> {
+            Document rec = mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                    .find(new Document("_id", noFlagRecord.getId())).first();
+            List<Document> stack = rec.getList("statusStack", Document.class);
+            return stack != null && !stack.isEmpty();
+        }, "等待缺失 restartFlag 任务的 STOP 状态事件被消费");
+        ForkJoinPool.commonPool().awaitQuiescence(5, TimeUnit.SECONDS);
+        Document syncNoFlagAfter = mongoTemplate.getCollection(TmTestData.COLL_TASK)
+                .find(new Document("_id", syncNoFlagId)).first();
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#49/TBD-8B-05",
+                "UpdateRecordStatusEventHandler#logCollectorAlarm:L120-123 判空顺序颠倒且 restartFlag 缺失时 Boolean 拆箱抛 NPE，被 CompletableFuture.runAsync 静默吞掉导致 shareCdcStop 联标失效",
+                "shareCdcStop 应被置为 true",
+                () -> assertTrue(Boolean.TRUE.equals(syncNoFlagAfter.getBoolean("shareCdcStop")),
+                        "shareCdcStop 应被置为 true"));
     }
 
     private void sendStatusEvent(ObjectId taskId, String taskRecordId, String status) {

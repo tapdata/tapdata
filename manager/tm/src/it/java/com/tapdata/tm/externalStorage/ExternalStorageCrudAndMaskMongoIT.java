@@ -3,7 +3,11 @@ package com.tapdata.tm.externalStorage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.tapdata.tm.Permission.service.PermissionService;
 import com.tapdata.tm.base.exception.BizException;
+import com.tapdata.tm.commons.dag.DAG;
+import com.tapdata.tm.commons.dag.nodes.CacheNode;
+import com.tapdata.tm.commons.dag.nodes.TableNode;
 import com.tapdata.tm.commons.externalStorage.ExternalStorageDto;
+import com.tapdata.tm.commons.task.dto.Dag;
 import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.externalStorage.controller.ExternalStorageController;
 import com.tapdata.tm.externalStorage.service.ExternalStorageServiceImpl;
@@ -101,6 +105,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
         seed.forceBuildProfile("DAAS");
         storageSnapshot = snapshotCollection(mongoTemplate, TmTestData.COLL_EXTERNAL_STORAGE);
         adminId = auth.admin("tm091-" + shortTag());
+        seed.seedUserPermissions(adminId.user(), DataPermissionEnumsName.V2_EXTERNAL_STORAGE_MENU);
     }
 
     @AfterEach
@@ -396,11 +401,17 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
                     }
                 }
             }
+            String nonEmptyWhere = encodeQuery(toJson(Map.of("where", Map.of("type", "rocksdb"))));
+            JsonNode cloudFiltered = assertHttpOk(httpGet("/api/ExternalStorage?filter=" + nonEmptyWhere,
+                    adminId.bearerHeaders()), "Cloud 非空 where 仍合并 init+ready");
+            assertEquals(1L, cloudFiltered.path("items").findValuesAsText("name").stream()
+                    .filter(initReadyName::equals).count(), "Cloud 非空 where 下仍应合并 init+ready 记录");
         } finally {
             seed.forceBuildProfile("DAAS");
         }
         JsonNode daasPage = assertHttpOk(httpGet("/api/ExternalStorage", adminId.bearerHeaders()), "DAAS 查询");
-        assertTrue(daasPage.path("items").findValuesAsText("name").contains(initReadyName));
+        assertEquals(1L, daasPage.path("items").findValuesAsText("name").stream()
+                .filter(initReadyName::equals).count(), "DAAS 列表应精确合并 1 条 init+ready 记录");
     }
 
     @Test
@@ -625,7 +636,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
         }
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#47/TBD-8B-03",
-                "ExternalStorageServiceImpl#restoreMaskedMongoUri:L536 将 ConnectionString#getPassword() 解码后的明文密码直接回填未做 URL 重编码，含 %40(@) 的密码经 upsertWithWhere 掩码还原后损坏 URI 并在脱敏响应中泄漏 @ss!w0rd 后缀",
+                "ExternalStorageServiceImpl#restoreMaskedMongoUri:L534（同源未重编码点 TestExternalStorageHandler.java:L183）将 ConnectionString#getPassword() 解码后的明文密码直接回填未做 URL 重编码，含 %40(@) 的密码经 upsertWithWhere 掩码还原后损坏 URI 并在脱敏响应中泄漏 @ss!w0rd 后缀",
                 "@ss!w0rd",
                 () -> assertEquals("mongodb://alice:******@127.0.0.1:27017/secure_db?appName=a*b",
                         upsertResp.path("uri").asText()));
@@ -736,7 +747,7 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
         ItAssertions.expectKnownDefectAssertion(
                 "tapdata/tapdata-baseit#47/TBD-8B-02",
                 "ExternalStorageServiceImpl#checkConnectionSharedCDCEnable:L686-688 漏写 return，导致全连接已开启共享挖掘时误返 tip(空列表) 而非 succeed()",
-                "以下连接未开启共享缓存",
+                MessageUtil.getMessage("connection.share.cdc.enable.tip"),
                 () -> assertEquals(MessageUtil.getMessage("connection.share.cdc.enable.succeed"), allOnResp.path("msg").asText()));
     }
 
@@ -785,6 +796,32 @@ class ExternalStorageCrudAndMaskMongoIT extends AbstractTmIntegrationTest {
 
         mongoTemplate.getCollection(TmTestData.COLL_EXTERNAL_STORAGE).deleteOne(new Document("_id", fixedNamed));
         assertNull(ReflectionTestUtils.invokeMethod(taskService, "resolveShareCacheStorage", new ObjectId().toHexString()));
+
+        TaskDto prevCacheTask = buildShareCacheTaskForStorageCheck("sc-unavail", "id");
+        TaskDto nextCacheTask = buildShareCacheTaskForStorageCheck("sc-unavail", "id,extra");
+        assertEquals("Task.ShareCacheStorageUnavailable",
+                assertThrows(BizException.class,
+                        () -> ReflectionTestUtils.invokeMethod(taskService, "updateShareCacheKeyRevision",
+                                nextCacheTask, prevCacheTask))
+                        .getErrorCode());
+    }
+
+    private TaskDto buildShareCacheTaskForStorageCheck(String name, String cacheKeys) {
+        TableNode src = new TableNode();
+        src.setId("src-" + name);
+        src.setConnectionId(new ObjectId().toHexString());
+        src.setTableName("orders");
+        CacheNode cache = new CacheNode();
+        cache.setId("cache-" + name);
+        cache.setCacheName(name);
+        cache.setCacheKeys(cacheKeys);
+        cache.setExternalStorageId(new ObjectId().toHexString());
+        TaskDto dto = new TaskDto();
+        dto.setId(new ObjectId());
+        dto.setName(name);
+        dto.setStatus(TaskDto.STATUS_STOP);
+        dto.setDag(DAG.build(new Dag(List.of(), List.of(src, cache))));
+        return dto;
     }
 
     private ObjectId seedTaskWithStorageRef(String name, String status, boolean deleted, String nodeStorageId, String shareCdcStorageId) {

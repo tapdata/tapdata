@@ -17,6 +17,7 @@ import com.tapdata.tm.ws.handler.WebSocketHandler;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.URLEncoder;
@@ -96,9 +97,10 @@ public final class Stage8BTm09Support {
     public static AutoCloseable overrideControllerPermissionService(
             ExternalStorageController controller,
             PermissionService replacement) {
-        Object original = ReflectionTestUtils.getField(controller, "permissionService");
-        ReflectionTestUtils.setField(controller, "permissionService", replacement);
-        return () -> ReflectionTestUtils.setField(controller, "permissionService", original);
+        Object target = AopTestUtils.getUltimateTargetObject(controller);
+        Object original = ReflectionTestUtils.getField(target, "permissionService");
+        ReflectionTestUtils.setField(target, "permissionService", replacement);
+        return () -> ReflectionTestUtils.setField(target, "permissionService", original);
     }
 
     public static AutoCloseable overrideDataPermissionHelper(

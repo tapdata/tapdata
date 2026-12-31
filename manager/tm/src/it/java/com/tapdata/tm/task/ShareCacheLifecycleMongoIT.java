@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.COLL_CACHE_KEY_REVISIONS;
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.assertHttpOk;
+import static com.tapdata.tm.externalStorage.Stage8BTm09Support.cleanupMessageQueueByReceiver;
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.encodeQuery;
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.extractErrorCode;
 import static com.tapdata.tm.externalStorage.Stage8BTm09Support.overrideDataPermissionHelper;
@@ -69,6 +70,7 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
     private List<Document> storageSnapshot;
     private final List<String> revisionCacheNames = new ArrayList<>();
     private final List<ObjectId> extraTaskIds = new ArrayList<>();
+    private final List<String> agentProcessIds = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
@@ -76,7 +78,7 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
         storageSnapshot = snapshotCollection(mongoTemplate, TmTestData.COLL_EXTERNAL_STORAGE);
         adminId = auth.admin("tm094-a-" + shortTag());
         otherTenant = auth.admin("tm094-b-" + shortTag());
-        seedAvailableAgent(seed, "agent-sc-default-" + shortTag(), adminId.user());
+        registerAvailableAgent("agent-sc-default-" + shortTag());
         srcConnId = seed.seedConnection(seed.uniqueName("sc-src"), "MongoDB", "mongo-hash", Map.of(), adminId.user());
         mongoStorageId = seedRawExternalStorage(seed, new Document()
                 .append("name", seed.uniqueName("sc-es-mongo"))
@@ -100,10 +102,17 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
             revisionCacheNames.clear();
         }
         if (!extraTaskIds.isEmpty()) {
+            List<String> hexIds = extraTaskIds.stream().map(ObjectId::toHexString).toList();
+            mongoTemplate.getCollection(TmTestData.COLL_TASK_RECORD)
+                    .deleteMany(new Document("taskId", new Document("$in", hexIds)));
             mongoTemplate.getCollection(TmTestData.COLL_TASK)
                     .deleteMany(new Document("_id", new Document("$in", extraTaskIds)));
             extraTaskIds.clear();
         }
+        for (String processId : agentProcessIds) {
+            cleanupMessageQueueByReceiver(mongoTemplate, processId);
+        }
+        agentProcessIds.clear();
         restoreCollection(mongoTemplate, TmTestData.COLL_EXTERNAL_STORAGE, storageSnapshot);
     }
 
@@ -286,7 +295,7 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
                 new Document("defaultStorage", true), new Document("$set", new Document("defaultStorage", false)));
         mongoTemplate.getCollection(TmTestData.COLL_EXTERNAL_STORAGE).updateOne(
                 new Document("_id", mongoStorageId), new Document("$set", new Document("defaultStorage", true)));
-        seedAvailableAgent(seed, "agent-sc-" + shortTag(), adminId.user());
+        registerAvailableAgent("agent-sc-" + shortTag());
 
         String name = seed.uniqueName("sc-perm");
         String initRev = "0000000000000000000000aa";
@@ -429,7 +438,7 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-09.4-08 单任务 start/stop(force)/renew/delete 生命周期、亲和度清理与 pause 注释路由")
     void tm09_4_08_shouldExecuteSingleLifecycleClearAffinityAndRejectCommentedPauseRoute() throws Exception {
-        seedAvailableAgent(seed, "agent-life-" + shortTag(), adminId.user());
+        registerAvailableAgent("agent-life-" + shortTag());
         ObjectId id = seedShareCacheTask(seed.uniqueName("sc-life"), TaskDto.STATUS_STOP, "orders", List.of("id"),
                 "id", mongoStorageId.toHexString(), "000000000000000000000011", adminId);
         mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
@@ -476,7 +485,7 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-09.4-09 batchStart/batchStop/batchDelete 混批部分授权逐 ID 返回结果")
     void tm09_4_09_shouldReturnPerIdResultsForMixedAuthorizationBatchOps() throws Exception {
-        seedAvailableAgent(seed, "agent-batch-" + shortTag(), adminId.user());
+        registerAvailableAgent("agent-batch-" + shortTag());
         ObjectId allowedId = seedShareCacheTask(seed.uniqueName("sc-b-ok"), TaskDto.STATUS_STOP, "orders", List.of("id"),
                 "id", mongoStorageId.toHexString(), "000000000000000000000021", adminId);
         ObjectId deniedId = seedShareCacheTask(seed.uniqueName("sc-b-deny"), TaskDto.STATUS_STOP, "orders", List.of("id"),
@@ -552,12 +561,21 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
             JsonNode stopMsgs = assertHttpOk(httpPutJson("/api/shareCache/batchStop?" + idsParam, "{}", adminId.bearerHeaders()),
                     "batchStop 混批");
             assertBatchDenied(stopMsgs, deniedId.toHexString());
+            assertTrue(List.of(TaskDto.STATUS_STOP, TaskDto.STATUS_STOPPING)
+                    .contains(seed.findTaskDoc(allowedId).getString("status")),
+                    "batchStop 后 allowedId 应进入 stop/stopping 态");
 
             mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
                     new Document("_id", allowedId), new Document("$set", new Document("status", TaskDto.STATUS_STOP)));
             JsonNode deleteMsgs = assertHttpOk(httpRequest("DELETE", "/api/shareCache/batchDelete?" + idsParam, null,
                     adminId.bearerHeaders()), "batchDelete 混批");
             assertBatchDenied(deleteMsgs, deniedId.toHexString());
+            Document allowedAfterDelete = seed.findTaskDoc(allowedId);
+            assertTrue(allowedAfterDelete == null
+                    || Boolean.TRUE.equals(allowedAfterDelete.getBoolean("is_deleted"))
+                    || List.of(TaskDto.STATUS_DELETING, TaskDto.STATUS_DELETE_FAILED)
+                            .contains(allowedAfterDelete.getString("status")),
+                    "batchDelete 后 allowedId 应已删除或进入删除态");
             assertNotNull(seed.findTaskDoc(deniedId));
         } finally {
             new com.tapdata.tm.permissions.DataPermissionHelper((com.tapdata.tm.permissions.IDataPermissionHelper) original);
@@ -607,6 +625,13 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
                 + encodeQuery(toJson(Map.of("where", Map.of("name", nonScName)))), adminId.bearerHeaders()),
                 "findOne 未强制追加 shareCache=true");
         assertEquals(nonShareCacheId.toHexString(), findOneNonSc.path("id").asText());
+
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).updateOne(
+                new Document("_id", nonShareCacheId), new Document("$set", new Document("is_deleted", true)));
+        JsonNode findOneDeleted = assertHttpOk(httpGet("/api/shareCache/findOne?filter="
+                + encodeQuery(toJson(Map.of("where", Map.of("name", nonScName)))), adminId.bearerHeaders()),
+                "findOne 缺省注入 is_deleted=false 排除软删任务");
+        assertTrue(isEmptyData(findOneDeleted));
     }
 
     @Test
@@ -643,6 +668,11 @@ class ShareCacheLifecycleMongoIT extends AbstractTmIntegrationTest {
                 "非 memCache 不返回")));
         assertTrue(isEmptyData(assertHttpOk(httpGet("/api/Task/byCacheName/" + cacheName, otherTenant.bearerHeaders()),
                 "跨租户不返回")));
+    }
+
+    private void registerAvailableAgent(String processId) {
+        agentProcessIds.add(processId);
+        seedAvailableAgent(seed, processId, adminId.user());
     }
 
     private static boolean isEmptyData(JsonNode node) {

@@ -25,7 +25,9 @@ import com.tapdata.tm.shareCdcTableMapping.service.ShareCdcTableMappingServiceIm
 import com.tapdata.tm.shareCdcTableMetrics.ShareCdcTableMetricsDto;
 import com.tapdata.tm.shareCdcTableMetrics.entity.ShareCdcTableMetricsVo;
 import com.tapdata.tm.shareCdcTableMetrics.service.ShareCdcTableMetricsServiceImpl;
+import com.tapdata.tm.task.bean.LogCollectorVo;
 import com.tapdata.tm.task.service.LogCollectorService;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
@@ -470,21 +472,75 @@ class ShareCdcTableMappingAndMetricsMongoIT extends AbstractTmIntegrationTest {
                 adminId.bearerHeaders()), "size=500 收敛 <=100");
         assertEquals(105L, capped.path("total").asLong());
         assertEquals(100, capped.path("items").size());
+
+        JsonNode page2 = assertHttpOk(httpGet("/api/ShareCdcTableMetrics/list_task?taskId=" + taskId + "&page=2&size=2",
+                adminId.bearerHeaders()), "page=2&size=2 分页偏移缺陷探测");
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#49/TBD-8B-04",
+                "ShareCdcTableMetricsServiceImpl#getPageInfo:L103 误用 Aggregation.skip(page - 1) 未乘 size，导致 page=2&size=2 跳过 1 条返回 2 条而非跳过 2 条返回 1 条",
+                "expected: <1> but was: <2>",
+                () -> assertEquals(1, page2.path("items").size(), "total=3 时 page=2&size=2 应仅返回 1 条记录"));
     }
 
     @Test
-    @DisplayName("TM-09.3-10 OSS LogCollectorService 边界核验（findTaskByConnectionIds/convert 归属企业仓 tm-enterprise）")
-    void tm09_3_10_shouldVerifyOssLogCollectorStubAndDelayTimeNullableContract() {
-        assertFalse(isFromEnterpriseJar(logCollectorService.getClass()),
-                "OSS 运行时应装配 tm-oss LogCollectorServiceImpl 占位桩，findTaskByConnectionIds/convert 位于企业仓 tm-enterprise");
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class,
-                        () -> logCollectorService.findByConnectionName("n", "c", adminId.user(), 0, 10, List.of()))
-                        .getErrorCode());
+    @DisplayName("TM-09.3-10 LogCollectorService delayTime 投影与空 delayTime 防拆箱 NPE 回归（TAP-12415）")
+    void tm09_3_10_shouldVerifyLogCollectorDelayTimeOrOssStubContract() {
+        if (!isEnterpriseRuntime()) {
+            assertFalse(isFromEnterpriseJar(logCollectorService.getClass()),
+                    "OSS 运行时应装配 tm-oss LogCollectorServiceImpl 占位桩，findTaskByConnectionIds/convert 位于企业仓 tm-enterprise");
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class,
+                            () -> logCollectorService.findByConnectionName("n", "c", adminId.user(), 0, 10, List.of()))
+                            .getErrorCode());
 
-        TaskDto taskWithNullDelay = new TaskDto();
-        taskWithNullDelay.setDelayTime(null);
-        assertNull(taskWithNullDelay.getDelayTime());
+            TaskDto taskWithNullDelay = new TaskDto();
+            taskWithNullDelay.setDelayTime(null);
+            assertNull(taskWithNullDelay.getDelayTime());
+            return;
+        }
+
+        String connName = seed.uniqueName("lc-delay-conn");
+        ObjectId connId = seed.seedConnection(connName, "Mysql", "mysql", Map.of(), adminId.user());
+        String fullProgress = "{\"e\":\"{\\\"eventTime\\\":2000,\\\"sourceTime\\\":1000}\"}";
+        String partialProgress = "{\"e\":\"{\\\"eventTime\\\":2000}\"}";
+        ObjectId posId = seedLogTaskWithDelay(seed.uniqueName("lc-delay-pos"), connId.toHexString(), 2500L, fullProgress);
+        ObjectId zeroId = seedLogTaskWithDelay(seed.uniqueName("lc-delay-zero"), connId.toHexString(), -10L, fullProgress);
+        ObjectId noTsId = seedLogTaskWithDelay(seed.uniqueName("lc-delay-nots"), connId.toHexString(), 999L, partialProgress);
+        ObjectId nullId = seedLogTaskWithDelay(seed.uniqueName("lc-delay-null"), connId.toHexString(), null, fullProgress);
+        extraTaskIds.addAll(List.of(posId, zeroId, noTsId, nullId));
+
+        Page<LogCollectorVo> page = logCollectorService.findByConnectionName("", connName, adminId.user(), 0, 20, List.of());
+        Map<String, Long> delayById = new HashMap<>();
+        for (LogCollectorVo vo : page.getItems()) {
+            delayById.put(vo.getId(), vo.getDelayTime());
+        }
+        assertAll("企业版 LogCollectorServiceImpl delayTime 投影与空值防 NPE",
+                () -> assertEquals(2500L, delayById.get(posId.toHexString())),
+                () -> assertEquals(0L, delayById.get(zeroId.toHexString())),
+                () -> assertEquals(-1L, delayById.get(noTsId.toHexString())),
+                () -> assertTrue(delayById.containsKey(nullId.toHexString())));
+    }
+
+    private ObjectId seedLogTaskWithDelay(String name, String connId, Long delayTime, String progressJson) {
+        ObjectId id = new ObjectId();
+        Document doc = new Document("_id", id)
+                .append("name", name)
+                .append("syncType", TaskDto.SYNC_TYPE_LOG_COLLECTOR)
+                .append("is_deleted", false)
+                .append("status", TaskDto.STATUS_RUNNING)
+                .append("user_id", adminId.user().getUserId())
+                .append("customId", adminId.user().getCustomerId())
+                .append("attrs", new Document("syncProgress", Document.parse(progressJson)))
+                .append("dag", new Document("nodes", List.of(new Document("id", "lc-" + shortTag())
+                        .append("type", "logCollector")
+                        .append("connectionIds", List.of(connId))
+                        .append("tableNames", List.of("orders"))))
+                        .append("edges", List.of()));
+        if (delayTime != null) {
+            doc.append("delayTime", delayTime);
+        }
+        mongoTemplate.getCollection(TmTestData.COLL_TASK).insertOne(doc);
+        return id;
     }
 
     private TaskDto buildLogCollectorTask(ObjectId id, String name, String connId, List<String> tables, boolean useNewConfig) {
