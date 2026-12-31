@@ -581,6 +581,13 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
         } else if (getNode() instanceof LogCollectorNode) {
             this.increaseReadSize = Optional.ofNullable(((LogCollectorNode) dataProcessorContext.getNode()).getIncreaseReadSize()).orElse(DEFAULT_INCREASE_BATCH_SIZE);
         }
+        if (this.readBatchSize <= 0) {
+            obsLogger.warn("Invalid readBatchSize {}, fallback to default {}", this.readBatchSize, DEFAULT_READ_BATCH_SIZE);
+            this.readBatchSize = DEFAULT_READ_BATCH_SIZE;
+        }
+        if (this.increaseReadSize <= 0) {
+            this.increaseReadSize = DEFAULT_INCREASE_BATCH_SIZE;
+        }
         this.drainSize = Math.max(1, readBatchSize / 2);
         obsLogger.trace("Source node \"{}\" read batch size: {}", getNode().getName(), readBatchSize);
     }
@@ -2010,6 +2017,16 @@ public abstract class HazelcastSourcePdkBaseNode extends HazelcastPdkBaseNode {
             ConnectorNode connectorNode = getConnectorNode();
             if (null == connectorNode) {
                 throw new NodeException("Connector node is null").context(getDataProcessorContext());
+            }
+            if (!displayTableListFirst) {
+                Long count = doBatchCountFunction(batchCountFunction, table);
+                if (null != count) {
+                    if (null == snapshotRowSizeMap) {
+                        snapshotRowSizeMap = new HashMap<>();
+                    }
+                    snapshotRowSizeMap.putIfAbsent(tableName, count);
+                }
+                continue;
             }
             executeDataFuncAspect(TableCountFuncAspect.class, () -> new TableCountFuncAspect()
                             .dataProcessorContext(this.getDataProcessorContext())

@@ -2244,6 +2244,9 @@ public abstract class HazelcastTargetPdkBaseNode extends HazelcastPdkBaseNode {
 					syncProgress.setSourceTime(tapdataEvent.getSourceTime());
 					syncProgress.setEventTime(tapdataEvent.getSourceTime());
 				}
+				if (tapdataEvent.getType() != null) {
+					syncProgress.setType(tapdataEvent.getType());
+				}
 				flushOffset.set(true);
 			} else if (tapdataEvent instanceof TapdataCompleteTableSnapshotEvent) {
 				if (null != tapdataEvent.getBatchOffset()) {

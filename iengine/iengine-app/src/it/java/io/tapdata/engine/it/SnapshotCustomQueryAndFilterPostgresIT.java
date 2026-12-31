@@ -459,20 +459,10 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                         () -> asyncPipelineCountA.get() >= 0L,
                         "等待对照 A 真实异步计数线程 Snapshot-Row-Size-Query-Thread 上报计数（区别于占位 0 与未上报 -1）");
                 assertEquals(0L, placeholderCountA.get(), "对照 A doTableNameSynchronously 首步应先同步发出占位计数 0");
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#119/ENG-DEF-112",
-                        "HazelcastSourcePdkDataNode#initDoSnapshotFunctions:588 改调 doTableNameSynchronously 后，HazelcastSourcePdkBaseNode#doCountSynchronously:2031 直接调用 batchCountFunction.count 绕过子类重写的 doBatchCountFunction，导致开启 isFilter=true 且连接器支持 CountByPartitionFilterFunction 的真实全量任务从未调用过滤计数并误报全表未过滤总数 6 而非 0",
-                        "对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0",
-                        () -> {
-                            boolean exactKnownDefect = pipelineFilterCountA.get() == -1L && asyncPipelineCountA.get() == 6L;
-                            if (exactKnownDefect) {
-                                fail("对照 A 真实全量主链路应调用 CountByPartitionFilterFunction 并返回过滤计数 0，实际未调用 filterCount=-1 且异步主链路误报全表总数=6");
-                            }
-                            assertEquals(0L, pipelineFilterCountA.get(),
-                                    "修复后对照 A 真实全量主链路必须调用 CountByPartitionFilterFunction 返回 0，实际=" + pipelineFilterCountA.get());
-                            assertEquals(0L, asyncPipelineCountA.get(),
-                                    "修复后对照 A 真实异步计数线程必须上报过滤后计数 0（区别于占位 0 与未上报 -1），实际=" + asyncPipelineCountA.get());
-                        });
+                assertEquals(0L, pipelineFilterCountA.get(),
+                        "对照 A 真实全量主链路必须调用 CountByPartitionFilterFunction 返回 0，实际=" + pipelineFilterCountA.get());
+                assertEquals(0L, asyncPipelineCountA.get(),
+                        "对照 A 真实异步计数线程必须上报过滤后计数 0（区别于占位 0 与未上报 -1），实际=" + asyncPipelineCountA.get());
             } finally {
                 am.unregisterAspectObserver(TableCountFuncAspect.class, cntObsA);
             }
@@ -576,28 +566,13 @@ class SnapshotCustomQueryAndFilterPostgresIT {
                                 || errText.contains("QueryByAdvanceFilter") || errText.contains("query by advance filter"),
                         "异常必须定位在过滤全量读路径而非无关位置，实际=" + errText);
 
-                // Strict XFAIL 锁住真实缺陷：doSnapshotInvoke:735 未判空 queryByAdvanceFilterFunction，
-                // 严格同时绑定 NullPointerException + 缺失变量 "queryByAdvanceFilterFunction" is null + doSnapshotInvoke 栈帧（杜绝放行同方法内其他 NPE）；
-                // 修复后必须无 NPE 且给出明确的能力不支持诊断（不可仅因出现函数名就通过）
-                ItAssertions.expectKnownDefectAssertion(
-                        "tapdata/tapdata-baseit#119/ENG-DEF-109",
-                        "HazelcastSourcePdkDataNode#doSnapshotInvoke:735 未校验 queryByAdvanceFilterFunction==null，直接裸抛 NullPointerException 而非明确能力不支持异常",
-                        "已知缺陷 6B-11：doSnapshotInvoke 缺少 queryByAdvanceFilterFunction 判空直接裸抛 NPE",
-                        () -> {
-                            boolean exactMissingAdvanceFilterNpe = errText.contains("NullPointerException")
-                                    && errText.contains("because \"queryByAdvanceFilterFunction\" is null")
-                                    && errText.contains("HazelcastSourcePdkDataNode.lambda$doSnapshotInvoke");
-                            if (exactMissingAdvanceFilterNpe) {
-                                fail("已知缺陷 6B-11：doSnapshotInvoke 缺少 queryByAdvanceFilterFunction 判空直接裸抛 NPE，实际=" + errText);
-                            }
-                            assertFalse(errText.contains("NullPointerException"),
-                                    "修复后不得再抛出任何 NullPointerException（非已知解引用点 NPE 必须硬失败），实际=" + errText);
-                            String lower = errText.toLowerCase(java.util.Locale.ROOT);
-                            assertTrue(lower.contains("not support") || lower.contains("does not support") || lower.contains("unsupported"),
-                                    "修复后必须给出明确的能力不支持诊断（不可仅含函数名），实际=" + errText);
-                            assertTrue(lower.contains("advance") || lower.contains("filter") || lower.contains("querybyadvancefilter"),
-                                    "修复后的能力不支持诊断必须指明高级过滤/QueryByAdvanceFilter 能力，实际=" + errText);
-                        });
+                assertFalse(errText.contains("NullPointerException"),
+                        "不得再抛出任何 NullPointerException，实际=" + errText);
+                String lower = errText.toLowerCase(java.util.Locale.ROOT);
+                assertTrue(lower.contains("not support") || lower.contains("does not support") || lower.contains("unsupported"),
+                        "必须给出明确的能力不支持诊断，实际=" + errText);
+                assertTrue(lower.contains("advance") || lower.contains("filter") || lower.contains("querybyadvancefilter"),
+                        "能力不支持诊断必须指明高级过滤/QueryByAdvanceFilter 能力，实际=" + errText);
             }
         }
     }

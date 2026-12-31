@@ -241,11 +241,22 @@ public class SubscriptionAspectTask extends AbstractAspectTask {
 								if(old != null) {
 									pdkNodeList = old;
 								}
+							}
+							if(!pdkNodeList.contains(connectorNode)) {
 								pdkNodeList.add(connectorNode);
-								io.tapdata.pdk.core.api.Node oldNode = taskSubscribeInfo.nodeIdPDKNodeMap.put(node.getId(), connectorNode);
-								if(oldNode != null) //Node will be recreated when found new table at runtime
-									pdkNodeList.remove(oldNode);
-								taskSubscribeInfo.nodeIdTypeConnectionIdMap.put(node.getId(), typeConnectionId);
+							}
+							io.tapdata.pdk.core.api.Node oldNode = taskSubscribeInfo.nodeIdPDKNodeMap.put(node.getId(), connectorNode);
+							if(oldNode != null && oldNode != connectorNode) { //Node will be recreated when found new table at runtime
+								pdkNodeList.remove(oldNode);
+							}
+							String oldTypeConnectionId = taskSubscribeInfo.nodeIdTypeConnectionIdMap.put(node.getId(), typeConnectionId);
+							if(oldNode != null && oldNode != connectorNode && oldTypeConnectionId != null && !oldTypeConnectionId.equals(typeConnectionId)) {
+								List<io.tapdata.pdk.core.api.Node> oldList = taskSubscribeInfo.typeConnectionIdPDKNodeMap.get(oldTypeConnectionId);
+								if(oldList != null) {
+									oldList.remove(oldNode);
+								}
+							}
+							if(oldNode != connectorNode || !typeConnectionId.equals(oldTypeConnectionId)) {
 								proxySubscriptionManager.taskSubscribeInfoChanged(taskSubscribeInfo);
 							}
 						} else {

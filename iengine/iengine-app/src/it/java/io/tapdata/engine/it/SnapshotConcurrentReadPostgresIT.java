@@ -682,7 +682,7 @@ class SnapshotConcurrentReadPostgresIT {
 
         List<Throwable> handledThrowables = new CopyOnWriteArrayList<>();
         List<com.tapdata.entity.TapdataEvent> enqueuedEvents = new CopyOnWriteArrayList<>();
-        AtomicBoolean running = new AtomicBoolean(true);
+        AtomicBoolean nodeRunning = new AtomicBoolean(true);
         TapCodeException noCauseEx = new TapCodeException("36001", "concurrent-no-cause-error");
         class DirectSnapshotConcurrentNode extends HazelcastSourceConcurrentReadDataNode {
             DirectSnapshotConcurrentNode(DataProcessorContext c) {
@@ -695,7 +695,7 @@ class SnapshotConcurrentReadPostgresIT {
 
             @Override
             public boolean isRunning() {
-                return running.get();
+                return nodeRunning.get();
             }
 
             @Override
@@ -716,8 +716,8 @@ class SnapshotConcurrentReadPostgresIT {
 
             @Override
             public synchronized TapCodeException errorHandle(Throwable throwable, String errorMessage, Runnable beforeStop) {
-                // 模拟真实错误停机（置 running=false），保证修复 errorHandle(e) 后不会以 running=true 误入未初始化 eventQueue
-                running.set(false);
+                // 模拟真实错误停机（置 nodeRunning=false），保证修复 errorHandle(e) 后不会以 running=true 误入未初始化 eventQueue
+                nodeRunning.set(false);
                 handledThrowables.add(throwable);
                 return wrapTapCodeException(throwable);
             }
@@ -729,21 +729,12 @@ class SnapshotConcurrentReadPostgresIT {
         ReflectionTestUtils.setField(node, "skipErrorTable", io.tapdata.task.skiperrortable.ISkipErrorTable.EMPTY);
 
         try {
-            // 严格正确期望：修复后 startConcurrentReadConsumer 应把原始 TapCodeException(36001) 交给 errorHandle，
-            // 令节点停机（running=false）、保留原始异常且不向队列发射 TapdataCompleteSnapshotEvent
-            ItAssertions.expectKnownDefectException(
-                    "tapdata/tapdata-baseit#117/ENG-DEF-98",
-                    "HazelcastSourceConcurrentReadDataNode#startConcurrentReadConsumer:68-71 调 errorHandle(e.getCause()) 对无 cause 的 TapCodeException 传 null，触发 wrapTapCodeException 抛 IllegalArgumentException('Input exception cannot be null')",
-                    CompletionException.class,
-                    "Input exception cannot be null",
-                    () -> {
-                        node.runDoSnapshot(Collections.singletonList("t_fail"));
-                        assertFalse(running.get(), "errorHandle 触发后节点必须停机（running=false）");
-                        assertEquals(1, handledThrowables.size(), "errorHandle 应被调用 1 次");
-                        assertEquals(noCauseEx, handledThrowables.get(0), "必须将原始 TapCodeException(36001) 传入 errorHandle");
-                        assertTrue(enqueuedEvents.stream().noneMatch(e -> e instanceof com.tapdata.entity.TapdataCompleteSnapshotEvent),
-                                "异常停机后严禁再发射 TapdataCompleteSnapshotEvent");
-                    });
+            node.runDoSnapshot(Collections.singletonList("t_fail"));
+            assertFalse(nodeRunning.get(), "errorHandle 触发后节点必须停机（running=false）");
+            assertEquals(1, handledThrowables.size(), "errorHandle 应被调用 1 次");
+            assertEquals(noCauseEx, handledThrowables.get(0), "必须将原始 TapCodeException(36001) 传入 errorHandle");
+            assertTrue(enqueuedEvents.stream().noneMatch(e -> e instanceof com.tapdata.entity.TapdataCompleteSnapshotEvent),
+                    "异常停机后严禁再发射 TapdataCompleteSnapshotEvent");
         } finally {
             ExecutorService pool = (ExecutorService) ReflectionTestUtils.getField(node, "concurrentReadThreadPool");
             if (pool != null) {

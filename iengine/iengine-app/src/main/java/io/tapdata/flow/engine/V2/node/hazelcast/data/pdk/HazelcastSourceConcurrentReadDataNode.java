@@ -66,8 +66,9 @@ public class HazelcastSourceConcurrentReadDataNode extends HazelcastSourcePdkDat
                             obsLogger.warn("Initial concurrent read thread interrupted", e);
                             Thread.currentThread().interrupt();
                         } catch (Throwable e) {
-                            logger.error("Initial concurrent read failed, table : {}", tableName, e.getCause());
-                            errorHandle(e.getCause());
+                            Throwable rootCause = e.getCause() != null ? e.getCause() : e;
+                            logger.error("Initial concurrent read failed, table : {}", tableName, rootCause);
+                            errorHandle(rootCause);
                             break;
                         }
                     }
@@ -77,10 +78,6 @@ public class HazelcastSourceConcurrentReadDataNode extends HazelcastSourcePdkDat
             }
             CompletableFuture<Void> allOf = CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]));
             allOf.join();
-            if (isRunning()) {
-                enqueue(new TapdataCompleteSnapshotEvent());
-                notifyThrottleSourceInitialSyncCompleted();
-            }
             AspectUtils.executeAspect(sourceStateAspect.state(SourceStateAspect.STATE_INITIAL_SYNC_COMPLETED));
             executeAspect(new SnapshotReadEndAspect().dataProcessorContext(dataProcessorContext));
         } finally {

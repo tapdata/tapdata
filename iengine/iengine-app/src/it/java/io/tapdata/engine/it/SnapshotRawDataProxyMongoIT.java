@@ -437,12 +437,8 @@ class SnapshotRawDataProxyMongoIT {
                         assertNotNull(taskSubInfo);
                         @SuppressWarnings("unchecked")
                         Map<String, Object> nodeIdPdkMap = (Map<String, Object>) ReflectionTestUtils.getField(taskSubInfo, "nodeIdPDKNodeMap");
-                        ItAssertions.expectKnownDefectAssertion(
-                                "tapdata/tapdata-baseit#121/ENG-DEF-108",
-                                "SubscriptionAspectTask#handlePDKNodeInit:237 将节点重建替换逻辑缩进在 if (pdkNodeList == null) 内导致二次 PDKNodeInitAspect 跳过替换",
-                                "nodeIdPDKNodeMap 应替换为重建后的新 ConnectorNode",
-                                () -> assertSame(rebuiltCn, nodeIdPdkMap.get(TaskDtoBuilder.SOURCE_NODE_ID),
-                                        "nodeIdPDKNodeMap 应替换为重建后的新 ConnectorNode"));
+                        assertSame(rebuiltCn, nodeIdPdkMap.get(TaskDtoBuilder.SOURCE_NODE_ID),
+                                "nodeIdPDKNodeMap 应替换为重建后的新 ConnectorNode");
                     } finally {
                         liveCtx.setPdkAssociateId(origAssocId);
                         ConnectorNodeService.getInstance().removeConnectorNode(rebuiltAssocId);
