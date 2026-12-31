@@ -4800,6 +4800,175 @@
       ],
       "requires_mongo": false,
       "requires_dbforge": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.ws.WsRpcAndHandlersCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ws/**",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/WsRpcAndHandlersCrossComponentIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.cluster.ClusterStateAndOpsMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/**",
+        "manager/tm/src/main/java/com/tapdata/tm/clusterOperation/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/AgentUpdateSchedule.java",
+        "manager/tm/src/main/java/com/tapdata/tm/worker/service/WorkerServiceImpl.java",
+        "manager/tm/src/it/java/com/tapdata/tm/cluster/ClusterStateAndOpsMongoIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.cluster.WsClusterAndDiagnosticsCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/ws/endpoint/WebSocketClusterServer.java",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/**",
+        "manager/tm/src/main/java/com/tapdata/tm/clusterOperation/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm/src/it/java/com/tapdata/tm/cluster/WsClusterAndDiagnosticsCrossComponentIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.worker.WorkerLifecycleAndLockMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/worker/**",
+        "manager/tm/src/main/java/com/tapdata/tm/schedule/WorkerExpireScheduler.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/worker/WorkerSingletonLock.java",
+        "manager/tm/src/it/java/com/tapdata/tm/worker/WorkerLifecycleAndLockMongoIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.agent.AgentGroupManagementMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/agent/**",
+        "manager/tm/src/it/java/com/tapdata/tm/agent/AgentGroupManagementMongoIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.proxyprocess.AgentProcessAndOracleParserMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/proxyprocess/**",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/service/OracleLogParserService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/controller/ClusterStateController.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/proxyprocess/**",
+        "manager/tm/src/it/java/com/tapdata/tm/proxyprocess/AgentProcessAndOracleParserMongoIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.proxyprocess.AgentProcessAndOracleParserCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/proxyprocess/**",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/service/OracleLogParserService.java",
+        "manager/tm/src/main/java/com/tapdata/tm/cluster/controller/ClusterStateController.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/proxyprocess/**",
+        "manager/tm/src/it/java/com/tapdata/tm/proxyprocess/AgentProcessAndOracleParserCrossComponentIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.proxy.ProxyTokenAndDiagnosticsMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/proxy/**",
+        "manager/tm/src/it/java/com/tapdata/tm/proxy/ProxyTokenAndDiagnosticsMongoIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.proxy.ProxyCallbackAndRemoteCallerCrossComponentIT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/proxy/**",
+        "manager/tm/src/main/java/com/tapdata/tm/async/**",
+        "manager/tm/src/it/java/com/tapdata/tm/proxy/ProxyCallbackAndRemoteCallerCrossComponentIT.java",
+        "manager/tm/src/it/java/com/tapdata/tm/ws/Stage8ATm05Support.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
