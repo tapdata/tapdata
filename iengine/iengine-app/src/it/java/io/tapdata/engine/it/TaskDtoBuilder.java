@@ -631,10 +631,17 @@ public class TaskDtoBuilder {
 			return this;
 		}
 
-		/** 将最近插入的加工节点标记为禁用（验证切换 {@code HazelcastBlank} 透传，服务 {@code ENG-09.11}）。 */
+		/** 将最近插入的加工节点标记为禁用（同时设置 {@code disabled} 与 {@code attrs["disabled"]=true}，使 {@code Element.disabledNode()} 返回 {@code true}，服务 {@code ENG-09.11}）。 */
 		public PipelineBuilder disableLastNode() {
 			if (!processors.isEmpty()) {
-				processors.get(processors.size() - 1).setDisabled(true);
+				Node<?> last = processors.get(processors.size() - 1);
+				Map<String, Object> attrs = last.getAttrs();
+				if (attrs == null) {
+					attrs = new LinkedHashMap<>();
+				}
+				attrs.put("disabled", true);
+				last.setDisabled(true);
+				last.setAttrs(attrs);
 			}
 			return this;
 		}

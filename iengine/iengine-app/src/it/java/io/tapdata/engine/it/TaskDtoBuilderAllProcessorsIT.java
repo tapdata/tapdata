@@ -82,7 +82,9 @@ class TaskDtoBuilderAllProcessorsIT {
                 "custom_processor", "huawei_drs_kafka_convertor", "unwind_processor")) {
             assertTrue(syncTypes.contains(expected), "Sync DAG 缺少节点类型: " + expected);
         }
-        assertTrue(syncRoundTrip.getNode("n-unwind").isDisabled(), "disableLastNode 应保留 disabled=true");
+        Node<?> disabledNode = syncRoundTrip.getNode("n-unwind");
+        assertTrue(disabledNode.isDisabled(), "disableLastNode 应保留 disabled=true");
+        assertTrue(disabledNode.disabledNode(), "disableLastNode 应同时写入 attrs[\"disabled\"]=true 使 disabledNode() 返回 true");
 
         // 2. Migrate 管线覆盖全部多表迁移节点 + 动态表/停机加表/分区双开关/跳过错误事件
         TaskDto migrateTask = TaskDtoBuilder.migratePipeline(new ObjectId().toHexString(), "all-migrate-nodes",
