@@ -395,7 +395,7 @@ class DataTraceJsFieldMappingContractIT {
                 .get(LINEAGE_TARGET_ID);
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#73/TM-DEF-01",
+                "TAP-14098",
                 "JsFieldMapper 跨作用域扫描导致辅助函数同名变量 ret/delete 污染 process() 映射",
                 "scope-leak: userCode should map to real_code",
                 () -> assertEquals("real_code", scopeTargetMapping.get("userCode"),
@@ -422,7 +422,7 @@ class DataTraceJsFieldMappingContractIT {
         assertEquals("keep_src", nestedDeleteMapping.get("keepField"));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#73/TM-DEF-02",
+                "TAP-14112",
                 "JsFieldMapper deletePattern 缺少语句结束边界导致 delete ret.user.temp 误删顶层 user 映射",
                 "nested-delete: top-level user mapping should be preserved",
                 () -> assertEquals("src_user", nestedDeleteMapping.get("user"),
@@ -444,7 +444,7 @@ class DataTraceJsFieldMappingContractIT {
         assertEquals("src_c", nestedParsed.get("topC"));
 
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#73/TM-DEF-03",
+                "TAP-14099",
                 "JsFieldMapper parseObjectLiteral 未跟踪花括号深度导致三键嵌套对象字面量泄漏中间键 k2 -> y2",
                 "nested-object-leak: middle key k2 must not leak to top level",
                 () -> assertFalse(nestedParsed.containsKey("k2"),
