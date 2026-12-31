@@ -791,25 +791,27 @@ class DataSourceCredentialsAndEncryptionMongoIT extends AbstractTmIntegrationTes
                 () -> assertTrue(dtoAfter.getCapabilities().stream().anyMatch(c -> "stream_read_function".equals(c.getId())))
         );
 
-        // 2. 携带 timeZone 字段在 JDK 17 + Spring Data Mongo 持久化时暴露 ZoneInfo PersistentEntity 缺陷
+        // 2. 携带 timeZone 字段规范化偏移并严格持久化与回读，非法时区必须拒绝
         String tzBody = toJson(Map.of("$set", Map.of("options", Map.of("timeZone", "+08:00"))));
         JsonNode tzResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, tzBody,
                 agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-73",
-                "DataSourceServiceImpl#updateConnectionOptions(L2895) 直接将 java.util.TimeZone(sun.util.calendar.ZoneInfo) 写入 Mongo Update，JDK 17 下 Spring Data Mongo 抛出 Cannot create PersistentEntity for 'sun.util.calendar.ZoneInfo'",
-                "ZoneInfo",
-                () -> assertEquals("ok", tzResp.path("code").asText(), "同步 timeZone 应成功落库: " + tzResp));
+        assertEquals("ok", tzResp.path("code").asText(), "同步 timeZone 应成功落库: " + tzResp);
+        Document rawTz = seed.findDocById(TmTestData.COLL_CONNECTIONS, connId);
+        DataSourceConnectionDto dtoTz = dataSourceService.findById(connId, adminA.user());
+        assertEquals("GMT+08:00", rawTz.getString("timeZone"), "Mongo 原始 timeZone 应规范化为 GMT+08:00");
+        assertNotNull(dtoTz.getTimeZone());
+        assertEquals(28_800_000, dtoTz.getTimeZone().getRawOffset(), "DTO 回读 timeZone 偏移必须为 +08:00");
 
-        // 3. 传入无 $set 键的 $unset 请求体 -> DataSourceController.java:709-711 set.get("options") NPE 缺陷
+        String invalidTzBody = toJson(Map.of("$set", Map.of("options", Map.of("timeZone", "Invalid/Zone"))));
+        JsonNode invalidTzResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, invalidTzBody,
+                agentHeaders(adminA.accessToken())).body());
+        assertNotEquals("ok", invalidTzResp.path("code").asText(), "非法 timeZone 不得静默回退 GMT: " + invalidTzResp);
+
+        // 3. 传入无 $set 键的 $unset 请求体不应抛 NPE
         String unsetOnlyBody = toJson(Map.of("$unset", Map.of("errorMsg", "")));
         JsonNode unsetResp = parseJson(httpPostJson("/api/Connections/connectionOptions/update?where=" + where, unsetOnlyBody,
                 agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#32/TM-DEF-74",
-                "DataSourceController#updateConnectionOptions(L709-711) 对含 $unset 但无 $set 的请求体直接执行 set.get(\"options\") 未判空，抛出 NullPointerException",
-                "SystemError",
-                () -> assertEquals("ok", unsetResp.path("code").asText(), "无 $set 键时不应抛 NPE: " + unsetResp));
+        assertEquals("ok", unsetResp.path("code").asText(), "无 $set 键时不应抛 NPE: " + unsetResp);
     }
 
     // ==================== TM-06.2-10 ====================

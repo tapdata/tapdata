@@ -481,7 +481,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         }
 
         Query query = Query.query(Criteria.where("_id").in(objectIds));
-        query.fields().include("_id", "name", "user_id", "accessNodeType", "accessNodeProcessId", "priorityProcessId");
+        query.fields().include("_id", "name", "user_id", "accessNodeType", "accessNodeProcessId", "accessNodeProcessIdList", "priorityProcessId");
         List<DataSourceConnectionDto> existing = findAllDto(query, userDetail);
         if (existing.size() != objectIds.size()) throw new BizException("Datasource.NotFound", "Connections changed or are no longer editable");
         if (request instanceof ConnectionAgentCheckRequest && existing.stream().allMatch(connection -> sameAgentSettings(connection, normalizedSettings))) {
@@ -3169,7 +3169,7 @@ public class DataSourceServiceImpl extends DataSourceService{
         Query query = new Query(criteria);
         query.fields().include("_id");
         MetadataInstancesDto databaseModel = metadataInstancesService.findOne(query, user);
-        return databaseModel.getId().toHexString();
+        return databaseModel == null || databaseModel.getId() == null ? null : databaseModel.getId().toHexString();
     }
 
     public void batchEncryptConfig() {
@@ -3459,13 +3459,31 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     @Override
     public void batchLoadConnection(HttpServletResponse response, List<String> connectionIds, UserDetail user) {
-        List<DataSourceConnectionDto> connections = findAllByIds(connectionIds);
+        if (CollectionUtils.isEmpty(connectionIds)) {
+            throw new BizException("Datasource.NotFound");
+        }
+        Set<ObjectId> uniqueObjectIds = new LinkedHashSet<>();
+        for (String connectionId : connectionIds) {
+            ObjectId objectId = MongoUtils.toObjectId(connectionId);
+            if (objectId == null) {
+                throw new BizException("Datasource.NotFound");
+            }
+            uniqueObjectIds.add(objectId);
+        }
+        List<DataSourceConnectionDto> connections = findAllDto(Query.query(Criteria.where("_id").in(uniqueObjectIds)), user);
+        Set<ObjectId> foundIds = connections.stream()
+                .map(DataSourceConnectionDto::getId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (CollectionUtils.isEmpty(connections) || !foundIds.containsAll(uniqueObjectIds)) {
+            throw new BizException("Datasource.NotFound");
+        }
         batchUpChecker.checkDataSourceConnection(connections, user,true);
         try {
             byte[] bytes = ExcelUtil.exportConnectionsToExcel(connections,user);
             AtomicReference<String> fileName = new AtomicReference<>("");
             String yyyymmdd = DateUtil.today().replace("-", "");
-            FunctionUtils.isTureOrFalse(connectionIds.size() > 1).trueOrFalseHandle(
+            FunctionUtils.isTureOrFalse(uniqueObjectIds.size() > 1).trueOrFalseHandle(
                     () -> fileName.set("connection_batch" + "-" + yyyymmdd),
                     () -> fileName.set(connections.get(0).getName() + "-" + yyyymmdd)
             );
@@ -3477,7 +3495,8 @@ public class DataSourceServiceImpl extends DataSourceService{
 
     @Override
     public void batchUpConnection(MultipartFile multipartFile, UserDetail user, ImportModeEnum importMode, List<String> tags) {
-        if (!Objects.requireNonNull(multipartFile.getOriginalFilename()).endsWith("xlsx")) {
+        String originalFilename = multipartFile.getOriginalFilename();
+        if (originalFilename == null || !originalFilename.toLowerCase(java.util.Locale.ROOT).endsWith(".xlsx")) {
             //不支持其他的格式文件
             throw new BizException("Connection.ImportFormatError");
         }

@@ -445,7 +445,7 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
         assertEquals(404, httpGet("/api/pdk/statics/" + enc(validHash) + "?filename=no_colon", admin.bearerHeaders()).statusCode());
         assertEquals(404, httpGet("/api/pdk/statics/" + enc(validHash) + "?filename=doc:absent", admin.bearerHeaders()).statusCode());
 
-        // 4. messages 引用未随包上传的 .md：暴露 uploadDocs(L1044) 空指针并验证已传 Jar/icon 全量回滚
+        // 4. 零 Markdown 上传但 messages 引用缺失 .md：必须抛 BizException 并全量回滚 Jar/icon
         String missingMdPdkId = "it-pdk04-npe-" + tag;
         cleanupPdkIds.add(missingMdPdkId);
         String jarName = "npe-rollback-" + tag + ".jar";
@@ -456,23 +456,41 @@ class PdkUploadAndDownloadSecurityMongoIT extends AbstractTmIntegrationTest {
         msgs.put("en_US", new LinkedHashMap<>(Map.of("doc", "not_uploaded_" + tag + ".md")));
         brokenDocDto.setMessages(msgs);
 
-        MultipartFile[] files = new MultipartFile[]{
+        MultipartFile[] filesNoMd = new MultipartFile[]{
                 jarFile(jarName, minimalJar),
-                new MockMultipartFile("file", iconName, "image/png", new byte[]{1, 2, 3}),
-                new MockMultipartFile("file", "some_other.md", "text/markdown", "# other".getBytes(StandardCharsets.UTF_8))
+                new MockMultipartFile("file", iconName, "image/png", new byte[]{1, 2, 3})
         };
 
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#35/TM-DEF-99",
-                "PkdSourceService#uploadDocs(L1044) 未对缺失的 doc MultipartFile 判空直接抛 NullPointerException 而非明确业务异常",
-                NullPointerException.class,
-                "getInputStream",
-                () -> pkdSourceService.uploadPdk(files, List.of(brokenDocDto), true, admin.user(), true));
+        com.tapdata.tm.base.exception.BizException missingDocEx = assertThrows(
+                com.tapdata.tm.base.exception.BizException.class,
+                () -> pkdSourceService.uploadPdk(filesNoMd, List.of(brokenDocDto), true, admin.user(), true));
+        assertTrue(String.valueOf(missingDocEx.getMessage()).contains("not_uploaded_" + tag + ".md"),
+                "零 Markdown 且缺失 doc 应抛出包含文件名线索的 BizException: " + missingDocEx.getMessage());
 
         assertNull(fileService.findOne(Query.query(Criteria.where("filename").is(jarName))),
                 "uploadDocs 失败后已上传 Jar 必须从 GridFS 回滚");
         assertNull(fileService.findOne(Query.query(Criteria.where("filename").is(iconName))),
                 "uploadDocs 失败后已上传 icon 必须从 GridFS 回滚");
+
+        // 5. 部分 Markdown 上传但引用另一缺失 .md：同样抛 BizException 并回滚
+        String partialJarName = "npe-partial-" + tag + ".jar";
+        MultipartFile[] filesPartialMd = new MultipartFile[]{
+                jarFile(partialJarName, minimalJar),
+                new MockMultipartFile("file", "some_other.md", "text/markdown", "# other".getBytes(StandardCharsets.UTF_8))
+        };
+        com.tapdata.tm.base.exception.BizException partialEx = assertThrows(
+                com.tapdata.tm.base.exception.BizException.class,
+                () -> pkdSourceService.uploadPdk(filesPartialMd, List.of(brokenDocDto), true, admin.user(), true));
+        assertTrue(String.valueOf(partialEx.getMessage()).contains("not_uploaded_" + tag + ".md"));
+        assertNull(fileService.findOne(Query.query(Criteria.where("filename").is(partialJarName))));
+
+        // 6. 无文档引用且零 Markdown 上传：允许正常入库
+        String noDocPdkId = "it-pdk04-nodoc-" + tag;
+        cleanupPdkIds.add(noDocPdkId);
+        PdkSourceDto noDocDto = buildSource(noDocPdkId, "NoDoc_" + tag, "1.0.0", 10);
+        noDocDto.setMessages(new LinkedHashMap<>(Map.of("en_US", new LinkedHashMap<>(Map.of("name", "NoDoc")))));
+        MultipartFile[] filesValidNoDoc = new MultipartFile[]{jarFile("nodoc-" + tag + ".jar", minimalJar)};
+        org.junit.jupiter.api.Assertions.assertDoesNotThrow(() -> pkdSourceService.uploadPdk(filesValidNoDoc, List.of(noDocDto), true, admin.user(), true));
     }
 
     @Test

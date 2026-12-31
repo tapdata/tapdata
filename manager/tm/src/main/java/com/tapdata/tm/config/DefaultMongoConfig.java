@@ -11,6 +11,9 @@ import lombok.SneakyThrows;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.*;
+import org.springframework.core.convert.converter.Converter;
+import org.springframework.data.convert.ReadingConverter;
+import org.springframework.data.convert.WritingConverter;
 import org.springframework.data.mongodb.MongoDatabaseFactory;
 import org.springframework.data.mongodb.config.AbstractMongoClientConfiguration;
 import org.springframework.data.mongodb.core.convert.*;
@@ -18,8 +21,11 @@ import org.springframework.data.mongodb.core.mapping.MongoMappingContext;
 import org.springframework.data.mongodb.gridfs.GridFsTemplate;
 import org.springframework.data.mongodb.repository.config.EnableMongoRepositories;
 
+import java.time.DateTimeException;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TimeZone;
 
 @Configuration
 @EnableMongoRepositories(mongoTemplateRef = "mongoTemplate", basePackages = {"com.tapdata.tm"},
@@ -43,6 +49,8 @@ public class DefaultMongoConfig extends AbstractMongoClientConfiguration {
         List<Object> converters = new ArrayList<>();
         converters.add(new DagSerializeConvert());
         converters.add(new DagDeserializeConvert());
+        converters.add(new TimeZoneToStringConverter());
+        converters.add(new StringToTimeZoneConverter());
 
         // Spring Data MongoDB 5.x (Spring Boot 4) changed the default BigDecimalRepresentation
         // from STRING to UNSPECIFIED, and the MongoDB driver has no codec for BigInteger/BigDecimal
@@ -82,5 +90,33 @@ public class DefaultMongoConfig extends AbstractMongoClientConfiguration {
 
     protected ConnectionString getConnectionString() {
         return new ConnectionString(uri);
+    }
+
+    public static TimeZone parseStrictTimeZone(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("TimeZone must not be blank");
+        }
+        String trimmed = raw.trim();
+        try {
+            return TimeZone.getTimeZone(ZoneId.of(trimmed));
+        } catch (DateTimeException e) {
+            throw new IllegalArgumentException("Invalid timeZone: " + raw, e);
+        }
+    }
+
+    @WritingConverter
+    private static class TimeZoneToStringConverter implements Converter<TimeZone, String> {
+        @Override
+        public String convert(TimeZone source) {
+            return source == null ? null : source.getID();
+        }
+    }
+
+    @ReadingConverter
+    private static class StringToTimeZoneConverter implements Converter<String, TimeZone> {
+        @Override
+        public TimeZone convert(String source) {
+            return source == null ? null : parseStrictTimeZone(source);
+        }
     }
 }

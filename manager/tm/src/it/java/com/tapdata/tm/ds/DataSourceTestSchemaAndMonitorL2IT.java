@@ -406,11 +406,7 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
         ObjectId noDbMetaConn = createMysql("NoDbMeta_" + shortTag(), "Pwd#6402b", null);
         JsonNode missingDbResp = parseJson(httpPostJson("/api/Connections/load/part/tables/" + noDbMetaConn.toHexString(),
                 firstTablesJson, agentHeaders(adminA.accessToken())).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#34/TM-DEF-78",
-                "DataSourceServiceImpl#getDatabaseModelId(L3051) 未判空 databaseModel 即调用 databaseModel.getId().toHexString()，导致 loadPartTables/loadPartTablesByName 在上层空字符串检查前直接抛出 NullPointerException",
-                "SystemError",
-                () -> assertEquals("ok", missingDbResp.path("code").asText(), "缺 database 模型不应 NPE: " + missingDbResp));
+        assertEquals("ok", missingDbResp.path("code").asText(), "缺 database 模型不应 NPE: " + missingDbResp);
     }
 
     // ==================== TM-06.4-03 ====================
@@ -715,17 +711,14 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             offlineReq.put("database_type", mysqlType);
             offlineReq.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
             offlineReq.put("accessNodeProcessId", offlineId);
+            offlineReq.put("msg", "");
             browserWs.sendText(toJson(Map.of("type", "testConnection", "data", offlineReq)));
 
             String reply = browserWs.awaitMessage(m -> m.contains("testConnectionResult") && m.contains("receiver is blank"),
                     Duration.ofSeconds(10));
             String failMsg = parseJson(reply).path("data").path("result").path("response_body")
                     .path("validate_details").get(0).path("fail_message").asText();
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#34/TM-DEF-79",
-                    "TestConnectionHandler#handleMessage(L216-220) 在 availableAgents 为空写完 'Worker <id> not available, receiver is blank' 后缺少 return，紧接执行 availableAgents.get(0) 抛 IndexOutOfBoundsException 被 L226 吞掉，随后 L232 将错误文案覆写为笼统的 'Worker not found, receiver is blank'",
-                    "Worker not found, receiver is blank",
-                    () -> assertEquals("Worker " + offlineId + " not available, receiver is blank", failMsg));
+            assertEquals("Worker " + offlineId + " not available, receiver is blank", failMsg);
         }
     }
 
@@ -755,7 +748,23 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             tagsNode.forEach(n -> tags.add(n.asText()));
             assertTrue(tags.containsAll(List.of("cn-east", "az-1", "local")), "agentTags 必须包含 region/zone/agentType: " + tags);
 
-            // 2. 传入含布尔值的 platformInfo(isThrough=true) -> L115 误写 platformInfos.get(0) 拆箱 NPE 致消息丢失
+            // 2. bidirectional=true 且 isThrough=false 不得添加 internet 标签
+            String nonThroughMarker = "bidir-only-" + shortTag();
+            Map<String, Object> reqBidirOnly = new LinkedHashMap<>();
+            reqBidirOnly.put("id", connId.toHexString());
+            reqBidirOnly.put("name", nonThroughMarker);
+            reqBidirOnly.put("database_type", mysqlType);
+            reqBidirOnly.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
+            reqBidirOnly.put("accessNodeProcessId", engId);
+            reqBidirOnly.put("platformInfo", Map.of("region", "eu-west", "bidirectional", true, "isThrough", false));
+            browserWs.sendText(toJson(Map.of("type", "testConnection", "data", reqBidirOnly)));
+
+            String bidirMsg = engine.awaitMessage(m -> m.contains(nonThroughMarker), Duration.ofSeconds(3));
+            List<String> bidirTags = new java.util.ArrayList<>();
+            parseJson(bidirMsg).path("data").path("agentTags").forEach(n -> bidirTags.add(n.asText()));
+            assertEquals(List.of("eu-west"), bidirTags, "bidirectional=true 且 isThrough=false 不应附加 internet: " + bidirTags);
+
+            // 3. bidirectional=true 且 isThrough=true 只能添加一个 internet 标签
             String marker = "bool-bug-" + shortTag();
             Map<String, Object> reqBool = new LinkedHashMap<>();
             reqBool.put("id", connId.toHexString());
@@ -763,17 +772,14 @@ class DataSourceTestSchemaAndMonitorL2IT extends AbstractTmIntegrationTest {
             reqBool.put("database_type", mysqlType);
             reqBool.put("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name());
             reqBool.put("accessNodeProcessId", engId);
-            reqBool.put("platformInfo", Map.of("region", "us-west", "isThrough", true));
+            reqBool.put("platformInfo", Map.of("region", "us-west", "bidirectional", true, "isThrough", true));
             browserWs.sendText(toJson(Map.of("type", "testConnection", "data", reqBool)));
 
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#34/TM-DEF-80",
-                    "TestConnectionHandler#handleMessage(L115) 误将 platformInfos.get(o) 写成整数键 platformInfos.get(0)，当 platformInfo 包含布尔属性（如 isThrough=true）时拆箱抛 NullPointerException 被 WebSocketServer 吞掉，引擎收不到任何消息",
-                    "未收到预期 WS 消息",
-                    () -> {
-                        String boolMsg = engine.awaitMessage(m -> m.contains(marker), Duration.ofSeconds(3));
-                        assertTrue(boolMsg.contains("internet"), "应包含 internet 标签: " + boolMsg);
-                    });
+            String boolMsg = engine.awaitMessage(m -> m.contains(marker), Duration.ofSeconds(3));
+            List<String> boolTags = new java.util.ArrayList<>();
+            parseJson(boolMsg).path("data").path("agentTags").forEach(n -> boolTags.add(n.asText()));
+            assertEquals(2, boolTags.size(), "agentTags 应仅含 region 和 1 个 internet: " + boolTags);
+            assertTrue(boolTags.containsAll(List.of("us-west", "internet")), "应包含 us-west 与 internet: " + boolTags);
         }
     }
 

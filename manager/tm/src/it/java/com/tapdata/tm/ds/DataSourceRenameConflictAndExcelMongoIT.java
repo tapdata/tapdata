@@ -389,12 +389,8 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         JsonNode unchangedResp = parseJson(httpPostJson("/api/Connections/agent-settings-conflicts",
                 toJson(unchangedReq), browserHeaders(browserTokenA)).body());
         assertEquals("ok", unchangedResp.path("code").asText(), unchangedResp.toString());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-75",
-                "DataSourceServiceImpl#prepareAgentChange(L492) 仅投影 accessNodeProcessId 未投影 accessNodeProcessIdList，而 DataSourceEntity#getAccessNodeProcessId(L353) 在手动模式下读取 accessNodeProcessIdList.get(0) 返回空串，导致手动单 Agent 连接无变更短路恒失效",
-                "短路返回 hasConflicts=false",
-                () -> assertFalse(unchangedResp.path("data").path("hasConflicts").asBoolean(),
-                        "手动单 Agent 策略未变化时必须短路返回 hasConflicts=false: " + unchangedResp));
+        assertFalse(unchangedResp.path("data").path("hasConflicts").asBoolean(),
+                "手动单 Agent 策略未变化时必须短路返回 hasConflicts=false: " + unchangedResp);
     }
 
     // ==================== TM-06.3-03 ====================
@@ -955,16 +951,34 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         String multiCd = multiExport.headers().firstValue("Content-Disposition").orElse("");
         assertTrue(multiCd.contains("connection_batch-" + today + ".xlsx"), "多条导出文件名应为 connection_batch-YYYYMMDD.xlsx: " + multiCd);
 
-        // 2. 传入全不存在 ID 列表 -> 暴露 connections.get(0) IndexOutOfBoundsException 被包为 Connection.Export.Error
+        // 2. 不存在、部分缺失、跨租户与混合权限 ID 列表均返回 Datasource.NotFound
         HttpResponse<byte[]> missingExport = httpGetBytes("/api/Connections/batch/load?connectionId=" + new ObjectId().toHexString(),
                 browserHeaders(browserTokenA));
         JsonNode missingJson = parseJson(new String(missingExport.body(), StandardCharsets.UTF_8));
-        assertEquals("Connection.Export.Error", missingJson.path("code").asText(), "当前实现越界被包为 Connection.Export.Error: " + missingJson);
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-76",
-                "DataSourceServiceImpl#batchLoadConnection(L3347-3351) 未判空 connections 即调用 connections.get(0).getName()，传入不存在连接 ID 时抛出 IndexOutOfBoundsException 并被笼统包为 Connection.Export.Error",
-                "Connection.Export.Error",
-                () -> assertEquals("Datasource.NotFound", missingJson.path("code").asText()));
+        assertEquals("Datasource.NotFound", missingJson.path("code").asText(),
+                "不存在连接 ID 导出应返回 Datasource.NotFound: " + missingJson);
+
+        HttpResponse<byte[]> partialMissingExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + c1.toHexString() + "&connectionId=" + new ObjectId().toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode partialMissingJson = parseJson(new String(partialMissingExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", partialMissingJson.path("code").asText(),
+                "部分连接 ID 不存在时不得静默导出子集: " + partialMissingJson);
+
+        ObjectId otherTenantExpConn = seed.seedConnection("OtherExpB_" + shortTag(), mysqlType, mysqlPdkHash, Map.of("host", "10.0.0.2"), adminB.user());
+        HttpResponse<byte[]> crossTenantExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + otherTenantExpConn.toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode crossTenantJson = parseJson(new String(crossTenantExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", crossTenantJson.path("code").asText(),
+                "跨租户连接 ID 导出必须被拒绝: " + crossTenantJson);
+
+        HttpResponse<byte[]> mixedTenantExport = httpGetBytes(
+                "/api/Connections/batch/load?connectionId=" + c1.toHexString() + "&connectionId=" + otherTenantExpConn.toHexString(),
+                browserHeaders(browserTokenA));
+        JsonNode mixedTenantJson = parseJson(new String(mixedTenantExport.body(), StandardCharsets.UTF_8));
+        assertEquals("Datasource.NotFound", mixedTenantJson.path("code").asText(),
+                "混合租户连接 ID 导出必须被拒绝: " + mixedTenantJson);
 
         // 3. batch/import 后缀校验实为 endsWith("xlsx")：无前导点 foo_xlsx 绕过格式校验，而大写 .XLSX 被误拒
         JsonNode noDotResp = parseJson(httpPostMultipart("/api/Connections/batch/import", "file", "foo_xlsx",
@@ -973,13 +987,9 @@ class DataSourceRenameConflictAndExcelMongoIT extends AbstractTmIntegrationTest 
         JsonNode upperCaseResp = parseJson(httpPostMultipart("/api/Connections/batch/import", "file", "VALID.XLSX",
                 singleExport.body(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 Map.of("importMode", "import_as_copy"), browserHeaders(browserTokenA)).body());
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#33/TM-DEF-77",
-                "DataSourceServiceImpl#batchUpConnection(L3360) 使用 !originalFilename.endsWith(\"xlsx\") 缺少前导点且区分大小写，导致 foo_xlsx 绕过格式校验进入内容解析、而合法大写扩展名 VALID.XLSX 被误拒抛 Connection.ImportFormatError",
-                "Connection.ImportFormatError",
-                () -> assertAll("导入扩展名应严格按不区分大小写的 .xlsx 校验",
-                        () -> assertEquals("Connection.ImportFormatError", noDotResp.path("code").asText(), "foo_xlsx 应报格式错: " + noDotResp),
-                        () -> assertEquals("ok", upperCaseResp.path("code").asText(), "VALID.XLSX 应允许导入: " + upperCaseResp)));
+        assertAll("导入扩展名应严格按不区分大小写的 .xlsx 校验",
+                () -> assertEquals("Connection.ImportFormatError", noDotResp.path("code").asText(), "foo_xlsx 应报格式错: " + noDotResp),
+                () -> assertEquals("ok", upperCaseResp.path("code").asText(), "VALID.XLSX 应允许导入: " + upperCaseResp));
     }
 
     // ==================== 辅助方法 ====================
