@@ -193,7 +193,7 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                 .andReturn();
         JsonNode crossReadData = parseJson(crossRead.getResponse().getContentAsString()).path("data");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#55/TBD-9B-04",
+                "tapdata/tapdata-baseit#55/TM-DEF-147",
                 "MessageServiceImpl#findById 未校验 user_id/customerId，导致跨租户越权读取他人站内信",
                 "跨租户 GET /api/Messages/{id} 不得返回他人消息",
                 () -> assertTrue(crossReadData.isMissingNode() || crossReadData.isNull(),
@@ -226,7 +226,7 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                 .andReturn();
         String emptyWhereCode = extractCode(emptyWhere.getResponse().getContentAsString());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#55/TBD-9B-03",
+                "tapdata/tapdata-baseit#55/TM-DEF-155",
                 "MessageController#read 调用 Hutool JSONUtil.parseObj(\"\") 返回空对象而非 null，空 where 静默返回 ok 未抛 InvalidParameter",
                 "expected: <InvalidParameter> but was: <ok>",
                 () -> assertEquals("InvalidParameter", emptyWhereCode));
@@ -259,7 +259,7 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                 .andExpect(status().isOk());
         boolean otherDeletedByIdor = Boolean.TRUE.equals(findMessageDoc(otherMsg).getBoolean("isDeleted"));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#55/TBD-9B-02",
+                "tapdata/tapdata-baseit#55/TM-DEF-146",
                 "MessageServiceImpl#delete 直接调用 updateMulti 且未限定 user_id/customerId，导致跨租户越权软删他人消息",
                 "DELETE /api/Messages 不得越权软删其他租户消息",
                 () -> assertFalse(otherDeletedByIdor, "DELETE /api/Messages 不得越权软删其他租户消息"));

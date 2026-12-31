@@ -313,7 +313,7 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
         assertNotNull(deleteLog);
         String logJson = deleteLog.toJson();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#57/TBD-9B-05",
+                "tapdata/tapdata-baseit#57/TM-DEF-156",
                 "UserLogServiceImpl#addUserLog 转写 AuditEvent 时未传递 parameter3，导致 UserGroup 删除前捕获的告警影响快照丢失",
                 "UserLogs 删除审计应保留 affectedTasks 影响快照",
                 () -> assertTrue(logJson.contains("affectedTasks") && logJson.contains("highRiskTasks"),

@@ -720,7 +720,7 @@ class GroupInfoGitOpsCrossComponentIT extends AbstractTmIntegrationTest {
         BizException listUnsupported = assertThrows(BizException.class,
                 () -> barePlatform.listTags(gitInfo("https://x/y.git", "m", "t")));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#22/TBD-9A-07",
+                "tapdata/tapdata-baseit#22/TM-DEF-158",
                 "messages*.properties 缺失 Git.PullRequest.NotSupported 与 Git.ListTags.NotSupported 词条，导致 BizException 单参构造器将 errorCode 降级为 SystemError",
                 "but was: <SystemError>",
                 () -> assertAll(

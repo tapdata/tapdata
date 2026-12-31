@@ -341,7 +341,7 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
             assertEquals(1, parseJson(httpDecodeBody).path("data").size(),
                     "GET /api/Settings?decode=1 应返回目标 smtp.server.password 配置项");
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#54/TBD-9B-01",
+                    "tapdata/tapdata-baseit#54/TM-DEF-145",
                     "SettingsServiceImpl#findALl(decode=1) 与 GET /api/Settings?decode=1 未解密且直接原样返回 smtp.server.password 明文",
                     "decode=1 不应直接暴露未解密的明文密码",
                     () -> assertAll(

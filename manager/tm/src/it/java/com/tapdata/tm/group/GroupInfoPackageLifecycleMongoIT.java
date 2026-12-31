@@ -516,7 +516,7 @@ class GroupInfoPackageLifecycleMongoIT extends AbstractTmIntegrationTest {
         }, "等待跨用户整包导入到达终态");
         Document crossRec = seed.findDocById(Stage9ATm04Support.COLL_GROUP_INFO_RECORD, new ObjectId(crossRecId));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#21/TBD-9A-13",
+                "tapdata/tapdata-baseit#21/TM-DEF-154",
                 "目标库已存在原 owner customId 的任务时，TaskRepository#importEntity:65 按操作者 customId 查回返回 null，导致 handleGroupImportTaskMode:4735 NPE",
                 "but was: <failed>",
                 () -> assertEquals("completed", crossRec.getString("status")));
@@ -862,7 +862,7 @@ class GroupInfoPackageLifecycleMongoIT extends AbstractTmIntegrationTest {
                 "保真包显式覆写");
         extraRecordIds.add(new ObjectId(overwriteRes.path("recordId").asText()));
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#21/TBD-9A-10",
+                "tapdata/tapdata-baseit#21/TM-DEF-143",
                 "DataSourceServiceImpl#handleGroupImportConnection:2877 无条件调用 restoreMaskedSecretsForOverwrite，推翻了 GroupInfoService 对保真包(secretsMasked=false)不回填旧凭据的 ADR-0034 语义且静默未写 details",
                 "expected: <>",
                 () -> assertEquals("", dataSourceService.findById(connId, admin).getConfig().get("password")));
@@ -1146,7 +1146,7 @@ class GroupInfoPackageLifecycleMongoIT extends AbstractTmIntegrationTest {
         assertEquals(oldPwdHash, existingAfter.getString("password"), "存量用户密码绝不可被覆写");
         assertEquals(oldAccessCode, existingAfter.getString("accesscode"), "存量用户 accessCode 绝不可被覆写");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#21/TBD-9A-06",
+                "tapdata/tapdata-baseit#21/TM-DEF-150",
                 "RoleDto.registerUserDefault(Boolean) 拷入 RoleEntity.registerUserDefault(boolean) 时 null 触发 FatalBeanException，被 GroupInfoService#importUserData catch 吞掉导致新角色丢失",
                 "expected: not <null>",
                 () -> assertNotNull(seed.findDocById(TmTestData.COLL_ROLE, newRoleId)));
@@ -1271,7 +1271,7 @@ class GroupInfoPackageLifecycleMongoIT extends AbstractTmIntegrationTest {
             HttpResponse<String> crossDel = httpRequest("DELETE", "/api/groupInfo/" + grpId.toHexString(), null, bearerHeaders(tokenB));
             Document afterCross = seed.findDocById(Stage9ATm04Support.COLL_GROUP_INFO, grpId);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#21/TBD-9A-12",
+                    "tapdata/tapdata-baseit#21/TM-DEF-153",
                     "OSS 运行时 GroupInfoController#update/#delete 无租户归属校验，跨租户 tenantB 可修改并逻辑删除 tenantA 分组",
                     "but was: <cross-tenant-hacked>",
                     () -> assertAll(

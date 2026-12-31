@@ -275,7 +275,7 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
         HttpResponse<String> httpResp = uploadRelmig(
                 token, "http.relmig", sampleJson, "import_as_copy", srcId, sinkId, "[\"" + tagId.toHexString() + "\"]");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#23/TBD-9A-11",
+                "tapdata/tapdata-baseit#23/TM-DEF-144",
                 "ParseRelMigFile 生成 UUID 作为 task.id 被 ObjectIdDeserialize 转为 null，importEntity 后 confirmById->checkTask 查不到刚插入任务走 create 撞 Task.RepeatName",
                 "Task.RepeatName",
                 () -> Stage9ATm04Support.assertHttpOk(httpResp, "HTTP 导入 .relmig 预期成功"));
@@ -536,7 +536,7 @@ class RelMigImportMongoIT extends AbstractTmIntegrationTest {
                 List.of(), Map.of(), new HashMap<>(), new HashMap<>(), List.of());
         int afterDontImport = userTasks(tenantA).size();
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#23/TBD-9A-04",
+                "tapdata/tapdata-baseit#23/TM-DEF-149",
                 "ImportModeEnum 缺少 dont_import，fromValue 静默回落为 IMPORT_AS_COPY 导致新建副本任务",
                 "expected: <" + beforeDontImport + "> but was: <" + (beforeDontImport + 1) + ">",
                 () -> assertEquals(beforeDontImport, afterDontImport));

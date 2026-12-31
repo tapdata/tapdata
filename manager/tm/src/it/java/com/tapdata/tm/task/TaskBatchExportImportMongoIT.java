@@ -629,7 +629,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
 
         // 源码 MASK_PROPERTIES 未含 sslKey/sslKeyPassword 且 maskExportConnection 不递归子 Map
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#20/TBD-9A-01",
+                "tapdata/tapdata-baseit#20/TM-DEF-142",
                 "TaskServiceImpl#MASK_PROPERTIES 未含 sslKey/sslKeyPassword 且 maskExportConnection 不递归嵌套 config",
                 "检测到明文凭据泄露",
                 () -> ItAssertions.assertNoSecretLeaked(
@@ -739,7 +739,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 token, "mixed.json.gz", TestArchiveHelper.gzip(JsonUtil.toJsonUseJackson(mixed)), Map.of("importMode", "import_as_copy"));
         Stage9ATm04Support.assertHttpOk(mixedResp, "混入脏条目应返回 ok");
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#20/TBD-9A-09",
+                "tapdata/tapdata-baseit#20/TM-DEF-152",
                 "TaskServiceImpl#batchUpTask:4377 未判空 JsonUtil.parseJsonUseJackson 失败返回的 null，tasks.add(null) 致 batchImport NPE 被吞并导致后续合法任务丢失",
                 "expected: not <null>",
                 () -> assertNotNull(seed.findTaskDoc(validTask.getId()), "合法条目应落库（id=" + validTask.getId() + "）"));
@@ -870,7 +870,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
             taskService.batchImport(List.of(dto), admin, mode, Collections.emptyList(), conMap, new HashMap<>(), new HashMap<>(), Collections.emptyList());
             Document after = seed.findTaskDoc(tid);
             ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#20/TBD-9A-08",
+                    "tapdata/tapdata-baseit#20/TM-DEF-151",
                     "TaskServiceImpl#handleImportAsCopyMode:4806 的 idQuery 排除 is_deleted=true，导致 IMPORT_AS_COPY 与 CANCEL_IMPORT 均未分配新 ID 并原地覆写复活同 _id 软删任务",
                     "expected: <true> but was: <false>",
                     () -> assertEquals(true, after.getBoolean("is_deleted"), mode + " 不应恢复原删除态任务"));
@@ -965,7 +965,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
                 extDto, admin, ImportModeEnum.GROUP_IMPORT, List.of(), externalStorageMap, false);
         assertEquals(defaultExtId.toHexString(), extDto.getDag().getNodes().get(0).getExternalStorageId());
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#20/TBD-9A-02",
+                "tapdata/tapdata-baseit#20/TM-DEF-157",
                 "TaskServiceImpl#checkTaskConfig 先 setExternalStorageId(newId) 再 put(node.getExternalStorageId(), newId)，导致缓存键变成新 ID",
                 "but was: <null>",
                 () -> assertEquals(defaultExtId.toHexString(), externalStorageMap.get(missingExtId.toHexString())));
@@ -1212,7 +1212,7 @@ class TaskBatchExportImportMongoIT extends AbstractTmIntegrationTest {
         trackedExtraMetadata.add(persisted.getObjectId("_id"));
         String expectedQn = "T_" + newConnId + "_" + newTaskId + "_" + newNodeId;
         ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#20/TBD-9A-03",
+                "tapdata/tapdata-baseit#20/TM-DEF-148",
                 "MetadataInstancesServiceImpl#batchImport 使用 oldQualifiedName.replace(oldNodeId, newNodeId) 覆盖了已替换的 connectionId/oldTaskId",
                 "but was: <T_" + oldConnId + "_" + oldTaskId + "_" + newNodeId + ">",
                 () -> assertEquals(expectedQn, persisted.getString("qualified_name")));
