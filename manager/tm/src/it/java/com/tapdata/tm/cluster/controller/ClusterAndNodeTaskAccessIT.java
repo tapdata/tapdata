@@ -107,9 +107,12 @@ class ClusterAndNodeTaskAccessIT {
     private ObjectId visibleModuleId;
     private ObjectId secretModuleId;
     private ObjectId secretConnId;
+    private com.tapdata.tm.permissions.IDataPermissionHelper previousDataPermissionHelper;
 
     @BeforeEach
     void setUp() {
+        previousDataPermissionHelper = (com.tapdata.tm.permissions.IDataPermissionHelper) ReflectionTestUtils.getField(
+                com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper");
         com.tapdata.tm.permissions.IDataPermissionHelper dpHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
         when(dpHelper.check(any(), any(), any(), any(), any(), any(), any()))
                 .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
@@ -395,6 +398,10 @@ class ClusterAndNodeTaskAccessIT {
 
     @AfterEach
     void tearDown() {
+        ReflectionTestUtils.setField(
+                com.tapdata.tm.permissions.DataPermissionHelper.class,
+                "iDataPermissionHelper",
+                previousDataPermissionHelper);
         RequestContextHolder.resetRequestAttributes();
     }
 
