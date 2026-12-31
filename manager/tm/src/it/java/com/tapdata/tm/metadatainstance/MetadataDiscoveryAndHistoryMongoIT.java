@@ -604,12 +604,8 @@ class MetadataDiscoveryAndHistoryMongoIT extends AbstractTmIntegrationTest {
         seed.track(TmTestData.COLL_METADATA_INSTANCES, legacyId);
 
         TapTable incoming = tapTable(nullFieldsTbl, 2000L, pkTapField("id", "bigint", 1));
-        ItAssertions.expectKnownDefectException(
-                "tapdata/tapdata-baseit#37/TM-DEF-102",
-                "DataSourceServiceImpl#setDescription L2396 未对真库旧模型 fields==null 判空，经 loadSchema 抛 NPE",
-                NullPointerException.class,
-                "getFields()",
-                () -> dataSourceService.loadSchema(admin.user(), List.of(incoming), connDto, MYSQL_EXPR, dbModelId, true, false));
+        assertDoesNotThrow(() -> dataSourceService.loadSchema(admin.user(), List.of(incoming), connDto, MYSQL_EXPR, dbModelId, true, false),
+                "旧模型 fields 为 null 时 loadSchema 不应抛 NPE");
     }
 
     // ==================== TM-07.1-08 ====================

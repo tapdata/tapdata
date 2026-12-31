@@ -2790,7 +2790,9 @@ public class MetadataInstancesServiceImpl extends MetadataInstancesService {
 
 
         for (Field field : fields) {
-            field.setDataType(field.getDataTypeTemp());
+            if (field.getDataTypeTemp() != null) {
+                field.setDataType(field.getDataTypeTemp());
+            }
             fieldChangeRuleGroup.process(multiPleTransformReq.getNodeId(), multiPleTransformReq.getQualifiedName(), field, map);
         }
 

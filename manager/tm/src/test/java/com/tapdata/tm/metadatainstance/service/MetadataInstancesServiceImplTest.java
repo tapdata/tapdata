@@ -1683,6 +1683,7 @@ public class MetadataInstancesServiceImplTest {
 			when(metadataInstancesRepository.bulkOperations(BulkOperations.BulkMode.UNORDERED)).thenReturn(bulkOperations);
 			BulkWriteResult execute = mock(BulkWriteResult.class);
 			when(bulkOperations.execute()).thenReturn(execute);
+			when(execute.wasAcknowledged()).thenReturn(true);
 			when(execute.getModifiedCount()).thenReturn(1);
 			when(execute.getInsertedCount()).thenReturn(1);
 		}
