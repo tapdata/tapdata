@@ -154,31 +154,15 @@ class SnapshotConcurrentReadMongoIT {
                 }
             }
 
-            // 3. 核验全量完成收尾、完成事件与节流通知次数：不设互斥的 ==2 前置硬断言（保证生产修复后可直达 XPASS），
-            //    仅允许已证实的精确双发组合 (2, 2, 2) 触发带固定 snippet 的 XFAIL，其余异常组合硬失败
             long targetAllTablesFinishedCount = harness.tm().getMonitoringLogs(taskId).stream()
                     .filter(m -> String.valueOf(m.get("message")).contains("Process after all table(s) initial sync are finished"))
                     .count();
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#117/ENG-DEF-99",
-                    "HazelcastSourceConcurrentReadDataNode:81-82 与父类 startSourceRunner:353-354 重复发射 2 次 TapdataCompleteSnapshotEvent 与 notifyThrottleSourceInitialSyncCompleted",
-                    "已知缺陷 6B-02：并发全量读重复发射完成事件与节流通知（expected=1, actual=2）",
-                    () -> {
-                        boolean exactDoubleEmitDefect = targetAllTablesFinishedCount == 2L
-                                && completeEventCount.get() == 2
-                                && throttleNotifyCount.get() == 2;
-                        if (exactDoubleEmitDefect) {
-                            fail("已知缺陷 6B-02：并发全量读重复发射完成事件与节流通知（expected=1, actual=2），targetLogs="
-                                    + targetAllTablesFinishedCount + ", completeEvents=" + completeEventCount.get()
-                                    + ", throttleNotifies=" + throttleNotifyCount.get());
-                        }
-                        assertEquals(1L, targetAllTablesFinishedCount,
-                                "目标端应仅执行 1 次全量完成收尾（非已知双发组合）");
-                        assertEquals(1, completeEventCount.get(),
-                                "startSourceRunner 应仅发射 1 次 TapdataCompleteSnapshotEvent（非已知双发组合）");
-                        assertEquals(1, throttleNotifyCount.get(),
-                                "startSourceRunner 应仅调用 1 次 notifyThrottleSourceInitialSyncCompleted（非已知双发组合）");
-                    });
+            assertEquals(1L, targetAllTablesFinishedCount,
+                    "目标端应仅执行 1 次全量完成收尾");
+            assertEquals(1, completeEventCount.get(),
+                    "startSourceRunner 应仅发射 1 次 TapdataCompleteSnapshotEvent");
+            assertEquals(1, throttleNotifyCount.get(),
+                    "startSourceRunner 应仅调用 1 次 notifyThrottleSourceInitialSyncCompleted");
         } finally {
             harness.stopCleanly(taskId);
             for (String c : List.of(c1, c2, c3)) {

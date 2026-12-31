@@ -556,15 +556,9 @@ class SnapshotViewPollingPostgresIT {
             assertTrue(((Map<?, ?>) decodedOff).containsKey(viewName),
                     "心跳进度记录的 streamOffset 必须包含视图 " + viewName + "，实际=" + decodedOff);
 
-            // Strict XFAIL 锁住真实缺陷：HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent
-            // 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致该条绑定心跳进度的 type 仍为 NORMAL 而非 POLLING_CDC
             String actualProgressType = hbNode.path("type").asText();
-            ItAssertions.expectKnownDefectAssertion(
-                    "tapdata/tapdata-baseit#120/ENG-DEF-110",
-                    "HazelcastTargetPdkBaseNode#flushSyncProgressMap:2220-2232 处理 TapdataHeartbeatEvent 时遗漏 syncProgress.setType(tapdataEvent.getType())，导致空视图轮询心跳上报的 syncProgress.type 停留在 NORMAL 而非 POLLING_CDC",
-                    "绑定空视图心跳进度记录的 type 应为 POLLING_CDC",
-                    () -> assertEquals(SyncProgress.Type.POLLING_CDC.name(), actualProgressType,
-                            "绑定空视图心跳进度记录的 type 应为 POLLING_CDC，实际=" + actualProgressType + ", node=" + hbNode));
+            assertEquals(SyncProgress.Type.POLLING_CDC.name(), actualProgressType,
+                    "绑定空视图心跳进度记录的 type 应为 POLLING_CDC，实际=" + actualProgressType + ", node=" + hbNode);
             harness.stopCleanly(taskId);
         }
     }
@@ -640,6 +634,25 @@ class SnapshotViewPollingPostgresIT {
 
     private static JsonNode findPollingHeartbeatProgressNode(
             List<Map<String, Object>> history, String viewName, ObjectMapper om) {
+        long firstCdcSerialNo = Long.MAX_VALUE;
+        for (Map<String, Object> snap : history) {
+            for (Object val : snap.values()) {
+                if (!(val instanceof String jsonStr) || !jsonStr.startsWith("{")) {
+                    continue;
+                }
+                try {
+                    JsonNode node = om.readTree(jsonStr);
+                    if (!"CDC".equals(node.path("syncStage").asText())) {
+                        continue;
+                    }
+                    long serialNo = node.path("eventSerialNo").asLong(Long.MAX_VALUE);
+                    if (serialNo < firstCdcSerialNo) {
+                        firstCdcSerialNo = serialNo;
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
         for (int i = history.size() - 1; i >= 0; i--) {
             Map<String, Object> snap = history.get(i);
             for (Object val : snap.values()) {
@@ -649,6 +662,9 @@ class SnapshotViewPollingPostgresIT {
                 try {
                     JsonNode node = om.readTree(jsonStr);
                     if (!"CDC".equals(node.path("syncStage").asText())) {
+                        continue;
+                    }
+                    if (node.path("eventSerialNo").asLong(0L) <= firstCdcSerialNo) {
                         continue;
                     }
                     String streamOff = node.path("streamOffset").asText("");
@@ -911,29 +927,21 @@ class SnapshotViewPollingPostgresIT {
 
         Stage6BSnapshotSupport.invokePrivate(node, "doPollingCDC");
         assertNotNull(pollingFilter.get());
-        // Strict XFAIL 锁住真实缺陷：doPollingCDC:1724-1737 原样透传 isFastQuery=true 的 QueryOperator（value==null），
-        // 正向与同一条件的全量 batchFilterRead 展开结果逐项精确比较 GTE/LTE 时间值（替代宽窗口）
-        ItAssertions.expectKnownDefectAssertion(
-                "tapdata/tapdata-baseit#120/ENG-DEF-101",
-                "HazelcastSourcePdkDataNode#doPollingCDC:1724-1737 未调用 timeTransformation/getConvertValue，导致 isFastQuery=true 静态条件在轮询增量阶段未展开且 value 为 null",
-                "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界",
-                () -> {
-                    List<QueryOperator> createdOps = pollingFilter.get().getOperators().stream()
-                            .filter(o -> "created_at".equals(o.getKey()))
-                            .toList();
-                    assertEquals(2, createdOps.size(),
-                            "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界，实际 ops=" + createdOps);
-                    QueryOperator gteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.GTE).findFirst().orElse(null);
-                    QueryOperator lteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.LTE).findFirst().orElse(null);
-                    assertNotNull(gteOp, "必须包含 created_at GTE 操作符");
-                    assertNotNull(lteOp, "必须包含 created_at LTE 操作符");
-                    DateTime gteDt = assertInstanceOf(DateTime.class, gteOp.getValue(), "GTE 边界必须转换为 DateTime");
-                    DateTime lteDt = assertInstanceOf(DateTime.class, lteOp.getValue(), "LTE 边界必须转换为 DateTime");
-                    assertEquals(expectedGteDt.toInstant(), gteDt.toInstant(),
-                            "轮询展开的 BEFORE 1 DAY GTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
-                    assertEquals(expectedLteDt.toInstant(), lteDt.toInstant(),
-                            "轮询展开的 BEFORE 1 DAY LTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
-                });
+        List<QueryOperator> createdOps = pollingFilter.get().getOperators().stream()
+                .filter(o -> "created_at".equals(o.getKey()))
+                .toList();
+        assertEquals(2, createdOps.size(),
+                "created_at 的 isFastQuery 必须展开为 GTE 与 LTE 两个有效时间边界，实际 ops=" + createdOps);
+        QueryOperator gteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.GTE).findFirst().orElse(null);
+        QueryOperator lteOp = createdOps.stream().filter(o -> o.getOperator() == QueryOperator.LTE).findFirst().orElse(null);
+        assertNotNull(gteOp, "必须包含 created_at GTE 操作符");
+        assertNotNull(lteOp, "必须包含 created_at LTE 操作符");
+        DateTime gteDt = assertInstanceOf(DateTime.class, gteOp.getValue(), "GTE 边界必须转换为 DateTime");
+        DateTime lteDt = assertInstanceOf(DateTime.class, lteOp.getValue(), "LTE 边界必须转换为 DateTime");
+        assertEquals(expectedGteDt.toInstant(), gteDt.toInstant(),
+                "轮询展开的 BEFORE 1 DAY GTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
+        assertEquals(expectedLteDt.toInstant(), lteDt.toInstant(),
+                "轮询展开的 BEFORE 1 DAY LTE 边界必须与全量 batchFilterRead 展开基准逐项精确一致");
     }
 
     @Test

@@ -731,6 +731,10 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
                                 if (node instanceof TableNode) {
                                     TableNode tableNode = (TableNode) dataProcessorContext.getNode();
                                     if (isTableFilter(tableNode) || isPollingCDC(tableNode)) {
+                                        if (null == queryByAdvanceFilterFunction) {
+                                            throw new NodeException("Node " + connectorNode + " does not support query by advance filter, cannot read with filter or polling cdc")
+                                                    .context(getProcessorBaseContext());
+                                        }
                                         TapAdvanceFilter tapAdvanceFilter = batchFilterRead();
                                         queryByAdvanceFilterFunction.query(connectorNode.getConnectorContext(), tapAdvanceFilter, tapTable, filterResults -> {
                                             List<TapEvent> tempList = new ArrayList<>();
@@ -745,8 +749,11 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
                                     } else if (tableNode.isEnableCustomCommand() && executeCommandFunction != null) {
                                         Map<String, Object> customCommand = tableNode.getCustomCommand();
                                         customCommand.put("batchSize", readBatchSize);
+                                        Map<String, Object> rawParams = (Map<String, Object>) customCommand.get("params");
+                                        Map<String, Object> commandParams = rawParams == null ? new HashMap<>() : new HashMap<>(rawParams);
+                                        commandParams.put("batchSize", readBatchSize);
                                         executeCommandFunction.execute(connectorNode.getConnectorContext(), TapExecuteCommand.create()
-                                            .command((String) customCommand.get("command")).params((Map<String, Object>) customCommand.get("params")), executeResult -> {
+                                            .command((String) customCommand.get("command")).params(commandParams), executeResult -> {
                                             if (executeResult.getError() != null) {
                                                 throw new NodeException("Execute error: " + executeResult.getError().getMessage(), executeResult.getError());
                                             }
@@ -1722,18 +1729,7 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 				tapAdvanceFilter.sort(SortOn.ascending(field));
 			}
 			if (isTableFilter(tableNode)) {
-				List<QueryOperator> conditions = tableNode.getConditions();
-				if (CollectionUtils.isNotEmpty(conditions)) {
-					DataMap match = new DataMap();
-					for (QueryOperator queryOperator : conditions) {
-						if (EQUAL_VALUE == queryOperator.getOperator()) {
-							match.put(queryOperator.getKey(), queryOperator.getValue());
-						} else {
-							tapAdvanceFilter.op(queryOperator);
-						}
-					}
-					tapAdvanceFilter.match(match);
-				}
+				applyTableFilterConditions(tableNode, tapAdvanceFilter);
 			}
 			tapAdvanceFilter.limit(cdcPollingBatchSize);
 			try {
@@ -1958,40 +1954,45 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 		}
 	}
 
+	private void applyTableFilterConditions(TableNode tableNode, TapAdvanceFilter tapAdvanceFilter) {
+		List<QueryOperator> conditions = timeTransformation(tableNode.getConditions(), tableNode.getOffsetHours());
+		if (CollectionUtils.isNotEmpty(conditions)) {
+			String tableName = tableNode.getTableName();
+			TapTable tapTable = dataProcessorContext.getTapTableMap().get(tableName);
+			DataMap match = new DataMap();
+			if (tapAdvanceFilter.getOperators() == null) {
+				tapAdvanceFilter.setOperators(new ArrayList<>());
+			}
+			for (QueryOperator operator : conditions) {
+				QueryOperator queryOperator = new QueryOperator();
+				BeanUtils.copyProperties(operator, queryOperator);
+				TapField tapField = tapTable.getNameFieldMap().get(queryOperator.getKey());
+				TapType tapType = tapField.getTapType();
+				Object convertValue;
+				if (queryOperator.getValue() != null) {
+					if (queryOperator.getOriginalValue() == null) {
+						convertValue = getConvertValue(tapType, queryOperator.getValue().toString());
+						queryOperator.setOriginalValue(queryOperator.getValue().toString());
+					} else {
+						convertValue = getConvertValue(tapType, queryOperator.getOriginalValue().toString());
+					}
+					queryOperator.setValue(convertValue);
+				}
+				if (EQUAL_VALUE == queryOperator.getOperator()) {
+					match.put(queryOperator.getKey(), queryOperator.getValue());
+				} else {
+					tapAdvanceFilter.op(queryOperator);
+				}
+			}
+			tapAdvanceFilter.match(match);
+		}
+	}
+
 	private TapAdvanceFilter batchFilterRead() {
 		TableNode tableNode = (TableNode) dataProcessorContext.getNode();
 		TapAdvanceFilter tapAdvanceFilter = new TapAdvanceFilter();
 		if (isTableFilter(tableNode)) {
-			List<QueryOperator> conditions = timeTransformation(tableNode.getConditions(),tableNode.getOffsetHours());
-			if (CollectionUtils.isNotEmpty(conditions)) {
-				String tableName = tableNode.getTableName();
-				TapTable tapTable = dataProcessorContext.getTapTableMap().get(tableName);
-				DataMap match = new DataMap();
-				List<QueryOperator> queryOperators = new ArrayList<>();
-				for (QueryOperator operator : conditions) {
-					QueryOperator queryOperator = new QueryOperator();
-					BeanUtils.copyProperties(operator, queryOperator);
-					TapField tapField = tapTable.getNameFieldMap().get(queryOperator.getKey());
-					TapType tapType = tapField.getTapType();
-					Object convertValue;
-					if (queryOperator.getValue() != null) {
-						if(queryOperator.getOriginalValue() == null) {
-							convertValue = getConvertValue(tapType, queryOperator.getValue().toString());
-							queryOperator.setOriginalValue(queryOperator.getValue().toString());
-						}else {
-							convertValue = getConvertValue(tapType, queryOperator.getOriginalValue().toString());
-						}
-						queryOperator.setValue(convertValue);
-					}
-					if (EQUAL_VALUE == queryOperator.getOperator()) {
-						match.put(queryOperator.getKey(), queryOperator.getValue());
-					} else {
-						queryOperators.add(queryOperator);
-					}
-				}
-				tapAdvanceFilter.setMatch(match);
-				tapAdvanceFilter.setOperators(queryOperators);
-			}
+			applyTableFilterConditions(tableNode, tapAdvanceFilter);
 			Integer limit = tableNode.getLimit();
 			if (null != limit) {
 				tapAdvanceFilter.setLimit(limit);
@@ -2058,37 +2059,44 @@ public class HazelcastSourcePdkDataNode extends HazelcastSourcePdkBaseNode imple
 		executeDataFuncAspect(
 				TableCountFuncAspect.class,
 				() -> new TableCountFuncAspect().dataProcessorContext(getDataProcessorContext()).start(),
-				tableCountFuncAspect -> PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.SOURCE_BATCH_COUNT, createPdkMethodInvoker().runnable(() -> {
+				tableCountFuncAspect -> {
+					PDKMethodInvoker invoker = createPdkMethodInvoker();
 					try {
-						Node<?> node = getNode();
-						if (node instanceof TableNode) {
-							TableNode tableNode = (TableNode) dataProcessorContext.getNode();
-							if (isTableFilter(tableNode) || isPollingCDC(tableNode)) {
-								ConnectorNode connectorNode = getConnectorNode();
-								ConnectorFunctions connectorFunctions = connectorNode.getConnectorFunctions();
-								CountByPartitionFilterFunction countByPartitionFilterFunction = connectorFunctions.getCountByPartitionFilterFunction();
-								if (countByPartitionFilterFunction == null) {
+						PDKInvocationMonitor.invoke(getConnectorNode(), PDKMethod.SOURCE_BATCH_COUNT, invoker.runnable(() -> {
+							try {
+								Node<?> node = getNode();
+								if (node instanceof TableNode) {
+									TableNode tableNode = (TableNode) dataProcessorContext.getNode();
+									if (isTableFilter(tableNode) || isPollingCDC(tableNode)) {
+										ConnectorNode connectorNode = getConnectorNode();
+										ConnectorFunctions connectorFunctions = connectorNode.getConnectorFunctions();
+										CountByPartitionFilterFunction countByPartitionFilterFunction = connectorFunctions.getCountByPartitionFilterFunction();
+										if (countByPartitionFilterFunction == null) {
+											counts.set(batchCountFunction.count(getConnectorNode().getConnectorContext(), table));
+										} else {
+											TapAdvanceFilter tapAdvanceFilter = batchFilterRead();
+											tapAdvanceFilter.setSortOnList(null);
+											counts.set(countByPartitionFilterFunction.countByPartitionFilter(connectorNode.getConnectorContext(), table, tapAdvanceFilter));
+										}
+									} else {
+										counts.set(batchCountFunction.count(getConnectorNode().getConnectorContext(), table));
+									}
+								} else {
 									counts.set(batchCountFunction.count(getConnectorNode().getConnectorContext(), table));
-								}else {
-									TapAdvanceFilter tapAdvanceFilter = batchFilterRead();
-									counts.set(countByPartitionFilterFunction.countByPartitionFilter(connectorNode.getConnectorContext(), table, tapAdvanceFilter));
 								}
-							} else {
-								counts.set(batchCountFunction.count(getConnectorNode().getConnectorContext(), table));
+
+								if (null != tableCountFuncAspect) {
+									AspectUtils.accept(tableCountFuncAspect.state(TableCountFuncAspect.STATE_COUNTING).getTableCountConsumerList(), table.getName(), getCountResult(counts.get(), table.getName()));
+								}
+							} catch (Throwable e) {
+								throw new NodeException("Query table '" + table.getName() + "'  count failed: " + e.getMessage(), e)
+										.context(getProcessorBaseContext());
 							}
-						} else {
-							counts.set(batchCountFunction.count(getConnectorNode().getConnectorContext(), table));
-						}
-
-
-						if (null != tableCountFuncAspect) {
-							AspectUtils.accept(tableCountFuncAspect.state(TableCountFuncAspect.STATE_COUNTING).getTableCountConsumerList(), table.getName(), getCountResult(counts.get(),table.getName()));
-						}
-					} catch (Throwable e) {
-						throw new NodeException("Query table '" + table.getName() + "'  count failed: " + e.getMessage(), e)
-								.context(getProcessorBaseContext());
+						}));
+					} finally {
+						removePdkMethodInvoker(invoker);
 					}
-				}))
+				}
 		);
 		return counts.get();
 	}
