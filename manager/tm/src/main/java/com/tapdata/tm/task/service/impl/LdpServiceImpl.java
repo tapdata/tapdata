@@ -40,6 +40,8 @@ import com.tapdata.tm.metadatadefinition.service.MetadataDefinitionService;
 import com.tapdata.tm.metadatainstance.service.MetadataInstancesService;
 import com.tapdata.tm.monitor.service.MeasurementServiceV2;
 import com.tapdata.tm.monitoringlogs.service.MonitoringLogsService;
+import com.tapdata.tm.permissions.constants.DataPermissionActionEnums;
+import com.tapdata.tm.permissions.constants.DataPermissionMenuEnums;
 import com.tapdata.tm.task.bean.LdpFuzzySearchVo;
 import com.tapdata.tm.task.bean.MultiSearchDto;
 import com.tapdata.tm.task.constant.LdpDirEnum;
@@ -943,46 +945,58 @@ public class LdpServiceImpl implements LdpService {
 		return getLdpFuzzySearchVos(user, criteria);
     }
 
-    @NotNull
-    protected List<LdpFuzzySearchVo> getLdpFuzzySearchVos(UserDetail user, Criteria criteria) {
-        Query query = new Query(criteria);
-        /*query.fields().include("qualified_name", "meta_type", "is_deleted", "original_name", "ancestorsName", "dev_version", "databaseId",
-                "schemaVersion", "version", "comment", "name", )*/
-		List<MetadataInstancesDto> metadatas = metadataInstancesService.findAllDto(query, user);
-
-
-		for (MetadataInstancesDto metadata : metadatas) {
-			if (metadata.getSource() != null) {
-				SourceDto sourceDto = new SourceDto();
-				sourceDto.setId(metadata.getSource().getId());
-				sourceDto.set_id(metadata.getSource().get_id());
-				metadata.setSource(sourceDto);
+	@NotNull
+	protected List<LdpFuzzySearchVo> getLdpFuzzySearchVos(UserDetail user, Criteria criteria) {
+		List<MetadataInstancesDto> matches = metadataInstancesService.findAllDto(new Query(criteria), user);
+		Set<String> connectionIds = new LinkedHashSet<>();
+		Set<String> databaseMatches = new HashSet<>();
+		List<MetadataInstancesDto> tables = new ArrayList<>();
+		for (MetadataInstancesDto metadata : matches) {
+			SourceDto source = metadata.getSource();
+			if (source == null || StringUtils.isBlank(source.get_id())) {
+				continue;
 			}
-		}
-		List<LdpFuzzySearchVo> fuzzySearchList = new ArrayList<>();
-		List<String> conIds = new ArrayList<>();
-		for (MetadataInstancesDto metadata : metadatas) {
 			if ("table".equals(metadata.getMetaType())) {
-				fuzzySearchList.add(new LdpFuzzySearchVo(LdpFuzzySearchVo.FuzzyType.metadata, metadata, metadata.getSource().get_id()));
+				tables.add(metadata);
 			} else if ("database".equals(metadata.getMetaType())) {
-				conIds.add(metadata.getSource().get_id());
+				databaseMatches.add(source.get_id());
+			} else {
+				continue;
+			}
+			connectionIds.add(source.get_id());
+		}
+
+		List<LdpFuzzySearchVo> results = new ArrayList<>();
+		if (connectionIds.isEmpty()) {
+			return results;
+		}
+		// Both search paths must check the parent connection, even for table-only matches.
+		Query query = new Query(Criteria.where("_id").in(connectionIds));
+		List<DataSourceConnectionDto> visible = DataPermissionMenuEnums.Connections.checkAndSetFilter(
+				user, DataPermissionActionEnums.View, () -> dataSourceService.findAllDto(query, user));
+		Set<String> visibleIds = visible.stream().map(connection -> connection.getId().toHexString()).collect(Collectors.toSet());
+		for (MetadataInstancesDto table : tables) {
+			SourceDto source = table.getSource();
+			if (visibleIds.contains(source.get_id())) {
+				SourceDto reference = new SourceDto();
+				reference.setId(source.getId());
+				reference.set_id(source.get_id());
+				table.setSource(reference);
+				results.add(new LdpFuzzySearchVo(LdpFuzzySearchVo.FuzzyType.metadata, table, reference.get_id()));
 			}
 		}
-
-		Criteria criteriaCon = Criteria.where("_id").in(conIds);
-		Query queryCon = new Query(criteriaCon);
-		List<DataSourceConnectionDto> connections = dataSourceService.findAll(queryCon);
-
-		for (DataSourceConnectionDto connection : connections) {
-			fuzzySearchList.add(new LdpFuzzySearchVo(LdpFuzzySearchVo.FuzzyType.connection, connection, connection.getId().toHexString()));
+		for (DataSourceConnectionDto connection : visible) {
+			String id = connection.getId().toHexString();
+			if (databaseMatches.contains(id)) {
+				results.add(new LdpFuzzySearchVo(LdpFuzzySearchVo.FuzzyType.connection, connection, id));
+			}
 		}
-
-		return fuzzySearchList;
+		return results;
 	}
 
 	public List<LdpFuzzySearchVo> multiSearch(List<MultiSearchDto> multiSearchDtos, UserDetail loginUser) {
         Criteria criteria = Criteria.where("sourceType").is(SourceTypeEnum.SOURCE.name());
-        if (multiSearchDtos == null) {
+        if (CollectionUtils.isEmpty(multiSearchDtos)) {
             return new ArrayList<>();
         }
 
@@ -993,12 +1007,10 @@ public class LdpServiceImpl implements LdpService {
             or.add(criteriaMulti);
         }
 
-        if (CollectionUtils.isNotEmpty(or)) {
-            criteria.orOperator(or);
-        }
+        return getLdpFuzzySearchVos(loginUser, criteria.orOperator(or));
+    }
 
-        return getLdpFuzzySearchVos(loginUser, criteria);
-    }@Override
+	@Override
 	public void addLdpDirectory(UserDetail user) {
 		Map<String, String> oldLdpMap = metadataDefinitionService.ldpDirKvs();
 		addLdpDirectory(user, oldLdpMap);
