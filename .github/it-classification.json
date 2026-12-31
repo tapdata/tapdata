@@ -5164,6 +5164,7 @@
       "triggers": [
         "manager/tm/src/main/java/com/tapdata/tm/message/**",
         "manager/tm/src/main/java/com/tapdata/tm/notification/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/notification/**",
         "manager/tm-api/src/main/java/com/tapdata/tm/message/**",
         "manager/tm-api/src/main/java/com/tapdata/tm/sms/**",
         "manager/tm-oss/src/main/java/com/tapdata/tm/sms/**",
@@ -5188,6 +5189,7 @@
         "manager/tm/src/main/java/com/tapdata/tm/alarm/service/AlarmEventQueryService.java",
         "manager/tm/src/main/java/com/tapdata/tm/userGroup/service/UserGroupService.java",
         "manager/tm-api/src/main/java/com/tapdata/tm/base/aop/MeasureAOP.java",
+        "manager/tm-api/src/main/java/com/tapdata/tm/utils/TimeUtil.java",
         "manager/tm/src/it/java/com/tapdata/tm/alarm/Stage9BTm10Support.java",
         "manager/tm/src/it/java/com/tapdata/tm/alarm/AlarmEventVisibilityCloseAndInspectMongoIT.java"
       ],

@@ -19,6 +19,8 @@ import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.task.controller.TaskController;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -28,10 +30,13 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import static com.tapdata.tm.alarm.Stage9BTm10Support.COLL_USER_LOG;
 
 import static com.tapdata.tm.alarm.Stage9BTm10Support.assertMvcOk;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.extractCode;
@@ -68,10 +73,52 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
     @Autowired
     private AlarmReceiverAccess alarmReceiverAccess;
 
+    private final List<String> createdUserIds = new ArrayList<>();
+    private final List<String> createdCustomIds = new ArrayList<>();
+    private Date testStartTime;
+
+    @BeforeEach
+    void captureTestStart() {
+        testStartTime = new Date();
+    }
+
+    @AfterEach
+    void cleanupTm102AuditLogs() {
+        if (!createdUserIds.isEmpty()) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("user_id", new Document("$in", createdUserIds)));
+            createdUserIds.clear();
+        }
+        if (!createdCustomIds.isEmpty()) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("customId", new Document("$in", createdCustomIds)));
+            createdCustomIds.clear();
+        }
+        if (testStartTime != null) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("user_id", "UNAUTHENTICATED")
+                            .append("timestamp", new Document("$gte", testStartTime)));
+        }
+    }
+
+    private UserDetail trackRegular(String tenantId) {
+        UserDetail user = auth.regularUser(tenantId).user();
+        createdUserIds.add(user.getUserId());
+        createdCustomIds.add(user.getCustomerId());
+        return user;
+    }
+
+    private UserDetail trackAdmin(String tenantId) {
+        UserDetail user = auth.admin(tenantId).user();
+        createdUserIds.add(user.getUserId());
+        createdCustomIds.add(user.getCustomerId());
+        return user;
+    }
+
     @Test
     @DisplayName("TM-10.2-01 批量告警空请求、重复 taskIds 去重与非法 ObjectId 逐项容错")
     void shouldHandleEmptyDeduplicateTaskIdsAndIsolateIllegalIds() throws Exception {
-        UserDetail owner = auth.regularUser("tm102-batch-" + shortTag()).user();
+        UserDetail owner = trackRegular("tm102-batch-" + shortTag());
         ObjectId validTaskId = seedRawTask(seed, "batch-valid-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner, null);
         ObjectId deniedTaskId = seedRawTask(seed, "batch-denied-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner, null);
 
@@ -134,7 +181,7 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
         LegacyEmailReceivers.normalize(emptyLegacy);
         assertEquals(Boolean.TRUE, emptyLegacy.getUseSystemDefaultReceivers());
 
-        UserDetail owner = auth.regularUser("tm102-legacy-" + shortTag()).user();
+        UserDetail owner = trackRegular("tm102-legacy-" + shortTag());
         ObjectId taskId = seedRawTask(seed, "legacy-task-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_SYNC, owner, null);
         AlarmService stubAlarm = mock(AlarmService.class);
         doAnswer(inv -> {
@@ -166,7 +213,7 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-10.2-06 批量非 REMOVE 新增越界目录引用整批拒绝零写入，REMOVE 模式豁免")
     void shouldRejectOutOfScopeBatchWholeRequestExceptRemove() throws Exception {
-        UserDetail caller = auth.regularUser("tm102-scope-" + shortTag()).user();
+        UserDetail caller = trackRegular("tm102-scope-" + shortTag());
         String existingGroupId = new ObjectId().toHexString();
         String outScopeUserId = new ObjectId().toHexString();
 
@@ -221,14 +268,14 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-11-03 / TM-11-04 / TM-10.2-02~04 / TM-10.2-07~08 社区版批量写入返回逐项不支持明细而不中断")
+    @DisplayName("TM-11-03 / TM-11-04 / TM-10.2-02~04 / TM-10.2-07~08 批量更新双版本契约（OSS 逐项不支持 / 企业版三模式落库）")
     void shouldIsolateOssUnsupportedExceptionPerTaskInBatchUpdate() throws Exception {
-        UserDetail owner = auth.regularUser("tm102-oss-" + shortTag()).user();
+        UserDetail owner = trackRegular("tm102-oss-" + shortTag());
         ObjectId t1 = seedRawTask(seed, "oss-1-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner, null);
         ObjectId t2 = seedRawTask(seed, "oss-2-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_SYNC, owner, null);
 
-        if (!isEnterpriseRuntime()) {
-            try (AutoCloseable ignoredPerm = overrideDataPermissionHelper(Set.of(DataPermissionActionEnums.Edit), Set.of())) {
+        try (AutoCloseable ignoredPerm = overrideDataPermissionHelper(Set.of(DataPermissionActionEnums.Edit), Set.of())) {
+            if (!isEnterpriseRuntime()) {
                 MvcResult res = mockMvc.perform(asUser(post("/api/Task/alarm/batch-update")
                                 .contentType(MediaType.APPLICATION_JSON)
                                 .content(toJson(Map.of(
@@ -242,6 +289,49 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
                 List<String> codes = new ArrayList<>();
                 details.forEach(d -> codes.add(d.path("code").asText()));
                 assertEquals(List.of("TapOssNonSupportFunctionException", "TapOssNonSupportFunctionException"), codes);
+            } else {
+                MvcResult appendDefault = mockMvc.perform(asUser(post("/api/Task/alarm/batch-update")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(toJson(Map.of(
+                                        "taskIds", List.of(t1.toHexString()),
+                                        "receiverMode", "APPEND",
+                                        "alarmReceivers", List.of(Map.of("type", "EMAIL", "email", "a@tapdata.it"))))),
+                                owner))
+                        .andExpect(status().isOk()).andReturn();
+                assertEquals("SYSTEM_DEFAULT",
+                        assertMvcOk(appendDefault.getResponse().getContentAsString(), "企业版默认任务 APPEND").path("details").get(0).path("code").asText());
+
+                MvcResult replaceRes = mockMvc.perform(asUser(post("/api/Task/alarm/batch-update")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(toJson(Map.of(
+                                        "taskIds", List.of(t1.toHexString(), t2.toHexString()),
+                                        "receiverMode", "REPLACE",
+                                        "alarmReceivers", List.of(Map.of("type", "EMAIL", "email", "a@tapdata.it"))))),
+                                owner))
+                        .andExpect(status().isOk()).andReturn();
+                assertMvcOk(replaceRes.getResponse().getContentAsString(), "企业版 REPLACE");
+                assertEquals(List.of("a@tapdata.it"), seed.findTaskDoc(t1).getList("emailReceivers", String.class));
+
+                MvcResult removeRes = mockMvc.perform(asUser(post("/api/Task/alarm/batch-update")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(toJson(Map.of(
+                                        "taskIds", List.of(t1.toHexString()),
+                                        "receiverMode", "REMOVE",
+                                        "alarmReceivers", List.of(Map.of("type", "EMAIL", "email", "a@tapdata.it"))))),
+                                owner))
+                        .andExpect(status().isOk()).andReturn();
+                assertMvcOk(removeRes.getResponse().getContentAsString(), "企业版 REMOVE");
+                assertEquals(List.of(), seed.findTaskDoc(t1).getList("alarmReceivers", Document.class));
+
+                MvcResult resetRes = mockMvc.perform(asUser(post("/api/Task/alarm/batch-update")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content(toJson(Map.of(
+                                        "taskIds", List.of(t2.toHexString()),
+                                        "useSystemDefaultReceivers", true))),
+                                owner))
+                        .andExpect(status().isOk()).andReturn();
+                assertMvcOk(resetRes.getResponse().getContentAsString(), "企业版切回系统默认");
+                assertNull(seed.findTaskDoc(t2).get("alarmReceivers"));
             }
         }
     }
@@ -249,7 +339,7 @@ class BatchAlarmAndImpactMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-11-05 / TM-10.2-09~11 用户/用户组 alarmImpact 与 alarmStats 入口鉴权及 OSS 契约")
     void shouldGateAlarmImpactAndAlarmStatsEndpoints() throws Exception {
-        UserDetail admin = auth.admin("tm102-imp-" + shortTag()).user();
+        UserDetail admin = trackAdmin("tm102-imp-" + shortTag());
         String uid = new ObjectId().toHexString();
         String gid = new ObjectId().toHexString();
 

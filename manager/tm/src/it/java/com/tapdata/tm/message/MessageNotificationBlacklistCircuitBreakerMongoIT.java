@@ -27,18 +27,25 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+import org.springframework.test.util.AopTestUtils;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MvcResult;
 
-import java.lang.reflect.Constructor;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.IntStream;
 
 import static com.tapdata.tm.alarm.Stage9BTm10Support.COLL_EVENTS;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.COLL_MESSAGE;
@@ -91,10 +98,18 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
     @Autowired
     private WorkerService workerService;
 
+    @Autowired
+    @Qualifier("NotificationExecutor")
+    private Executor notificationExecutor;
+
+    @Autowired
+    private com.tapdata.tm.permissions.service.ModuleAccess moduleAccess;
+
     private final List<String> createdUserIds = new ArrayList<>();
 
     @AfterEach
     void cleanupMessageSideEffects() {
+        awaitNotificationExecutorIdle();
         if (!createdUserIds.isEmpty()) {
             mongoTemplate.getCollection(COLL_MESSAGE)
                     .deleteMany(new Document("user_id", new Document("$in", createdUserIds)));
@@ -104,14 +119,24 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                     .deleteMany(new Document("user_id", new Document("$in", createdUserIds)));
             createdUserIds.clear();
         }
-        ScheduledFuture<?> future = (ScheduledFuture<?>) ReflectionTestUtils.getField(circuitBreakerRecoveryService, "scheduledFuture");
+        Object cbTarget = AopTestUtils.getUltimateTargetObject(circuitBreakerRecoveryService);
+        ScheduledFuture<?> future = (ScheduledFuture<?>) ReflectionTestUtils.getField(cbTarget, "scheduledFuture");
         if (future != null) {
             future.cancel(true);
-            ReflectionTestUtils.setField(circuitBreakerRecoveryService, "scheduledFuture", null);
+            ReflectionTestUtils.setField(cbTarget, "scheduledFuture", null);
         }
-        AtomicBoolean checkTask = (AtomicBoolean) ReflectionTestUtils.getField(circuitBreakerRecoveryService, "checkTask");
+        AtomicBoolean checkTask = (AtomicBoolean) ReflectionTestUtils.getField(cbTarget, "checkTask");
         if (checkTask != null) {
             checkTask.set(true);
+        }
+    }
+
+    private void awaitNotificationExecutorIdle() {
+        if (notificationExecutor instanceof ThreadPoolTaskExecutor pool) {
+            awaitUntil(Duration.ofSeconds(10),
+                    () -> pool.getActiveCount() == 0
+                            && (pool.getThreadPoolExecutor() == null || pool.getThreadPoolExecutor().getQueue().isEmpty()),
+                    "等待 NotificationExecutor 异步任务排空");
         }
     }
 
@@ -129,7 +154,7 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                         .append("param", new Document("dayAlarm", 7)));
         ObjectId hiddenCarrier = seedRawMessage(seed, MsgTypeEnum.ALARM.getValue(), owner,
                 new Document("isDeleted", true).append("title", "hidden-carrier"));
-        seedRawMessage(seed, MsgTypeEnum.ALARM.getValue(), other,
+        ObjectId otherAlarm = seedRawMessage(seed, MsgTypeEnum.ALARM.getValue(), other,
                 new Document("level", Level.WARNING.name()).append("title", "other-user-alarm"));
 
         MvcResult userList = mockMvc.perform(asUser(get("/api/Messages/list")
@@ -162,6 +187,18 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
                 .andReturn();
         assertEquals(visibleAlarm.toHexString(),
                 assertMvcOk(visibleById.getResponse().getContentAsString(), "可见消息 /{id}").path("id").asText());
+
+        MvcResult crossRead = mockMvc.perform(asUser(get("/api/Messages/{id}", otherAlarm.toHexString())
+                        .param("fields", "{}"), owner))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode crossReadData = parseJson(crossRead.getResponse().getContentAsString()).path("data");
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#55/TBD-9B-04",
+                "MessageServiceImpl#findById 未校验 user_id/customerId，导致跨租户越权读取他人站内信",
+                "跨租户 GET /api/Messages/{id} 不得返回他人消息",
+                () -> assertTrue(crossReadData.isMissingNode() || crossReadData.isNull(),
+                        "跨租户 GET /api/Messages/{id} 不得返回他人消息"));
 
         MvcResult countRes = mockMvc.perform(asUser(get("/api/Messages/count")
                         .param("where", toJson(Map.of("msg", "alarm"))), owner))
@@ -262,7 +299,23 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
             messageService.addSync("job-no-email", "t1", MsgTypeEnum.STARTED, "", Level.INFO, owner);
             messageService.addInspect("inspect-no-email", "i1", MsgTypeEnum.INSPECT_VALUE, Level.WARN, owner);
             messageService.addMigration("mig-paused", "t2", MsgTypeEnum.PAUSED, Level.INFO, owner);
+            awaitNotificationExecutorIdle();
             assertEquals(0L, mongoTemplate.getCollection(COLL_MESSAGE).countDocuments(new Document("user_id", owner.getUserId())));
+
+            com.tapdata.tm.user.entity.Notification userNotif = new com.tapdata.tm.user.entity.Notification();
+            userNotif.setStoppedByError(new com.tapdata.tm.user.entity.StoppedByError(true, false, false));
+            owner.setNotification(userNotif);
+            messageService.addMigration("mig-paused-with-user-pref", "t2p", MsgTypeEnum.PAUSED, Level.INFO, owner);
+            awaitNotificationExecutorIdle();
+            messageService.addMigration("mig-deleted-with-user-pref", "t2d", MsgTypeEnum.DELETED, Level.INFO, owner);
+            awaitNotificationExecutorIdle();
+            verify(stubMail, never()).sendHtmlMail(anyList(), anyString(), anyString(), any(), any(), anyString());
+
+            owner.setNotification(null);
+            messageService.add("job-8arg", "srv-8arg", MsgTypeEnum.STARTED, SystemEnum.SYNC, "t8", "8arg-title", Level.INFO, owner);
+            assertEquals(0L, mongoTemplate.getCollection(COLL_MESSAGE)
+                    .countDocuments(new Document("user_id", owner.getUserId()).append("sourceId", "t8")),
+                    "8 参数 add 重载遇无外发通知应零写入");
 
             messageService.addSync("job-err", "t3", MsgTypeEnum.STOPPED_BY_ERROR, "", Level.ERROR, owner);
             Document carrier = mongoTemplate.getCollection(COLL_MESSAGE)
@@ -297,6 +350,7 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
     @Test
     @DisplayName("TM-10.4-04~08 通知中心聚合、3 Tab 联合筛选、详情追溯、未读角标、已读隔离与盘点 Root 门控")
     void shouldAggregateFilterUpdateReadStateAndInventoryNotifications() throws Exception {
+        seed.forceBuildProfile("DAAS");
         String tag = shortTag();
         UserDetail owner = auth.regularUser("tm104-notif-" + tag).user();
         UserDetail other = auth.regularUser("tm104-notif2-" + tag).user();
@@ -338,107 +392,136 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
         seedRawDelivery(seed, missingAlarmId, null, "b9", "EMAIL", "ok@tapdata.it",
                 "SUCCESS", new Date(now - 3500), new Document("occurrenceCountSnapshot", 9));
 
-        MvcResult allRes = mockMvc.perform(asUser(get("/api/notifications").param("tab", "ALL"), owner))
-                .andExpect(status().isOk()).andReturn();
-        JsonNode allData = assertMvcOk(allRes.getResponse().getContentAsString(), "tab=ALL");
-        assertEquals(3, allData.path("total").asInt(), "非 ALARM 消息不得进入通知中心");
-        JsonNode firstItem = allData.path("items").get(0);
-        assertEquals(alarmA.toHexString(), firstItem.path("id").asText());
-        assertEquals(3, firstItem.path("notificationCount").asInt());
+        com.tapdata.tm.Permission.service.PermissionService scopedPerm = mock(com.tapdata.tm.Permission.service.PermissionService.class);
+        when(scopedPerm.checkCurrentUserHasPermission(
+                com.tapdata.tm.permissions.constants.DataPermissionEnumsName.V2_NOTIFICATION_RECORD, root.getUserId()))
+                .thenReturn(true);
+        try (AutoCloseable ignoredPerm = isEnterpriseRuntime()
+                ? (AutoCloseable) () -> {}
+                : Stage9BTm10Support.overridePermissionService(moduleAccess, scopedPerm)) {
+            MvcResult allRes = mockMvc.perform(asUser(get("/api/notifications").param("tab", "ALL"), owner))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode allData = assertMvcOk(allRes.getResponse().getContentAsString(), "tab=ALL");
+            assertEquals(3, allData.path("total").asInt(), "非 ALARM 消息不得进入通知中心");
+            JsonNode firstItem = allData.path("items").get(0);
+            assertEquals(alarmA.toHexString(), firstItem.path("id").asText());
+            assertEquals(3, firstItem.path("notificationCount").asInt());
 
-        JsonNode missingItem = findItemById(allData.path("items"), missingAlarmId);
-        assertTrue(missingItem.path("alarmEventMissing").asBoolean());
-        assertEquals("TASK_STATUS_ERROR", missingItem.path("metric").asText());
-        assertEquals(9, missingItem.path("occurrenceCount").asInt());
-        JsonNode missingFirst = missingItem.path("firstOccurrenceTime");
-        assertTrue(missingFirst.isMissingNode() || missingFirst.isNull(),
-                "告警事件缺失时 firstOccurrenceTime 必须为空: " + missingItem);
+            JsonNode missingItem = findItemById(allData.path("items"), missingAlarmId);
+            assertTrue(missingItem.path("alarmEventMissing").asBoolean());
+            assertEquals("TASK_STATUS_ERROR", missingItem.path("metric").asText());
+            assertEquals(9, missingItem.path("occurrenceCount").asInt());
+            JsonNode missingFirst = missingItem.path("firstOccurrenceTime");
+            assertTrue(missingFirst.isMissingNode() || missingFirst.isNull(),
+                    "告警事件缺失时 firstOccurrenceTime 必须为空: " + missingItem);
 
-        JsonNode legacyItem = findItemById(allData.path("items"), "msg:" + legacyMsgId.toHexString());
-        assertTrue(legacyItem.path("legacy").asBoolean());
+            JsonNode legacyItem = findItemById(allData.path("items"), "msg:" + legacyMsgId.toHexString());
+            assertTrue(legacyItem.path("legacy").asBoolean());
 
-        MvcResult unreadRes = mockMvc.perform(asUser(get("/api/notifications").param("tab", "UNREAD"), owner))
-                .andExpect(status().isOk()).andReturn();
-        assertEquals(2, assertMvcOk(unreadRes.getResponse().getContentAsString(), "tab=UNREAD").path("total").asInt());
+            MvcResult unreadRes = mockMvc.perform(asUser(get("/api/notifications").param("tab", "UNREAD"), owner))
+                    .andExpect(status().isOk()).andReturn();
+            assertEquals(2, assertMvcOk(unreadRes.getResponse().getContentAsString(), "tab=UNREAD").path("total").asInt());
 
-        MvcResult conflictRes = mockMvc.perform(asUser(get("/api/notifications")
-                        .param("tab", "UNREAD").param("read", "true"), owner))
-                .andExpect(status().isOk()).andReturn();
-        assertEquals(0, assertMvcOk(conflictRes.getResponse().getContentAsString(), "tab=UNREAD&read=true").path("total").asInt());
+            MvcResult conflictRes = mockMvc.perform(asUser(get("/api/notifications")
+                            .param("tab", "UNREAD").param("read", "true"), owner))
+                    .andExpect(status().isOk()).andReturn();
+            assertEquals(0, assertMvcOk(conflictRes.getResponse().getContentAsString(), "tab=UNREAD&read=true").path("total").asInt());
 
-        MvcResult failedRes = mockMvc.perform(asUser(get("/api/notifications")
-                        .param("tab", "FAILED")
-                        .param("channel", "EMAIL")
-                        .param("recipient", "failuser@tapdata.it")
-                        .param("metric", "TASK_INCREMENT_DELAY")
-                        .param("keyword", "order-sync-" + tag), owner))
-                .andExpect(status().isOk()).andReturn();
-        assertEquals(1, assertMvcOk(failedRes.getResponse().getContentAsString(), "tab=FAILED 多维筛选").path("total").asInt());
+            MvcResult failedRes = mockMvc.perform(asUser(get("/api/notifications")
+                            .param("tab", "FAILED")
+                            .param("channel", "EMAIL")
+                            .param("recipient", "failuser@tapdata.it")
+                            .param("metric", "TASK_INCREMENT_DELAY")
+                            .param("keyword", "order-sync-" + tag), owner))
+                    .andExpect(status().isOk()).andReturn();
+            assertEquals(1, assertMvcOk(failedRes.getResponse().getContentAsString(), "tab=FAILED 多维筛选").path("total").asInt());
 
-        MvcResult unreadCount = mockMvc.perform(asUser(get("/api/notifications/unread-count"), owner))
-                .andExpect(status().isOk()).andReturn();
-        assertEquals(2L, assertMvcOk(unreadCount.getResponse().getContentAsString(), "unread-count").asLong());
+            MvcResult unreadCount = mockMvc.perform(asUser(get("/api/notifications/unread-count"), owner))
+                    .andExpect(status().isOk()).andReturn();
+            assertEquals(2L, assertMvcOk(unreadCount.getResponse().getContentAsString(), "unread-count").asLong());
 
-        MvcResult detailRes = mockMvc.perform(asUser(get("/api/notifications/{id}", alarmA.toHexString()), owner))
-                .andExpect(status().isOk()).andReturn();
-        JsonNode batches = assertMvcOk(detailRes.getResponse().getContentAsString(), "通知详情").path("batches");
-        assertEquals(2, batches.size());
-        assertEquals("b2", batches.get(0).path("batchId").asText());
-        assertEquals("b1", batches.get(1).path("batchId").asText());
+            MvcResult detailRes = mockMvc.perform(asUser(get("/api/notifications/{id}", alarmA.toHexString()), owner))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode batches = assertMvcOk(detailRes.getResponse().getContentAsString(), "通知详情").path("batches");
+            assertEquals(2, batches.size());
+            assertEquals("b2", batches.get(0).path("batchId").asText());
+            assertEquals("b1", batches.get(1).path("batchId").asText());
 
-        MvcResult badDetail = mockMvc.perform(asUser(get("/api/notifications/msg:invalid"), owner)).andReturn();
-        assertEquals("Notification.NotFound", extractCode(badDetail.getResponse().getContentAsString()));
+            MvcResult badDetail = mockMvc.perform(asUser(get("/api/notifications/msg:invalid"), owner)).andReturn();
+            assertEquals("Notification.NotFound", extractCode(badDetail.getResponse().getContentAsString()));
 
-        MvcResult previewRes = mockMvc.perform(asUser(get("/api/notifications/read-state/preview")
-                        .param("read", "true"), owner))
-                .andExpect(status().isOk()).andReturn();
-        assertEquals(2, assertMvcOk(previewRes.getResponse().getContentAsString(), "preview 忽略列表 read").path("count").asInt());
+            MvcResult previewRes = mockMvc.perform(asUser(get("/api/notifications/read-state/preview")
+                            .param("read", "true"), owner))
+                    .andExpect(status().isOk()).andReturn();
+            assertEquals(2, assertMvcOk(previewRes.getResponse().getContentAsString(), "preview 忽略列表 read").path("count").asInt());
 
-        MvcResult badBatch = mockMvc.perform(asUser(patch("/api/notifications/read-state")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(toJson(Map.of("read", true, "ids", List.of()))), owner))
-                .andReturn();
-        assertEquals("IllegalArgument", extractCode(badBatch.getResponse().getContentAsString()));
+            MvcResult badBatch = mockMvc.perform(asUser(patch("/api/notifications/read-state")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("read", true, "ids", List.of()))), owner))
+                    .andReturn();
+            assertEquals("IllegalArgument", extractCode(badBatch.getResponse().getContentAsString()));
 
-        mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(toJson(Map.of("read", true))), owner))
-                .andExpect(status().isOk());
-        assertEquals(0L, mongoTemplate.getCollection(COLL_MESSAGE).countDocuments(
-                new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId()).append("read", false)));
-        awaitUntil(Duration.ofSeconds(5),
-                () -> mongoTemplate.getCollection(COLL_USER_LOG).countDocuments(new Document("user_id", owner.getUserId())) >= 1,
-                "标已读应写入 UserLogs 审计记录");
+            MvcResult nullReadBatch = mockMvc.perform(asUser(patch("/api/notifications/read-state")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("ids", List.of(alarmA.toHexString())))), owner))
+                    .andReturn();
+            assertEquals("IllegalArgument", extractCode(nullReadBatch.getResponse().getContentAsString()));
 
-        mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(toJson(Map.of("read", false))), owner))
-                .andExpect(status().isOk());
-        Document unreadDoc = mongoTemplate.getCollection(COLL_MESSAGE)
-                .find(new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId())).first();
-        assertNull(unreadDoc.get("readAt"));
+            List<String> overLimitIds = IntStream.range(0, 1001).mapToObj(i -> new ObjectId().toHexString()).toList();
+            MvcResult overLimitBatch = mockMvc.perform(asUser(patch("/api/notifications/read-state")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("read", true, "ids", overLimitIds))), owner))
+                    .andReturn();
+            assertEquals("IllegalArgument", extractCode(overLimitBatch.getResponse().getContentAsString()));
 
-        mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(toJson(Map.of("read", true))), root))
-                .andExpect(status().isOk());
-        assertEquals(3L, mongoTemplate.getCollection(COLL_MESSAGE).countDocuments(
-                new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId()).append("read", false)),
-                "管理员执行标已读不得改写他人消息");
+            MvcResult rootListView = mockMvc.perform(asUser(get("/api/notifications")
+                            .param("tab", "ALL")
+                            .param("alarmEventId", alarmA.toHexString()), root))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode rootAlarmItem = assertMvcOk(rootListView.getResponse().getContentAsString(), "管理员查看他人通知").path("items").get(0);
+            assertFalse(rootAlarmItem.path("readable").asBoolean(), "管理员查看他人通知 readable 必须为 false");
 
-        MvcResult nonRootInv = mockMvc.perform(asUser(get("/api/notifications/system-notification-inventory"), owner))
-                .andReturn();
-        assertEquals("NotAuthorized", extractCode(nonRootInv.getResponse().getContentAsString()));
+            mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("read", true))), owner))
+                    .andExpect(status().isOk());
+            assertEquals(0L, mongoTemplate.getCollection(COLL_MESSAGE).countDocuments(
+                    new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId()).append("read", false)));
+            awaitUntil(Duration.ofSeconds(5),
+                    () -> mongoTemplate.getCollection(COLL_USER_LOG).countDocuments(new Document("user_id", owner.getUserId())) >= 1,
+                    "标已读应写入 UserLogs 审计记录");
 
-        MvcResult rootInv = mockMvc.perform(asUser(get("/api/notifications/system-notification-inventory"), root))
-                .andExpect(status().isOk()).andReturn();
-        JsonNode invItems = assertMvcOk(rootInv.getResponse().getContentAsString(), "Root 盘点");
-        assertTrue(invItems.isArray() && invItems.size() >= 1);
+            mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("read", false))), owner))
+                    .andExpect(status().isOk());
+            Document unreadDoc = mongoTemplate.getCollection(COLL_MESSAGE)
+                    .find(new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId())).first();
+            assertNull(unreadDoc.get("readAt"));
+
+            mockMvc.perform(asUser(patch("/api/notifications/{id}/read-state", alarmA.toHexString())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("read", true))), root))
+                    .andExpect(status().isOk());
+            assertEquals(3L, mongoTemplate.getCollection(COLL_MESSAGE).countDocuments(
+                    new Document("alarmEventId", alarmA.toHexString()).append("user_id", owner.getUserId()).append("read", false)),
+                    "管理员执行标已读不得改写他人消息");
+
+            MvcResult nonRootInv = mockMvc.perform(asUser(get("/api/notifications/system-notification-inventory"), owner))
+                    .andReturn();
+            assertEquals("NotAuthorized", extractCode(nonRootInv.getResponse().getContentAsString()));
+
+            MvcResult rootInv = mockMvc.perform(asUser(get("/api/notifications/system-notification-inventory"), root))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode invItems = assertMvcOk(rootInv.getResponse().getContentAsString(), "Root 盘点");
+            assertTrue(invItems.isArray() && invItems.size() >= 1);
+        }
     }
 
     @Test
     @DisplayName("TM-10.4-09 黑名单精确邮箱/手机号、Regex 匹配、禁用项排除及非法正则容错")
     void shouldMatchBlacklistAndTolerateInvalidRegex() throws Exception {
+        seed.forceBuildProfile("DAAS");
         String tag = shortTag();
         String blockedEmail = "deny-" + tag + "@tapdata.it";
         String disabledEmail = "allow-" + tag + "@tapdata.it";
@@ -542,22 +625,47 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
         tmpCtx.refresh();
         var prevCtx = com.tapdata.tm.utils.SpringContextHelper.applicationContext;
         com.tapdata.tm.utils.SpringContextHelper.applicationContext = tmpCtx;
-        try (InProcessHttpMockServer http = InProcessHttpMockServer.startHttp();
-             SystemPropertyGuard ignoredInvalid = SystemPropertyGuard.set("circuit_breaker_recovery_threshold", "invalid")) {
+        try (InProcessHttpMockServer http = InProcessHttpMockServer.startHttp()) {
             http.whenPost("/recover", InProcessHttpMockServer.ResponseSpec.json(200, "{\"ok\":true}"));
 
-            assertFalse((Boolean) checkMethod.invoke(circuitBreakerRecoveryService, 10L),
-                    "非法阈值应回退 0.95，9 < ceil(9.5) 返回 false");
-            assertTrue((Boolean) checkMethod.invoke(circuitBreakerRecoveryService, 10L),
-                    "10 >= ceil(9.5) 返回 true");
+            for (String invalidThreshold : List.of("invalid", "0", "-0.5", "1.5")) {
+                try (SystemPropertyGuard ignoredInvalid = SystemPropertyGuard.set("circuit_breaker_recovery_threshold", invalidThreshold)) {
+                    when(stubWorkers.getAvailableAgentCount()).thenReturn(9L, 10L);
+                    assertFalse((Boolean) checkMethod.invoke(AopTestUtils.getUltimateTargetObject(circuitBreakerRecoveryService), 10L),
+                            "阈值=" + invalidThreshold + " 应回退 0.95，9 < ceil(9.5) 返回 false");
+                    assertTrue((Boolean) checkMethod.invoke(AopTestUtils.getUltimateTargetObject(circuitBreakerRecoveryService), 10L),
+                            "阈值=" + invalidThreshold + " 回退 0.95 后 10 >= ceil(9.5) 返回 true");
+                }
+            }
 
             when(stubWorkers.getAvailableAgentCount()).thenReturn(10L);
-            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
-            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
+            ExecutorService racers = Executors.newFixedThreadPool(2);
+            CountDownLatch startGate = new CountDownLatch(1);
+            CountDownLatch doneGate = new CountDownLatch(2);
+            try {
+                for (int i = 0; i < 2; i++) {
+                    racers.submit(() -> {
+                        try {
+                            startGate.await();
+                            circuitBreakerRecoveryService.checkServiceStatus(10L, http.url("/recover"));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            doneGate.countDown();
+                        }
+                    });
+                }
+                startGate.countDown();
+                doneGate.await();
+            } finally {
+                racers.shutdownNow();
+            }
             awaitUntil(Duration.ofSeconds(5), () -> !http.requestsForPath("/recover").isEmpty(),
                     "等待熔断恢复通知发出");
+            assertEquals(1, http.requestsForPath("/recover").size(), "并发重复调用 checkServiceStatus 仅应触发单次恢复回调");
             assertTrue(http.requestsForPath("/recover").get(0).body().contains("green"));
-            AtomicBoolean checkTask = (AtomicBoolean) ReflectionTestUtils.getField(circuitBreakerRecoveryService, "checkTask");
+            Object cbTarget = AopTestUtils.getUltimateTargetObject(circuitBreakerRecoveryService);
+            AtomicBoolean checkTask = (AtomicBoolean) ReflectionTestUtils.getField(cbTarget, "checkTask");
             awaitUntil(Duration.ofSeconds(5), checkTask::get, "恢复后应自动复位 checkTask=true");
         } finally {
             com.tapdata.tm.utils.SpringContextHelper.applicationContext = prevCtx;
@@ -566,25 +674,33 @@ class MessageNotificationBlacklistCircuitBreakerMongoIT extends AbstractTmIntegr
     }
 
     @Test
-    @DisplayName("TM-10.4-14 社区版 tm-oss SmsServiceImpl 全部 7 个入口均抛 TapOssNonSupportFunctionException")
+    @DisplayName("TM-10.4-13 / TM-10.4-14 社区版 tm-oss SmsService 7 入口抛不支持与企业版未配凭据门控")
     void shouldRejectAllSmsMethodsInOssEdition() {
-        if (isEnterpriseRuntime()) {
-            return;
+        if (!isEnterpriseRuntime()) {
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.enableSms()).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.getType()).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.sendShortMessage("T1", "13800000000", "agent", "j1")).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.sendShortMessage("T1", "13800000000", "{}")).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.getTemplateCode(new MessageDto())).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.getTemplateCode(MsgTypeEnum.STOPPED_BY_ERROR)).getErrorCode());
+            assertEquals("TapOssNonSupportFunctionException",
+                    assertThrows(BizException.class, () -> smsService.getTemplateCode("stoppedByError")).getErrorCode());
+        } else {
+            assertFalse(smsService.enableSms());
+            assertEquals("sms", smsService.getType());
+            SendStatus status = smsService.sendShortMessage(SmsService.CONNECTED, "13800000000", SystemEnum.AGENT.getValue(), "agent-1");
+            assertEquals("false", status.getStatus());
+            assertEquals(SmsService.CONNECTED, smsService.getTemplateCode(MsgTypeEnum.CONNECTED));
+            assertEquals(SmsService.JOB_ERROR_STOP, smsService.getTemplateCode(MsgTypeEnum.STOPPED_BY_ERROR));
+            assertEquals(SmsService.TEMPLATE_PARAM_AGENT_NAME, SmsService.getTelParamNameByMessageSystem(SystemEnum.AGENT.getValue()));
+            assertEquals(SmsService.TEMPLATE_PARAM_JOB_NAME, SmsService.getTelParamNameByMessageSystem(SystemEnum.MIGRATION.getValue()));
         }
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.enableSms()).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.getType()).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.sendShortMessage("T1", "13800000000", "agent", "j1")).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.sendShortMessage("T1", "13800000000", "{}")).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.getTemplateCode(new MessageDto())).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.getTemplateCode(MsgTypeEnum.STOPPED_BY_ERROR)).getErrorCode());
-        assertEquals("TapOssNonSupportFunctionException",
-                assertThrows(BizException.class, () -> smsService.getTemplateCode("stoppedByError")).getErrorCode());
     }
 
     private Document findMessageDoc(ObjectId id) {

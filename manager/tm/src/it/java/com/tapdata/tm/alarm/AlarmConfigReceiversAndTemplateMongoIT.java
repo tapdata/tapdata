@@ -29,6 +29,8 @@ import com.tapdata.tm.permissions.constants.DataPermissionEnumsName;
 import com.tapdata.tm.task.service.AlarmReceiverTransfer;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -37,10 +39,14 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MvcResult;
 
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+
+import static com.tapdata.tm.alarm.Stage9BTm10Support.COLL_USER_LOG;
 
 import static com.tapdata.tm.alarm.Stage9BTm10Support.assertMvcOk;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.extractCode;
@@ -88,10 +94,58 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     @Autowired
     private AlarmReceiverTransfer alarmReceiverTransfer;
 
+    private final List<String> createdUserIds = new ArrayList<>();
+    private final List<String> createdCustomIds = new ArrayList<>();
+    private final List<String> createdAlarmSummaries = new ArrayList<>();
+    private Date testStartTime;
+
+    @BeforeEach
+    void captureTestStart() {
+        testStartTime = new Date();
+    }
+
+    @AfterEach
+    void cleanupTm101SideEffects() {
+        if (!createdUserIds.isEmpty()) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("user_id", new Document("$in", createdUserIds)));
+            createdUserIds.clear();
+        }
+        if (!createdCustomIds.isEmpty()) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("customId", new Document("$in", createdCustomIds)));
+            createdCustomIds.clear();
+        }
+        if (testStartTime != null) {
+            mongoTemplate.getCollection(COLL_USER_LOG)
+                    .deleteMany(new Document("user_id", "UNAUTHENTICATED")
+                            .append("timestamp", new Document("$gte", testStartTime)));
+        }
+        if (!createdAlarmSummaries.isEmpty()) {
+            mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO)
+                    .deleteMany(new Document("summary", new Document("$in", createdAlarmSummaries)));
+            createdAlarmSummaries.clear();
+        }
+    }
+
+    private UserDetail trackRegular(String tenantId) {
+        UserDetail user = auth.regularUser(tenantId).user();
+        createdUserIds.add(user.getUserId());
+        createdCustomIds.add(user.getCustomerId());
+        return user;
+    }
+
+    private UserDetail trackAdmin(String tenantId) {
+        UserDetail user = auth.admin(tenantId).user();
+        createdUserIds.add(user.getUserId());
+        createdCustomIds.add(user.getCustomerId());
+        return user;
+    }
+
     @Test
-    @DisplayName("TM-11-01 / TM-10.1-01 默认告警邮箱查询空列表、未登录拦截、非法邮箱拒收与 OSS 保存契约")
+    @DisplayName("TM-11-01 / TM-10.1-01 默认告警邮箱查询空列表、未登录 401 NotLogin、非法邮箱拒收与保存契约")
     void shouldValidateAlarmMailAndReturnEmptyArray() throws Exception {
-        UserDetail owner = auth.regularUser("tm101-mail-" + shortTag()).user();
+        UserDetail owner = trackRegular("tm101-mail-" + shortTag());
 
         MvcResult emptyRes = mockMvc.perform(asUser(get("/api/alarmMail"), owner))
                 .andExpect(status().isOk())
@@ -102,13 +156,11 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
 
         long beforeCount = mongoTemplate.getCollection(TmTestData.COLL_ALARM_MAIL).countDocuments();
 
-        MvcResult noUserRes = mockMvc.perform(post("/api/alarmMail/save")
-                        .locale(java.util.Locale.US)
-                        .header("Accept-Language", "en-US")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(toJson(Map.of("emailAddressList", List.of("ops@tapdata.it")))))
-                .andReturn();
-        assertEquals("NotLogin", extractCode(noUserRes.getResponse().getContentAsString()));
+        HttpResponse<String> noUserRes = httpPostJson("/api/alarmMail/save",
+                toJson(Map.of("emailAddressList", List.of("ops@tapdata.it"))),
+                Map.of());
+        assertEquals(401, noUserRes.statusCode(), "未登录调用应由 AuthFilter 拦截返回 401: " + noUserRes.body());
+        assertEquals("NotLogin", parseJson(noUserRes.body()).path("code").asText());
         assertEquals(beforeCount, mongoTemplate.getCollection(TmTestData.COLL_ALARM_MAIL).countDocuments(),
                 "未登录调用不得写入默认告警邮箱");
 
@@ -134,13 +186,26 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
                     .andReturn();
             JsonNode data = assertMvcOk(reread.getResponse().getContentAsString(), "回读默认告警邮箱");
             assertEquals(2, data.path("emailAddressList").size());
+
+            MvcResult clearSave = mockMvc.perform(asUser(post("/api/alarmMail/save")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(toJson(Map.of("emailAddressList", List.of()))), owner))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            assertMvcOk(clearSave.getResponse().getContentAsString(), "企业版保存空告警邮箱列表");
+            MvcResult emptyReread = mockMvc.perform(asUser(get("/api/alarmMail"), owner))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            JsonNode emptyAfter = assertMvcOk(emptyReread.getResponse().getContentAsString(), "回读空告警邮箱列表");
+            assertTrue(emptyAfter.path("emailAddressList").isArray());
+            assertEquals(0, emptyAfter.path("emailAddressList").size());
         }
     }
 
     @Test
     @DisplayName("TM-10.1-02 / TM-10.1-03 / TM-11-06 全局告警设置与规则接口契约及 AlarmKeyEnum 48 键核实")
     void shouldVerifyAlarmSettingsRulesAnd48AlarmKeys() throws Exception {
-        UserDetail admin = auth.admin("tm101-settings-" + shortTag()).user();
+        UserDetail admin = trackAdmin("tm101-settings-" + shortTag());
 
         List<String> taskKeys = AlarmKeyEnum.getTaskAlarmKeys();
         assertEquals(48, taskKeys.size(), "AlarmKeyEnum 应包含 48 个枚举键");
@@ -190,11 +255,17 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-10.1-04 / TM-10.1-05 可用渠道探测与系统通知状态互斥参数校验")
+    @DisplayName("TM-10.1-04 / TM-10.1-05 可用渠道探测、互斥参数校验及按目标实体 owner 解析系统通知开关")
     void shouldValidateChannelsAndSystemNotificationStatusParams() throws Exception {
-        UserDetail owner = auth.regularUser("tm101-status-" + shortTag()).user();
-        ObjectId taskId = seedRawTask(seed, "status-task-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner, null);
-        ObjectId inspectId = seedRawInspect(seed, "status-inspect-" + shortTag(), owner, null);
+        String tag = shortTag();
+        UserDetail owner = trackRegular("tm101-status-" + tag);
+        UserDetail caller = trackRegular("tm101-caller-" + tag);
+        ObjectId taskId = seedRawTask(seed, "status-task-" + tag, TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner, null);
+        ObjectId inspectId = seedRawInspect(seed, "status-inspect-" + tag, owner, null);
+        ObjectId ownerlessTaskId = seedRawTask(seed, "status-noowner-" + tag, TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, owner,
+                new Document("user_id", ""));
+        ObjectId orphanInspectId = seedRawInspect(seed, "status-orphan-" + tag, owner,
+                new Document("user_id", new ObjectId().toHexString()));
 
         MvcResult channelsRes = mockMvc.perform(asUser(get("/api/alarm/channels"), owner))
                 .andExpect(status().isOk())
@@ -242,6 +313,64 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
                 assertTrue(assertMvcOk(noParam.getResponse().getContentAsString(), "无参状态").path("supported").asBoolean());
             }
         }
+
+        AlarmSettingService stubSettings = mock(AlarmSettingService.class);
+        when(stubSettings.isSystemNotificationStatusSupported()).thenReturn(true);
+        com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto ownerItem = new com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto();
+        ownerItem.setKey(AlarmKeyEnum.TASK_STATUS_ERROR);
+        ownerItem.setOpen(false);
+        ownerItem.setNotify(List.of(com.tapdata.tm.commons.task.constant.NotifyEnum.EMAIL));
+        com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto callerItem = new com.tapdata.tm.commons.task.dto.alarm.AlarmSettingDto();
+        callerItem.setKey(AlarmKeyEnum.TASK_STATUS_ERROR);
+        callerItem.setOpen(true);
+        callerItem.setNotify(List.of(com.tapdata.tm.commons.task.constant.NotifyEnum.SYSTEM));
+        when(stubSettings.findAllAlarmSetting(owner)).thenReturn(List.of(ownerItem));
+        when(stubSettings.findAllAlarmSetting(caller)).thenReturn(List.of(callerItem));
+
+        com.tapdata.tm.user.service.UserService stubUsers = mock(com.tapdata.tm.user.service.UserService.class);
+        when(stubUsers.getUserByIdList(List.of(owner.getUserId()))).thenReturn(List.of(owner));
+
+        com.tapdata.tm.inspect.service.InspectService stubInspect = mock(com.tapdata.tm.inspect.service.InspectService.class);
+        com.tapdata.tm.inspect.dto.InspectDto inspectDto = new com.tapdata.tm.inspect.dto.InspectDto();
+        inspectDto.setId(inspectId);
+        inspectDto.setUserId(owner.getUserId());
+        com.tapdata.tm.inspect.dto.InspectDto orphanInspectDto = new com.tapdata.tm.inspect.dto.InspectDto();
+        orphanInspectDto.setId(orphanInspectId);
+        orphanInspectDto.setUserId(new ObjectId().toHexString());
+        when(stubInspect.dataPermissionFindById(org.mockito.ArgumentMatchers.eq(inspectId), any())).thenReturn(() -> inspectDto);
+        when(stubInspect.findById(org.mockito.ArgumentMatchers.eq(inspectId), any(com.tapdata.tm.base.dto.Field.class))).thenReturn(inspectDto);
+        when(stubInspect.dataPermissionFindById(org.mockito.ArgumentMatchers.eq(orphanInspectId), any())).thenReturn(() -> orphanInspectDto);
+        when(stubInspect.findById(org.mockito.ArgumentMatchers.eq(orphanInspectId), any(com.tapdata.tm.base.dto.Field.class))).thenReturn(orphanInspectDto);
+
+        try (AutoCloseable ignoredPerm = overrideDataPermissionHelper(
+                Set.of(DataPermissionActionEnums.View), Set.of(DataPermissionActionEnums.View));
+             AutoCloseable ignoredSetting = overrideField(alarmController, "alarmSettingService", stubSettings);
+             AutoCloseable ignoredUser = overrideField(alarmController, "userService", stubUsers);
+             AutoCloseable ignoredInspect = overrideField(alarmController, "inspectService", stubInspect)) {
+            MvcResult crossTask = mockMvc.perform(asUser(get("/api/alarm/system-notification-status")
+                            .param("taskId", taskId.toHexString()), caller))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode crossTaskItems = assertMvcOk(crossTask.getResponse().getContentAsString(), "跨用户查任务应按 owner 解析").path("items");
+            assertEquals(1, crossTaskItems.size());
+            assertFalse(crossTaskItems.get(0).path("open").asBoolean());
+            assertEquals("EMAIL", crossTaskItems.get(0).path("channels").get(0).asText());
+
+            MvcResult crossInspect = mockMvc.perform(asUser(get("/api/alarm/system-notification-status")
+                            .param("inspectId", inspectId.toHexString()), caller))
+                    .andExpect(status().isOk()).andReturn();
+            JsonNode crossInspectItems = assertMvcOk(crossInspect.getResponse().getContentAsString(), "跨用户查校验应按 owner 解析").path("items");
+            assertFalse(crossInspectItems.get(0).path("open").asBoolean());
+
+            MvcResult missingOwnerRes = mockMvc.perform(asUser(get("/api/alarm/system-notification-status")
+                            .param("taskId", ownerlessTaskId.toHexString()), caller))
+                    .andReturn();
+            assertEquals("IllegalArgument", extractCode(missingOwnerRes.getResponse().getContentAsString()));
+
+            MvcResult orphanOwnerRes = mockMvc.perform(asUser(get("/api/alarm/system-notification-status")
+                            .param("inspectId", orphanInspectId.toHexString()), caller))
+                    .andReturn();
+            assertEquals("IllegalArgument", extractCode(orphanOwnerRes.getResponse().getContentAsString()));
+        }
     }
 
     @Test
@@ -270,7 +399,7 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
         nodeScoped.setEmailReceivers(List.of("new@tapdata.it"));
         assertFalse(LegacyEmailReceivers.needsNormalize(nodeScoped));
 
-        UserDetail owner = auth.regularUser("tm101-upd-" + shortTag()).user();
+        UserDetail owner = trackRegular("tm101-upd-" + shortTag());
         ObjectId taskId = seedRawTask(seed, "upd-task-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_SYNC, owner,
                 new Document("alarmReceivers", List.of(new Document("type", "USER").append("id", owner.getUserId())))
                         .append("emailReceivers", List.of("keep@tapdata.it")));
@@ -306,7 +435,7 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-10.1-08 任务接收人预览权限脱敏：显式邮箱明文保留，目录与来源文案邮箱打码")
     void shouldMaskDirectoryEmailsInReceiverPreviewWithoutUserDirectoryPermission() throws Exception {
-        UserDetail caller = auth.regularUser("tm101-prev-" + shortTag()).user();
+        UserDetail caller = trackRegular("tm101-prev-" + shortTag());
         ObjectId taskId = seedRawTask(seed, "prev-task-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, caller,
                 new Document("alarmReceivers", List.of(
                         new Document("type", "EMAIL").append("email", "explicit@tapdata.it"),
@@ -370,7 +499,7 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-10.1-09 校验接收人草稿预览：只读回退已保存值、防侧信道探测与 flowId 一致引用复用")
     void shouldProtectInspectReceiverPreviewFromDraftSideChannels() throws Exception {
-        UserDetail caller = auth.regularUser("tm101-iprev-" + shortTag()).user();
+        UserDetail caller = trackRegular("tm101-iprev-" + shortTag());
         String groupId = new ObjectId().toHexString();
         String savedEmail = "saved@tapdata.it";
         ObjectId inspectId = seedRawInspect(seed, "inspect-prev-" + shortTag(), caller,
@@ -444,7 +573,7 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-10.1-10 接收人候选列表按目录权限与云版收敛、用户邮箱置空及 inspectScope 支持")
     void shouldScopeReceiverCandidatesAndStripEmails() throws Exception {
-        UserDetail caller = auth.regularUser("tm101-cand-" + shortTag()).user();
+        UserDetail caller = trackRegular("tm101-cand-" + shortTag());
         ObjectId taskId = seedRawTask(seed, "cand-task-" + shortTag(), TaskDto.STATUS_EDIT, TaskDto.SYNC_TYPE_MIGRATE, caller, null);
 
         AlarmService stubAlarm = mock(AlarmService.class);
@@ -526,7 +655,7 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
     @Test
     @DisplayName("TM-10.1-11 / TM-10.1-12 越界目录引用拒绝、存量失效放行、EMAIL 豁免及跨环境迁移映射")
     void shouldRejectOutOfScopeDirectoryReferencesAndAllowLegacyAndEmail() throws Exception {
-        UserDetail caller = auth.regularUser("tm101-scope-" + shortTag()).user();
+        UserDetail caller = trackRegular("tm101-scope-" + shortTag());
         String inScopeGroupId = new ObjectId().toHexString();
         String outScopeUserId = new ObjectId().toHexString();
         String legacyDeletedUserId = new ObjectId().toHexString();
@@ -587,15 +716,42 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
         assertFalse(warnings.isEmpty());
         assertEquals(List.of("snapshot@corp.it"), exported.getEmailReceivers());
         assertTrue(exported.getAlarmReceivers().stream().anyMatch(r -> "missing@corp.it".equals(r.getEmail())));
+
+        String transferTag = shortTag();
+        UserDetail realTargetUser = trackRegular("tm101-xfer-" + transferTag);
+        String groupName = "xfer-grp-" + transferTag;
+        ObjectId realGroupId = Stage9BTm10Support.seedRawUserGroup(seed, groupName, "GX" + transferTag, null, null, realTargetUser);
+        TaskDto toExport = new TaskDto();
+        toExport.setAlarmReceivers(List.of(
+                new AlarmReceiver(AlarmReceiverType.USER, realTargetUser.getUserId(), null),
+                new AlarmReceiver(AlarmReceiverType.USER_GROUP, realGroupId.toHexString(), null)));
+        alarmReceiverTransfer.attachExportHints(toExport);
+        assertEquals(realTargetUser.getEmail(), toExport.getAlarmReceivers().get(0).getEmail());
+        assertEquals(realTargetUser.getUsername(), toExport.getAlarmReceivers().get(0).getName());
+        assertEquals(groupName, toExport.getAlarmReceivers().get(1).getName());
+
+        TaskDto importedAcrossEnv = new TaskDto();
+        importedAcrossEnv.setAlarmReceivers(List.of(
+                new AlarmReceiver(AlarmReceiverType.USER, new ObjectId().toHexString(), realTargetUser.getEmail(), "old-name"),
+                new AlarmReceiver(AlarmReceiverType.USER_GROUP, new ObjectId().toHexString(), null, groupName)));
+        List<String> cleanWarnings = alarmReceiverTransfer.remapForImport(importedAcrossEnv);
+        assertTrue(cleanWarnings.isEmpty(), "按邮箱与组名成功重映射不应产生告警: " + cleanWarnings);
+        assertEquals(realTargetUser.getUserId(), importedAcrossEnv.getAlarmReceivers().get(0).getId());
+        assertNull(importedAcrossEnv.getAlarmReceivers().get(0).getEmail(), "重映射后应剥离展示邮箱提示字段");
+        assertEquals(realGroupId.toHexString(), importedAcrossEnv.getAlarmReceivers().get(1).getId());
+        assertNull(importedAcrossEnv.getAlarmReceivers().get(1).getName(), "重映射后应剥离展示组名提示字段");
     }
 
     @Test
     @DisplayName("TM-10.1-13 list_task / addDatasourceMsg / task-alerts 鉴权边界与 OSS 委托契约")
     void shouldVerifyListTaskAddDatasourceMsgAndTaskAlertsAuth() throws Exception {
-        UserDetail regular = auth.regularUser("tm101-ds-" + shortTag()).user();
-        UserDetail admin = auth.admin("tm101-adm-" + shortTag()).user();
+        String tag = shortTag();
+        UserDetail regular = trackRegular("tm101-ds-" + tag);
+        UserDetail admin = trackAdmin("tm101-adm-" + tag);
         String regularToken = seed.seedAccessToken(regular);
         String adminToken = seed.seedAccessToken(admin);
+        String uniqueSummary = "TM101-DS-ALARM-" + tag;
+        createdAlarmSummaries.add(uniqueSummary);
 
         HttpResponse<String> listTask = httpPostJson("/api/alarm/list_task",
                 toJson(Map.of("taskId", new ObjectId().toHexString())),
@@ -605,18 +761,33 @@ class AlarmConfigReceiversAndTemplateMongoIT extends AbstractTmIntegrationTest {
         assertTrue(listTaskData.path("alarmList").isArray());
 
         HttpResponse<String> forbiddenDsMsg = httpPostJson("/api/alarm/addDatasourceMsg",
-                toJson(Map.of("connectionId", new ObjectId().toHexString(), "summary", "test")),
+                toJson(Map.of("connectionId", new ObjectId().toHexString(), "summary", uniqueSummary)),
                 bearerHeaders(regularToken));
         assertEquals(403, forbiddenDsMsg.statusCode());
         assertEquals("NotAuthorized", parseJson(forbiddenDsMsg.body()).path("code").asText());
 
-        HttpResponse<String> adminDsMsg = httpPostJson("/api/alarm/addDatasourceMsg",
-                toJson(Map.of("connectionId", new ObjectId().toHexString(), "summary", "test")),
-                bearerHeaders(adminToken));
-        if (!isEnterpriseRuntime()) {
-            assertEquals("TapOssNonSupportFunctionException", parseJson(adminDsMsg.body()).path("code").asText());
-        } else {
-            Stage9BTm10Support.assertHttpOk(adminDsMsg, "企业版 addDatasourceMsg");
+        Map<String, Object> validDsPayload = Map.of(
+                "connectionId", new ObjectId().toHexString(),
+                "metric", "DATASOURCE_MONITOR_ALTER",
+                "status", "ING",
+                "level", "ERROR",
+                "component", "FE",
+                "type", "DATASOURCE_MONITOR_ALARM",
+                "summary", uniqueSummary);
+        try {
+            HttpResponse<String> adminDsMsg = httpPostJson("/api/alarm/addDatasourceMsg",
+                    toJson(validDsPayload),
+                    bearerHeaders(adminToken));
+            if (!isEnterpriseRuntime()) {
+                assertEquals("TapOssNonSupportFunctionException", parseJson(adminDsMsg.body()).path("code").asText());
+            } else {
+                Stage9BTm10Support.assertHttpOk(adminDsMsg, "企业版 addDatasourceMsg");
+                assertEquals(1L, mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO)
+                        .countDocuments(new Document("summary", uniqueSummary)));
+            }
+        } finally {
+            mongoTemplate.getCollection(TmTestData.COLL_ALARM_INFO)
+                    .deleteMany(new Document("summary", uniqueSummary));
         }
 
         HttpResponse<String> ingestResp = httpPostJson("/api/alarm/task-alerts",

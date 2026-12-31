@@ -7,9 +7,11 @@ import com.tapdata.tm.base.aop.MeasureAOP;
 import com.tapdata.tm.base.exception.BizException;
 import com.tapdata.tm.commons.alarm.AlarmStatusEnum;
 import com.tapdata.tm.commons.alarm.Level;
+import com.tapdata.tm.commons.dag.nodes.DatabaseNode;
 import com.tapdata.tm.commons.metrics.MetricCons;
 import com.tapdata.tm.commons.task.constant.AlarmKeyEnum;
 import com.tapdata.tm.commons.task.dto.TaskDto;
+import com.tapdata.tm.commons.task.dto.alarm.AlarmRuleDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.TmTestData;
@@ -18,6 +20,7 @@ import com.tapdata.tm.userGroup.service.UserGroupService;
 import com.tapdata.tm.utils.TimeUtil;
 import io.tapdata.common.sample.request.Sample;
 import io.tapdata.common.sample.request.SampleRequest;
+import io.tapdata.testsupport.util.ItAssertions;
 import org.aspectj.lang.JoinPoint;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -55,6 +58,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -105,6 +109,11 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
         seedRawInspect(seed, "own-ins-" + tag, member, null);
 
         seed.forceBuildProfile("DAAS");
+        seed.forceBuildProfile("DAAS");
+        MvcResult beforeStatsRes = mockMvc.perform(asUser(get("/api/alarms/stats"), admin))
+                .andExpect(status().isOk()).andReturn();
+        JsonNode beforeStats = assertMvcOk(beforeStatsRes.getResponse().getContentAsString(), "基线 /api/alarms/stats");
+
         Date now = new Date();
         Date yesterday = new Date(System.currentTimeMillis() - 36 * 3600_000L);
         ObjectId aTaskIng = seedRawAlarmInfo(seed, "ING", "CRITICAL", "TASK_STATUS_ERROR", now, now,
@@ -117,13 +126,14 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
                 new Document("agentId", "eng-" + tag).append("recoveryTime", now));
         seedRawDelivery(seed, aTaskIng.toHexString(), null, "b1", "EMAIL", "ops@tapdata.it", "FAILED", now, null);
 
-        seed.forceBuildProfile("DAAS");
         MvcResult statsRes = mockMvc.perform(asUser(get("/api/alarms/stats"), admin))
                 .andExpect(status().isOk()).andReturn();
         JsonNode stats = assertMvcOk(statsRes.getResponse().getContentAsString(), "Admin /api/alarms/stats");
-        assertTrue(stats.path("alarming").asLong() >= 2L);
-        assertTrue(stats.path("severe").asLong() >= 1L);
-        assertTrue(stats.path("todayRecovered").asLong() >= 1L);
+        assertEquals(beforeStats.path("alarming").asLong() + 2L, stats.path("alarming").asLong());
+        assertEquals(beforeStats.path("severe").asLong() + 1L, stats.path("severe").asLong());
+        assertEquals(beforeStats.path("todayNew").asLong() + 3L, stats.path("todayNew").asLong());
+        assertEquals(beforeStats.path("todayRecovered").asLong() + 1L, stats.path("todayRecovered").asLong(),
+                "ENGINE_ONLINE 不得计入 todayRecovered");
 
         MvcResult failedNotified = mockMvc.perform(asUser(get("/api/alarms")
                         .param("notified", "FAILED")
@@ -293,10 +303,26 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
                         || mongoTemplate.getCollection(COLL_USER_LOG)
                         .countDocuments(new Document("user_id", admin.getUserId()).append("sourceId", noGidGrp)) >= 1,
                 "删除用户组应写入 UserLogs 审计记录");
+        Document deleteLog = mongoTemplate.getCollection(COLL_USER_LOG)
+                .find(new Document("user_id", admin.getUserId()).append("objectId", noGidGrp.toHexString()))
+                .first();
+        if (deleteLog == null) {
+            deleteLog = mongoTemplate.getCollection(COLL_USER_LOG)
+                    .find(new Document("user_id", admin.getUserId()).append("sourceId", noGidGrp))
+                    .first();
+        }
+        assertNotNull(deleteLog);
+        String logJson = deleteLog.toJson();
+        ItAssertions.expectKnownDefectAssertion(
+                "tapdata/tapdata-baseit#57/TBD-9B-05",
+                "UserLogServiceImpl#addUserLog 转写 AuditEvent 时未传递 parameter3，导致 UserGroup 删除前捕获的告警影响快照丢失",
+                "UserLogs 删除审计应保留 affectedTasks 影响快照",
+                () -> assertTrue(logJson.contains("affectedTasks") && logJson.contains("highRiskTasks"),
+                        "UserLogs 删除审计应保留 affectedTasks 影响快照，实际=" + logJson));
     }
 
     @Test
-    @DisplayName("TM-10.6-10 / TM-10.6-11 TimeUtil 格式化、renderSummary 回退与 MeasureAOP 丢弃重置态/旧轮次样本(TAP-13132)")
+    @DisplayName("TM-10.6-10 / TM-10.6-11 TimeUtil 格式化、renderSummary 回退与 MeasureAOP 防误报/延迟与无增量告警闭环")
     void shouldDropStaleAndBlockedRunSamplesInMeasureAop() throws Exception {
         assertEquals("01:02:03", TimeUtil.secondsToHhmmss(3723L));
         com.tapdata.tm.alarm.entity.AlarmInfo raw = new com.tapdata.tm.alarm.entity.AlarmInfo();
@@ -304,32 +330,152 @@ class AlarmEventVisibilityCloseAndInspectMongoIT extends AbstractTmIntegrationTe
         assertEquals("RAW_SUMMARY", alarmService.renderSummary(raw, Locale.US));
         assertNull(alarmService.renderSummary(null, Locale.US));
 
-        UserDetail owner = auth.admin("tm106-aop-" + shortTag()).user();
-        ObjectId renewingTaskId = seedRawTask(seed, "aop-renew-" + shortTag(), TaskDto.STATUS_RENEWING, TaskDto.SYNC_TYPE_SYNC, owner,
+        String tag = shortTag();
+        UserDetail owner = auth.admin("tm106-aop-" + tag).user();
+        ObjectId connId = seed.seedConnection("hb-conn-" + tag, "Mysql", "mysql-hash", Map.of(), owner);
+        mongoTemplate.getCollection(TmTestData.COLL_CONNECTIONS).updateOne(
+                new Document("_id", connId),
+                new Document("$set", new Document("heartbeatEnable", true)));
+        ObjectId renewingTaskId = seedRawTask(seed, "aop-renew-" + tag, TaskDto.STATUS_RENEWING, TaskDto.SYNC_TYPE_SYNC, owner,
                 new Document("lastTaskRecordId", "rec-new"));
-        ObjectId runningTaskId = seedRawTask(seed, "aop-run-" + shortTag(), TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
+        ObjectId runningTaskId = seedRawTask(seed, "aop-run-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
                 new Document("lastTaskRecordId", "rec-new"));
+        DatabaseNode srcNode = new DatabaseNode();
+        srcNode.setId("src-node-1");
+        srcNode.setName("orders-src");
+        srcNode.setConnectionId(connId.toHexString());
+        com.tapdata.tm.commons.task.dto.Dag dag = new com.tapdata.tm.commons.task.dto.Dag();
+        dag.setNodes(List.of(srcNode));
+        dag.setEdges(List.of());
+        ObjectId delayTaskId = seedRawTask(seed, "aop-delay-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
+                new Document("lastTaskRecordId", "rec-delay")
+                        .append("currentEventTimestamp", 1000L)
+                        .append("dag", new Document("edges", List.of())
+                                .append("nodes", List.of(new Document("id", "src-node-1")
+                                        .append("type", "database")
+                                        .append("name", "orders-src")
+                                        .append("connectionId", connId.toHexString())))));
 
         SampleRequest blockedSample = taskSample(renewingTaskId.toHexString(), "rec-new", 1000L, 2000L, 3000L);
         SampleRequest staleSample = taskSample(runningTaskId.toHexString(), "rec-old", 1000L, 2000L, 3000L);
         SampleRequest freshSample = taskSample(runningTaskId.toHexString(), "rec-new", 1000L, 2000L, 4500L);
 
+        AlarmRuleDto delayRule = new AlarmRuleDto();
+        delayRule.setKey(AlarmKeyEnum.TASK_INCREMENT_DELAY);
+        delayRule.setPoint(2);
+        delayRule.setEqualsFlag(1);
+        delayRule.setMs(1000);
+
+        List<com.tapdata.tm.alarm.entity.AlarmInfo> savedAlarms = new ArrayList<>();
         AlarmService stubAlarm = mock(AlarmService.class);
-        when(stubAlarm.getAlarmRuleDtos(any())).thenReturn(Map.of());
-        when(stubAlarm.checkOpen(any(), any(), any(), any(), any(List.class))).thenReturn(false);
+        when(stubAlarm.getAlarmRuleDtos(any())).thenAnswer(inv -> {
+            TaskDto t = inv.getArgument(0);
+            if (delayTaskId.equals(t.getId())) {
+                return Map.of(delayTaskId.toHexString(), List.of(delayRule));
+            }
+            return Map.of();
+        });
+        when(stubAlarm.checkOpen(any(), any(), any(), any(), any(List.class))).thenAnswer(inv -> {
+            AlarmKeyEnum key = inv.getArgument(2);
+            return key == AlarmKeyEnum.TASK_INCREMENT_DELAY || key == AlarmKeyEnum.TASK_SOURCE_NO_INCREMENTAL_EVENT;
+        });
+        when(stubAlarm.find(eq(delayTaskId.toHexString()), org.mockito.ArgumentMatchers.isNull(), eq(AlarmKeyEnum.TASK_INCREMENT_DELAY)))
+                .thenAnswer(inv -> savedAlarms.stream()
+                        .filter(a -> a.getMetric() == AlarmKeyEnum.TASK_INCREMENT_DELAY)
+                        .toList());
+        when(stubAlarm.find(eq(delayTaskId.toHexString()), eq("src-node-1"), eq(AlarmKeyEnum.TASK_SOURCE_NO_INCREMENTAL_EVENT)))
+                .thenReturn(List.of());
+        org.mockito.Mockito.doAnswer(inv -> {
+            com.tapdata.tm.alarm.entity.AlarmInfo a = inv.getArgument(0);
+            if (a.getId() == null) {
+                a.setId(new ObjectId());
+            }
+            if (a.getFirstOccurrenceTime() == null) {
+                a.setFirstOccurrenceTime(new Date());
+            }
+            savedAlarms.add(a);
+            return null;
+        }).when(stubAlarm).save(any());
 
         try (AutoCloseable ignored = overrideField(measureAOP, "alarmService", stubAlarm)) {
             JoinPoint jp = mock(JoinPoint.class);
             when(jp.getArgs()).thenReturn(new Object[]{List.of(blockedSample, staleSample, freshSample)});
             measureAOP.addAgentMeasurement(jp);
-        }
 
-        assertNull(seed.findTaskDoc(renewingTaskId).get("snapshotDoneAt"), "STATUS_RENEWING 样本必须丢弃");
-        assertNull(seed.findTaskDoc(renewingTaskId).get("currentEventTimestamp"));
-        assertEquals(2000L, seed.findTaskDoc(runningTaskId).getLong("snapshotDoneAt"), "有效新轮次样本应回写");
-        assertEquals(4500L, seed.findTaskDoc(runningTaskId).getLong("currentEventTimestamp"),
-                "旧 taskRecordId 样本不得覆盖新轮次时间戳");
-        verify(stubAlarm, never()).save(any());
+            assertNull(seed.findTaskDoc(renewingTaskId).get("snapshotDoneAt"), "STATUS_RENEWING 样本必须丢弃");
+            assertNull(seed.findTaskDoc(renewingTaskId).get("currentEventTimestamp"));
+            assertEquals(2000L, seed.findTaskDoc(runningTaskId).getLong("snapshotDoneAt"), "有效新轮次样本应回写");
+            assertEquals(4500L, seed.findTaskDoc(runningTaskId).getLong("currentEventTimestamp"),
+                    "旧 taskRecordId 样本不得覆盖新轮次时间戳");
+            verify(stubAlarm, never()).save(any());
+
+            SampleRequest highLag1 = lagSample(delayTaskId.toHexString(), "rec-delay", 1500L);
+            SampleRequest highLag2 = lagSample(delayTaskId.toHexString(), "rec-delay", 1800L);
+            when(jp.getArgs()).thenReturn(new Object[]{List.of(highLag1)});
+            measureAOP.addAgentMeasurement(jp);
+            assertTrue(savedAlarms.isEmpty(), "未达连续 point=2 次不得触发延迟告警");
+
+            when(jp.getArgs()).thenReturn(new Object[]{List.of(highLag2)});
+            measureAOP.addAgentMeasurement(jp);
+            assertEquals(1, savedAlarms.size());
+            assertEquals(AlarmStatusEnum.ING, savedAlarms.get(0).getStatus());
+            assertEquals(AlarmKeyEnum.TASK_INCREMENT_DELAY, savedAlarms.get(0).getMetric());
+            assertEquals(1800L, ((Number) seed.findTaskDoc(delayTaskId).get("taskIncrementDelay")).longValue());
+            assertEquals(1000L, ((Number) seed.findTaskDoc(delayTaskId).get("taskIncrementDelayThreshold")).longValue());
+
+            SampleRequest lowLag = lagSample(delayTaskId.toHexString(), "rec-delay", 200L);
+            when(jp.getArgs()).thenReturn(new Object[]{List.of(lowLag)});
+            measureAOP.addAgentMeasurement(jp);
+            assertTrue(savedAlarms.stream().anyMatch(a -> a.getMetric() == AlarmKeyEnum.TASK_INCREMENT_DELAY
+                    && a.getStatus() == AlarmStatusEnum.RECOVER));
+            assertNull(seed.findTaskDoc(delayTaskId).get("taskIncrementDelay"));
+
+            SampleRequest idleSource = nodeIdleSample(delayTaskId.toHexString(), "rec-delay", "src-node-1",
+                    System.currentTimeMillis() - 125_000L);
+            when(jp.getArgs()).thenReturn(new Object[]{List.of(idleSource)});
+            measureAOP.addAgentMeasurement(jp);
+            com.tapdata.tm.alarm.entity.AlarmInfo noInc = savedAlarms.stream()
+                    .filter(a -> a.getMetric() == AlarmKeyEnum.TASK_SOURCE_NO_INCREMENTAL_EVENT)
+                    .findFirst().orElse(null);
+            assertNotNull(noInc, "源节点空闲超 1 分钟应触发 TASK_SOURCE_NO_INCREMENTAL_EVENT");
+            String idleDuration = String.valueOf(noInc.getParam().get("idleDuration"));
+            assertTrue(idleDuration.matches("\\d{2}:\\d{2}:\\d{2}"), "idleDuration 应为 HH:mm:ss 格式: " + idleDuration);
+        } finally {
+            measureAOP.removeObsInfoByTaskId(delayTaskId.toHexString());
+            measureAOP.removeObsInfoByTaskId(runningTaskId.toHexString());
+            measureAOP.removeObsInfoByTaskId(renewingTaskId.toHexString());
+        }
+    }
+
+    private static SampleRequest lagSample(String taskId, String taskRecordId, long replicateLag) {
+        SampleRequest req = new SampleRequest();
+        Map<String, String> tags = new HashMap<>();
+        tags.put(MetricCons.Tags.F_TYPE, MetricCons.SampleType.TASK.code());
+        tags.put(MetricCons.Tags.F_TASK_ID, taskId);
+        tags.put(MetricCons.Tags.F_TASK_RECORD_ID, taskRecordId);
+        req.setTags(tags);
+        Sample sample = new Sample();
+        Map<String, Number> vs = new HashMap<>();
+        vs.put(MetricCons.SS.VS.F_REPLICATE_LAG, replicateLag);
+        sample.setVs(vs);
+        req.setSample(sample);
+        return req;
+    }
+
+    private static SampleRequest nodeIdleSample(String taskId, String taskRecordId, String nodeId, long lastCapturedAt) {
+        SampleRequest req = new SampleRequest();
+        Map<String, String> tags = new HashMap<>();
+        tags.put(MetricCons.Tags.F_TYPE, MetricCons.SampleType.NODE.code());
+        tags.put(MetricCons.Tags.F_TASK_ID, taskId);
+        tags.put(MetricCons.Tags.F_TASK_RECORD_ID, taskRecordId);
+        tags.put(MetricCons.Tags.F_NODE_ID, nodeId);
+        req.setTags(tags);
+        Sample sample = new Sample();
+        Map<String, Number> vs = new HashMap<>();
+        vs.put(MetricCons.SS.VS.F_LAST_CAPTURED_INCREMENTAL_EVENT_AT, lastCapturedAt);
+        sample.setVs(vs);
+        req.setSample(sample);
+        return req;
     }
 
     private static SampleRequest taskSample(String taskId, String taskRecordId,

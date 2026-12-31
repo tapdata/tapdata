@@ -16,7 +16,12 @@ import com.tapdata.tm.commons.task.dto.TaskDto;
 import com.tapdata.tm.config.security.UserDetail;
 import com.tapdata.tm.it.harness.AbstractTmIntegrationTest;
 import com.tapdata.tm.it.harness.TmTestData;
+import com.tapdata.tm.schedule.AlarmSchedule;
 import com.tapdata.tm.schedule.TaskAlarmScheduler;
+import com.tapdata.tm.agent.service.AgentGroupService;
+import com.tapdata.tm.commons.dag.AccessNodeTypeEnum;
+import com.tapdata.tm.worker.entity.Worker;
+import com.tapdata.tm.worker.service.WorkerService;
 import com.tapdata.tm.utils.MailUtils;
 import com.tapdata.tm.utils.SendStatus;
 import io.tapdata.testsupport.InProcessSmtpServer;
@@ -31,8 +36,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MvcResult;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Date;
@@ -41,8 +50,10 @@ import java.util.Properties;
 
 import static com.tapdata.tm.alarm.Stage9BTm10Support.deleteByIds;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.overrideField;
+import static com.tapdata.tm.alarm.Stage9BTm10Support.parseJson;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.seedRawTask;
 import static com.tapdata.tm.alarm.Stage9BTm10Support.shortTag;
+import static com.tapdata.tm.alarm.Stage9BTm10Support.toJson;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -53,8 +64,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @Tag("tm-l2")
 @DisplayName("TM-10.3 任务/引擎告警调度、SMTP 黑名单/部分投递与防明文密码红线 L2 集成测试")
@@ -62,6 +74,9 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
 
     @Autowired
     private TaskAlarmScheduler taskAlarmScheduler;
+
+    @Autowired
+    private AlarmSchedule alarmSchedule;
 
     @Autowired
     private SettingsService settingsService;
@@ -84,24 +99,36 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-10.3-01 / TM-11-07 taskAgentAlarm 心跳超时阈值、stopping/isDeleted 检测与 OSS 容错")
+    @DisplayName("TM-10.3-01 / TM-11-07 taskAgentAlarm 超时/stopping/isDeleted、NO_AGENT/CLOUD 摘要、开关关闭、Manual 组筛选与 AlarmSchedule 入口")
     void shouldDetectOfflineWorkersInTaskAgentAlarm() throws Exception {
-        UserDetail owner = auth.admin("tm103-ta-" + shortTag()).user();
-        String timeoutAgent = "agent-ta-timeout-" + shortTag();
-        String stoppingAgent = "agent-ta-stop-" + shortTag();
-        String healthyAgent = "agent-ta-ok-" + shortTag();
-        createdAgentIds.addAll(List.of(timeoutAgent, stoppingAgent, healthyAgent));
+        String tag = shortTag();
+        UserDetail owner = auth.admin("tm103-ta-" + tag).user();
+        String timeoutAgent = "agent-ta-timeout-" + tag;
+        String stoppingAgent = "agent-ta-stop-" + tag;
+        String deletedAgent = "agent-ta-del-" + tag;
+        String healthyAgent = "agent-ta-ok-" + tag;
+        String manualGroupAgent = "agent-ta-grp-" + tag;
+        createdAgentIds.addAll(List.of(timeoutAgent, stoppingAgent, deletedAgent, healthyAgent, manualGroupAgent));
 
         seedWorkerDoc(timeoutAgent, "host-timeout", System.currentTimeMillis() - 120_000L, false, false, owner);
         seedWorkerDoc(stoppingAgent, "host-stop", System.currentTimeMillis(), true, false, owner);
+        seedWorkerDoc(deletedAgent, "host-del", System.currentTimeMillis(), false, true, owner);
         seedWorkerDoc(healthyAgent, "host-ok", System.currentTimeMillis() - 90_000L, false, false, owner);
+        seedWorkerDoc(manualGroupAgent, "host-grp", System.currentTimeMillis(), false, false, owner);
 
-        ObjectId tTimeout = seedRawTask(seed, "ta-timeout-" + shortTag(), TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
+        ObjectId tTimeout = seedRawTask(seed, "ta-timeout-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
                 new Document("agentId", timeoutAgent));
-        ObjectId tStop = seedRawTask(seed, "ta-stop-" + shortTag(), TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
+        ObjectId tStop = seedRawTask(seed, "ta-stop-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
                 new Document("agentId", stoppingAgent));
-        ObjectId tHealthy = seedRawTask(seed, "ta-ok-" + shortTag(), TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
+        ObjectId tDeleted = seedRawTask(seed, "ta-del-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_SYNC, owner,
+                new Document("agentId", deletedAgent));
+        ObjectId tHealthy = seedRawTask(seed, "ta-ok-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
                 new Document("agentId", healthyAgent));
+        ObjectId tClosed = seedRawTask(seed, "ta-closed-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
+                new Document("agentId", timeoutAgent));
+        ObjectId tManual = seedRawTask(seed, "ta-manual-" + tag, TaskDto.STATUS_RUNNING, TaskDto.SYNC_TYPE_MIGRATE, owner,
+                new Document("agentId", timeoutAgent)
+                        .append("accessNodeType", AccessNodeTypeEnum.MANUALLY_SPECIFIED_BY_THE_USER.name()));
 
         seed.forceBuildProfile("DAAS");
         seed.upsertSetting("Worker", "worker_heart_timeout", null);
@@ -109,23 +136,72 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
 
         AlarmService stubAlarm = mock(AlarmService.class);
         when(stubAlarm.checkOpen(any(TaskDto.class), isNull(), eq(AlarmKeyEnum.SYSTEM_FLOW_EGINGE_DOWN), isNull(), any(UserDetail.class)))
-                .thenReturn(true);
+                .thenAnswer(inv -> !tClosed.equals(inv.<TaskDto>getArgument(0).getId()));
         List<com.tapdata.tm.alarm.entity.AlarmInfo> captured = new ArrayList<>();
         org.mockito.Mockito.doAnswer(inv -> {
             captured.add(inv.getArgument(0));
             return null;
         }).when(stubAlarm).save(any());
 
-        try (AutoCloseable ignored = overrideField(taskAlarmScheduler, "alarmService", stubAlarm)) {
+        WorkerService noAvailWorkers = mock(WorkerService.class);
+        when(noAvailWorkers.findAll(any(org.springframework.data.mongodb.core.query.Query.class))).thenAnswer(inv -> {
+            WorkerService real = webApplicationContext.getBean(WorkerService.class);
+            return real.findAll(inv.<org.springframework.data.mongodb.core.query.Query>getArgument(0));
+        });
+        when(noAvailWorkers.findAvailableAgentBySystem(any(UserDetail.class))).thenReturn(List.of());
+
+        try (AutoCloseable ignored = overrideField(taskAlarmScheduler, "alarmService", stubAlarm);
+             AutoCloseable ignoredWs = overrideField(taskAlarmScheduler, "workerService", noAvailWorkers)) {
             taskAlarmScheduler.taskAgentAlarm();
         }
 
-        assertEquals(2, captured.size(), "默认 108000ms 下仅超 120s 与 stopping=true 引擎的任务应告警");
+        assertEquals(4, captured.size(), "timeout/stopping/isDeleted/manual 应告警，healthy 与 checkOpen=false 应排除");
         assertTrue(captured.stream().anyMatch(a -> tTimeout.toHexString().equals(a.getTaskId())
-                && a.getMetric() == AlarmKeyEnum.SYSTEM_FLOW_EGINGE_DOWN
-                && a.getStatus() == AlarmStatusEnum.ING));
+                && "SYSTEM_FLOW_EGINGE_DOWN_NO_AGENT".equals(a.getSummary())));
         assertTrue(captured.stream().anyMatch(a -> tStop.toHexString().equals(a.getTaskId())));
+        assertTrue(captured.stream().anyMatch(a -> tDeleted.toHexString().equals(a.getTaskId())));
         assertFalse(captured.stream().anyMatch(a -> tHealthy.toHexString().equals(a.getTaskId())));
+        assertFalse(captured.stream().anyMatch(a -> tClosed.toHexString().equals(a.getTaskId())));
+
+        Worker availWorker = new Worker();
+        availWorker.setProcessId(manualGroupAgent);
+        Worker otherWorker = new Worker();
+        otherWorker.setProcessId("other-group-agent");
+        when(noAvailWorkers.findAvailableAgentBySystem(any(UserDetail.class))).thenReturn(List.of(availWorker, otherWorker));
+        AgentGroupService stubAgentGroup = mock(AgentGroupService.class);
+        when(stubAgentGroup.getProcessNodeListWithGroup(any(TaskDto.class), any(UserDetail.class)))
+                .thenReturn(List.of("unmatched-agent"));
+
+        captured.clear();
+        seed.clearScheduleLock("task_agent_alarm_lock");
+        try (AutoCloseable ignored = overrideField(taskAlarmScheduler, "alarmService", stubAlarm);
+             AutoCloseable ignoredWs = overrideField(taskAlarmScheduler, "workerService", noAvailWorkers);
+             AutoCloseable ignoredAg = overrideField(taskAlarmScheduler, "agentGroupService", stubAgentGroup)) {
+            taskAlarmScheduler.taskAgentAlarm();
+        }
+        assertTrue(captured.stream().anyMatch(a -> tTimeout.toHexString().equals(a.getTaskId())
+                && "SYSTEM_FLOW_EGINGE_DOWN_CLOUD".equals(a.getSummary())),
+                "DAAS 有可用引擎时应输出 SYSTEM_FLOW_EGINGE_DOWN_CLOUD");
+        assertTrue(captured.stream().anyMatch(a -> tManual.toHexString().equals(a.getTaskId())
+                && "SYSTEM_FLOW_EGINGE_DOWN_NO_AGENT".equals(a.getSummary())),
+                "Manual 组筛选后无匹配可用引擎应输出 SYSTEM_FLOW_EGINGE_DOWN_NO_AGENT");
+
+        captured.clear();
+        seed.forceBuildProfile("CLOUD");
+        when(noAvailWorkers.findAvailableAgentBySystem(any(UserDetail.class))).thenReturn(List.of());
+        seed.clearScheduleLock("task_agent_alarm_lock");
+        try (AutoCloseable ignored = overrideField(taskAlarmScheduler, "alarmService", stubAlarm);
+             AutoCloseable ignoredWs = overrideField(taskAlarmScheduler, "workerService", noAvailWorkers)) {
+            taskAlarmScheduler.taskAgentAlarm();
+        }
+        assertTrue(captured.stream().anyMatch(a -> tTimeout.toHexString().equals(a.getTaskId())
+                && "SYSTEM_FLOW_EGINGE_DOWN_CLOUD".equals(a.getSummary())),
+                "CLOUD 无可用引擎也应输出 SYSTEM_FLOW_EGINGE_DOWN_CLOUD");
+
+        seed.clearScheduleLock("task_notify_alarm");
+        seed.clearScheduleLock("datasource_alarm");
+        alarmSchedule.schedule();
+        alarmSchedule.datasourceAlarm();
     }
 
     @Test
@@ -213,9 +289,10 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
     }
 
     @Test
-    @DisplayName("TM-10.3-04 TAP-13453 防 SMTP 密码明文红线：toString 排除、日志脱敏、掩码保存与 decode=1 缺陷锁定")
-    void shouldProtectSmtpPasswordFromLeakageAndRecordDecodeDefect() {
+    @DisplayName("TM-10.3-04 TAP-13453 防 SMTP 密码明文红线：toString 排除、日志脱敏、掩码回查正负例、setDebug 核查与 decode=1 暴露锁定")
+    void shouldProtectSmtpPasswordFromLeakageAndRecordDecodeDefect() throws Exception {
         String secretPass = "ItSmtpSecret#" + shortTag();
+        UserDetail admin = auth.admin("tm103-sec-" + shortTag()).user();
         seed.forceBuildProfile("DAAS");
 
         try (InProcessSmtpServer smtp = InProcessSmtpServer.start();
@@ -254,12 +331,21 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
                     "提交掩码 ***** 不得覆盖真库 SMTP 密码");
 
             List<SettingsDto> decoded = settingsServiceImpl.findALl("1", filter);
+            MvcResult httpDecodeRes = mockMvc.perform(asUser(get("/api/Settings")
+                            .param("decode", "1")
+                            .param("filter", toJson(filter)), admin))
+                    .andExpect(status().isOk()).andReturn();
+            String httpDecodeBody = httpDecodeRes.getResponse().getContentAsString();
             ItAssertions.expectKnownDefectAssertion(
                     "tapdata/tapdata-baseit#54/TBD-9B-01",
-                    "SettingsServiceImpl#findALl(decode=1) 未解密且直接原样返回 smtp.server.password 明文",
+                    "SettingsServiceImpl#findALl(decode=1) 与 GET /api/Settings?decode=1 未解密且直接原样返回 smtp.server.password 明文",
                     "decode=1 不应直接暴露未解密的明文密码",
-                    () -> assertFalse(secretPass.equals(decoded.get(0).getValue()),
-                            "decode=1 不应直接暴露未解密的明文密码"));
+                    () -> {
+                        assertFalse(secretPass.equals(decoded.get(0).getValue()),
+                                "decode=1 不应直接暴露未解密的明文密码");
+                        assertFalse(httpDecodeBody.contains(secretPass),
+                                "GET /api/Settings?decode=1 响应体不应直接暴露未解密的明文密码");
+                    });
 
             TestMailDto testMail = new TestMailDto();
             testMail.setSMTP_Server_Host(smtp.host());
@@ -274,6 +360,22 @@ class AlarmSchedulerAndMailCrossComponentIT extends AbstractTmIntegrationTest {
             TestResponseDto fallbackResp = settingsServiceImpl.testSendMail(testMail);
             assertTrue(fallbackResp.isResult(), "testSendMail 遇 ***** 应从 SettingsEnum.SMTP_PASSWORD 读取真实库值并成功发信");
             assertNotNull(smtp.awaitEmail(e -> e.subject().contains("mask-fallback"), Duration.ofSeconds(5)));
+
+            seed.upsertSetting("SMTP", "smtp.server.password", "");
+            TestResponseDto emptyPwdFallback = settingsServiceImpl.testSendMail(testMail);
+            assertFalse(emptyPwdFallback.isResult(), "库中密码为空时传入 ***** 应发送失败而非回落硬编码值");
+
+            MailUtils debugProbe = new MailUtils() {
+                Session exposedSession() {
+                    return super.emailSession();
+                }
+            };
+            Method exposedMethod = debugProbe.getClass().getDeclaredMethod("exposedSession");
+            Session session = (Session) exposedMethod.invoke(debugProbe);
+            ByteArrayOutputStream debugOut = new ByteArrayOutputStream();
+            session.setDebugOut(new PrintStream(debugOut, true, StandardCharsets.UTF_8));
+            assertTrue(session.getDebug(), "风险实证：MailUtils.java:752 硬编码 session.setDebug(true)");
+            ItAssertions.assertNoSecretLeaked(debugOut.toString(StandardCharsets.UTF_8), secretPass);
 
             mailLogs.assertNeverContains(secretPass);
         }
