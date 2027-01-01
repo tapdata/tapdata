@@ -1674,6 +1674,46 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.res.TaskCpuMemoryGovernanceMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/res/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/monitor/**",
+        "manager/tm/src/main/java/com/tapdata/tm/Settings/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/res/TaskCpuMemoryGovernanceMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.res.TaskCpuMemorySwitchAndMeasureMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/task/res/**",
+        "manager/tm/src/main/java/com/tapdata/tm/task/service/TaskServiceImpl.java",
+        "manager/tm/src/main/java/com/tapdata/tm/task/controller/TaskController.java",
+        "manager/tm/src/main/java/com/tapdata/tm/monitor/**",
+        "manager/tm/src/main/java/com/tapdata/tm/Settings/**",
+        "manager/tm/src/it/java/com/tapdata/tm/task/res/TaskCpuMemorySwitchAndMeasureMongoIT.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
