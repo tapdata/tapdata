@@ -1140,6 +1140,22 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.service.bloodline.DataTraceJsFieldMappingContractIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/utils/JsFieldMapper.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/script/ScriptProcessNode.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.user.service.RolePermissionMappingIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
