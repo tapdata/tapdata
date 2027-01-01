@@ -1335,6 +1335,51 @@
       "requires_mongo": false,
       "requires_dbforge": false,
       "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.utils.TextEncryptionBuiltInRegexIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.controller.ApiDebugDesensitizationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.service.TextEncryptionRuleMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
