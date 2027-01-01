@@ -19,6 +19,57 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverProtocolIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MultiTmFailoverPostgresIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**",
+        "manager/tm/src/main/java/com/tapdata/tm/throttle/**",
+        "manager/tm-sdk/src/main/java/com/tapdata/tm/sdk/available/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.EngineNonTaskRunnerHarnessIT",
       "layer": "engine-l1",
       "policy": "pr-required",
@@ -46,6 +97,36 @@
       ],
       "requires_mongo": false,
       "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.RowFilterProcessorFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.RowFilterProcessorMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
     },
     {
       "module": "iengine/iengine-app",
@@ -79,6 +160,36 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.codec.ConcurrentCodecAndDateTimeFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.codec.ConcurrentCodecAndDateTimeMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.EngineHarnessCapabilitiesIT",
       "layer": "engine-l2",
       "policy": "pr-on-change",
@@ -92,6 +203,36 @@
         "enterprise"
       ],
       "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.processor.DisabledNodeAndUnroutedEnumFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.processor.CompositeChainMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
       "requires_dbforge": true
     },
     {
@@ -281,7 +422,7 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditClientProjectionMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -353,7 +494,39 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditCredentialUpdateMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditEventControllerMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditEventPersistenceMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -395,6 +568,22 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditLifecycleAndAuthMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditObjectIdentityIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
@@ -420,6 +609,22 @@
         "enterprise"
       ],
       "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditQueryAggregationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
     },
     {
       "module": "manager/tm",
@@ -453,7 +658,7 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditRegistryMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -492,6 +697,22 @@
         "enterprise"
       ],
       "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRetentionAndSettingsMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
     },
     {
       "module": "manager/tm",
@@ -999,6 +1220,22 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.service.bloodline.DataTraceJsFieldMappingContractIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**",
+        "manager/tm-common/src/main/java/com/tapdata/tm/utils/JsFieldMapper.java",
+        "manager/tm-common/src/main/java/com/tapdata/tm/commons/dag/process/script/ScriptProcessNode.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.user.service.RolePermissionMappingIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
@@ -1335,6 +1572,51 @@
       "requires_mongo": false,
       "requires_dbforge": false,
       "note": "Enterprise-only TM inspect runner history test (assumeTrue tm-enterprise)"
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.utils.TextEncryptionBuiltInRegexIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.controller.ApiDebugDesensitizationIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.system.api.service.TextEncryptionRuleMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     },
     {
       "module": "manager/tm",

@@ -363,6 +363,18 @@ public final class DirectDbVerifiers {
             return database.getCollection(collection).find(new Document(field, value)).first();
         }
 
+        public Document findById(String collection, Object id) {
+            return findFirstByField(collection, "_id", id);
+        }
+
+        public void insertDoc(String collection, Document doc) {
+            database.getCollection(collection).insertOne(doc);
+        }
+
+        public void updateDoc(String collection, Document filter, Document update) {
+            database.getCollection(collection).updateOne(filter, update);
+        }
+
         /** 检查嵌套路径（如 {@code "sub.field"}）在文档中是否物理存在（用于区分 {@code $unset} 与显式 {@code null}）。 */
         public boolean hasNestedField(Document doc, String dottedPath) {
             if (doc == null || dottedPath == null || dottedPath.isEmpty()) {

@@ -14,6 +14,7 @@ on:
   push:
     branches: [ "main", "develop", "release-v*.*" ]
   pull_request:
+    branches: [ "main", "develop", "release-v*.*" ]
   workflow_dispatch:
     inputs:
       connectors_bom_version:
