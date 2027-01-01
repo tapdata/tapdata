@@ -95,6 +95,36 @@
       "requires_dbforge": true
     },
     {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.processor.DisabledNodeAndUnroutedEnumFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.processor.CompositeChainMongoIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
       "module": "manager/tm",
       "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
       "layer": "tm-l1-lite",
