@@ -289,9 +289,20 @@ public class TaskFixture {
 			TaskDto taskDto,
 			List<ConnSpec> connections,
 			Map<String, List<TableModelSpec>> sourceNodeModels) {
+		prepareCustom(runtime.tm(), taskDto, connections, sourceNodeModels);
+	}
+
+	/** 直接面向 {@link MockTM} 的灵活任务预置入口（服务 {@link MultiEngineClusterHarness} 等子进程集群底座）。 */
+	public static void prepareCustom(
+			io.tapdata.engine.it.mock.MockTM tm,
+			TaskDto taskDto,
+			List<ConnSpec> connections,
+			Map<String, List<TableModelSpec>> sourceNodeModels) {
 		ConnSpec[] specArr = connections.toArray(new ConnSpec[0]);
-		putConnections(runtime, specArr);
-		putDatabaseTypes(runtime, specArr);
+		for (ConnSpec spec : specArr) {
+			tm.upsert("Connections", buildConnectionDoc(spec));
+			tm.upsert("DatabaseTypes", buildDatabaseTypeDoc(tm, spec));
+		}
 
 		TransformerWsMessageDto wsMessageDto = new TransformerWsMessageDto();
 		wsMessageDto.setTaskDto(taskDto);
@@ -330,7 +341,10 @@ public class TaskFixture {
 		wsMessageDto.setUserName("engine-it");
 		wsMessageDto.setTransformerDtoMap(new HashMap<>());
 
-		runtime.tm().putTransformAllParam(taskDto.getId().toHexString(), runtime.toMap(wsMessageDto));
+		Map<String, Object> asMap = CONNECTOR_SPEC_MAPPER.convertValue(
+				wsMessageDto, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+				});
+		tm.putTransformAllParam(taskDto.getId().toHexString(), asMap);
 	}
 
 	private static String resolveNodeConnectionId(TaskDto taskDto, String nodeId) {
@@ -391,10 +405,14 @@ public class TaskFixture {
 	}
 
 	private static Map<String, Object> buildDatabaseTypeDoc(ConnSpec spec) {
-		return buildDatabaseTypeDoc(null, spec);
+		return buildDatabaseTypeDoc((io.tapdata.engine.it.mock.MockTM) null, spec);
 	}
 
 	private static Map<String, Object> buildDatabaseTypeDoc(EngineRuntime runtime, ConnSpec spec) {
+		return buildDatabaseTypeDoc(runtime != null ? runtime.tm() : null, spec);
+	}
+
+	private static Map<String, Object> buildDatabaseTypeDoc(io.tapdata.engine.it.mock.MockTM tm, ConnSpec spec) {
 		Map<String, Object> doc = new LinkedHashMap<>();
 		doc.put("_id", "dbtype-" + spec.databaseType);
 		doc.put("id", "dbtype-" + spec.databaseType);
@@ -406,7 +424,7 @@ public class TaskFixture {
 		// PdkUtil.createNode/downloadPdkFileIfNeed 需要 jarFile/jarRid，且 group/version
 		// 必须与 connector jar MANIFEST（Implementation-Vendor/Implementation-Version）一致，
 		// 否则 PDKIntegration 按 pdkId@group-vversion 匹配报 60004 Source not found。
-		File preferredDir = (runtime != null && runtime.tm() != null) ? runtime.tm().getConnectorJarDir() : null;
+		File preferredDir = tm != null ? tm.getConnectorJarDir() : null;
 		ConnectorArtifactMeta artifact = resolveConnectorArtifactMeta(spec.databaseType, preferredDir);
 		doc.put("jarFile", artifact.jarFile);
 		doc.put("jarRid", spec.pdkHash + "-jar");
