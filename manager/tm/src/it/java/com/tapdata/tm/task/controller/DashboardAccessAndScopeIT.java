@@ -80,9 +80,12 @@ class DashboardAccessAndScopeIT {
     private TaskDto task2;
     private TaskDto taskError;
     private DataSourceConnectionDto conn1;
+    private com.tapdata.tm.permissions.IDataPermissionHelper previousDataPermissionHelper;
 
     @BeforeEach
     void setUp() {
+        previousDataPermissionHelper = (com.tapdata.tm.permissions.IDataPermissionHelper) ReflectionTestUtils.getField(
+                com.tapdata.tm.permissions.DataPermissionHelper.class, "iDataPermissionHelper");
         com.tapdata.tm.permissions.IDataPermissionHelper dpHelper = mock(com.tapdata.tm.permissions.IDataPermissionHelper.class);
         when(dpHelper.check(any(), any(), any(), any(), any(), any(), any()))
                 .thenAnswer(inv -> ((java.util.function.Supplier<?>) inv.getArgument(5)).get());
@@ -211,6 +214,10 @@ class DashboardAccessAndScopeIT {
 
     @AfterEach
     void tearDown() {
+        ReflectionTestUtils.setField(
+                com.tapdata.tm.permissions.DataPermissionHelper.class,
+                "iDataPermissionHelper",
+                previousDataPermissionHelper);
         RequestContextHolder.resetRequestAttributes();
     }
 
