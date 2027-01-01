@@ -236,6 +236,51 @@
       "requires_dbforge": true
     },
     {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FieldAddDelFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FieldAddDelMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FieldAddDelPostgresIT",
+      "layer": "engine-l2",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": true
+    },
+    {
       "module": "manager/tm",
       "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
       "layer": "tm-l1-lite",
@@ -1674,6 +1719,20 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.impl.dagcheckstrategy.FieldAddDelStrategyIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
     }
   ]
 }
