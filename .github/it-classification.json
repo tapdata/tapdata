@@ -422,7 +422,7 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditClientProjectionMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -494,7 +494,39 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditCredentialUpdateMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditEventControllerMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditEventPersistenceMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -536,6 +568,22 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditLifecycleAndAuthMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditObjectIdentityIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
@@ -561,6 +609,22 @@
         "enterprise"
       ],
       "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditQueryAggregationMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
     },
     {
       "module": "manager/tm",
@@ -594,7 +658,7 @@
       "module": "manager/tm",
       "class": "com.tapdata.tm.audit.AuditRegistryMongoIT",
       "layer": "tm-l1",
-      "policy": "pr-on-change",
+      "policy": "pr-required",
       "triggers": [
         "manager/tm/**/audit/**",
         "manager/tm/pom.xml",
@@ -633,6 +697,22 @@
         "enterprise"
       ],
       "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.audit.AuditRetentionAndSettingsMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**/audit/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
     },
     {
       "module": "manager/tm",
