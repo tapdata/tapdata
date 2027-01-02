@@ -1220,6 +1220,62 @@
     },
     {
       "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.DataTraceBloodlineDiagramAndPruningMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/trace/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.DataTraceFilterDiagnosisAndFallbackMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/trace/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.DataTraceRenamedChainAndChangeLogMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/trace/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.trace.DataTraceWideTableBacktraceMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/trace/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true
+    },
+    {
+      "module": "manager/tm",
       "class": "com.tapdata.tm.trace.service.bloodline.DataTraceJsFieldMappingContractIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
