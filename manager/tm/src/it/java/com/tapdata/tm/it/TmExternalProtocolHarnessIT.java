@@ -114,8 +114,12 @@ class TmExternalProtocolHarnessIT extends AbstractTmIntegrationTest {
         SamlAuthenticatedSubject subject = samlResponseValidator.validate(config, validB64, reqId);
         assertEquals("alice@tapdata.it", subject.getNameId());
         assertEquals(idp.idpEntityId(), subject.getIdpEntityId());
-        // 清理真实 MongoDB SamlReplayCache 集合中落库的追踪记录
-        seed.track("SamlReplayCache", "ASSERTION:" + assertionId);
+        // 清理真实 MongoDB SamlReplayCache 集合中落库的追踪记录（按实际 _id 追踪，避免字符串 key 与 ObjectId _id 不匹配泄漏）
+        Document replayDoc = mongoTemplate.getCollection("SamlReplayCache")
+                .find(new Document("type", "assertion").append("recordId", assertionId))
+                .first();
+        assertNotNull(replayDoc, "合法 SAMLResponse 验签后应在 SamlReplayCache 落库");
+        seed.track("SamlReplayCache", replayDoc.get("_id"));
 
         // 2. 重放同一 AssertionId 应被真实 MongoDB SamlReplayCacheServiceImpl 唯一键拦截
         assertThrows(SamlValidationException.class,

@@ -1674,6 +1674,83 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.sso.SamlConfigAndMetadataMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm/src/main/java/com/tapdata/tm/init/patches/daas/V4_24_5_SsoExternalIdentity_Index.java",
+        "manager/tm/src/main/java/com/tapdata/tm/init/patches/daas/V4_24_6_SamlReplayCache_TTL_Index.java",
+        "manager/tm/src/it/java/com/tapdata/tm/sso/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.sso.SamlIdentityAndSessionMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/roleMapping/**",
+        "manager/tm/src/it/java/com/tapdata/tm/sso/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.sso.SamlUserImportMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/roleMapping/**",
+        "manager/tm/src/it/java/com/tapdata/tm/sso/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.sso.SamlProtocolStackL2IT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm-api/src/main/java/com/tapdata/tm/sso/**",
+        "manager/tm/src/main/java/com/tapdata/tm/user/**",
+        "manager/tm/src/main/java/com/tapdata/tm/accessToken/**",
+        "manager/tm/src/it/java/com/tapdata/tm/sso/**",
+        "manager/tm/src/it/java/com/tapdata/tm/it/harness/SamlIdpTestFixture.java"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
