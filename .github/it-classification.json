@@ -1674,6 +1674,81 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.merge.MergeSnapshotBarrierFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.merge.MergeJoinKeyAndWriteAmpMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.merge.MergePostProcessAndOrderMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.merge.MergeRebuildAndPreviewMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.merge.MergeAdvancedPostgresIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
     }
   ]
 }
