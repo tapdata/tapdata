@@ -160,6 +160,21 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.codec.CodecsFilterManagerContractFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.codec.ConcurrentCodecAndDateTimeFakePdkIT",
       "layer": "engine-l1",
       "policy": "pr-required",
