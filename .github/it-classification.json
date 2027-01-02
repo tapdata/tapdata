@@ -236,6 +236,21 @@
       "requires_dbforge": true
     },
     {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.MongoBasicMergeIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
       "module": "manager/tm",
       "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
       "layer": "tm-l1-lite",
