@@ -74,6 +74,7 @@ public class FakePdkConnector implements TapConnector {
 
     public static final String SYSTEM_HUB_PROP = "tapdata.it.fakePdk.hub";
     public static final String DISABLED_CAPS_PROP = "tapdata.it.fakePdk.disabledCapabilities";
+    public static final String CUSTOM_CODEC_HOOK_PROP = "tapdata.it.fakePdk.customCodecHook";
 
     private volatile String hubKey;
     private final AtomicBoolean stopped = new AtomicBoolean(false);
@@ -192,6 +193,7 @@ public class FakePdkConnector implements TapConnector {
         if (!disabled.contains("executeCommand")) {
             functions.supportExecuteCommandFunction(this::executeCommand);
         }
+        applyCustomCodecHook(codecRegistry);
     }
 
     private long batchCount(TapConnectorContext ctx, TapTable table) {
@@ -1027,6 +1029,17 @@ public class FakePdkConnector implements TapConnector {
             return sb.toString();
         }
         return fallbackIndex >= 0 ? "_row_" + fallbackIndex : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyCustomCodecHook(TapCodecsRegistry codecRegistry) {
+        if (codecRegistry == null) {
+            return;
+        }
+        Object hookObj = System.getProperties().get(CUSTOM_CODEC_HOOK_PROP);
+        if (hookObj instanceof Consumer<?> consumer) {
+            ((Consumer<TapCodecsRegistry>) consumer).accept(codecRegistry);
+        }
     }
 
     private static Set<String> parseDisabledCaps() {
