@@ -236,6 +236,51 @@
       "requires_dbforge": true
     },
     {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicMemoryDegradeFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicMemoryDegradeMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.DynamicMemoryDegradePostgresIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
       "module": "manager/tm",
       "class": "com.tapdata.tm.actuator.ActuatorExposureIT",
       "layer": "tm-l1-lite",
