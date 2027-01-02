@@ -130,6 +130,36 @@
     },
     {
       "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FieldCalcProcessorFakePdkIT",
+      "layer": "engine-l1",
+      "policy": "pr-required",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false,
+      "requires_dbforge": false
+    },
+    {
+      "module": "iengine/iengine-app",
+      "class": "io.tapdata.engine.it.FieldCalcProcessorMongoIT",
+      "layer": "engine-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "iengine/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": true
+    },
+    {
+      "module": "iengine/iengine-app",
       "class": "io.tapdata.engine.it.FakePdkConnectorHarnessIT",
       "layer": "engine-l1",
       "policy": "pr-required",
@@ -1051,6 +1081,20 @@
     {
       "module": "manager/tm",
       "class": "com.tapdata.tm.task.service.FieldModTypeSchemaIT",
+      "layer": "tm-l1-lite",
+      "policy": "pr-required",
+      "triggers": [
+        "manager/tm/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.task.service.FieldCalcDagCheckIT",
       "layer": "tm-l1-lite",
       "policy": "pr-required",
       "triggers": [
