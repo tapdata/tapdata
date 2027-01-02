@@ -1674,6 +1674,100 @@
       ],
       "requires_mongo": true,
       "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.MeasurementIngestionAndDelayMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/**/task/**",
+        "manager/tm-api/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.MeasurementQuantileAndWindowMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm-api/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.MeasurementQueryAndBatchMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/**/task/**",
+        "manager/tm-api/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.MeasurementFullSyncAndCleanupMongoIT",
+      "layer": "tm-l1",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/**/task/**",
+        "manager/tm-api/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
+    },
+    {
+      "module": "manager/tm",
+      "class": "com.tapdata.tm.monitor.TmMonitorRuntimeTelemetryL2IT",
+      "layer": "tm-l2",
+      "policy": "pr-on-change",
+      "triggers": [
+        "manager/tm/**/monitor/**",
+        "manager/tm/**/task/**",
+        "manager/tm-api/**/monitor/**",
+        "manager/tm/pom.xml",
+        "test-support/**"
+      ],
+      "editions": [
+        "oss",
+        "enterprise"
+      ],
+      "requires_mongo": true,
+      "requires_dbforge": false
     }
   ]
 }
