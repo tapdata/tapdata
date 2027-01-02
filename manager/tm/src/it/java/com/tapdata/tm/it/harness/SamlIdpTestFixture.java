@@ -5,23 +5,37 @@ import com.tapdata.tm.sso.dto.SpKeyPair;
 import com.tapdata.tm.sso.security.OpenSamlBootstrap;
 import com.tapdata.tm.sso.security.SamlPemUtil;
 import com.tapdata.tm.sso.security.SpKeyPairGenerator;
+import org.opensaml.core.xml.XMLObject;
 import org.opensaml.core.xml.io.Marshaller;
+import org.opensaml.core.xml.schema.XSString;
+import org.opensaml.core.xml.schema.impl.XSStringBuilder;
 import org.opensaml.saml.saml2.core.Assertion;
+import org.opensaml.saml.saml2.core.Attribute;
+import org.opensaml.saml.saml2.core.AttributeStatement;
+import org.opensaml.saml.saml2.core.AttributeValue;
 import org.opensaml.saml.saml2.core.Audience;
 import org.opensaml.saml.saml2.core.AudienceRestriction;
 import org.opensaml.saml.saml2.core.AuthnContext;
 import org.opensaml.saml.saml2.core.AuthnContextClassRef;
+import org.opensaml.saml.saml2.core.AuthnRequest;
 import org.opensaml.saml.saml2.core.AuthnStatement;
 import org.opensaml.saml.saml2.core.Conditions;
+import org.opensaml.saml.saml2.core.EncryptedAssertion;
 import org.opensaml.saml.saml2.core.Issuer;
+import org.opensaml.saml.saml2.core.LogoutRequest;
 import org.opensaml.saml.saml2.core.NameID;
 import org.opensaml.saml.saml2.core.Response;
+import org.opensaml.saml.saml2.core.SessionIndex;
 import org.opensaml.saml.saml2.core.Status;
 import org.opensaml.saml.saml2.core.StatusCode;
 import org.opensaml.saml.saml2.core.Subject;
 import org.opensaml.saml.saml2.core.SubjectConfirmation;
 import org.opensaml.saml.saml2.core.SubjectConfirmationData;
+import org.opensaml.saml.saml2.encryption.Encrypter;
 import org.opensaml.security.x509.BasicX509Credential;
+import org.opensaml.xmlsec.encryption.support.DataEncryptionParameters;
+import org.opensaml.xmlsec.encryption.support.EncryptionConstants;
+import org.opensaml.xmlsec.encryption.support.KeyEncryptionParameters;
 import org.opensaml.xmlsec.signature.Signature;
 import org.opensaml.xmlsec.signature.support.SignatureConstants;
 import org.opensaml.xmlsec.signature.support.Signer;
@@ -33,13 +47,19 @@ import javax.xml.transform.Transformer;
 import javax.xml.transform.TransformerFactory;
 import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
+import java.io.ByteArrayOutputStream;
 import java.io.StringWriter;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
 
 /**
  * 进程内 SAML 2.0 虚拟 IdP 固件（包 5 · {@code C-06 / TM-06}）。
@@ -137,12 +157,236 @@ public final class SamlIdpTestFixture {
         return Base64.getEncoder().encodeToString(xxe.getBytes(StandardCharsets.UTF_8));
     }
 
+    /** 签发携带自定义属性与 {@code SessionNotOnOrAfter} 的合法签名 {@code SAMLResponse}。 */
+    public String issueResponseWithAttributesBase64(
+            String nameId,
+            String inResponseTo,
+            String assertionId,
+            String sessionIndex,
+            Instant notOnOrAfter,
+            Instant sessionNotOnOrAfter,
+            Map<String, List<String>> attributes) throws Exception {
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, sessionIndex, notOnOrAfter, sessionNotOnOrAfter,
+                idpEntityId, acsUrl, SubjectConfirmation.METHOD_BEARER, attributes);
+        signAssertion(assertion, idpKeyPair.getCertificatePem(), idpKeyPair.getPrivateKeyPem());
+        Response response = buildResponseEnvelope(inResponseTo, idpEntityId);
+        response.getAssertions().add(assertion);
+        return Base64.getEncoder().encodeToString(marshall(response).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 签发使用 SP X.509 公钥加密的 {@code EncryptedAssertion} {@code SAMLResponse}（内部断言仍由 IdP 签名）。 */
+    public String issueEncryptedAssertionResponseBase64(
+            String nameId,
+            String inResponseTo,
+            String assertionId,
+            String spCertificatePem) throws Exception {
+        OpenSamlBootstrap.ensureInitialized();
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, "it-enc-session-" + UUID.randomUUID(),
+                Instant.now().plusSeconds(300), null,
+                idpEntityId, acsUrl, SubjectConfirmation.METHOD_BEARER, null);
+        signAssertion(assertion, idpKeyPair.getCertificatePem(), idpKeyPair.getPrivateKeyPem());
+
+        X509Certificate spCert = SamlPemUtil.parseCertificate(spCertificatePem);
+        BasicX509Credential spCredential = new BasicX509Credential(spCert);
+
+        DataEncryptionParameters dataParams = new DataEncryptionParameters();
+        dataParams.setAlgorithm(EncryptionConstants.ALGO_ID_BLOCKCIPHER_AES128_GCM);
+
+        KeyEncryptionParameters kekParams = new KeyEncryptionParameters();
+        kekParams.setEncryptionCredential(spCredential);
+        kekParams.setAlgorithm(EncryptionConstants.ALGO_ID_KEYTRANSPORT_RSAOAEP);
+
+        Encrypter encrypter = new Encrypter(dataParams, kekParams);
+        encrypter.setKeyPlacement(Encrypter.KeyPlacement.INLINE);
+        EncryptedAssertion encryptedAssertion = encrypter.encrypt(assertion);
+
+        Response response = buildResponseEnvelope(inResponseTo, idpEntityId);
+        response.getEncryptedAssertions().add(encryptedAssertion);
+        return Base64.getEncoder().encodeToString(marshall(response).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 签发缺失或伪造 {@code Issuer} 的 {@code SAMLResponse}（用于锁定 DEF-2）。 */
+    public String issueResponseWithCustomIssuerBase64(
+            String nameId,
+            String inResponseTo,
+            String assertionId,
+            String responseIssuerValue,
+            String assertionIssuerValue) throws Exception {
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, "it-session-" + UUID.randomUUID(),
+                Instant.now().plusSeconds(300), null,
+                assertionIssuerValue, acsUrl, SubjectConfirmation.METHOD_BEARER, null);
+        signAssertion(assertion, idpKeyPair.getCertificatePem(), idpKeyPair.getPrivateKeyPem());
+        Response response = buildResponseEnvelope(inResponseTo, responseIssuerValue);
+        response.getAssertions().add(assertion);
+        return Base64.getEncoder().encodeToString(marshall(response).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 签发 {@code SubjectConfirmationData/@Recipient} 为空（null/空白）的 {@code SAMLResponse}（用于锁定 DEF-2）。 */
+    public String issueResponseWithBlankRecipientBase64(
+            String nameId,
+            String inResponseTo,
+            String assertionId) throws Exception {
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, "it-session-" + UUID.randomUUID(),
+                Instant.now().plusSeconds(300), null,
+                idpEntityId, null, SubjectConfirmation.METHOD_BEARER, null);
+        signAssertion(assertion, idpKeyPair.getCertificatePem(), idpKeyPair.getPrivateKeyPem());
+        Response response = buildResponseEnvelope(inResponseTo, idpEntityId);
+        response.getAssertions().add(assertion);
+        return Base64.getEncoder().encodeToString(marshall(response).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 签发非 Bearer（如 {@code holder-of-key}）{@code SubjectConfirmation/@Method} 的 {@code SAMLResponse}（用于锁定 DEF-2）。 */
+    public String issueResponseWithConfirmationMethodBase64(
+            String nameId,
+            String inResponseTo,
+            String assertionId,
+            String confirmationMethod) throws Exception {
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, "it-session-" + UUID.randomUUID(),
+                Instant.now().plusSeconds(300), null,
+                idpEntityId, acsUrl, confirmationMethod, null);
+        signAssertion(assertion, idpKeyPair.getCertificatePem(), idpKeyPair.getPrivateKeyPem());
+        Response response = buildResponseEnvelope(inResponseTo, idpEntityId);
+        response.getAssertions().add(assertion);
+        return Base64.getEncoder().encodeToString(marshall(response).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** 构造已按 HTTP-Redirect 规范签名的 IdP {@code LogoutRequest} 查询串（不含前导 {@code ?}）。 */
+    public String buildSignedLogoutRequestQuery(
+            String requestId,
+            String nameId,
+            String sessionIndex,
+            String relayState,
+            String sigAlgUri) throws Exception {
+        return buildSignedLogoutRequestQuery(requestId, nameId, sessionIndex, relayState, sigAlgUri, idpKeyPair);
+    }
+
+    /** 使用指定密钥对构造已签名的 HTTP-Redirect {@code LogoutRequest} 查询串。 */
+    public String buildSignedLogoutRequestQuery(
+            String requestId,
+            String nameId,
+            String sessionIndex,
+            String relayState,
+            String sigAlgUri,
+            SpKeyPair signingKeyPair) throws Exception {
+        OpenSamlBootstrap.ensureInitialized();
+        LogoutRequest logoutRequest = buildObject(LogoutRequest.DEFAULT_ELEMENT_NAME);
+        logoutRequest.setID(requestId);
+        logoutRequest.setIssueInstant(Instant.now());
+        Issuer issuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+        issuer.setValue(idpEntityId);
+        logoutRequest.setIssuer(issuer);
+
+        NameID name = buildObject(NameID.DEFAULT_ELEMENT_NAME);
+        name.setValue(nameId);
+        name.setFormat("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress");
+        logoutRequest.setNameID(name);
+
+        if (sessionIndex != null && !sessionIndex.isBlank()) {
+            SessionIndex idx = buildObject(SessionIndex.DEFAULT_ELEMENT_NAME);
+            idx.setValue(sessionIndex);
+            logoutRequest.getSessionIndexes().add(idx);
+        }
+
+        String deflatedB64 = deflateAndBase64(marshallXml(logoutRequest));
+        String effectiveSigAlg = sigAlgUri != null
+                ? sigAlgUri : "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+        String jcaAlg = effectiveSigAlg.contains("sha1") ? "SHA1withRSA" : "SHA256withRSA";
+
+        StringBuilder query = new StringBuilder();
+        query.append("SAMLRequest=").append(URLEncoder.encode(deflatedB64, StandardCharsets.UTF_8));
+        if (relayState != null && !relayState.isBlank()) {
+            query.append("&RelayState=").append(URLEncoder.encode(relayState, StandardCharsets.UTF_8));
+        }
+        query.append("&SigAlg=").append(URLEncoder.encode(effectiveSigAlg, StandardCharsets.UTF_8));
+
+        PrivateKey privateKey = SamlPemUtil.parsePrivateKey(signingKeyPair.getPrivateKeyPem());
+        java.security.Signature signer = java.security.Signature.getInstance(jcaAlg);
+        signer.initSign(privateKey);
+        signer.update(query.toString().getBytes(StandardCharsets.UTF_8));
+        String sigB64 = Base64.getEncoder().encodeToString(signer.sign());
+        query.append("&Signature=").append(URLEncoder.encode(sigB64, StandardCharsets.UTF_8));
+        return query.toString();
+    }
+
+    /** 构造携带非 {@code LogoutRequest} 合法 SAML XML（{@code AuthnRequest}）的 HTTP-Redirect 查询串（用于锁定 DEF-3）。 */
+    public String buildNonLogoutRequestSloQuery(String requestId) throws Exception {
+        OpenSamlBootstrap.ensureInitialized();
+        AuthnRequest authnRequest = buildObject(AuthnRequest.DEFAULT_ELEMENT_NAME);
+        authnRequest.setID(requestId);
+        authnRequest.setIssueInstant(Instant.now());
+        Issuer issuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+        issuer.setValue(idpEntityId);
+        authnRequest.setIssuer(issuer);
+
+        String deflatedB64 = deflateAndBase64(marshallXml(authnRequest));
+        String sigAlg = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+        StringBuilder query = new StringBuilder();
+        query.append("SAMLRequest=").append(URLEncoder.encode(deflatedB64, StandardCharsets.UTF_8));
+        query.append("&SigAlg=").append(URLEncoder.encode(sigAlg, StandardCharsets.UTF_8));
+
+        PrivateKey privateKey = SamlPemUtil.parsePrivateKey(idpKeyPair.getPrivateKeyPem());
+        java.security.Signature signer = java.security.Signature.getInstance("SHA256withRSA");
+        signer.initSign(privateKey);
+        signer.update(query.toString().getBytes(StandardCharsets.UTF_8));
+        String sigB64 = Base64.getEncoder().encodeToString(signer.sign());
+        query.append("&Signature=").append(URLEncoder.encode(sigB64, StandardCharsets.UTF_8));
+        return query.toString();
+    }
+
+    /** 生成标准 IdP Metadata XML（含 HTTP-Redirect SSO/SLO 与签名 X.509 证书）。 */
+    public String buildIdpMetadataXml(String ssoUrl, String sloUrl) {
+        String bareCert = idpCertificatePem()
+                .replace("-----BEGIN CERTIFICATE-----", "")
+                .replace("-----END CERTIFICATE-----", "")
+                .replaceAll("\\s", "");
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                + "<md:EntityDescriptor xmlns:md=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"" + idpEntityId + "\">\n"
+                + "  <md:IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\">\n"
+                + "    <md:KeyDescriptor use=\"signing\">\n"
+                + "      <ds:KeyInfo xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\n"
+                + "        <ds:X509Data><ds:X509Certificate>" + bareCert + "</ds:X509Certificate></ds:X509Data>\n"
+                + "      </ds:KeyInfo>\n"
+                + "    </md:KeyDescriptor>\n"
+                + "    <md:SingleLogoutService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"" + sloUrl + "\"/>\n"
+                + "    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST\" Location=\"" + ssoUrl + "/post\"/>\n"
+                + "    <md:SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"" + ssoUrl + "\"/>\n"
+                + "  </md:IDPSSODescriptor>\n"
+                + "</md:EntityDescriptor>\n";
+    }
+
     private String issueResponseBase64(
             String nameId,
             String inResponseTo,
             String assertionId,
             Instant notOnOrAfter,
             SpKeyPair signingKeyPair) throws Exception {
+        Assertion assertion = buildAssertion(
+                nameId, inResponseTo, assertionId, "it-session-" + UUID.randomUUID(),
+                notOnOrAfter, null, idpEntityId, acsUrl, SubjectConfirmation.METHOD_BEARER, null);
+        signAssertion(assertion, signingKeyPair.getCertificatePem(), signingKeyPair.getPrivateKeyPem());
+        Response response = buildResponseEnvelope(inResponseTo, idpEntityId);
+        response.getAssertions().add(assertion);
+
+        String xml = marshall(response);
+        return Base64.getEncoder().encodeToString(xml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private Assertion buildAssertion(
+            String nameId,
+            String inResponseTo,
+            String assertionId,
+            String sessionIndex,
+            Instant notOnOrAfter,
+            Instant sessionNotOnOrAfter,
+            String assertionIssuerValue,
+            String recipientUrl,
+            String confirmationMethod,
+            Map<String, List<String>> attributes) {
         OpenSamlBootstrap.ensureInitialized();
         Instant now = Instant.now();
 
@@ -150,9 +394,11 @@ public final class SamlIdpTestFixture {
         assertion.setID(assertionId);
         assertion.setIssueInstant(now);
 
-        Issuer issuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
-        issuer.setValue(idpEntityId);
-        assertion.setIssuer(issuer);
+        if (assertionIssuerValue != null) {
+            Issuer issuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+            issuer.setValue(assertionIssuerValue);
+            assertion.setIssuer(issuer);
+        }
 
         NameID name = buildObject(NameID.DEFAULT_ELEMENT_NAME);
         name.setValue(nameId);
@@ -160,11 +406,15 @@ public final class SamlIdpTestFixture {
         Subject subject = buildObject(Subject.DEFAULT_ELEMENT_NAME);
         subject.setNameID(name);
         SubjectConfirmation confirmation = buildObject(SubjectConfirmation.DEFAULT_ELEMENT_NAME);
-        confirmation.setMethod(SubjectConfirmation.METHOD_BEARER);
+        confirmation.setMethod(confirmationMethod);
         SubjectConfirmationData data = buildObject(SubjectConfirmationData.DEFAULT_ELEMENT_NAME);
-        data.setRecipient(acsUrl);
+        if (recipientUrl != null) {
+            data.setRecipient(recipientUrl);
+        }
         data.setNotOnOrAfter(notOnOrAfter);
-        data.setInResponseTo(inResponseTo);
+        if (inResponseTo != null) {
+            data.setInResponseTo(inResponseTo);
+        }
         confirmation.setSubjectConfirmationData(data);
         subject.getSubjectConfirmations().add(confirmation);
         assertion.setSubject(subject);
@@ -181,7 +431,12 @@ public final class SamlIdpTestFixture {
 
         AuthnStatement authnStatement = buildObject(AuthnStatement.DEFAULT_ELEMENT_NAME);
         authnStatement.setAuthnInstant(now);
-        authnStatement.setSessionIndex("it-session-" + UUID.randomUUID());
+        if (sessionIndex != null) {
+            authnStatement.setSessionIndex(sessionIndex);
+        }
+        if (sessionNotOnOrAfter != null) {
+            authnStatement.setSessionNotOnOrAfter(sessionNotOnOrAfter);
+        }
         AuthnContext authnContext = buildObject(AuthnContext.DEFAULT_ELEMENT_NAME);
         AuthnContextClassRef classRef = buildObject(AuthnContextClassRef.DEFAULT_ELEMENT_NAME);
         classRef.setURI("urn:oasis:names:tc:SAML:2.0:ac:classes:Password");
@@ -189,24 +444,65 @@ public final class SamlIdpTestFixture {
         authnStatement.setAuthnContext(authnContext);
         assertion.getAuthnStatements().add(authnStatement);
 
-        signAssertion(assertion, signingKeyPair.getCertificatePem(), signingKeyPair.getPrivateKeyPem());
+        if (attributes != null && !attributes.isEmpty()) {
+            AttributeStatement attrStmt = buildObject(AttributeStatement.DEFAULT_ELEMENT_NAME);
+            XSStringBuilder strBuilder = (XSStringBuilder) OpenSamlBootstrap.getBuilderFactory()
+                    .getBuilder(XSString.TYPE_NAME);
+            for (Map.Entry<String, List<String>> entry : attributes.entrySet()) {
+                Attribute attr = buildObject(Attribute.DEFAULT_ELEMENT_NAME);
+                attr.setName(entry.getKey());
+                for (String val : entry.getValue()) {
+                    XSString xsVal = strBuilder.buildObject(AttributeValue.DEFAULT_ELEMENT_NAME, XSString.TYPE_NAME);
+                    xsVal.setValue(val);
+                    attr.getAttributeValues().add(xsVal);
+                }
+                attrStmt.getAttributes().add(attr);
+            }
+            assertion.getAttributeStatements().add(attrStmt);
+        }
+        return assertion;
+    }
 
+    private Response buildResponseEnvelope(String inResponseTo, String responseIssuerValue) {
+        OpenSamlBootstrap.ensureInitialized();
         Response response = buildObject(Response.DEFAULT_ELEMENT_NAME);
         response.setID("_resp-" + UUID.randomUUID());
-        response.setIssueInstant(now);
-        response.setInResponseTo(inResponseTo);
-        Issuer responseIssuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
-        responseIssuer.setValue(idpEntityId);
-        response.setIssuer(responseIssuer);
+        response.setIssueInstant(Instant.now());
+        if (inResponseTo != null) {
+            response.setInResponseTo(inResponseTo);
+        }
+        if (responseIssuerValue != null) {
+            Issuer responseIssuer = buildObject(Issuer.DEFAULT_ELEMENT_NAME);
+            responseIssuer.setValue(responseIssuerValue);
+            response.setIssuer(responseIssuer);
+        }
         Status status = buildObject(Status.DEFAULT_ELEMENT_NAME);
         StatusCode statusCode = buildObject(StatusCode.DEFAULT_ELEMENT_NAME);
         statusCode.setValue(StatusCode.SUCCESS);
         status.setStatusCode(statusCode);
         response.setStatus(status);
-        response.getAssertions().add(assertion);
+        return response;
+    }
 
-        String xml = marshall(response);
-        return Base64.getEncoder().encodeToString(xml.getBytes(StandardCharsets.UTF_8));
+    private static String deflateAndBase64(String xml) throws Exception {
+        ByteArrayOutputStream bytesOut = new ByteArrayOutputStream();
+        Deflater deflater = new Deflater(Deflater.DEFLATED, true);
+        try (DeflaterOutputStream deflaterOut = new DeflaterOutputStream(bytesOut, deflater)) {
+            deflaterOut.write(xml.getBytes(StandardCharsets.UTF_8));
+        }
+        deflater.end();
+        return Base64.getEncoder().encodeToString(bytesOut.toByteArray());
+    }
+
+    private static String marshallXml(XMLObject object) throws Exception {
+        Marshaller marshaller = OpenSamlBootstrap.getMarshallerFactory().getMarshaller(object);
+        Element dom = marshaller.marshall(object);
+        TransformerFactory tf = TransformerFactory.newInstance();
+        Transformer transformer = tf.newTransformer();
+        transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
+        StringWriter writer = new StringWriter();
+        transformer.transform(new DOMSource(dom), new StreamResult(writer));
+        return writer.toString();
     }
 
     @SuppressWarnings("unchecked")
